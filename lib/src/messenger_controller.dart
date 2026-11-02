@@ -44,9 +44,10 @@ import 'delta_protocol.dart';
 import 'email/pgp.dart';
 import 'email/delta_content.dart';
 import 'email/delta_download.dart';
-import 'email/delta_mail.dart' show DeltaIncoming;
+import 'email/delta_mail.dart' show DeltaIncoming, DeltaMail;
 import 'email/delta_outbox.dart';
-import 'email/smtp.dart' show SmtpException;
+import 'email/delta_outbox_store.dart';
+import 'email/smtp.dart' show SmtpException, SmtpStage;
 import 'email/delta_cache.dart';
 import 'nostr_direct.dart';
 import 'radio_chats.dart';
@@ -6823,7 +6824,14 @@ class MessengerController extends ChangeNotifier {
   Future<void> _deltaQueue = Future.value();
   Timer? _deltaControlRetry;
   bool _deltaControlSending = false;
-  bool _deltaWaitingForOutbox = false;
+  Future<DeltaOutboxStore>? _deltaOutboxOpening;
+  DeltaOutboxStore? _deltaOutbox;
+  int _deltaEpoch = 0;
+  DateTime? _deltaOutboxWakeAt;
+  final Set<String> _deltaFailedChats = {};
+  int _deltaOutboxIOFailures = 0;
+  DateTime? _deltaOutboxIORetryAt;
+  bool _deltaOutboxIOSuspended = false;
   (Object?, DeltaChats)? _deltaChatsCache;
   DeltaChats? _deltaIndexedChats;
   Map<String, AttachmentDescriptor> _deltaDescriptorIndex = {};
@@ -6887,6 +6895,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Turns Delta Chat chats off; the key and the chats are kept.
   Future<void> disableDeltaChat() async {
+    await _stopDeltaOutgoing();
     _deltaControlRetry?.cancel();
     _deltaControlRetry = null;
     final config = _deltaConfig;
@@ -6907,6 +6916,7 @@ class MessengerController extends ChangeNotifier {
     if (!deltaChatEnabled) return Future.value(null);
     return _deltaStarting ??= () async {
       final config = _deltaConfig!;
+      final epoch = _deltaEpoch;
       try {
         final key = await PgpSecretKey.fromJson(
           config['key'] as Map<String, dynamic>,
@@ -6921,14 +6931,15 @@ class MessengerController extends ChangeNotifier {
               DeltaTokens.create(Random.secure()),
           now: _now,
         );
-        if (deltaChatEnabled) {
+        if (deltaChatEnabled && epoch == _deltaEpoch &&
+            identical(_deltaConfig?['key'], config['key'])) {
           _deltaProtocol = protocol;
           _retryDeltaControls();
         }
         notifyListeners();
         return _deltaProtocol;
       } catch (_) {
-        _deltaStarting = null;
+        if (epoch == _deltaEpoch) _deltaStarting = null;
         return null;
       }
     }();
@@ -6952,24 +6963,36 @@ class MessengerController extends ChangeNotifier {
         rethrow;
       }
       if (protocol == null) return null;
+      try {
+        await _openDeltaOutbox();
+      } catch (_) {
+        if (!retryMailOnSaveFailure) rethrow;
+      }
       final account = _deltaConfig?['addr'];
+      final epoch = _deltaEpoch;
       final tokens = protocol.tokens;
       final rollback = protocol.rollbackPoint();
       late final DeltaStep step;
+      DeltaOutboxStage? outgoing;
       try {
         step = await change(protocol, deltaChats);
-        if (!deltaChatEnabled || account != _deltaConfig?['addr']) {
+        if (!deltaChatEnabled || account != _deltaConfig?['addr'] || epoch != _deltaEpoch) {
           throw const OtherMailRetryException();
         }
+        outgoing = await _prepareDeltaOutgoing(step, remote: retryMailOnSaveFailure);
+        if (epoch != _deltaEpoch || !deltaChatEnabled) throw const OtherMailRetryException();
         await _saveDeltaChats(
           mailCursor == null
               ? step.chats
               : _withDeferredDeltaMails(step.chats, mailCursor),
           mailCursor: mailCursor,
           tokens: protocol.tokens == tokens ? null : protocol.tokens,
-          outbox: _stageDeltaControls(step.mails),
+          outgoing: outgoing,
         );
       } catch (error) {
+        if (outgoing != null) {
+          await _deltaOutbox?.abort(outgoing).catchError((Object _) {});
+        }
         rollback();
         if (retryMailOnSaveFailure) {
           if (error is OtherMailRetryException) rethrow;
@@ -6977,13 +7000,11 @@ class MessengerController extends ChangeNotifier {
         }
         rethrow;
       }
-      _retryDeltaControls();
-      unawaited(
-        _sendDeltaMails([
-          for (final mail in step.mails)
-            if (mail.chatKey != null && mail.messageId != null) mail,
-        ]),
-      );
+      if (epoch != _deltaEpoch) return step;
+      if (outgoing != null) {
+        await _publishDeltaOutgoing(outgoing);
+      }
+      _retryDeltaControls(added: outgoing?.added.isNotEmpty ?? false);
       return step;
     });
     _deltaQueue = result.then((_) {}, onError: (Object _) {});
@@ -7002,32 +7023,11 @@ class MessengerController extends ChangeNotifier {
     return step?.consumed ?? false;
   }
 
-  Future<void> _sendDeltaMails(List<DeltaOutgoingMail> mails) async {
-    for (final mail in mails) {
-      try {
-        final channel = _emailChannel;
-        if (channel == null) throw StateError('Email is off.');
-        await channel.sendMail(mail.to, mail.mail);
-      } catch (_) {
-        final chatKey = mail.chatKey;
-        final messageId = mail.messageId;
-        if (chatKey != null && messageId != null) {
-          unawaited(
-            _deltaRun(
-              (_, chats) async =>
-                  DeltaStep(chats.markFailed(chatKey, messageId)),
-            ).catchError((Object _) => null),
-          );
-        }
-      }
-    }
-  }
-
   Future<void> _saveDeltaChats(
     DeltaChats chats, {
     DeltaTokens? tokens,
     EmailCarrierConfig? mailCursor,
-    List<DeltaControlMail>? outbox,
+    DeltaOutboxStage? outgoing,
   }) async {
     final previousCursor = emailCarrierConfig;
     final previousChats = _snapshot.networkChats['deltaChat'];
@@ -7037,15 +7037,19 @@ class MessengerController extends ChangeNotifier {
     final config = _deltaConfig;
     _snapshot = _snapshot.copyWith(
       networkChats: {..._snapshot.networkChats, 'deltaChat': json},
-      carrierAccounts: (tokens == null && outbox == null) || config == null
+      carrierAccounts: (tokens == null && outgoing == null) || config == null
           ? null
           : {
               ..._snapshot.carrierAccounts,
               'deltaChats': {
                 ...config,
                 if (tokens != null) 'tokens': tokens.toJson(),
-                if (outbox != null)
-                  'outbox': [for (final mail in outbox) mail.toJson()],
+                if (outgoing != null) ...{
+                  'outboxJobs': outgoing.ids.toList(),
+                  if (_deltaOutbox != null) 'outboxAccount': _deltaOutbox!.account,
+                  'outbox': const [],
+                  'outboxFailures': _deltaFailureHistory(outgoing.failures),
+                },
               },
             },
     );
@@ -7064,7 +7068,11 @@ class MessengerController extends ChangeNotifier {
             ..._snapshot.carrierAccounts,
             'deltaChats': {
               ..._deltaConfig!,
-              if (outbox != null) 'outbox': config['outbox'],
+              if (outgoing != null) ...{
+                'outboxJobs': config['outboxJobs'], 'outbox': config['outbox'],
+                'outboxAccount': config['outboxAccount'],
+                'outboxFailures': config['outboxFailures'],
+              },
               if (tokens != null) 'tokens': config['tokens'],
             },
           },
@@ -8717,9 +8725,15 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// The email carrier's saved account, if set up.
-  EmailCarrierConfig? get emailCarrierConfig => EmailCarrierConfig.fromJson(
-    _snapshot.carrierAccounts[TransportKind.deltaChat.name],
-  );
+  (Object?, EmailCarrierConfig?)? _emailConfigCache;
+  EmailCarrierConfig? get emailCarrierConfig {
+    final row = _snapshot.carrierAccounts[TransportKind.deltaChat.name];
+    final cached = _emailConfigCache;
+    if (cached != null && identical(row, cached.$1)) return cached.$2;
+    final value = EmailCarrierConfig.fromJson(row);
+    _emailConfigCache = (row, value);
+    return value;
+  }
 
   /// The running email connection, for its state in settings.
   EmailCarrierChannel? get emailChannel => _emailChannel;
@@ -8854,6 +8868,9 @@ class MessengerController extends ChangeNotifier {
     if (stillWanted != null && !stillWanted()) {
       throw StateError('Email changed meanwhile; this setup was dropped.');
     }
+    if (emailCarrierConfig != null && !emailCarrierConfig!.sameMailboxAs(config)) {
+      await _stopDeltaOutgoing(delete: true, markFailed: true);
+    }
     if (_carrierTransports.containsKey(TransportKind.deltaChat)) {
       await unregisterCarrierTransport(TransportKind.deltaChat);
     }
@@ -8891,6 +8908,7 @@ class MessengerController extends ChangeNotifier {
   /// Stops the email carrier and forgets the account here (a chatmail
   /// account is left to expire on the server); contacts stop using it.
   Future<void> disableEmailCarrier() async {
+    await _stopDeltaOutgoing(delete: true, markFailed: true);
     await unregisterCarrierTransport(TransportKind.deltaChat);
     _emailChannel = null;
     _snapshot = _snapshot.copyWith(
@@ -8916,6 +8934,7 @@ class MessengerController extends ChangeNotifier {
       onFrame: adapter.receiveFrame,
       onCursor: (validity, uid) => _saveEmailCursor(config, validity, uid),
       onStatusChanged: notifyListeners,
+      onSmtpAuthFailure: () => _onDeltaSmtpAuthFailure(config),
       onStalls: () => unawaited(_moveFrozenChatmailAccount()),
       readTimeout: emailReadTimeout,
       onOtherMail: _onOtherMail,
@@ -9252,6 +9271,7 @@ class MessengerController extends ChangeNotifier {
     final carrier = _carrierTransports[kind];
     if (carrier == null) return;
     await carrier.stop();
+    if (kind == TransportKind.deltaChat) await _stopDeltaOutgoing();
     final registry = _transportRegistry;
     if (identical(registry?.adapterFor(kind), carrier)) {
       registry!.unregister(kind);
@@ -12596,6 +12616,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    await _clearDeltaRuntime(delete: true);
     // What went wrong before belongs to the old identity: gone with it.
     _errorHistory?.discard();
     _errorHistory = null;
@@ -42467,6 +42488,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    unawaited(_clearDeltaRuntime());
     _deltaControlRetry?.cancel();
     _deltaControlRetry = null;
     for (final timer in _blobLeaveTimers.values) {

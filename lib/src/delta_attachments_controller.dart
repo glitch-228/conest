@@ -54,8 +54,12 @@ extension DeltaAttachmentsController on MessengerController {
     return _deltaConestDescriptors[id];
   }
 
-  Future<DeltaAttachmentCache> _openDeltaFileCache() => _deltaFileCache ??=
-      () async {
+  Future<DeltaAttachmentCache> _openDeltaFileCache() {
+    final existing = _deltaFileCache;
+    if (existing != null) return existing;
+    final epoch = _deltaEpoch;
+    late final Future<DeltaAttachmentCache> opening;
+    opening = () async {
         final root = await _attachmentRoot();
         final directory = Directory(p.join(root.path, 'cache'));
         await directory.create(recursive: true);
@@ -74,7 +78,8 @@ extension DeltaAttachmentsController on MessengerController {
                 ),
         };
         // Upgrade the old shared names once, preserving copies used by Conest.
-        for (final name in _deltaIdsByCacheName.keys) {
+        for (final name in _deltaIdsByCacheName.keys.toList()) {
+          if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
           final oldName = name.substring('delta-'.length);
           final old = File(p.join(directory.path, oldName));
           final target = File(p.join(directory.path, name));
@@ -84,8 +89,10 @@ extension DeltaAttachmentsController on MessengerController {
                 final capacity = await _storageCapacityProvider(root.path);
                 final size = await old.length();
                 if (!_canAllocateStorage(capacity, size)) continue;
+                if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
                 await old.copy(target.path);
               } else {
+                if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
                 await old.rename(target.path);
               }
             } on FileSystemException {
@@ -97,6 +104,7 @@ extension DeltaAttachmentsController on MessengerController {
           directory,
           maxBytes: deltaAttachmentCacheLimitBytes ?? _managedCacheLimitBytes,
           onEvicted: (name) {
+            if (epoch != _deltaEpoch) return;
             _deltaAttachmentDescriptorFor('');
             for (final id in _deltaIdsByCacheName[name] ?? const <String>{}) {
               _locallyAvailableAttachments.remove(id);
@@ -109,11 +117,14 @@ extension DeltaAttachmentsController on MessengerController {
           for (final name in _deltaIdsByCacheName.keys) name.substring('delta-'.length),
           for (final id in _deltaDescriptorIndex.keys) attachmentStorageKey(id),
         });
+        if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
         return cache;
       }().catchError((Object error, StackTrace stack) {
-        _deltaFileCache = null;
+        if (identical(_deltaFileCache, opening)) _deltaFileCache = null;
         Error.throwWithStackTrace(error, stack);
       });
+    return _deltaFileCache = opening;
+  }
 
   Set<String> get _protectedDeltaCacheKeys => {
     for (final r in _snapshot.attachmentCacheReferences)
@@ -128,6 +139,7 @@ extension DeltaAttachmentsController on MessengerController {
     String messageId,
     int index,
   ) async {
+    final epoch = _deltaEpoch;
     if (file.bytes.length > DeltaLimits.fileBytes) {
       throw StateError('File is too large.');
     }
@@ -141,9 +153,11 @@ extension DeltaAttachmentsController on MessengerController {
     );
     final lru = await _openDeltaFileCache();
     final cacheName = p.basename(cache.path);
+    if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
     final reservation = await lru.reserve(cacheName, file.bytes.length, _protectedDeltaCacheKeys);
     try {
       await lru.publish(reservation, file.bytes.length, _now().toUtc(), () async {
+      if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
       if (!await cache.exists()) {
       final capacity = await _storageCapacityProvider(root.path);
       if (!_canAllocateStorage(capacity, file.bytes.length)) {
@@ -156,6 +170,7 @@ extension DeltaAttachmentsController on MessengerController {
         await temporary.create();
         await restrictFileToOwner(temporary);
         await temporary.writeAsBytes(file.bytes, flush: true);
+        if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
         await temporary.rename(cache.path);
       } finally {
         await MessengerController._deleteQuietly(temporary);
@@ -165,6 +180,7 @@ extension DeltaAttachmentsController on MessengerController {
     } finally {
       await reservation.release();
     }
+    if (epoch != _deltaEpoch) throw StateError('Delta account changed.');
     _locallyAvailableAttachments.add(id);
     return AttachmentDescriptor(
       id: id,

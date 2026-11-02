@@ -28,6 +28,7 @@ class DeltaAttachmentCache {
   int get sizeBytes => _bytes;
   int get reservedBytes => _reserved;
   int get admissionBytes => _legacyBytes ?? maxBytes;
+  Future<void> whenIdle() => _tail;
 
   Future<T> _serial<T>(Future<T> Function() action) {
     final result = _tail.then((_) => action());

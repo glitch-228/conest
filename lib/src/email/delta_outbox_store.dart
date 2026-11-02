@@ -144,12 +144,10 @@ class DeltaOutboxStore {
   int _metered = 0, _untrusted = 0;
 
   int get count => _ready.length;
-  List<DeltaMailJob> get jobs => [
-    for (final id in _ready)
-      ?_jobs[id],
-  ];
+  List<DeltaMailJob> get jobs => [for (final id in _ready) ?_jobs[id]];
   List<DeltaMailFailure> get failures => List.unmodifiable(_failures);
   Set<String> get ids => Set.of(_ready);
+  bool ownsStage(DeltaOutboxStage stage) => identical(_stage, stage);
 
   Future<T> _serial<T>(Future<T> Function() action) {
     final next = _tail.then((_) {
@@ -266,8 +264,9 @@ class DeltaOutboxStore {
   }
 
   Future<DeltaOutboxStage> prepare(
-    List<DeltaMailDraft> drafts,
-  ) => _serial(() async {
+    List<DeltaMailDraft> drafts, {
+    bool legacyMigration = false,
+  }) => _serial(() async {
     if (_stage != null) {
       throw StateError('Delta outgoing publication is still pending.');
     }
@@ -304,7 +303,7 @@ class DeltaOutboxStore {
         final to = <String>[];
         for (final address in draft.to.toSet()) {
           final full = recipientFull(address);
-          if (full && !draft.remote) {
+          if (full && !draft.remote && !legacyMigration) {
             if (draft.to.length == 1) {
               throw StateError('Delta outgoing mail is full.');
             }
@@ -334,7 +333,9 @@ class DeltaOutboxStore {
                                     .fold<int>(0, (n, j) => n + j.size) +
                                 inputSize <=
                             replyReserve
-                  : rows.where((j) => !j.remote).length < maxOrdinary &&
+                  : (legacyMigration ||
+                            rows.where((j) => !j.remote).length <
+                                maxOrdinary) &&
                         rows
                                     .where((j) => !j.remote)
                                     .fold<int>(0, (n, j) => n + j.size) +
@@ -363,7 +364,7 @@ class DeltaOutboxStore {
           }
           failures.add(DeltaMailFailure(oldChat, null, 'replyFull', _now()));
         }
-        if (!fits() || to.any(recipientFull)) {
+        if (!fits() || !legacyMigration && to.any(recipientFull)) {
           if (!draft.remote) throw StateError('Delta outgoing mail is full.');
           failures.add(
             DeltaMailFailure(draft.chat, draft.messageId, 'replyFull', _now()),
@@ -385,7 +386,7 @@ class DeltaOutboxStore {
         inputSize = size;
         if (size > maxBodyBytes ||
             !fits() ||
-            to.any(recipientFull) ||
+            !legacyMigration && to.any(recipientFull) ||
             (canAllocate != null && !await canAllocate!(sealed.length))) {
           if (!draft.remote) {
             throw const FileSystemException(
@@ -515,6 +516,15 @@ class DeltaOutboxStore {
         }
         prior.add(r.address);
       }
+    }
+    return result;
+  }
+
+  DateTime? get nextExpiry {
+    DateTime? result;
+    for (final job in jobs) {
+      final at = job.created.add(const Duration(hours: 24));
+      if (result == null || at.isBefore(result)) result = at;
     }
     return result;
   }

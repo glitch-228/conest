@@ -456,6 +456,19 @@ class VaultStore {
     );
   }
 
+  /// Delta's durable outgoing payloads have a separate account-bound key.
+  Future<({Directory directory, List<int> key})> deltaOutboxStore(String account) async {
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(account)) {
+      throw ArgumentError('Invalid Delta account binding.');
+    }
+    final vault = await _vaultFile();
+    final key = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+      secretKey: SecretKey(await _readOrCreateVaultKey()), nonce: const [],
+      info: utf8.encode('conest.delta.outbox.v1/$account'));
+    return (directory: Directory('${vault.path}.delta-outbox/$account'),
+      key: await key.extractBytes());
+  }
+
   /// Where the native Matrix client keeps its SQLite store (sync state and
   /// encryption keys), and the store passphrase derived from the vault key.
   Future<({String path, String passphrase})> matrixClientStore() async {
@@ -624,6 +637,7 @@ class VaultStore {
     await _deleteTree(Directory('${file.path}.groups'));
     await _deleteTree(Directory('${file.path}.ratchet'));
     await _deleteTree(Directory('${file.path}.matrix'));
+    await _deleteTree(Directory('${file.path}.delta-outbox'));
     for (final candidate in <File>[
       file,
       File('${file.path}.tmp'),

@@ -745,6 +745,7 @@ class EmailCarrierChannel
         tls: tls,
         connector: _connector,
         beforeAuthenticate: () => _authorizeSmtp(generation),
+        beforeSend: () => _authorizeSmtp(generation),
         message: CarrierMail.build(
           from: _config.mail,
           to: to.mail,
@@ -783,6 +784,7 @@ class EmailCarrierChannel
           date: _now(),
         ),
         beforeAuthenticate: () => _authorizeSmtp(generation),
+        beforeSend: () => _authorizeSmtp(generation),
       ),
     );
   }
@@ -809,6 +811,7 @@ class EmailCarrierChannel
         connector: _connector,
         message: message,
         beforeAuthenticate: () => _authorizeSmtp(generation, stillWanted),
+        beforeSend: () => _authorizeSmtp(generation, stillWanted),
       ),
       stillWanted: stillWanted,
     );

@@ -45,6 +45,7 @@ abstract final class SmtpSender {
     bool tls = true,
     MailConnector? connector,
     void Function()? beforeAuthenticate,
+    void Function()? beforeSend,
   }) async {
     final socket = await (connector ?? connectMailSocket)(host, port, tls: tls);
     final reader = MailLineReader(socket.input);
@@ -92,8 +93,10 @@ abstract final class SmtpSender {
               recipient: recipient, stage: error.stage);
         }
       }
-      final text = message ?? await buildMessage!();
       await expect(354, 'DATA', SmtpStage.data);
+      beforeSend?.call();
+      final text = message ?? await buildMessage!();
+      beforeSend?.call();
       final body = text
           .replaceAll('\r\n', '\n')
           .split('\n')
