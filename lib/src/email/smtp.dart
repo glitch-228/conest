@@ -36,7 +36,11 @@ abstract final class SmtpSender {
     required String password,
     required String from,
     required String to,
-    required String message,
+    String? message,
+
+    /// Makes the message after the login and the recipients are accepted:
+    /// what is to be sealed waits for the connection, not the other way.
+    Future<String> Function()? buildMessage,
     List<String> moreRecipients = const [],
     bool tls = true,
     MailConnector? connector,
@@ -88,8 +92,9 @@ abstract final class SmtpSender {
               recipient: recipient, stage: error.stage);
         }
       }
+      final text = message ?? await buildMessage!();
       await expect(354, 'DATA', SmtpStage.data);
-      final body = message
+      final body = text
           .replaceAll('\r\n', '\n')
           .split('\n')
           .map((line) => line.startsWith('.') ? '.$line' : line)
