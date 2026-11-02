@@ -33,6 +33,17 @@ class FakeMailServer {
   final bool idle;
   final Map<String, String> passwords = {};
   final Map<String, int> recipientRefusals = {};
+
+  /// SMTP phase errors happen before accepting that phase's work.
+  final Map<String, int> smtpRefusals = {};
+  final Map<String, int> dataRecipientRefusals = {};
+  int smtpConnections = 0;
+  int smtpAuthAttempts = 0;
+  int smtpDataAttempts = 0;
+  int smtpAccepted = 0;
+  int bodyBytesFetched = 0;
+  int metadataRequests = 0;
+  final List<(int, int)> uidSearchRanges = [];
   final Map<String, List<FakeMail>> mailboxes = {};
 
   /// UIDs whose bodies were downloaded.
@@ -109,6 +120,7 @@ class FakeMailServer {
   }
 
   void _serveSmtp(Socket socket) {
+    smtpConnections++;
     _open.add(socket);
     socket.done.catchError((Object _) {});
     String? user;
@@ -120,14 +132,21 @@ class FakeMailServer {
     _lines(socket).listen((line) {
       if (inData) {
         if (line == '.') {
+          smtpDataAttempts++;
           inData = false;
           final message = data.toString();
           data.clear();
-          if (requireEncryption &&
+          final refused =
+              smtpRefusals['DATA'] ??
+              to.map((r) => dataRecipientRefusals[r]).whereType<int>().firstOrNull;
+          if (refused != null) {
+            reply('$refused message refused');
+          } else if (requireEncryption &&
               !_encrypted(message) &&
               !_secureJoinRequest(message)) {
             reply('523 Encryption Needed: Invalid Unencrypted Mail');
           } else {
+            smtpAccepted++;
             for (final recipient in to) {
               deliver(recipient, message);
             }
@@ -154,6 +173,12 @@ class FakeMailServer {
         reply('250-fake');
         reply('250 AUTH PLAIN');
       } else if (upper.startsWith('AUTH PLAIN ')) {
+        smtpAuthAttempts++;
+        final refused = smtpRefusals['AUTH'];
+        if (refused != null) {
+          reply('$refused authentication refused');
+          return;
+        }
         final parts = utf8
             .decode(base64Decode(line.substring(11)))
             .split('\u0000');
@@ -164,16 +189,25 @@ class FakeMailServer {
           reply('535 bad credentials');
         }
       } else if (upper.startsWith('MAIL FROM:')) {
+        final refused = smtpRefusals['MAIL'];
+        if (refused != null) {
+          reply('$refused sender refused');
+          return;
+        }
         final from = RegExp(r'<([^>]*)>').firstMatch(line)?.group(1);
         reply(user != null && from == user ? '250 OK' : '553 not yours');
       } else if (upper.startsWith('RCPT TO:')) {
         final recipient = RegExp(r'<([^>]*)>').firstMatch(line)?.group(1);
-        final refusal = recipientRefusals[recipient];
+        final refusal = smtpRefusals['RCPT'] ?? recipientRefusals[recipient];
         if (refusal != null) {
           reply('$refusal recipient refused');
         } else {
-          if (recipient != null) to.add(recipient);
-          reply('250 OK');
+          if (to.length >= 64) {
+            reply('452 too many recipients');
+          } else {
+            if (recipient != null) to.add(recipient);
+            reply('250 OK');
+          }
         }
       } else if (upper == 'DATA') {
         inData = true;
@@ -377,14 +411,20 @@ class FakeMailServer {
         } else if (upper.startsWith('UID SEARCH UID ')) {
           uidSearches++;
           reported = newest();
-          final from = int.parse(command.substring(15).split(':').first);
+          final range = command.substring(15).split(' ').first.split(':');
+          final from = int.parse(range.first);
+          final end = range.length < 2 || range.last == '*'
+              ? (box().lastOrNull?.uid ?? 0)
+              : int.parse(range.last);
+          uidSearchRanges.add((from, end));
           final encryptedOnly = upper.contains(
             'HEADER CONTENT-TYPE "MULTIPART/ENCRYPTED"',
           );
           final uids = box()
               .where(
                 (mail) =>
-                    mail.uid >= from &&
+                    mail.uid >= min(from, end) &&
+                    mail.uid <= max(from, end) &&
                     (!encryptedOnly ||
                         latin1
                             .decode(mail.raw)
@@ -392,12 +432,14 @@ class FakeMailServer {
                             .contains('content-type: multipart/encrypted')),
               )
               .map((m) => m.uid);
-          final all = uids.isEmpty && box().isNotEmpty
-              ? [box().last.uid]
-              : uids;
-          reply('* SEARCH ${all.join(' ')}'.trimRight());
+          reply('* SEARCH ${uids.join(' ')}'.trimRight());
           reply('$tag OK');
         } else if (upper.startsWith('UID FETCH ')) {
+          if (upper.contains('RFC822.SIZE') ||
+              upper.contains('HEADER.FIELDS') ||
+              upper.contains('<0.4096>')) {
+            metadataRequests++;
+          }
           final uid = int.parse(command.split(' ')[2]);
           final index = box().indexWhere((mail) => mail.uid == uid);
           if (index >= 0) {
@@ -441,6 +483,7 @@ class FakeMailServer {
               reply(')');
             } else {
               await beforeBodyFetch?.call(mail);
+              bodyBytesFetched += mail.raw.length;
               send(
                 latin1.encode(
                   '* ${index + 1} FETCH (UID $uid BODY[] {${mail.raw.length}}\r\n',

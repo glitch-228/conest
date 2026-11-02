@@ -37,7 +37,7 @@ These items are about stalls and battery. Name any remaining hot path in the han
 
 ## Handoff
 
-Implemented on agent/m24c-delta-leftovers, source commit 0ecc102; integrated base 6d23989 in 7af2d20. Ready for maintainer review.
+Previous round: source commit 0ecc102, integrated base 6d23989 in 7af2d20. The maintainer review below found blocking defects. Not ready to merge; the fix-round design note below awaits maintainer design review.
 
 Done:
 
@@ -137,3 +137,220 @@ Device checks:
 - Final CI 41284164393: full Flutter suite passed on 0ecc102 (2,177 passed, 24 environment-gated skips; log /tmp/m24c-final-full-suite.log). Tor, Matrix/Synapse and Android also passed. Only Linux/Windows builds remain.
 
 - Final qualified run 41284164393 completed successfully on 0ecc102, attempt 1: all 14 jobs passed, including full suite (2,177 passed, 24 gated skips), Android/Linux/Windows builds, Matrix/Synapse, Tor and every other live carrier/installer qualification. Final metadata and job conclusions saved in review/M24c_ci.json. Handoff and independent review record completed. Only these documentation/evidence files changed after qualification; no application source changed. No task blockers remain; device/profile checks are listed for the stable-release review.
+
+## Maintainer review round (Opus, 2026-11-01): not ready to merge
+
+Process (new rules in PLAN_AGENTS.md, re-read "Design note first", "Known pitfalls" and "Strict fakes, and the lab by risk"):
+1. Write a short design note for the fixes below.
+2. Stop. The maintainer has it reviewed.
+3. Then implement.
+
+Line numbers refer to the reviewed head 8425bf7.
+
+### HIGH
+
+**H1. The cache migration deletes users' files at first start, and they cannot be recovered.**
+- Where: `delta_attachments_controller.dart:108` calls `cache.reserve('', 0, …)`, and `delta_cache.dart:55-80` evicts least-recently-used files before the `name.isEmpty` return (:78).
+- Scenario: an upgrading user with 1.5 GiB of Delta photos. The base allowed 2 GiB / 30 days on Android and 10 GiB / 90 days on desktop. The files are renamed, then everything beyond the newest 256 MiB is deleted, and the server copies are already gone. The "save files before updating" note doesn't reach auto-updating users.
+- Fix:
+  - grandfather existing bytes: the cap starts at max(256 MiB, legacy total), or migrated files are evicted only by age, as before;
+  - when the cap is full of new files, leave new mail on the server with Download, rather than deleting old content;
+  - tie the cap to the Storage settings, like the managed cache.
+- Then drop the "save files before updating" release note.
+
+**H2. One undeliverable control mail blocks the outbox for good, and a full outbox stalls all inbound mail.**
+- Where: `delta_outbox_controller.dart:73`. Only RCPT 550/551/553 count as permanent. A 552 or 554 after DATA, 552/554/501 at RCPT, and 535 are retried every 30 s forever at the head of the queue.
+- The backoff does not hold: `messenger_controller.dart:6965` calls `_retryDeltaControls()` with zero delay after every `_deltaRun`, so on every IMAP batch. That means repeated SMTP logins, and on a 535 a risk of account lockout.
+- At 64 entries or 8 MiB, `_stageDeltaControls` throws (`delta_outbox.dart:60`). Every inbound batch then rolls back (`email_carrier.dart:1116-1127`), and up to 48 MiB is re-downloaded every 5 minutes. Conest carrier frames past it are never read.
+- Fix:
+  - any 5xx that is not an auth failure is permanent for that entry or recipient: drop it, record the error, show it;
+  - each entry gets an attempt cap and backoff, and a failing head moves to the back;
+  - wake the drain at once only when entries were added and no backoff is pending;
+  - never fail an inbound batch because the outbox is full: admit inbound-generated replies over the cap, or drop the oldest with an error.
+
+### MEDIUM
+
+- **M1. Pitfall 5:** `_sendDeltaMails` (6990-7008) marks a chat message failed on `LimiterRefused`, and nothing retries it. Send chat mail through the outbox, or re-queue it.
+- **M2. Metered handling is far stricter than the user's preset, and deferred mail is never fetched automatically** (`delta_downloads_controller.dart:5-6,20`).
+  - On metered networks every mail over 64 KiB is deferred, and every file is refused.
+  - Apply the preset's per-kind metered limits instead (medium preset: photos up to 2 MiB, audio and video up to 5 MiB).
+  - Re-check the deferred list and the overflow when the network cost or the preset changes.
+  - Large text messages (groups with many gossip keys) must not be deferred.
+- **M3. Each revisit scans the whole overflow** (`email_carrier.dart:958-1067`). Stop when the deferred list is back at 128, set the floor to the next UID, and cap the work per pass. (Flood scenario: 5,000 × 100 KiB mails, and one Download tap costs about 10k round trips.)
+- **M4. Retries re-download the whole batch** (1084-1127). Keep the fetched bodies across the retry (already bounded), or retry only the failing UID. Capacity errors go straight to deferral.
+- **M5. Vault write volume (pitfall 13):**
+  - (a) Every IMAP batch does an immediate full snapshot write plus a notify, even for carrier-only batches or with Delta off; the old cursor save was debounced. Debounce saves that only move the cursor. Don't rebuild 128 placeholder chats per batch.
+  - (b) The outbox can hold 8 MiB inside the snapshot. Use its own store, or cap it at about 512 KiB with a per-recipient cap.
+- **M6. Main-isolate work:**
+  - `CarrierMail.read` decodes armor for every fetched mail ≤ 2 MiB in the batch loop (`email_carrier.dart:1038`). Check `hasCarrierPacketPrefix` first.
+  - `DeltaStoredAvatar.bytes` decodes and re-encodes PNGs inside widget build (`delta_avatar.dart:360`, `delta_content_widgets.dart:32-44`). Use a base64 decode, or an isolate plus a cache.
+  - Incoming avatar headers are decoded on the main isolate (`delta_protocol.dart:506,618`).
+
+### LOW
+
+- **L1. Pitfall 6:** `resetIdentity` (12578) clears none of `_deltaControlRetry`, `_deltaFileCache`, the descriptor and ownership indexes, or `_deltaWaitingForOutbox`.
+- **L2. Cache accounting:**
+  - a manual attachment delete (16189) doesn't update `DeltaAttachmentCache` `_bytes`;
+  - `reserve` sets no space aside before `record`;
+  - `_entries[key]!` after an await can throw.
+- **L3.** A manual Download can quietly remove its entry: when over budget, when `fetch` returns null, or on `consumed=false` (1031-1062). Show an error and keep the entry.
+- **L4. Placeholder chats:**
+  - their name comes from the unauthenticated outer From;
+  - `at` resets on every save, so placeholders float to the top;
+  - a Message-ID hint can redirect a Download.
+- **L5.** `emailCarrierConfig` re-parses JSON per call, including per bubble in build. Cache it.
+- **L6. Interop:** exactly one inner From, To, Message-ID and Chat-Version is now required, and the header-name regex (`mime.dart:68`) rejects "Name :". Mail failing these checks stays on the server silently. Relax where Delta Chat or other mailers differ, and check against a current and a year-old Delta Chat (including MDNs).
+- **L7.** `Isolate.run` copies up to 42 MiB into the worker. Use `TransferableTypedData`.
+
+### Repository hygiene
+
+Don't merge the `review/` folder (CI and review records belong in the PLAN file's handoff). `tool/m24c_sabotage.py` may stay.
+
+### Clean in this review
+
+- mail deletion only after a non-debounced save;
+- post-acquire cancellation;
+- account-scoped limiter keys;
+- the 16 KiB partial fetch;
+- the new `dart_tests` CI job, which is correct.
+
+### Lab check (maintainer)
+
+A phone + Linux run of build 41284164393 is in progress (email alone in both orders, then all transports together). Results follow here.
+
+Lab results, build 292 (debug run 41284164393), phone + Linux, runs `~/conest-lab/device-lab-reports/20261101T164725Z`, `165952Z`, `171106Z`:
+
+| Run | Phone (texts confirmed, handling p95, files complete) | Linux |
+|---|---|---|
+| Email, normal | 30/40, 9.1 s, files 0/1 | 40/40, 5.8 s, files 0/2 |
+| Email, reverse | 35/40, 9.6 s, files 0/1 | 36/40, 7.5 s |
+| All, normal | 40/40, 0.6 s, files 4/5 | 40/40, 3.2 s, files 3/5 |
+
+- No decrypt failures; no failed steps apart from the phone's Tor step, which is the known filtered network.
+- The slow handling and the missing confirmations on email come from M25's limiter waits inside incoming processing. G8 (agent/g8-gate-regressions) fixes that, and with it email confirmed 40/40 and 39/40. Merge feature/matrix-client once G8 is in, then re-check.
+- Files over email completed 0 of 3. Check whether the email-only burst's 1 MB file is expected to arrive over email in this build, or is outside what email carries today (M53 brings files to carriers). If it is a Delta download-policy effect (metered deferral, M2 above), fix it in this round.
+
+## Fix-round design note — 2026-11-02 — approved with the amendments below
+
+Scope: H1–H2, M1–M6, L1–L7 and repository hygiene above. This replaces the unsafe migration/outbox assumptions of the previous round. The maintainer has approved implementation with the design-review amendments below, which take precedence over the original proposals. After that, merge the current feature base containing G8 before changing the inbound path; retain G8's queue/acknowledgement boundary. The locally available base ref still names 6d23989, so G8 availability must be checked at integration time.
+
+### Approach and failure behavior
+
+1. **Preserve cache contents (H1, L2).** Remove startup quota eviction. Use the managed Storage budget/retention policy, not an independent 256 MiB limit. Grandfather both existing bytes and file count: effective admission ceilings start at least at the observed legacy usage. Migration only renames an exclusively Delta-owned file, or copies a shared file after checking free space; failure leaves its original path readable. Pins, saves and archive ownership remain protected. Size pressure must refuse a new admission and retain its server UID with Download, rather than delete an irreplaceable older copy. Delta content is exempt from age eviction by default and from managed size eviction. A refused admission exposes storage-full state and a free-space action; server retention is not a permanent backup. Use one serialized cache ledger with explicit reservation/commit/release tokens; deletes update the ledger, failed writes release reservations, and callbacks recheck entries after awaits. Account for pending reservations as well as disk bytes. Remove the save-before-update release-note draft once this fix passes: that warning cannot make auto-updates safe.
+
+2. **Unify outgoing retry state without inflating the vault (H2, M1, M5b).** Queue ordinary Delta chat mails as well as protocol replies. Put payloads in an encrypted, account-bound side store using a separate vault-derived key, following the existing side-store pattern; no raw MIME payload remains in the main snapshot. Bounds: 64 active jobs; at most 48 ordinary jobs, with 16 slots and 8 MiB reserved for controls; total payload storage at most 512 MiB and subject to the free-space reserve; per recipient at most 8 jobs/128 MiB. Count group mail against every recipient's allowance while storing its body once. Only metadata and one payload are loaded for sending. Keep the snapshot's job manifest/failure metadata below 64 KiB, and bound/expire side-store records too. Legacy inline controls migrate durably before their old field is removed.
+
+   Prepare encrypted job files before the Delta state commit; that non-debounced commit publishes their bounded job IDs alongside chat changes/cursor. Use authenticated encryption with fresh nonces and account/job-bound associated data; enforce file-size bounds before decryption and private file permissions. The drain may send only published jobs. A crash before publication leaves disposable prepared files; a crash after publication recovers the jobs. SMTP success/removal and retry metadata are durable side-store updates, avoiding a full vault write for each accepted reply. Stale manifest IDs are harmless and pruned with a later state save. Tests must cover both sides of every publication/removal boundary. SMTP acceptance remains handed-off, never recipient delivery.
+
+   An inbound-generated control never rolls back the inbound batch merely because queue capacity is exhausted. Evict the oldest queued control for the same recipient/global control budget, with a bounded persistent user-visible error; never evict ordinary chat jobs to admit a remote reply. If a single control cannot fit or its spool cannot be written while the incoming state can still be saved, record its failed-reply status and continue processing inbound mail. An explicit user send that cannot be staged reports failure before being accepted. These policies trade a visible failed control for bounded storage and continued receipt; they do not discard chat history or attachment originals.
+
+3. **Retry each job fairly (H2, M1).** Persist attempts, next eligibility and expiry. Temporary network/SMTP failures rotate the job to the back, with exponential backoff from 30 s to 30 min and an eight-attempt/24-hour limit; then park/report failure rather than block others. A non-auth 5xx is permanent for its indicated recipient; a multi-recipient DATA failure first splits once into recipient jobs. Keep FIFO within each chat while rotating eligible heads between chats. Authentication failures suspend SMTP for the account and surface a credentials action; incoming batches and new jobs cannot trigger more logins until credentials/account state changes or an explicit retry. Limiter refusals retain the job, honor retryIn, do not consume a delivery attempt and never mark a route or chat message failed. One timer targets the earliest eligible deadline; new enqueue/connectivity/policy events may wake eligible work but cannot reset existing backoff. Cancel/suspend it on dispose, reset, account replacement, cold/energy and transport-off transitions. This queue contains Delta PGP mail only; Conest ratcheted envelopes still seal at their final transport turn.
+
+4. **Apply presets to authenticated content and revisit by events (M2, L3–L4).** Use the shared preset's actual media-kind, decoded-size, trust and network-cost rules, including its metered allowances. Never classify all encrypted mail as documents or all metered files as refused. The current parser accepts non-file mail up to 2 MiB: permit bounded classification of that envelope so valid text/gossip is not deferred by a 64 KiB guess. For larger unknown mail, use a conservative candidate ceiling derived from the largest allowed media kind plus bounded MIME/armor overhead; after worker verification, only the actual allowed content may enter the cache or cause deletion. Encryption hides kind/decoded size before parsing: some rejected candidates necessarily incur one bounded classification fetch. Unsigned hints may optimize fetching but cannot authorize content or redirect Download. This wire-cost tradeoff is explicit for design review.
+
+   Network-cost/preset changes schedule bounded reevaluation of deferred UIDs and the overflow floor; storage becoming available also wakes capacity deferrals. Identity is mailbox incarnation + UIDVALIDITY + UID throughout. Placeholder identity/time is stable, its label neutral until verified, and a Message-ID hint never chooses the UID for an authenticated bubble. Manual Download removes its entry only after authenticated consumption and durable receipt; over-budget, missing/null body, unsupported/consumed=false and storage errors keep it retryable and show an error. UIDVALIDITY/account replacement invalidates the old namespace explicitly.
+
+5. **Bound receive work and retry retained data (M3–M5a).** Separate the forward watermark from the deferred/overflow bookmark. Use bounded UID-range discovery rather than materializing/scanning the whole overflow; cap a pass at 128 metadata requests and 20 bodies/48 MiB. Stop overflow work when the newly available deferred slots are filled and preserve the next UID as the floor. A manual Download must not revisit every old UID. Empty/sparse UID ranges advance using UIDNEXT and bounded adaptive windows, without an unbounded empty-range loop. Continue background work only while a pass made progress; no timer polling of a full unchanged list.
+
+   Keep the bounded fetched/verified batch while retrying a transient local commit; reapply verified input against current serialized state without another body fetch or spending reply allowances again. Bound retained decoded content independently to 48 MiB, so compressed inputs cannot multiply the batch's memory budget; flush a smaller batch before admitting another expanded result. Capacity errors defer the affected UID immediately. Release retained buffers on a namespace/mode change or after three local attempts/30 s; thereafter wait for storage/user/network events with the server copy intact. Cursor-only changes use the existing debounced save without notify; content, reply-publication and deletion-dependent state still require the non-debounced commit. Carrier delivery must retain its durable-consumer boundary from G8. Reuse unchanged placeholder/chat rows instead of rebuilding 128 entries each batch.
+
+6. **Keep parsing out of rendering (M6, L5, L7).** Probe the bounded carrier packet prefix before calling CarrierMail.read; ordinary Delta ciphertext must not take the synchronous carrier armor decoder path. Transfer large owned mail/file buffers through TransferableTypedData into workers, including returned large attachments; constructing transfer buffers may require one bounded copy, but worker dispatch must not clone the full payload again. Decode/sanitize incoming and restored avatars in workers, once per immutable avatar identity; widget build only reads prepared state. Preserve the 128-avatar/8 MiB encoded budget; cap the prepared avatar cache at 32 MiB/128 entries, expire unused results after five minutes, allow at most two avatar workers and one large-mail worker, and discard stale results by controller epoch. Cache parsed email configuration by snapshot-row identity; cache descriptor comparisons instead of JSON-encoding them in per-bubble build paths.
+
+7. **Lifecycle, interoperability and cleanup (L1, L6, hygiene).** One reset/dispose path invalidates the Delta epoch and clears queues, timers, retained batches, pending workers, parsed config, file-cache futures, descriptors, ownership/reference indexes and waiting flags. Pausing a mode preserves durable jobs/backoff but releases transient work; late completions cannot write another account or restored vault. Keep mailbox-incarnation checks and authorization before cache/deletion effects. Before relaxing parser rules, collect fixtures from official current and roughly year-old Delta Chat release tags, including MDNs, groups, classic/v3 Securejoin and whitespace before a header colon. Normalize legal syntax and accept demonstrated optional fields, while retaining verified author/message identity and rejecting ambiguous identity/control duplicates; never substitute unsigned outer identity for authenticated authorship. Unsupported mail remains on the server with a bounded visible diagnostic. No new Conest wire behavior/capability is planned. Fold CI/review evidence into this PLAN handoff and remove this branch's review/ artifacts before handoff.
+
+### Strict fakes and proof
+
+Make the affected fakes stricter in a separate first implementation commit. Use controllable clocks, bounded IMAP UID windows/UIDNEXT, exact fetch-byte/round-trip counters, SMTP refusals at AUTH/RCPT/DATA, strict quotas, and crash/failure injection at spool/vault/cache boundaries. Each new behavior gets a positive regression and a sabotage check.
+
+- Cache: simulated 1.5 GiB legacy metadata survives startup/migration with no deletion; full-disk/shared/pinned cases retain readable originals; simultaneous reserve/delete/write failures preserve byte accounting and block new mail admission safely.
+- Outbox: cover 501/535/552/554 at the appropriate phases, temporary refusal then another recipient's successful delivery, attempt/expiry limits, a flood of incoming batches during backoff/auth suspension, cap saturation followed by later Conest carrier traffic, normal chat limiter retry, group recipients, and restart/crash publication boundaries. Assert inbound completion while SMTP/limiter futures remain blocked.
+- Downloads: test each preset/network/media boundary, large text with gossip, policy-change automatic resumption, a 5,000-mail overflow with one freed slot and bounded requests, retained-body retries without refetch, UID reset/replacement, spoofed matching hints, stable placeholders and every manual failure path.
+- Performance/lifecycle: count zero heavy parser/avatar/config/JSON calls in widget builds, verify worker transfer ownership and stale-result rejection, check cursor-only save/notify counts, then reset/mode/account changes while every async stage is blocked. Retain authored edits/deletes and Conest compatibility cases.
+- Interop fixtures and CI: verify the two official Delta Chat generations, including MDNs, before changing acceptance rules. Run focused tests during work, the full suite once at round end, analyzer, independent security review and qualified debug CI. Record source/tag hashes and sabotage evidence in the PLAN rather than review/.
+
+### Known-pitfall design check
+
+These are design commitments, not claims that the current code already passes.
+
+| Pitfall | Design invariant |
+|---|---|
+| 1 | Inbound waits only for bounded local processing/durability, never SMTP, a limiter or transport start. |
+| 2, 16 | G8/final-transport sealing stays intact; the new spool does not hold Conest ratcheted ciphertext. |
+| 3 | One due-work timer, event wakes, and cancellation on every lifecycle/mode boundary. |
+| 4 | No relay-lease change; no receive lease is held waiting for an outbound reply. |
+| 5 | Limiter refusal retains queued work and never cools a route or fails the chat. |
+| 6 | Epoch plus complete reset/dispose cleanup prevents stale work crossing vaults/accounts. |
+| 7 | No indefinite transport hold or attachment pin; active reservations/jobs have explicit expiry. |
+| 8, 15 | SMTP/store acceptance does not count as delivery or improve receipt-based ranking. |
+| 9 | Authenticated ownership and namespace checks precede cache, cursor, cancellation and deletion effects. |
+| 10 | Metadata/body/attempt counters cover every discovery, manual, retry and resume path. |
+| 11 | Queue continuation requires progress and yields asynchronously; no recursive fallback. |
+| 12 | Counts, byte caps and expiries bound jobs, recipients, retained data, workers and failure records. |
+| 13 | Large payloads live outside the snapshot; the job manifest/failure metadata has a byte cap. |
+| 14 | No peer-dependent new wire behavior; any such need discovered later requires a reviewed capability change. |
+| 17 | Per-job backoff/attempt limits, rotation, permanent failure handling and non-blocking inbound admission. |
+| 18 | Migration never quota-evicts existing content; new pressure preserves server copies with Download. |
+| 19 | Rendering performs cache lookups only; parsing, decoding and large-buffer work belong to workers. |
+
+### Lab dependency and stop point
+
+Lab check needed after the first green fix-round build, before further review rounds: maintainer repeats phone/Linux email-only runs in both directions and all-transports runs, measuring confirmed delivery, app-added handling p95, file completion, frame timings, idle CPU and wakeups against the prior build. Trace the lab's 1 MB file through its actual route: distinguish Conest carrier transfer/M53 eligibility from a Delta MIME attachment, and record the dependency if M53 is required rather than mislabel it as preset deferral. Preserve the existing no-local-build/no-device-automation rules.
+
+Progress: 2026-11-02 — read the updated shared rules and maintainer/lab findings, inspected the affected cache/outbox/download/worker paths, and wrote this design. Maintainer review text is preserved. Application source is unchanged; no new build or full-suite run is appropriate before the design review passes. Stop here for the maintainer's design-review result.
+
+## Design review of the fix-round note (Opus, 2026-11-02): passes with changes
+
+Fold these into the note, then implement. Changes 1 and 3–5 matter most.
+
+1. **H1 / pitfall 18: age cleanup is still silent, permanent loss.**
+   - Delta files have no server copy once consumed, so exempt them from age eviction by default. If age eviction stays, it must be an explicit Storage setting, and the bubble says the file was removed.
+   - Conest's managed size eviction never deletes `delta-*` files; only refusing new admissions responds to size pressure.
+   - "Retain on server with Download" lasts only as long as the server keeps mail (chatmail deletes after days). When admission is refused, show a visible "storage full" state with a way to free space.
+2. **H2: a 5xx after DATA on a multi-recipient job.** Plain SMTP gives one reply for all recipients. On a permanent DATA-stage 5xx, split the job once into per-recipient jobs to find the bad recipient, and only then mark the job or that recipient permanent.
+3. **H2 / M1: rotation must not break per-chat order.** Keep FIFO within a chat (edits, deletes and reactions never before their original), and rotate between chats or recipients. Or a job waits for the job it depends on, and parks when that job parks. Test it.
+4. **H2: remote-triggered replies must not evict the user's own controls.** Securejoin answers and other remote-triggered replies get their own budget and may evict only each other; user-authored controls (deletes, edits, group changes, read receipts) are ordinary jobs. Test: a flood of replies does not evict a queued delete.
+5. **H2 / M1: one stuck recipient must not block group sends** (pitfall 17). When a recipient's allowance (8 jobs / 128 MiB) is full, drop them from that group job with a visible error, rather than refusing the send. Or cap per recipient only for direct mail.
+6. **H2: suspending SMTP after an auth failure must be per account, at channel level,** so Conest carrier frames through the same account's `_paced` login respect it too.
+7. **H2 / L1: lifecycle of the side store.**
+   - `resetIdentity` deletes the side-store files and their derived key.
+   - Replacing the account marks jobs bound to the old account visibly failed (chat messages show Not sent) and purges them.
+   - The 24-hour expiry also covers time spent refused by the limiter, and ends in a visible failure, never a silent drop.
+8. **M2: the metered classification fetch needs a byte budget.**
+   - Use the unsigned From hint only to choose a smaller ceiling: a non-trusted sender gets the small one, and a spoofed trusted address gets at most the bounded large one.
+   - Add a daily metered byte budget for classification; beyond it, defer with Download.
+   - Test with a stranger's flood on metered data.
+9. **M4: one poison mail must not stall the batch.** After three attempts, park or defer that UID with a visible error and commit the rest of the batch. Only a failing vault or storage write may hold the whole batch.
+
+**Minor:**
+- **M6:** expire the avatar cache lazily on access or insert, not with a five-minute timer (pitfall 3). De-duplicate requests started from build; widgets learn that an avatar is ready through a listenable, never by awaiting in build.
+- **Crash after SMTP accepts:** a crash between acceptance and removal from the side store causes a duplicate send. Test that boundary, and state the assumption that receivers drop duplicates by Message-ID.
+
+**Covered as written:**
+- the L2 cache ledger;
+- M3 UID discovery and the floor fix;
+- M5a debounced saves for cursor-only changes;
+- prepared placeholder and chat rows;
+- L3–L7;
+- the interop fixtures;
+- dropping the release note;
+- removing `review/`;
+- G8's boundary;
+- the lab plan.
+
+When done: a qualified CI run, then hand back. The maintainer runs the lab, batched with G7 and G8, and the final review.
+
+## Approved implementation decisions — 2026-11-02
+
+The Opus result above authorizes implementation. Its nine required changes and minor comments are incorporated as follows:
+
+- H1: no automatic age or size eviction of Delta originals. Use the shared Storage admission budget, grandfather existing bytes/count, and retain a visible storage-full deferred UID with a free-space action. Managed cache cleanup explicitly excludes Delta-owned content, including legacy/shared ownership.
+- Outgoing work: preserve per-chat FIFO/dependencies for originals, edits, deletes, reactions and group changes. Rotate only eligible chat/recipient heads. A permanent DATA failure of a multi-recipient job splits that job once; recipient results then determine failure.
+- Queue classes: only inbound-generated Securejoin/automatic answers use the reserved remote-reply budget. User-authored changes and read receipts are ordinary jobs. Remote floods may evict only other remote replies. Group fan-out omits a saturated recipient with a visible failure and continues the remaining recipients; direct-mail admission still enforces its recipient cap.
+- Authentication: SMTP auth suspension belongs to EmailCarrierChannel and covers both Delta mail and Conest carrier sends. Only credential/account changes or explicit user retry release it; ordinary incoming batches cannot.
+- Lifecycle: reset invalidates active work, deletes the side store and its derived key material; account replacement marks old jobs Not sent before purging. All jobs, including limiter-refused jobs, expire visibly after 24 hours. An accepted-but-not-yet-removed SMTP job can be resent after a crash, using its unchanged Message-ID; receiver Message-ID deduplication is the assumption and is tested.
+- Metered classification: reserve a durable per-account daily byte allowance before candidate body fetches (32 MiB total, of which at most 2 MiB is for untrusted hints). An unsigned hint may only select the smaller untrusted ceiling (64 KiB); a spoofed known sender remains bounded by the trusted ceiling and total allowance. Exhaustion defers with Download. These are classification wire-byte ceilings, separate from the authenticated per-kind preset.
+- Poison mail: retain and retry bounded verified input; after three attempts isolate/defer that UID with a visible error and commit other mail. Only failed local durability can hold the entire batch.
+- Avatars: expire unused prepared results lazily on access/insert, not by a periodic timer. De-duplicate requested work and publish readiness through a listenable; no widget awaits/parses/decodes in build.
+- Strict-fake tests specifically cover queued delete versus remote-reply flood, edit ordering, saturated group recipient, channel-wide auth suspension, limiter expiry, stranger classification flood, poison UID progress, and every SMTP acceptance/removal crash boundary.
+
+Progress 2026-11-02: reread the approved design review and formatter warning. The working base fetched from origin is still 6d23989, without G8. Start independent strict-fake/cache/outbox work now; verify the G8 integration prerequisite before inbound-path integration and final qualification. Preserve the maintainer's review and lab records.
