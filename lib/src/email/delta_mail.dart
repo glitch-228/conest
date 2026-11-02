@@ -15,6 +15,8 @@ import 'mime.dart';
 import 'openpgp.dart';
 import 'pgp.dart';
 
+part 'delta_mail_workers.dart';
+
 /// An `Autocrypt:` or `Autocrypt-Gossip:` header (Autocrypt level 1).
 class AutocryptHeader {
   const AutocryptHeader({
@@ -103,6 +105,8 @@ class DeltaIncoming {
     required this.files,
     required this.postMessage,
     required this.parserIsolate,
+    this.userAvatar,
+    this.groupAvatar,
   });
 
   /// The sender's address (lower case).
@@ -161,6 +165,17 @@ class DeltaIncoming {
 
   /// Identifies the isolate which performed MIME and OpenPGP processing.
   final int parserIsolate;
+  /// Prepared in the MIME worker, never decoded by protocol/UI callbacks.
+  final Uint8List? userAvatar, groupAvatar;
+
+  DeltaIncoming _withFiles(List<DeltaFile> replacement) => DeltaIncoming._(
+    from: from, fromName: fromName, to: to, messageId: messageId, date: date,
+    encrypted: encrypted, signer: signer, autocryptKey: autocryptKey,
+    gossip: gossip, headers: headers, text: text, password: password,
+    intendedFor: intendedFor, receiptsFor: receiptsFor, attachments: attachments,
+    reaction: reaction, reactionText: reactionText, files: replacement,
+    postMessage: postMessage, parserIsolate: parserIsolate,
+    userAvatar: userAvatar, groupAvatar: groupAvatar);
   String? get postMessageId => deltaMessageId(header('chat-post-message-id'));
   DeltaPendingFile? get pending =>
       DeltaPendingFile.parse(header('chat-post-message-metadata'));
@@ -220,8 +235,7 @@ abstract final class DeltaMail {
     List<DeltaFile> files = const [],
     bool reaction = false,
     bool postMessage = false,
-  }) => Isolate.run(
-    () => _build(
+  }) => _buildInWorker(
       key: key,
       from: from,
       fromName: fromName,
@@ -235,10 +249,9 @@ abstract final class DeltaMail {
       requestReadReceipt: requestReadReceipt,
       subject: subject,
       random: random,
-      files: files,
+      files: _transferFiles(files),
       reaction: reaction,
       postMessage: postMessage,
-    ),
   );
 
   static Future<String> _build({
@@ -607,7 +620,7 @@ abstract final class DeltaMail {
       final keys = from == null
           ? <PgpPublicKey>[]
           : await knownKeys?.call(from) ?? <PgpPublicKey>[];
-      return await _readInWorker((raw, key, keys, passwords, now));
+      return await _readInWorker((TransferableTypedData.fromList([raw]), key, keys, passwords, now));
     } on RangeError {
       return null; // damaged beyond what the parsers check
     } on ArgumentError {
@@ -843,6 +856,8 @@ abstract final class DeltaMail {
     if (messageId == null) return null;
     return DeltaIncoming._(
       parserIsolate: Isolate.current.hashCode,
+      userAvatar: deltaAvatar(headers['chat-user-avatar']),
+      groupAvatar: deltaAvatar(headers['chat-group-avatar']),
       from: from,
       fromName: _displayName(headers['from']),
       to: to,
@@ -1005,12 +1020,6 @@ Future<String?> _senderInWorker(Uint8List raw) {
     return null;
   });
 }
-
-Future<DeltaIncoming?> _readInWorker(
-  (Uint8List, PgpSecretKey, List<PgpPublicKey>, List<String>, DateTime?) job,
-) => Isolate.run(
-  () => DeltaMail._read(job.$1, job.$2, (_) async => job.$3, job.$4, job.$5),
-);
 
 // Repeated identity/control headers have no consistent interpretation across
 // clients. Reject ambiguity before learning keys or acting on signed controls.

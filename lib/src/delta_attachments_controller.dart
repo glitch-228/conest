@@ -95,7 +95,7 @@ extension DeltaAttachmentsController on MessengerController {
         }
         final cache = DeltaAttachmentCache(
           directory,
-          maxBytes: deltaAttachmentCacheLimitBytes,
+          maxBytes: deltaAttachmentCacheLimitBytes ?? _managedCacheLimitBytes,
           onEvicted: (name) {
             _deltaAttachmentDescriptorFor('');
             for (final id in _deltaIdsByCacheName[name] ?? const <String>{}) {
@@ -104,8 +104,11 @@ extension DeltaAttachmentsController on MessengerController {
             }
           },
         );
-        await cache.load(_deltaIdsByCacheName.keys);
-        await cache.reserve('', 0, _protectedDeltaCacheKeys);
+        await cache.load({
+          ..._deltaIdsByCacheName.keys,
+          for (final name in _deltaIdsByCacheName.keys) name.substring('delta-'.length),
+          for (final id in _deltaDescriptorIndex.keys) attachmentStorageKey(id),
+        });
         return cache;
       }().catchError((Object error, StackTrace stack) {
         _deltaFileCache = null;
@@ -138,8 +141,10 @@ extension DeltaAttachmentsController on MessengerController {
     );
     final lru = await _openDeltaFileCache();
     final cacheName = p.basename(cache.path);
-    await lru.reserve(cacheName, file.bytes.length, _protectedDeltaCacheKeys);
-    if (!await cache.exists()) {
+    final reservation = await lru.reserve(cacheName, file.bytes.length, _protectedDeltaCacheKeys);
+    try {
+      await lru.publish(reservation, file.bytes.length, _now().toUtc(), () async {
+      if (!await cache.exists()) {
       final capacity = await _storageCapacityProvider(root.path);
       if (!_canAllocateStorage(capacity, file.bytes.length)) {
         throw StateError('Not enough free storage.');
@@ -155,8 +160,11 @@ extension DeltaAttachmentsController on MessengerController {
       } finally {
         await MessengerController._deleteQuietly(temporary);
       }
+      }
+      });
+    } finally {
+      await reservation.release();
     }
-    await lru.record(cacheName, file.bytes.length, _now().toUtc());
     _locallyAvailableAttachments.add(id);
     return AttachmentDescriptor(
       id: id,

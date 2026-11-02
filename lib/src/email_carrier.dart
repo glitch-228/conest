@@ -215,6 +215,7 @@ class EmailCarrierConfig {
     required this.smtpPort,
     required this.mailboxKey,
     this.chatmail = false,
+    this.smtpAuthSuspended = false,
     this.uidValidity,
     this.lastUid = 0,
     this.deferred = const [],
@@ -261,6 +262,7 @@ class EmailCarrierConfig {
   final int smtpPort;
   final Uint8List mailboxKey;
   final bool chatmail;
+  final bool smtpAuthSuspended;
 
   /// Cursor writes belong to this setup, even when an address is reused.
   bool sameMailboxAs(EmailCarrierConfig other) =>
@@ -288,6 +290,7 @@ class EmailCarrierConfig {
   }
 
   EmailCarrierConfig copyWith({
+    bool? smtpAuthSuspended,
     int? uidValidity,
     int? lastUid,
     List<DeferredDeltaMail>? deferred,
@@ -302,6 +305,7 @@ class EmailCarrierConfig {
     smtpPort: smtpPort,
     mailboxKey: mailboxKey,
     chatmail: chatmail,
+    smtpAuthSuspended: smtpAuthSuspended ?? this.smtpAuthSuspended,
     uidValidity: uidValidity ?? this.uidValidity,
     lastUid: lastUid ?? this.lastUid,
     deferred: deferred ?? this.deferred,
@@ -321,6 +325,7 @@ class EmailCarrierConfig {
     'smtpPort': smtpPort,
     'mailboxKey': base64Url.encode(mailboxKey),
     if (chatmail) 'chatmail': true,
+    if (smtpAuthSuspended) 'smtpAuthSuspended': true,
     if (uidValidity != null) 'uidValidity': uidValidity,
     if (lastUid > 0) 'lastUid': lastUid,
     if (deferred.isNotEmpty)
@@ -365,6 +370,7 @@ class EmailCarrierConfig {
       smtpPort: smtpPort,
       mailboxKey: mailboxKey,
       chatmail: json['chatmail'] == true,
+      smtpAuthSuspended: json['smtpAuthSuspended'] == true,
       uidValidity: json['uidValidity'] as int?,
       lastUid: json['lastUid'] as int? ?? 0,
       deferred: [
@@ -407,6 +413,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
     this.onCursor,
     this.onStalls,
     this.onStatusChanged,
+    this.onSmtpAuthFailure,
     this.onOtherMail,
     this.onOtherMailBatch,
     this.deferOtherMail,
@@ -423,6 +430,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
     DateTime Function()? now,
     void Function(String line)? log,
   }) : _config = config,
+       _smtpAuthSuspended = config.smtpAuthSuspended,
        _log = log,
        _limiter =
            limiter ??
@@ -441,6 +449,13 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
        _now = now ?? DateTime.now;
 
   EmailCarrierConfig _config;
+  bool _smtpAuthSuspended;
+  bool get smtpAuthSuspended => _smtpAuthSuspended;
+  final void Function()? onSmtpAuthFailure;
+  void resumeSmtpAuthentication() {
+    _smtpAuthSuspended = false;
+    _config = _config.copyWith(smtpAuthSuspended: false);
+  }
   final MailConnector? _connector;
   final DateTime Function() _now;
   final void Function(String line)? _log;
@@ -503,7 +518,9 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
     bool Function()? stillWanted,
   }) async {
     final generation = _generation;
+    _checkSmtpAuthentication();
     await _waitForSendSlot();
+    _checkSmtpAuthentication();
     if (!_started ||
         generation != _generation ||
         (stillWanted != null && !stillWanted())) {
@@ -512,10 +529,31 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
     try {
       await send();
     } catch (error) {
+      if (error is SmtpException && error.authenticationFailure) {
+        _smtpAuthSuspended = true;
+        _config = _config.copyWith(smtpAuthSuspended: true);
+        onSmtpAuthFailure?.call();
+        onStatusChanged?.call();
+      }
       if (_serverPushedBack(error)) _limiter.pushedBack();
       rethrow;
     }
     _limiter.succeeded();
+  }
+
+  void _checkSmtpAuthentication() {
+    if (_smtpAuthSuspended) {
+      throw const SmtpException(535, 'Email sign-in needs attention.',
+          stage: SmtpStage.authentication);
+    }
+  }
+
+  void _authorizeSmtp(int generation, [bool Function()? stillWanted]) {
+    _checkSmtpAuthentication();
+    if (!_started || generation != _generation ||
+        (stillWanted != null && !stillWanted())) {
+      throw StateError('The email send was stopped.');
+    }
   }
 
   /// A frame from the mail address [sender].
@@ -579,7 +617,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
   int _generation = 0;
   Completer<void>? _wake;
 
-  EmailCarrierConfig get config => _config;
+  EmailCarrierConfig get config => _config.copyWith(smtpAuthSuspended: _smtpAuthSuspended);
 
   /// Storage capacity became available while a receive batch was waiting.
   void retryPendingMail() {
@@ -690,6 +728,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
 
   @override
   Future<void> sendFrame(String address, Uint8List frame) async {
+    final generation = _generation;
     if (!_started) throw StateError('The email carrier is stopped.');
     final to = EmailAddress.tryParse(address);
     if (to == null) throw ArgumentError('Not an email carrier address.');
@@ -703,6 +742,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
         to: to.mail,
         tls: tls,
         connector: _connector,
+        beforeAuthenticate: () => _authorizeSmtp(generation),
         message: CarrierMail.build(
           from: _config.mail,
           to: to.mail,
@@ -720,6 +760,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
     String message, {
     bool Function()? stillWanted,
   }) async {
+    final generation = _generation;
     if (!_started) throw StateError('The email carrier is stopped.');
     if (to.isEmpty) return;
     await _paced(
@@ -734,6 +775,7 @@ class EmailCarrierChannel implements ManagedCarrierChannel {
         tls: tls,
         connector: _connector,
         message: message,
+        beforeAuthenticate: () => _authorizeSmtp(generation, stillWanted),
       ),
       stillWanted: stillWanted,
     );

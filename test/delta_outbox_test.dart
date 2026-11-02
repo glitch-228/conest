@@ -7,7 +7,7 @@ void main() {
     'Delta permanent rejection classification preserves auth and temporary errors',
     () {
       expect(
-        const SmtpException(550, 'AUTH required').permanentRecipientFailure,
+        const SmtpException(550, 'AUTH required', stage: SmtpStage.authentication).permanentFailure,
         isFalse,
       );
       expect(
@@ -24,7 +24,7 @@ void main() {
           'full',
           recipient: 'one@example.org',
         ).permanentRecipientFailure,
-        isFalse,
+        isTrue,
       );
       expect(
         const SmtpException(

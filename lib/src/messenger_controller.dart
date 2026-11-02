@@ -6818,7 +6818,7 @@ class MessengerController extends ChangeNotifier {
   DeltaChats? _deltaReferencedChats;
   Future<DeltaAttachmentCache>? _deltaFileCache;
   @visibleForTesting
-  int deltaAttachmentCacheLimitBytes = 256 * 1024 * 1024;
+  int? deltaAttachmentCacheLimitBytes;
 
   DeltaChats get deltaChats {
     final json = _snapshot.networkChats['deltaChat'];
@@ -16187,7 +16187,13 @@ class MessengerController extends ChangeNotifier {
       );
     }
     final cache = await _attachmentCacheFile(attachmentId);
-    if (await cache.exists()) await cache.delete();
+    if (_deltaAttachmentDescriptorFor(attachmentId) != null) {
+      await (await _openDeltaFileCache()).delete(p.basename(cache.path), () async {
+        if (await cache.exists()) await cache.delete();
+      });
+    } else {
+      if (await cache.exists()) await cache.delete();
+    }
     for (final id in sameContent) {
       _locallyAvailableAttachments.remove(id);
       _assembledAttachments.remove(id);
@@ -16240,12 +16246,22 @@ class MessengerController extends ChangeNotifier {
           })
         >[];
     var total = 0;
+    final deltaCacheNames = <String>{
+      ..._deltaIdsByCacheName.keys,
+      for (final name in _deltaIdsByCacheName.keys) name.substring('delta-'.length),
+      for (final id in _deltaDescriptorIndex.keys) attachmentStorageKey(id),
+    };
     if (await cache.exists()) {
       await for (final entity in cache.list(followLinks: false)) {
         if (entity is! File) continue;
-        if (p.basename(entity.path).startsWith('delta-')) continue;
         final stat = await entity.stat();
         total += stat.size;
+        final name = p.basename(entity.path);
+        // Delta originals are not recoverable after their server mail is
+        // consumed. This also covers a legacy path retained on a full disk.
+        if (name.startsWith('delta-') || deltaCacheNames.contains(name)) {
+          continue;
+        }
         if (archivedKeys.contains(p.basename(entity.path))) continue;
         final matching = <AttachmentCacheReference>[];
         for (final entry in recordsByHash.entries) {

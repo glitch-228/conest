@@ -2,16 +2,23 @@ import 'dart:convert';
 
 import 'mail_socket.dart';
 
+enum SmtpStage { greeting, hello, authentication, sender, recipient, data }
+
 /// An SMTP server refused a command.
 class SmtpException implements Exception {
-  const SmtpException(this.code, this.message, {this.recipient});
+  const SmtpException(this.code, this.message, {this.recipient, this.stage});
   final int code;
   final String message;
 
   /// Set only for a refused RCPT command, never AUTH or the message body.
   final String? recipient;
+  final SmtpStage? stage;
+  bool get authenticationFailure =>
+      const {530, 534, 535, 538}.contains(code) ||
+      (stage == SmtpStage.authentication && code >= 500 && code < 600);
+  bool get permanentFailure => code >= 500 && code < 600 && !authenticationFailure;
   bool get permanentRecipientFailure =>
-      recipient != null && (code == 550 || code == 551 || code == 553);
+      recipient != null && permanentFailure;
 
   /// 4xx replies may succeed later.
   bool get temporary => code >= 400 && code < 500;
@@ -33,6 +40,7 @@ abstract final class SmtpSender {
     List<String> moreRecipients = const [],
     bool tls = true,
     MailConnector? connector,
+    void Function()? beforeAuthenticate,
   }) async {
     final socket = await (connector ?? connectMailSocket)(host, port, tls: tls);
     final reader = MailLineReader(socket.input);
@@ -48,10 +56,14 @@ abstract final class SmtpSender {
       }
     }
 
-    Future<String> expect(int code, [String? command]) async {
+    Future<String> expect(int code, [String? command, SmtpStage? stage]) async {
       if (command != null) socket.write(latin1.encode('$command\r\n'));
       final (got, text) = await reply();
-      if (got ~/ 100 != code ~/ 100) throw SmtpException(got, text);
+      if (got ~/ 100 != code ~/ 100) {
+        throw SmtpException(got,
+          stage == SmtpStage.authentication ? 'Email authentication failed.' : text,
+          stage: stage);
+      }
       return text;
     }
 
@@ -61,26 +73,29 @@ abstract final class SmtpSender {
       // (chatmail on port 443) refuse a bare "localhost", and the
       // device's own name is nobody's business.
       await expect(250, 'EHLO [127.0.0.1]');
+      beforeAuthenticate?.call();
       await expect(
         235,
         'AUTH PLAIN ${base64Encode(utf8.encode('\u0000$user\u0000$password'))}',
+        SmtpStage.authentication,
       );
-      await expect(250, 'MAIL FROM:<$from>');
+      await expect(250, 'MAIL FROM:<$from>', SmtpStage.sender);
       for (final recipient in {to, ...moreRecipients}) {
         try {
-          await expect(250, 'RCPT TO:<$recipient>');
+          await expect(250, 'RCPT TO:<$recipient>', SmtpStage.recipient);
         } on SmtpException catch (error) {
-          throw SmtpException(error.code, error.message, recipient: recipient);
+          throw SmtpException(error.code, error.message,
+              recipient: recipient, stage: error.stage);
         }
       }
-      await expect(354, 'DATA');
+      await expect(354, 'DATA', SmtpStage.data);
       final body = message
           .replaceAll('\r\n', '\n')
           .split('\n')
           .map((line) => line.startsWith('.') ? '.$line' : line)
           .join('\r\n');
       socket.write(latin1.encode('$body\r\n.\r\n'));
-      await expect(250);
+      await expect(250, null, SmtpStage.data);
       socket.write(latin1.encode('QUIT\r\n'));
     } finally {
       await reader.cancel();

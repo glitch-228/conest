@@ -503,7 +503,7 @@ class DeltaProtocol {
     final freshAvatar =
         old?.avatarAt == null || !stamp.isBefore(old!.avatarAt!);
     final avatar = freshAvatar
-        ? deltaAvatar(read.header('chat-user-avatar'))
+        ? read.userAvatar
         : null;
     final hasAvatar = avatar != null || read.header('chat-user-avatar') == '0';
     var next = chats.withPeer(
@@ -615,7 +615,7 @@ class DeltaProtocol {
     final freshAvatar =
         existing?.avatarAt == null || !date.isBefore(existing!.avatarAt!);
     final avatar = senderIsMember && freshAvatar
-        ? deltaAvatar(read.header('chat-group-avatar'))
+        ? read.groupAvatar
         : null;
     final hasAvatar = avatar != null || read.header('chat-group-avatar') == '0';
     var next = chats;

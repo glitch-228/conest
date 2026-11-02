@@ -17,7 +17,7 @@ import 'package:image/image.dart' as img;
 
 void main() {
   test(
-    'Delta cache cap evicts least recently used and restores metadata order',
+    'Delta cache pressure preserves originals and explicit deletion frees space',
     () async {
       final dir = await Directory.systemTemp.createTemp('delta-lru');
       addTearDown(() => dir.delete(recursive: true));
@@ -41,6 +41,11 @@ void main() {
         onEvicted: evicted.add,
       );
       await restored.load(['a', 'b']);
+      await expectLater(restored.reserve('c', 8, {}), throwsA(isA<FileSystemException>()));
+      expect(await File('${dir.path}/b').exists(), isTrue);
+      expect(evicted, isEmpty);
+      await File('${dir.path}/b').delete();
+      await restored.forget('b');
       await restored.reserve('c', 8, {});
       await File('${dir.path}/c').writeAsBytes(List.filled(8, 9));
       await restored.record('c', 8, now.add(const Duration(seconds: 2)));
