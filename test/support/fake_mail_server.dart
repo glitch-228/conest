@@ -43,6 +43,7 @@ class FakeMailServer {
   int smtpAccepted = 0;
   int bodyBytesFetched = 0;
   int metadataRequests = 0;
+  final List<(int, int)> sequenceFetchRanges = [];
   final List<(int, int)> uidSearchRanges = [];
   final Map<String, List<FakeMail>> mailboxes = {};
 
@@ -433,6 +434,23 @@ class FakeMailServer {
               )
               .map((m) => m.uid);
           reply('* SEARCH ${uids.join(' ')}'.trimRight());
+          reply('$tag OK');
+        } else if (upper.startsWith('FETCH ')) {
+          metadataRequests++;
+          final parts = command.split(' ');
+          final range = parts[1].split(':');
+          final from = int.parse(range.first);
+          final end = range.length == 1 ? from : int.parse(range.last);
+          sequenceFetchRanges.add((from, end));
+          if (from < 1 || end < from || end - from >= 128 ||
+              parts.skip(2).join(' ').toUpperCase() != '(UID)') {
+            reply('$tag BAD bounded sequence UID fetch required');
+            continue;
+          }
+          final messages = box();
+          for (var seq = from; seq <= min(end, messages.length); seq++) {
+            reply('* $seq FETCH (UID ${messages[seq - 1].uid})');
+          }
           reply('$tag OK');
         } else if (upper.startsWith('UID FETCH ')) {
           if (upper.contains('RFC822.SIZE') ||
