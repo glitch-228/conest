@@ -161,8 +161,11 @@ import 'content_routing.dart';
 
 part 'delta_attachments_controller.dart';
 part 'group_call/group_call_controller.dart';
+part 'own_device_contacts_controller.dart';
+part 'own_device_mutations_controller.dart';
 part 'own_device_prefs_controller.dart';
 part 'own_device_settings_controller.dart';
+part 'own_device_verify_controller.dart';
 part 'own_device_sync_controller.dart';
 part 'voice_settings_controller.dart';
 
@@ -4919,6 +4922,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> initialize() async {
     try {
       _snapshot = await _vaultStore.load();
+      _seedDeletedMessages();
       _networkHistory = NetworkHistory.fromJson(_snapshot.networkHistory);
       _loadReportedLinks();
       await _openErrorHistory();
@@ -18278,9 +18282,14 @@ class MessengerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Deletes [messageId] here, or, with [allMyDevices], on all of this
+  /// account's devices too (the user chooses each time). Either way it is
+  /// kept as deleted here, so it does not come back from another device's
+  /// history.
   Future<void> deleteMessage({
     required ContactRecord contact,
     required String messageId,
+    bool allMyDevices = false,
   }) async {
     final message = _messageById(contact.deviceId, messageId);
     if (message == null) {
@@ -18301,6 +18310,14 @@ class MessengerController extends ChangeNotifier {
     }
     _clearOutboundAttempt(contact.deviceId, messageId);
     _deleteMessage(contact.deviceId, messageId);
+    _recordDeleted(
+      contact.deviceId,
+      message,
+      kind: allMyDevices
+          ? DeletedMessage.deletedKind
+          : DeletedMessage.hiddenKind,
+    );
+    if (allMyDevices) _tellDeleted(contact.deviceId, message);
     await _persist('Message deleted locally.');
     if (contact.deviceId == identity?.deviceId) return;
 
@@ -18350,6 +18367,7 @@ class MessengerController extends ChangeNotifier {
       body: trimmed,
       editedAt: editedAt,
     );
+    _tellEdited(contact.deviceId, messageId, trimmed, editedAt);
     await _persist('Message edited locally.');
 
     if (message.state == DeliveryState.pending ||
@@ -18397,15 +18415,18 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Message is pending or no longer available.');
     }
     final me = _requireIdentity();
+    // A reaction of any of this account's devices is this user's: tapping it
+    // takes them all off, wherever they were made.
+    final mine = {me.deviceId, for (final d in ownDevices) d.deviceId};
     final currentlyActive =
-        message.reactions[trimmed]?.contains(me.deviceId) ?? false;
+        message.reactions[trimmed]?.any(mine.contains) ?? false;
     final updated = <String, Set<String>>{
       for (final entry in message.reactions.entries)
         entry.key: Set<String>.from(entry.value),
     };
     final users = updated.putIfAbsent(trimmed, () => <String>{});
     if (currentlyActive) {
-      users.remove(me.deviceId);
+      users.removeAll(mine);
     } else {
       users.add(me.deviceId);
     }
@@ -18420,6 +18441,7 @@ class MessengerController extends ChangeNotifier {
       reactionClocks: reactionClocks,
     );
     await _persist('Reaction updated locally.');
+    _tellReacted(contact.deviceId, messageId, trimmed, !currentlyActive, changedAt);
     if (contact.deviceId == me.deviceId) return;
 
     final payload = jsonEncode({
@@ -37680,7 +37702,9 @@ class MessengerController extends ChangeNotifier {
       'settings': _sharedSettingsOf(me.connectivity),
       'contacts': [
         for (final contact in _snapshot.contacts)
-          if (!contact.isArchived && !contact.ownDevice) contact.toJson(),
+          // Without who verified it: a device vouches only for itself.
+          if (!contact.isArchived && !contact.ownDevice)
+            contact.copyWith(verifications: const []).toJson(),
       ],
       // Shown there through this device (step 1 of groups on own devices).
       'groups': [for (final group in _groupsToMirror) group.toJson()],
@@ -39199,6 +39223,17 @@ class MessengerController extends ChangeNotifier {
   final Map<String, OwnDeviceSyncPrefs> _ownDevicePrefs = {};
   final Set<String> _prefsAnnounced = {};
 
+  /// Changes from other devices counted against their caps, deletes that
+  /// wait for the user, and what was last told about contacts (see
+  /// own_device_mutations_controller.dart and
+  /// own_device_contacts_controller.dart).
+  final Map<String, List<DateTime>> _ownEventTimes = {};
+  final List<({String deviceId, String chat, String messageId, int createdAtMs})>
+  _parkedDeletes = [];
+  List<ContactRecord>? _contactsSeen;
+  Map<String, String>? _contactSyncState;
+  final Map<String, DateTime> _contactRepairAt = {};
+
   /// Shared settings from another device that wait for the user (they
   /// lower protection), the keys just stamped with this device's clock,
   /// when each device was last sent all the settings, and how many events
@@ -39211,6 +39246,7 @@ class MessengerController extends ChangeNotifier {
   final Map<String, int> _eventsSinceStatus = {};
   final Map<String, DateTime> _statusSentAt = {};
   int _statusSentCount = 0;
+  bool _statusBusy = false;
   bool _advertiseOwnDeviceSyncV2 = false;
   final Map<Timer, _DeferredOwnBlock> _ownServeTimers = {};
   final List<_ParkedOwnBlock> _parkedOwnBlocks = [];
@@ -39374,6 +39410,9 @@ class MessengerController extends ChangeNotifier {
     }
     final since = _now().toUtc().subtract(const Duration(days: 7));
     final digests = <String, ChatDigest>{};
+    // What the user deleted still counts as held, or a message deleted here
+    // and held there would make the two differ for good.
+    final deletedIds = _deletedIdsByChat(const Duration(days: 7));
     for (final chat in _historyChats) {
       final held = _historyMessages(chat);
       if (held == null) continue;
@@ -39386,8 +39425,12 @@ class MessengerController extends ChangeNotifier {
               message.createdAt.isAfter(since))
             message,
       ]..sort(_historyOrder);
-      if (ids.isEmpty) continue;
-      digests[chat] = ChatDigest.of(ids.take(200).map((m) => m.id));
+      final deleted = deletedIds[chat] ?? const <String>[];
+      if (ids.isEmpty && deleted.isEmpty) continue;
+      digests[chat] = ChatDigest.of([
+        ...ids.take(200).map((m) => m.id),
+        ...deleted,
+      ]);
     }
     _digestCache = (at, digests);
     return digests;
@@ -39399,11 +39442,26 @@ class MessengerController extends ChangeNotifier {
   /// Tells [deviceId] what this device holds (digests), and which contacts
   /// it hears (reach), when syncing is allowed.
   void _sendSyncStatusTo(String deviceId) {
+    // What the status itself sends is not counted towards the next one.
+    if (_statusBusy) return;
+    _statusBusy = true;
+    try {
+      _sendSyncStatusBody(deviceId);
+    } finally {
+      _statusBusy = false;
+    }
+  }
+
+  void _sendSyncStatusBody(String deviceId) {
     _eventsSinceStatus[deviceId] = 0;
     _statusSentAt[deviceId] = _now();
     _statusSentCount++;
     final device = _contactByDeviceId(deviceId);
     if (device != null) _sendPrefsTo(device);
+    if (device != null) {
+      _sendOwnVerificationsTo(device);
+      _resendDeletesTo(device);
+    }
     if (!ownDeviceSyncPermission.allowed) return;
     final digests = _chatDigests();
     final chats = {
@@ -39415,6 +39473,7 @@ class MessengerController extends ChangeNotifier {
         'type': 'dgs',
         'chats': chats,
         'settings': _settingsClockHash(),
+        'contacts': _contactsHash(),
       }, only: deviceId);
     } else if (digests.isNotEmpty) {
       _syncToOwnDevices({'type': 'digest', 'chats': chats}, only: deviceId);
@@ -40693,7 +40752,8 @@ class MessengerController extends ChangeNotifier {
         message.id.length > 160 ||
         message.groupFile != null ||
         message.poll != null ||
-        _locallyDeletedMessageIds.contains(message.id)) {
+        _locallyDeletedMessageIds.contains(message.id) ||
+        _belowDeletionWatermark(chat, message)) {
       return false;
     }
     if (chat == 'saved') return message.outbound;
@@ -40917,6 +40977,22 @@ class MessengerController extends ChangeNotifier {
       }
       if (event['type'] == 'dgs') {
         _takeStatus(sender, event);
+        continue;
+      }
+      if (event['type'] == 'mut') {
+        if (await _takeMutation(sender, event)) changed = true;
+        continue;
+      }
+      if (event['type'] == 'contact') {
+        if (await _takeContacts(sender, event)) changed = true;
+        continue;
+      }
+      if (event['type'] == 'contact_rm') {
+        if (_takeContactRemovals(sender, event)) changed = true;
+        continue;
+      }
+      if (event['type'] == 'verify') {
+        if (_takeVerify(sender, event)) changed = true;
         continue;
       }
       if (event['type'] == 'reach') {
@@ -43131,6 +43207,7 @@ class MessengerController extends ChangeNotifier {
     }
     _clearOutboundAttempt(peerDeviceId, messageId);
     _locallyDeletedMessageIds.add(messageId);
+    _trimDeletedIds();
     _markSeen(messageId);
     final conversations = List<ConversationRecord>.from(
       _snapshot.conversations,
@@ -43296,6 +43373,7 @@ class MessengerController extends ChangeNotifier {
   }) async {
     _prunePendingRouteUpdateProbes();
     _pruneRelayHealthScores();
+    _noteContactsMaybeChanged();
     if (debounce) {
       final existingCompleter = _pendingSaveCompleter;
       if (existingCompleter != null && !existingCompleter.isCompleted) {

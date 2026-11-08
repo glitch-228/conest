@@ -168,6 +168,7 @@ part 'telegram_controller_cases.dart';
 part 'discord_controller_cases.dart';
 part 'own_device_sync_p0_cases.dart';
 part 'own_device_sync_p1_cases.dart';
+part 'own_device_sync_p1b_cases.dart';
 
 final _unreachableXmppNetwork = XmppNetwork(
   connector: (host, port, {required tls, alpn}) =>
@@ -1875,6 +1876,7 @@ void main() {
   _discordControllerTests();
   _ownDeviceSyncP0ControllerTests();
   _ownDeviceSyncP1ControllerTests();
+  _ownDeviceSyncP1bControllerTests();
   test('a desktop notifies only while Conest is not in front', () async {
     final relay = _FakeRelayClient();
     final recorder = _RecordingPlatformBridge();

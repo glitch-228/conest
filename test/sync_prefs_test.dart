@@ -185,6 +185,11 @@ void main() {
       expect(categoryOfSyncEvent('have_q', null), isNull);
       expect(categoryOfSyncEvent('settings', null), SyncCategory.settings);
       expect(categoryOfSyncEvent('settings2', null), SyncCategory.settings);
+      expect(categoryOfSyncEvent('mut', 'saved'), SyncCategory.saved);
+      expect(categoryOfSyncEvent('mut', 'dev-bob'), SyncCategory.messages);
+      expect(categoryOfSyncEvent('contact', null), SyncCategory.contacts);
+      expect(categoryOfSyncEvent('contact_rm', null), SyncCategory.contacts);
+      expect(categoryOfSyncEvent('verify', null), SyncCategory.contacts);
       // Bookkeeping that is not content goes whatever the categories say.
       expect(categoryOfSyncEvent('prefs', null), isNull);
       expect(categoryOfSyncEvent('reach', null), isNull);

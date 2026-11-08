@@ -217,6 +217,7 @@ extension OwnDeviceSyncController on MessengerController {
       _ownDevicePrefs.remove(id);
       _prefsAnnounced.remove(id);
       _settingsRepairAt.remove(id);
+      _contactRepairAt.remove(id);
       _eventsSinceStatus.remove(id);
       _statusSentAt.remove(id);
       _historyQueue.remove(id);
@@ -306,6 +307,11 @@ extension OwnDeviceSyncController on MessengerController {
     _pendingSharedSettings.clear();
     _stampedSettingKeys = const {};
     _settingsRepairAt.clear();
+    _contactRepairAt.clear();
+    _ownEventTimes.clear();
+    _parkedDeletes.clear();
+    _contactsSeen = null;
+    _contactSyncState = null;
     _eventsSinceStatus.clear();
     _statusSentAt.clear();
     _reachSentAt = null;

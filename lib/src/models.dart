@@ -2138,6 +2138,9 @@ class ContactRecord {
     this.pairingLastAttemptAt,
     this.pairingAttempts = 0,
     this.retiredPairingRequestIds = const <String>[],
+    this.verifications = const <ContactVerification>[],
+    this.archivedByOwnDeviceAt,
+    this.syncClock,
     this.revivedAt,
     this.groupCarrierAddresses,
     this.groupCarrierAddressesAt,
@@ -2188,6 +2191,21 @@ class ContactRecord {
   /// Pairing ids of earlier pairings with this device (before it was added
   /// again): removal notices for those no longer apply.
   final List<String> retiredPairingRequestIds;
+
+  /// Which of the account's devices compared this contact's keys with the
+  /// contact (M33): one mark per device, each for the keys it saw. Whether
+  /// the contact counts as verified is worked out from these and the
+  /// account's current device list, never stored.
+  final List<ContactVerification> verifications;
+
+  /// When another device of this account removed the contact: it is
+  /// archived here (out of the lists, its chat and history kept) and not
+  /// erased.
+  final DateTime? archivedByOwnDeviceAt;
+
+  /// The clock of the last change to the contact that came from, or went
+  /// to, another device of the account (`milliseconds|deviceId`).
+  final String? syncClock;
 
   /// The carrier addresses this contact lets members of its groups know
   /// (it publishes them itself); null from older clients, which share none.
@@ -2287,7 +2305,10 @@ class ContactRecord {
 
   String get shortSafetyNumber => _truncateSafetyNumber(safetyNumber);
 
-  bool get isArchived => replacedByDeviceId != null || remoteRemovedAt != null;
+  bool get isArchived =>
+      replacedByDeviceId != null ||
+      remoteRemovedAt != null ||
+      archivedByOwnDeviceAt != null;
   bool get canComposeOutbound =>
       !pendingVerification &&
       !isArchived &&
@@ -2349,6 +2370,10 @@ class ContactRecord {
     bool clearPairingLastAttemptAt = false,
     int? pairingAttempts,
     List<String>? retiredPairingRequestIds,
+    List<ContactVerification>? verifications,
+    DateTime? archivedByOwnDeviceAt,
+    bool clearArchivedByOwnDevice = false,
+    String? syncClock,
     DateTime? revivedAt,
     Map<TransportKind, String>? groupCarrierAddresses,
     DateTime? groupCarrierAddressesAt,
@@ -2419,6 +2444,11 @@ class ContactRecord {
       pairingAttempts: pairingAttempts ?? this.pairingAttempts,
       retiredPairingRequestIds:
           retiredPairingRequestIds ?? this.retiredPairingRequestIds,
+      verifications: verifications ?? this.verifications,
+      archivedByOwnDeviceAt: clearArchivedByOwnDevice
+          ? null
+          : (archivedByOwnDeviceAt ?? this.archivedByOwnDeviceAt),
+      syncClock: syncClock ?? this.syncClock,
       revivedAt: revivedAt ?? this.revivedAt,
       groupCarrierAddresses:
           groupCarrierAddresses ?? this.groupCarrierAddresses,
@@ -2552,6 +2582,13 @@ class ContactRecord {
       if (pairingAttempts > 0) 'pairingAttempts': pairingAttempts,
       if (retiredPairingRequestIds.isNotEmpty)
         'retiredPairingRequestIds': retiredPairingRequestIds,
+      if (verifications.isNotEmpty)
+        'verifications': [for (final mark in verifications) mark.toJson()],
+      if (archivedByOwnDeviceAt != null)
+        'archivedByOwnDeviceAt': archivedByOwnDeviceAt!
+            .toUtc()
+            .toIso8601String(),
+      'syncClock': ?syncClock,
       if (revivedAt != null) 'revivedAt': revivedAt!.toUtc().toIso8601String(),
       if (groupCarrierAddresses != null)
         'groupCarrierAddresses': {
@@ -2695,6 +2732,20 @@ class ContactRecord {
         for (final id in json['retiredPairingRequestIds'] as List? ?? const [])
           if (id is String) id,
       ],
+      verifications: [
+        for (final item
+            in (json['verifications'] as List? ?? const []).take(
+              ContactVerification.maxPerContact,
+            ))
+          ?ContactVerification.tryFromJson(item),
+      ],
+      archivedByOwnDeviceAt: DateTime.tryParse(
+        json['archivedByOwnDeviceAt'] as String? ?? '',
+      )?.toUtc(),
+      syncClock: json['syncClock'] is String &&
+              (json['syncClock'] as String).length <= 200
+          ? json['syncClock'] as String
+          : null,
       revivedAt: DateTime.tryParse(json['revivedAt'] as String? ?? '')?.toUtc(),
       groupCarrierAddresses: _carrierAddressMapFromJson(
         json['groupCarrierAddresses'],
@@ -5157,6 +5208,109 @@ class PendingContactRequest {
   }
 }
 
+/// One of the account's devices says it compared a contact's keys with the
+/// contact (M33): [byDeviceId] saw the keys with fingerprint [keyHash].
+class ContactVerification {
+  const ContactVerification({
+    required this.byDeviceId,
+    required this.keyHash,
+    required this.at,
+  });
+
+  /// At most this many marks are kept for one contact.
+  static const int maxPerContact = 8;
+
+  final String byDeviceId;
+  final String keyHash;
+  final DateTime at;
+
+  Map<String, dynamic> toJson() => {
+    'by': byDeviceId,
+    'keys': keyHash,
+    'at': at.toUtc().toIso8601String(),
+  };
+
+  /// Null for anything that is not a mark.
+  static ContactVerification? tryFromJson(Object? json) {
+    if (json is! Map) return null;
+    final by = json['by'];
+    final keys = json['keys'];
+    final at = DateTime.tryParse(json['at'] as String? ?? '')?.toUtc();
+    if (by is! String ||
+        by.isEmpty ||
+        by.length > 160 ||
+        keys is! String ||
+        keys.isEmpty ||
+        keys.length > 64 ||
+        at == null) {
+      return null;
+    }
+    return ContactVerification(byDeviceId: by, keyHash: keys, at: at);
+  }
+}
+
+/// A message the user deleted (M33). [kind] is `hidden` for a delete made on
+/// this device only and `deleted` for one made on all of the account's
+/// devices (which is told to them again when they ask what this device
+/// holds).
+class DeletedMessage {
+  const DeletedMessage({
+    required this.id,
+    required this.chat,
+    required this.createdAtMs,
+    required this.kind,
+    required this.atMs,
+  });
+
+  static const int maxEntries = 4096;
+  static const String hiddenKind = 'hidden';
+  static const String deletedKind = 'deleted';
+
+  final String id;
+
+  /// The chat as history names it: `saved`, a contact's device id, or
+  /// `group:<id>`.
+  final String chat;
+  final int createdAtMs;
+  final String kind;
+  final int atMs;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'chat': chat,
+    'created': createdAtMs,
+    'kind': kind,
+    'at': atMs,
+  };
+
+  static DeletedMessage? tryFromJson(Object? json) {
+    if (json is! Map) return null;
+    final id = json['id'];
+    final chat = json['chat'];
+    final created = json['created'];
+    final kind = json['kind'];
+    final at = json['at'];
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 160 ||
+        chat is! String ||
+        chat.isEmpty ||
+        chat.length > 170 ||
+        created is! int ||
+        at is! int ||
+        (kind != hiddenKind && kind != deletedKind)) {
+      return null;
+    }
+    return DeletedMessage(
+      id: id,
+      chat: chat,
+      createdAtMs: created,
+      kind: kind as String,
+      atMs: at,
+    );
+  }
+}
+
 class ContactRemovalTombstone {
   const ContactRemovalTombstone({
     required this.deviceId,
@@ -5512,6 +5666,8 @@ class VaultSnapshot {
     this.hiddenChatNetworks = const <String>[],
     this.networkHistory = const <Object?>[],
     this.linkArchives = const <Map<String, dynamic>>[],
+    this.deletedMessages = const <DeletedMessage>[],
+    this.deletionWatermarks = const <String, int>{},
     this.reportedLinks = const <String, Object?>{},
     this.keepFileMetadata = false,
     this.randomFileNames = false,
@@ -5647,6 +5803,16 @@ class VaultSnapshot {
   /// and no cleanup touches it.
   final List<Map<String, dynamic>> linkArchives;
 
+  /// Messages the user deleted (M33): kept so that history from another
+  /// device does not bring them back, and counted in what the devices say
+  /// they hold. Bounded; see [DeletedMessage].
+  final List<DeletedMessage> deletedMessages;
+
+  /// Per chat, the newest creation time (milliseconds) of a deleted message
+  /// that no longer has its own entry: older messages of that chat that
+  /// this device does not hold are not imported again.
+  final Map<String, int> deletionWatermarks;
+
   /// Links other devices reported (reporter → device → [status, at]).
   final Map<String, Object?> reportedLinks;
 
@@ -5763,6 +5929,8 @@ class VaultSnapshot {
     List<String>? hiddenChatNetworks,
     List<Object?>? networkHistory,
     List<Map<String, dynamic>>? linkArchives,
+    List<DeletedMessage>? deletedMessages,
+    Map<String, int>? deletionWatermarks,
     Map<String, Object?>? reportedLinks,
     bool? keepFileMetadata,
     bool? randomFileNames,
@@ -5832,6 +6000,8 @@ class VaultSnapshot {
       hiddenChatNetworks: hiddenChatNetworks ?? this.hiddenChatNetworks,
       networkHistory: networkHistory ?? this.networkHistory,
       linkArchives: linkArchives ?? this.linkArchives,
+      deletedMessages: deletedMessages ?? this.deletedMessages,
+      deletionWatermarks: deletionWatermarks ?? this.deletionWatermarks,
       reportedLinks: reportedLinks ?? this.reportedLinks,
       keepFileMetadata: keepFileMetadata ?? this.keepFileMetadata,
       randomFileNames: randomFileNames ?? this.randomFileNames,
@@ -5928,6 +6098,10 @@ class VaultSnapshot {
         'hiddenChatNetworks': hiddenChatNetworks,
       if (networkHistory.isNotEmpty) 'networkHistory': networkHistory,
       if (linkArchives.isNotEmpty) 'linkArchives': linkArchives,
+      if (deletedMessages.isNotEmpty)
+        'deletedMessages': [for (final d in deletedMessages) d.toJson()],
+      if (deletionWatermarks.isNotEmpty)
+        'deletionWatermarks': deletionWatermarks,
       if (reportedLinks.isNotEmpty) 'reportedLinks': reportedLinks,
       if (keepFileMetadata) 'keepFileMetadata': true,
       if (randomFileNames) 'randomFileNames': true,
@@ -5999,6 +6173,19 @@ class VaultSnapshot {
             entry.key: chats,
       },
       networkHistory: json['networkHistory'] as List<dynamic>? ?? const [],
+      deletedMessages: [
+        for (final item
+            in (json['deletedMessages'] as List? ?? const []).take(
+              DeletedMessage.maxEntries,
+            ))
+          ?DeletedMessage.tryFromJson(item),
+      ],
+      deletionWatermarks: {
+        if (json['deletionWatermarks'] case final Map<String, dynamic> marks)
+          for (final entry in marks.entries.take(256))
+            if (entry.key.length <= 170 && entry.value is int)
+              entry.key: entry.value as int,
+      },
       linkArchives: [
         for (final item in json['linkArchives'] as List<dynamic>? ?? const [])
           if (item is Map<String, dynamic>) item,

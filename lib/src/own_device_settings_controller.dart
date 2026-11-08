@@ -293,6 +293,25 @@ extension OwnDeviceSettingsController on MessengerController {
   /// its own).
   void _takeStatus(ContactRecord sender, Map<String, dynamic> event) {
     _takeDigests(sender, event['chats']);
+    // Contacts that differ: this device says what it has.
+    final theirContacts = event['contacts'];
+    if (theirContacts is String &&
+        ownDeviceSyncPrefs.allows(SyncCategory.contacts) &&
+        theirContacts != _contactsHash()) {
+      final now = _now();
+      final last = _contactRepairAt[sender.deviceId];
+      if ((last == null ||
+              !isFresh(
+                last,
+                now,
+                OwnDeviceContactsController._contactRepairEvery,
+              )) &&
+          (_contactRepairAt.length < _maxStatusTracked ||
+              _contactRepairAt.containsKey(sender.deviceId))) {
+        _contactRepairAt[sender.deviceId] = now;
+        _sendAllContactsTo(sender);
+      }
+    }
     final theirs = event['settings'];
     final me = _snapshot.identity;
     if (theirs is! String ||
@@ -323,7 +342,8 @@ extension OwnDeviceSettingsController on MessengerController {
   /// told what this device holds too (no timer: this runs with the events).
   void _noteSyncEventSent(ContactRecord device, Map<String, Object?> event) {
     final type = event['type'];
-    if (type == 'dgs' ||
+    if (_statusBusy ||
+        type == 'dgs' ||
         type == 'digest' ||
         type == 'prefs' ||
         type == 'reach') {

@@ -239,7 +239,12 @@ class OwnDeviceScope {
 /// event's chat, when it has one: Saved is its own.
 SyncCategory? categoryOfSyncEvent(String type, Object? chat) {
   switch (type) {
-    case 'sent' || 'state' || 'read' || 'history_page' || 'history_wait':
+    case 'sent' ||
+        'state' ||
+        'read' ||
+        'mut' ||
+        'history_page' ||
+        'history_wait':
       return chat == 'saved' ? SyncCategory.saved : SyncCategory.messages;
     case 'rx' ||
         'group_state' ||
@@ -250,6 +255,8 @@ SyncCategory? categoryOfSyncEvent(String type, Object? chat) {
       return SyncCategory.messages;
     case 'settings' || 'settings2':
       return SyncCategory.settings;
+    case 'contact' || 'contact_rm' || 'verify':
+      return SyncCategory.contacts;
   }
   return null;
 }
