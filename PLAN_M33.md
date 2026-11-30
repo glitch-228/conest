@@ -606,3 +606,5 @@ Per the lane rule this is the one design review round. After the revision, imple
 - `_forgetOwnDevices`: a fetch whose main peer was the removed device stops silently (~24896). Fail it visibly, or move it to another source (pitfall 17).
 
 - 2026-11-30 recovery: exact stop-point reproduced red, fixed both dedicated settings setters, original plus four new cases green; sabotaging both stamps fails both v2 cases. Focused controller filter `M33|strict fakes for own-device sync|settings are shared only`: 73 passed (P0, P1a, P1b); prefs/clock/policy/seal: 46 passed; persisted P1b state models: 6 passed. Analyzer: existing 28 issues. Full suite delegated by coordinator; no run started here. Integration merge and post-merge checks follow.
+
+- 2026-11-30 integration: fix/capability commit `e4460d3`; merged planned integration `ca744f4` cleanly as `17c7726`. Post-merge original stop-point and four dedicated-setter regressions: 5 passed; analyzer remains 28 existing issues. Worktree clean before this log update; pubspec.lock unchanged. Coordinator will assign the locked full suite and capability-enabled CI monitoring; neither started here.
