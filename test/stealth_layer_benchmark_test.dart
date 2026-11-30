@@ -11,7 +11,7 @@ import 'package:conest/src/relay_v2/websocket_channel.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
 
-import 'support/borrowed_relay_stub.dart';
+import 'support/stealth_echo_peer.dart';
 
 /// P0 of M38 (measure first): what each way of reaching a relay costs on
 /// this machine: the time to a ready channel, and the round trip of
@@ -55,7 +55,10 @@ double _median(List<int> values) {
 }
 
 /// Sends [_bytes] through [channel] (an echo) and waits for them back.
-Future<_Result> _measure(Future<RelayByteChannel> Function() connect) async {
+Future<_Result> _measure(
+  Future<RelayByteChannel> Function() connect, {
+  bool reversedRecords = false,
+}) async {
   final ready = <int>[];
   for (var i = 0; i < 5; i++) {
     final clock = Stopwatch()..start();
@@ -66,22 +69,43 @@ Future<_Result> _measure(Future<RelayByteChannel> Function() connect) async {
   final channel = await connect();
   var received = 0;
   final done = Completer<void>();
-  channel.input.listen((chunk) {
+  final subscription = channel.input.listen((chunk) {
+    if (done.isCompleted) return;
+    for (var i = 0; i < chunk.length; i++) {
+      final offset = (received + i) % 65536;
+      final expectedOffset = reversedRecords
+          ? (offset ~/ 8192) * 8192 + 8191 - offset % 8192
+          : offset;
+      if (chunk[i] != expectedOffset % 251) {
+        done.completeError(StateError('Echo bytes differ at ${received + i}'));
+        return;
+      }
+    }
     received += chunk.length;
-    if (received >= _bytes && !done.isCompleted) done.complete();
+    if (received > _bytes) {
+      done.completeError(StateError('Echo returned excess bytes'));
+    } else if (received == _bytes && !done.isCompleted) {
+      done.complete();
+    }
+  }, onError: (Object error, StackTrace stack) {
+    if (!done.isCompleted) done.completeError(error, stack);
   });
   final stall = _LoopStall()..start();
   final clock = Stopwatch()..start();
   final chunk = Uint8List.fromList(List<int>.generate(65536, (i) => i % 251));
-  for (var sent = 0; sent < _bytes; sent += chunk.length) {
-    channel.add(chunk);
-    // Not all at once: the channel's own queue is what is measured.
-    if ((sent ~/ chunk.length) % 8 == 7) await channel.flush();
+  try {
+    for (var sent = 0; sent < _bytes; sent += chunk.length) {
+      channel.add(chunk);
+      // Not all at once: the channel's own queue is what is measured.
+      if ((sent ~/ chunk.length) % 8 == 7) await channel.flush();
+    }
+    await done.future.timeout(const Duration(seconds: 120));
+    clock.stop();
+  } finally {
+    stall.stop();
+    channel.destroy();
+    await subscription.cancel();
   }
-  await done.future.timeout(const Duration(seconds: 120));
-  clock.stop();
-  stall.stop();
-  channel.destroy();
   final seconds = clock.elapsedMicroseconds / 1e6;
   return _Result(
     _median(ready) / 1000,
@@ -90,24 +114,11 @@ Future<_Result> _measure(Future<RelayByteChannel> Function() connect) async {
   );
 }
 
-Future<ServerSocket> _echoServer() async {
-  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  server.listen((client) {
-    client.setOption(SocketOption.tcpNoDelay, true);
-    client.listen(client.add, onError: (_) {}, onDone: client.destroy);
-  });
-  return server;
-}
-
 void main() {
-  const seed = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, //
-    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-  ];
   final results = <String, _Result>{};
 
   test('plain TCP', () async {
-    final server = await _echoServer();
+    final server = await StealthEchoPeer.start('plain');
     addTearDown(server.close);
     results['plain'] = await _measure(
       () => SocketRelayChannel.connect('127.0.0.1', server.port),
@@ -115,19 +126,8 @@ void main() {
   });
 
   test('TLS and a WebSocket (the hidden address)', () async {
-    final context = SecurityContext()
-      ..useCertificateChain('test/fixtures/relay_v2/tls/cert.pem')
-      ..usePrivateKey('test/fixtures/relay_v2/tls/key.pem');
-    final server = await HttpServer.bindSecure(
-      InternetAddress.loopbackIPv4,
-      0,
-      context,
-    );
-    addTearDown(() => server.close(force: true));
-    server.listen((request) async {
-      final socket = await WebSocketTransformer.upgrade(request);
-      socket.listen(socket.add, onError: (_) {}, onDone: socket.close);
-    });
+    final server = await StealthEchoPeer.start('wss');
+    addTearDown(server.close);
     final pem = File('test/fixtures/relay_v2/tls/cert.pem').readAsStringSync();
     final der = base64Decode(
       pem.split('\n').where((line) => !line.startsWith('-----')).join().trim(),
@@ -144,32 +144,17 @@ void main() {
   });
 
   test('the borrowed handshake', () async {
-    final siteContext = SecurityContext()
-      ..useCertificateChain('test/fixtures/relay_v2/tls/cert.pem')
-      ..usePrivateKey('test/fixtures/relay_v2/tls/key.pem');
-    final site = await SecureServerSocket.bind(
-      InternetAddress.loopbackIPv4,
-      0,
-      siteContext,
-    );
-    site.listen((socket) => socket.listen((_) {}, onError: (_) {}));
-    final relay = await BorrowedRelayStub.start(
-      siteHost: '127.0.0.1',
-      sitePort: site.port,
-      seed: seed,
-    );
-    addTearDown(() async {
-      await relay.close();
-      await site.close();
-    });
+    final relay = await StealthEchoPeer.start('borrowed');
+    addTearDown(relay.close);
     results['borrowed'] = await _measure(
       () => BorrowedTlsChannel.connect(
         host: '127.0.0.1',
         port: relay.port,
         sni: 'localhost',
-        relayIdentity: relay.identityPublic,
+        relayIdentity: relay.identityPublic!,
         onBadCertificate: (_) => true,
       ),
+      reversedRecords: true,
     );
   });
 
@@ -196,7 +181,7 @@ void main() {
     // ignore: avoid_print
     print(
       'M38 P0 layer benchmark on ${Platform.operatingSystem} '
-      '(${_bytes ~/ 1048576} MiB round trip through an echo; the loop '
+      '(${_bytes ~/ 1048576} MiB round trip through an isolated echo peer; the loop '
       'stall is the longest the event loop was kept from a 2 ms timer):',
     );
     for (final entry in results.entries) {

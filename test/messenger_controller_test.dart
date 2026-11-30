@@ -108,6 +108,7 @@ import 'package:conest/src/relay_client.dart'
         RelayClient,
         RelayFetchBatch,
         RelayHealthInfo,
+        RelayV2Info,
         RelayIdentityMismatchException;
 import 'package:conest/src/relay_defaults.dart';
 import 'package:conest/src/reticulum/rnode_interface.dart';
@@ -1098,6 +1099,49 @@ class _FakeRelayClient extends RelayClient {
           expectedIdentityPublicKeyBase64 ?? _fakeRelayIdentityKey,
       signatureVerified: true,
     );
+  }
+}
+
+/// Signed-health/session-cache boundary for the controller adoption tests.
+/// A configured origin has a fixed identity; a caller cannot choose its key.
+class _AnnouncingRelayClient extends _FakeRelayClient {
+  _AnnouncingRelayClient(this.identities)
+    : super(
+        allowedHosts: {for (final host in identities.keys) 'tcp://$host:7667'},
+        relayInstanceIds: {
+          for (final host in identities.keys)
+            '$host:7667': host.split('.').first,
+        },
+      );
+
+  final Map<String, String> identities;
+  final Map<String, RelayV2Info> announcements = {};
+
+  @override
+  Future<RelayHealthInfo> inspectHealth({
+    required String host,
+    required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+    Duration timeout = const Duration(seconds: 4),
+    String? expectedIdentityPublicKeyBase64,
+  }) async {
+    final identity = identities[host];
+    if (identity != null &&
+        expectedIdentityPublicKeyBase64 != null &&
+        expectedIdentityPublicKeyBase64 != identity) {
+      throw StateError('Relay identity mismatch');
+    }
+    final health = await super.inspectHealth(
+      host: host,
+      port: port,
+      protocol: protocol,
+      timeout: timeout,
+      expectedIdentityPublicKeyBase64: identity,
+    );
+    if (announcements[host] case final info?) {
+      RelayClient.registry.v2Known['$host:$port'] = info;
+    }
+    return health;
   }
 }
 
@@ -14896,6 +14940,108 @@ void main() {
     expect(
       bobRelays.any((route) => route.protocol == PeerRouteProtocol.borrowed),
       isTrue,
+    );
+  });
+
+  test('relay health adopts changed hidden paths and sites only for their '
+      'pinned identity (M38 S0)', () async {
+    final key = base64Encode(List<int>.filled(32, 7));
+    final otherKey = base64Encode(List<int>.filled(32, 9));
+    final relay = _AnnouncingRelayClient({
+      'origin-a.test': key,
+      'origin-b.test': otherKey,
+    });
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      internetRelayHost: null,
+      lanAddresses: const [],
+    );
+    addTearDown(alice.dispose);
+    for (final entry in relay.identities.entries) {
+      await alice.addRelayFromLink(
+        'conest-relay://${entry.key}:7667?'
+        'id=${entry.key.split('.').first}&key='
+        '${Uri.encodeQueryComponent(entry.value)}',
+      );
+    }
+    RelayV2Info announcement(String identity, String path, String site) =>
+        RelayV2Info(
+          identityPublicKeyBase64: identity,
+          noiseKey: List<int>.filled(32, 1),
+          learnedAt: DateTime.now().toUtc(),
+          hiddenAddress: 'wss://hidden.test/$path',
+          borrowed: (host: '203.0.113.7', port: 443, sni: site),
+        );
+    PeerEndpoint route(PeerRouteProtocol protocol) => alice
+        .identity!
+        .configuredRelays
+        .singleWhere((route) => route.protocol == protocol);
+    void expectRoutes(String path, String site) {
+      final wss = route(PeerRouteProtocol.wss);
+      final borrowed = route(PeerRouteProtocol.borrowed);
+      expect(wss.path, '/$path');
+      expect(borrowed.path, site);
+      expect(alice.pinnedRelayIdentityKeys[wss.routeKey], key);
+      expect(alice.pinnedRelayIdentityKeys[borrowed.routeKey], key);
+      expect(RelayClient.registry.pathFor(key, 'hidden.test', 443), '/$path');
+      expect(RelayClient.registry.siteFor(key, '203.0.113.7', 443), site);
+      expect(
+        RelayClient.registry.pathFor(otherKey, 'hidden.test', 443),
+        isNull,
+      );
+      expect(
+        RelayClient.registry.siteFor(otherKey, '203.0.113.7', 443),
+        isNull,
+      );
+    }
+
+    relay.announcements['origin-a.test'] = announcement(
+      key,
+      'old-secret-path',
+      'old.site.test',
+    );
+    await alice.checkRelayAvailability();
+    expectRoutes('old-secret-path', 'old.site.test');
+    final originalOrder = alice.identity!.configuredRelays
+        .map((route) => route.routeKey)
+        .toList();
+
+    // Another pinned relay cannot rename or re-pin these same addresses.
+    relay.announcements['origin-b.test'] = announcement(
+      otherKey,
+      'foreign-secret-path',
+      'foreign.site.test',
+    );
+    await alice.checkRelayAvailability();
+    expectRoutes('old-secret-path', 'old.site.test');
+
+    // A cached announcement signed by another identity is also ignored.
+    relay.announcements['origin-a.test'] = announcement(
+      otherKey,
+      'stale-secret-path',
+      'stale.site.test',
+    );
+    await alice.checkRelayAvailability();
+    expectRoutes('old-secret-path', 'old.site.test');
+
+    relay.announcements['origin-a.test'] = announcement(
+      key,
+      'new-secret-path',
+      'new.site.test',
+    );
+    await alice.checkRelayAvailability();
+    expectRoutes('new-secret-path', 'new.site.test');
+    expect(
+      alice.identity!.configuredRelays.map((route) => route.routeKey),
+      originalOrder,
+    );
+    // Repeating health is idempotent: one route per layer, no stale duplicate.
+    await alice.checkRelayAvailability();
+    expectRoutes('new-secret-path', 'new.site.test');
+    expect(
+      alice.identity!.configuredRelays.map((route) => route.routeKey),
+      originalOrder,
     );
   });
 
