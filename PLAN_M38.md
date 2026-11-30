@@ -424,10 +424,131 @@ Crates: https://docs.rs/crate/wreq/latest, https://docs.rs/crate/rustls/0.23.41/
 
 ## Handoff
 
-Design note only; no code written. Revision 2 folds in the maintainer's answers and the Opus review (section 10);
-the lane allows no second design review. Implementation of P0 and Phase 1 starts when a slot frees. The lab is
-unavailable: the lab checks (section 8) and the phone half of P0 wait. Pitfalls 1-20 are checked against the
-design in section 5 (none unsatisfiable on paper). Waiting on the user: the borrowed-site choice (section 9).
+**Status (2026-11-08):** P0 and Phase 1 (S0, S1, S2, S3) are implemented on `agent/m38-stealth`, on top of
+`integration/g7-g8` at ca744f4 (merged; head 40edba1 plus this file). Phase 2 (S4-S6) and Phase 3 (S7) are not started. The lab was
+unavailable: nothing touched a device or the lab relay (the borrowed site there is the maintainer's to set).
+
+**Commits** (after the design notes): f042397 relay (S2, S3, borrowed fixes); 279e4c0 relay-client state and
+links (S0, S1); 953b38d P0 capture and benchmark, installer, RELAY.md; 563619e, dbf437b (default relay lists
+carry borrowed), 6914352 (front test compares literal bytes), ba02b2b (a closed session no longer raises an
+uncaught error for a request nobody awaits), 40edba1 (installer shellcheck).
+
+**What it does**
+- Relay (all defaults unchanged): `plain = public|loopback|off`, `udp-bind`, `udp-cleartext on|off`; `ws-bind`
+  (a plain WebSocket on the secret path for a relay behind nginx or Caddy; each client is counted apart after
+  the upgrade names it by `X-Forwarded-For`, believed only from a loopback peer and only as an IP; anything
+  invalid on the secret path gets an empty 404); `borrow-address` (an IP literal told to clients); health offers
+  sealed UDP only where UDP is served; the borrowed layer forwards what the site sends in one write per read,
+  and warns the operator (at start, and at most every 5 minutes) when the site is unreachable or in another
+  network.
+- App: `RelayRegistry` (owned by the controller, emptied on a vault reset and on dispose) holds what the relay
+  client learned; hidden routes are kept by `identity|host:port`, so a link pinned to another key cannot rename
+  or redirect a real relay's route; a rotated path or changed borrowed site is followed. Relay links carry
+  `&borrowed=borrowed://IP[:port]/site` and `&plain=none` (no plain route is added), up to 1024 characters.
+  Default relay lists can carry borrowed entries.
+- Installer: `--borrow SITE`, `--borrow-address IP`, `--plain loopback` (closed only after 443 is seen to answer
+  on the server); the link it prints carries `borrowed` and `plain=none`. RELAY.md: choosing the site and
+  address, closing the plain port, behind your web server (nginx snippet).
+
+**Tests and qualification results**
+- Dart: relay_link (7), relay_registry (8), stealth_hidden_routes (4), relay_defaults_borrowed, three
+  controller tests (borrowed link and no plain route, vault reset forgets, dispose releases), the ClientHello
+  parser and capture test, the layer benchmark. Full `flutter test` under the shared lock, run 1
+  (`m38-full-suite-run1.log`, 2381 passed, 24 skipped, 4 failed): the known local-only Iroh test; a regression of
+  mine that the suite caught (emptying the registry at dispose closed sessions, and a request nobody awaited
+  failed uncaught: fails 3 of 3 alone before the fix in session.dart `_fail`, passes after); and two timing
+  tests that pass alone and one of which (a tampered blob is refused) fails the same way in other agents'
+  full runs on other branches (m29, g9 logs): "a relay blobs ... tampered blob" and "a lab burst sends twenty".
+  Run 2 after the fix: 2,385 passed, 24 skipped, and one known local-only native-Iroh failure. `flutter analyze`:
+  28 issues (the baseline).
+- Rust (CI only, rust-tests.yml green on the branch): config (5), borrowed (6 new: one-write forwarding, replayed
+  marker, IP-literal address, same-network, site note), outer prober corpus (3: bad upgrades and odd clients,
+  TLS 1.2, stalled hello and a relay line), main (2: cleartext UDP off, health offers UDP only where served),
+  ws_front (5).
+- Sabotage checks, Dart (local, each fails its test, then restored): hiddenKey ignores identity (3 tests fail);
+  vault-reset hook removed; dispose hook removed; `plain=none` ignored (controller and link); link cap back to
+  512; replaced-route path compare removed; DPI-pin changed; GREASE kept in fingerprints; manifest parser keeps
+  no borrowed path.
+- Sabotage checks, Rust (CI, branches `sabotage/m38-*`, deleted afterwards): `plain` (loopback binds public, UDP
+  always announced, cleartext check off): 4 tests failed; `borrowed` (marker tag unbound from the site's random,
+  per-record forwarding, address ignored): 4 failed, incl. the replay test; `front` (slot by TCP peer, no
+  loopback check): 3 failed. The 404 sabotage passed at first: the test compared the constant, not the bytes;
+  fixed in 6914352 and re-run: it then fails `anything_else_on_the_secret_path_is_an_empty_404`. Rust CI for
+  that last Rust-changing commit passed (run 42490226857). Debug qualification run 42491114197 failed Linux
+  Qualify native group transports: the loopback borrowed-handshake fixture terminated during handshake at
+  `test/relay_v2_live_test.dart:195`. Android, Windows and installer jobs passed.
+
+**Pitfalls 1-20 checked**
+1-5 and 11, 16, 17: nothing here sits on the inbound path, a send queue or a timer (no planner yet); a relay
+cap or limiter refusal is not touched; the stagger and failure-ordering work is Phase 2. 6, 12: the static
+relay maps are gone (S0): owned, cleared on reset and dispose, every map capped (64). 7 no hold. 8, 15 not
+touched. 9 link addresses are pinned to the link key before they are added; registrations are keyed by identity;
+an adoption never overwrites another identity's route. 10 no counters added. 13 vault growth: none (the pin and
+route lists only). 14 hop-local; relay features announced in signed health (UDP only where served); old apps
+keep working with every default relay setting. 18 additive JSON/config only, `plain` and `udp-cleartext` default
+to today's behaviour. 19 no parsing in hot paths (the ClientHello parser is test-only). 20 no clocks in the new
+tests (the Rust fixtures' certificate is valid to 2126). None unsatisfied.
+
+**P0 numbers** (this Linux desktop, 16 cores; `test/stealth_layer_benchmark_test.dart`, 8 MiB round trip through an
+echo, three runs; borrowed's echo stub runs in the same isolate, so the figure includes its Dart crypto):
+- plain: ready 0.7 ms, 237-253 MB/s, worst loop stall 10-11 ms (the test's own).
+- wss (TLS + WebSocket): ready 5.3-5.9 ms, 15.7-16.6 MB/s, worst loop stall 3-4 ms.
+- borrowed: ready 11.8-12.8 ms, 2.0-2.2 MB/s, worst loop stall 0.9-2.0 s.
+- Noise cipher alone (encrypt + decrypt, one isolate): 9.3-9.9 MB/s.
+- Reading: wss costs about 4.6 ms more than plain to be ready and carries 16 MB/s (<= 2 RTT extra on a real
+  link, no stall: desktop evidence meets the latency and throughput portion of the "wss everywhere" gate; phone
+  frame and throughput evidence is still required). Borrowed misses both bars here (10 MB/s on a desktop, no
+  stall over 16 ms) by a wide margin: its own pass of
+  pure-Dart ChaCha20-Poly1305 on top of Noise's, and a stall of seconds that looks like record splitting by
+  repeated `sublist` copies and unbounded chunk chaining (`take` and `remoteChain` in borrowed_tls.dart) or
+  the stub's own copies (not separated). So Phase 2 (S4) must first move borrowed's sealing to a worker isolate
+  and fix the splitting, and keep borrowed last for blob actions, as the note says.
+- Dart's ClientHello (Linux, Dart 3.12.1, Flutter 3.44.1; pinned in `test/fixtures/stealth/dart_client_hello.json`):
+  17 ciphers, 12 extensions, no GREASE; JA3 `c38fd2ef2e433bf382d6510bf8c311a6` (the wss and borrowed hellos share it);
+  JA4 `t13d1712h1_5b57614c22b0_ef7df7f74e48` (wss; `h2` in place of `h1` for the borrowed tap); DoH through
+  `HttpClient` to an address: JA3 `203503b7023848ab87b9836c336b8e81`, and it puts the address in the SNI (RFC 6066
+  forbids it): a tell of its own. I did not look the hashes up in a public list (no network source here).
+
+**Release-note lines (plain text)**
+- Relay operators can now close a relay's old port 7667 to the world once it answers on 443 (`plain = loopback`),
+  run it behind nginx or Caddy, and give out one link that lets Conest reach it through a disguised 443 alone.
+- Relay links can carry a hidden address that looks like a visit to a large website; Conest forgets what it
+  learned about relays when you reset the app, and keeps it apart per relay key.
+
+**Lab checks needed (lab check needed)**
+L1 per layer to the lab relay (plain 7667, wss 443, borrowed 443 once the maintainer sets `www.bing.com`), with
+DoH and split on and off; L2 Dart's ClientHello from the phone and Windows (the capture test pins Linux only:
+add pins for android and windows, `markTestSkipped` says so); L3 the prober corpus from outside against the lab
+relay plus a JARM or `ssl-enum-ciphers` run, versus the real site and versus nginx; L4 the P0 benchmark on the
+phone (frames under 16 ms, borrowed at least 2 MB/s) and an hour of idle wakeups; L5 an old app on a
+`plain = loopback` relay (cannot connect) and a new app on an old relay (unchanged); L7 the chosen site with
+`openssl s_client -tls1_3` from the phone's network and from the relay host. Also: the installer's `--borrow`
+and `--plain loopback` have only been syntax-checked (`sh -n`) and read; run them once on a real host.
+
+**Not done**
+- Phase 2 (S4 planner, S5 resolver, S6 shape) and Phase 3 (S7b SOCKS5/CONNECT, S7c beacon sunset).
+- The add-relay confirmation that shows a link's SNI (S0): no dialog was added; the SNI is in the route and
+  the maintainer's UI lane can show it. The registry already stops a link from renaming a real relay's route.
+- Android and Windows ClientHello pins; the phone half of P0; the borrowed channel's fix (see P0 numbers).
+- A controller-level test of the adoption of a changed site/path (the helper `replacedHiddenRoute` and the
+  registry are tested; the glue is not driven end to end).
+- The nginx snippet was tried against a local nginx over plain HTTP (not TLS): status and page for the secret
+  path without an upgrade, with a relay that refuses, and with the relay down all gave the site's own 404.
+- A fixed point in the design note: a route key does not name the path or site, so a changed name was never
+  followed before; now it is (replace in place).
+
+**Handoff: reproduction, acceptance, and performance**
+- Reproduction is confined to the Linux GitHub debug qualification job and its loopback borrowed-handshake
+  fixture at `test/relay_v2_live_test.dart:195`; run 42491114197 reports `Connection terminated during handshake`.
+  This confirms a CI failure at the fixture, not failure of the lab relay or of the borrowed route on a device.
+- Acceptance for closing Phase 1: retain a session-data assertion in that fixture and obtain a green debug
+  qualification run; Android, Windows and installer already passed in 42491114197. The Rust test baseline is
+  42490226857, green at last Rust-changing commit 6914352. The local suite result above remains distinct from
+  this platform qualification.
+- P0 performance is a separate Phase 2 decision: desktop borrowed throughput and event-loop stalls miss the
+  stated bar, and the current echo benchmark includes the stub in the same isolate. Separate client cost from
+  fixture cost before optimizing, then repeat desktop measurements; phone throughput, frame timings and idle
+  wakeups remain required before automatic selection. Keep borrowed last for blob actions until the gate passes.
 
 ## Progress log
 
@@ -445,6 +566,24 @@ design in section 5 (none unsatisfiable on paper). Waiting on the user: the borr
   link `plain=none`, a global last-known-good list, the DoH endpoint list (certificate checks), and the P0 bars.
   Moved S7a and S7d to M57. Wrote the borrowed-site proposal (bing.com first) from OONI data, openssl checks and the
   relay's location (Frankfurt, AS213520); the user confirms before it is set.
+- 2026-11-08 (implementation, after the design review): merged integration/g7-g8 (ca744f4). Built P0 and
+  Phase 1 (S0-S3), tests first where a fake could be strict, a sabotage check for each new behaviour (Handoff).
+  Decisions and finds: (1) `PeerEndpoint.routeKey` does not include the path or site, so a relay that rotated its
+  secret path or changed its borrowed site was never followed (the adoption saw "known" and returned): S0 now
+  replaces the route in place. (2) The relay-client maps moved into a `RelayRegistry` in a `part` file of
+  relay_client.dart; the static API stays as views of the registry in use; `_v2Known` keeps `host:port` keys (its
+  entries name the identity that signed them and are used only for it); a route typed without a pin serves a
+  pinned caller at its address, a pinned entry for another identity never does. (3) ws-bind needed no change to the
+  `OuterLayer` trait: it has its own accept loop (`ws_front.rs`), which takes the per-address slot after the
+  upgrade names the client. (4) Dart's HttpClient puts an IP literal in the SNI (measured). (5) Borrowed misses
+  the P0 bars on a desktop by a wide margin (numbers in the Handoff): Phase 2 begins with worker-isolate sealing
+  and the record-splitting fix. (6) A sabotage check found a test that compared a constant, not bytes: fixed.
+  (7) The manifest parser threw away a borrowed entry's site: fixed. (8) nginx snippet tried against a local nginx:
+  `error_page 400 404 500 502 504 =404 /404.html;` gives the site's own page; a `@site404` location with
+  `return 404` did not. (9) The full suite found the dispose regression above.
+- CI: rust-tests.yml green on f042397/279e4c0 (runs 42487629289 cancelled by a push, 42488685698 green);
+  sabotage runs 42489587111 (plain), 42489584631 (borrowed), 42489581913 (front), 42490229270 (front 404): each
+  failed its target tests; the branches are deleted. debug.yml: 42491114197.
 
 ## Maintainer's answers and user decisions (2026-11-08)
 
@@ -529,3 +668,13 @@ Setting it on the relay waits for the lab to be available. Before it is set, che
 - `borrow-address = <the relay's public IPv4>`
 
 The main session does this, not the agent.
+
+### 2026-11-30 qualification follow-up
+
+- Linux debug run 42491114197 failed only the borrowed live fixture (five live tests passed). The unchanged fixture has no SecureServerSocket accept-stream error handler. Phase 1 added site_note's TCP-only reachability check, which connects then drops before TLS. Dart's secure_server_socket.dart routes this failed handshake through the accept stream; handling errors on an accepted socket is too late.
+- Added a narrowly matched accept handler for HandshakeException with message `Connection terminated during handshake`; every other error is rethrown with its stack. The authenticated identity, store and fetched-envelope assertions in relay_v2_live_test remain intact. No transport code changed.
+- No matching relay executable was found locally and no native build was run. The real loopback regression sends the same TCP-only probe, waits for its failed TLS handshake, then completes trusted TLS and verifies data both ways. Two focused tests pass. Sabotaging the match reproduces the CI HandshakeException at SecureServerSocket.listen (one failed test); restoring it passes. The other test proves certificate, socket and fixture errors still propagate.
+- Remote debug qualification of this revision remains required before Phase 1 closes; lab check needed. Prior full-suite and Rust results remain as recorded above. No benchmark measurements were taken while M33's full suite was active; fixture/client cost separation and controlled measurements remain outstanding. Phase 2 automatic selection remains gated, with no new mechanisms. Controller-level changed-route adoption coverage remains outstanding for the implementation review.
+- Pitfalls 1–20 checked for this fixture-only correction: no app state, queues, wire behavior, persisted data or delivery semantics changed; fixture waits are bounded and test TLS uses the long-lived existing CA. No independent reviewer was started because this assignment explicitly allows one implementer and no child agents; maintainer review remains required.
+
+- Qualification fix committed as e7a386a. Final focused run: two loopback tests passed; native live suite compiled and reported its existing missing-binary skip. Targeted Dart analysis of all three changed test files: no issues. No push or workflow dispatch by the implementer.
