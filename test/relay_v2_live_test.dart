@@ -8,6 +8,8 @@ import 'package:conest/src/models.dart';
 import 'package:conest/src/relay_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/borrowed_tls_site.dart';
+
 final String? _binary = Platform.environment['CONEST_RELAY_TEST_BINARY'];
 
 class _Relay {
@@ -192,7 +194,10 @@ void main() {
         ..useCertificateChain('test/fixtures/relay_v2/tls/cert.pem')
         ..usePrivateKey('test/fixtures/relay_v2/tls/key.pem'),
     );
-    site.listen((socket) => socket.listen((_) {}, onError: (_) {}));
+    site.listen(
+      (socket) => socket.listen((_) {}, onError: (_) {}),
+      onError: handleBorrowedSiteAcceptError,
+    );
     addTearDown(site.close);
     final reservation = await ServerSocket.bind(
       InternetAddress.loopbackIPv4,
