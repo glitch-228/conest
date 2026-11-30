@@ -12048,7 +12048,12 @@ class MessengerController extends ChangeNotifier {
     final me = _requireIdentity();
     var next = me.connectivity.copyWith(irohTransferLimitEnabled: enabled);
     final tell = _sharedSettingsChanged(me.connectivity, next);
-    if (tell) next = next.copyWith(settingsChangedAt: _now().toUtc());
+    if (tell) {
+      next = _stampSharedSettings(
+        me.connectivity,
+        next.copyWith(settingsChangedAt: _now().toUtc()),
+      );
+    }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: next));
     if (tell) _tellSharedSettings(next);
     await _saveSnapshotSilently();
@@ -12092,7 +12097,12 @@ class MessengerController extends ChangeNotifier {
     final me = _requireIdentity();
     var next = me.connectivity.copyWith(storageReserveEnabled: enabled);
     final tell = _sharedSettingsChanged(me.connectivity, next);
-    if (tell) next = next.copyWith(settingsChangedAt: _now().toUtc());
+    if (tell) {
+      next = _stampSharedSettings(
+        me.connectivity,
+        next.copyWith(settingsChangedAt: _now().toUtc()),
+      );
+    }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: next));
     if (tell) _tellSharedSettings(next);
     await _persist(
@@ -39247,7 +39257,10 @@ class MessengerController extends ChangeNotifier {
   final Map<String, DateTime> _statusSentAt = {};
   int _statusSentCount = 0;
   bool _statusBusy = false;
-  bool _advertiseOwnDeviceSyncV2 = false;
+  /// Whether this build says it takes the own-device events of M33 P1
+  /// (`prefs`, `mut`, `contact`, `verify`, `settings2`): it does all of
+  /// them. Tests turn it off to stand in for an older build.
+  bool _advertiseOwnDeviceSyncV2 = true;
   final Map<Timer, _DeferredOwnBlock> _ownServeTimers = {};
   final List<_ParkedOwnBlock> _parkedOwnBlocks = [];
   int _ownServeDeferrals = 0;

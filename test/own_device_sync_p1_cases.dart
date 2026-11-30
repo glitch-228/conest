@@ -549,6 +549,67 @@ void _ownDeviceSyncP1ControllerTests() {
       },
     );
 
+    for (final phoneV2 in [true, false]) {
+      for (final key in ['storageReserveEnabled', 'irohTransferLimitEnabled']) {
+        test('dedicated $key setter obeys opt-in and clocks (v2=$phoneV2)',
+            () async {
+          final f = await linked(phoneV2: phoneV2);
+          bool value(MessengerController c) => key == 'storageReserveEnabled'
+              ? c.identity!.connectivity.storageReserveEnabled
+              : c.identity!.connectivity.irohTransferLimitEnabled;
+          Future<void> set(MessengerController c, bool on) =>
+              key == 'storageReserveEnabled'
+                  ? c.updateStorageReserveEnabled(on)
+                  : c.updateIrohTransferLimitEnabled(on);
+          // Neither device shares yet: the dedicated setter stays local.
+          await set(f.alice, false);
+          await pump(f.pollAll);
+          expect(value(f.phone), isTrue);
+          expect(f.alice.identity!.connectivity.settingsClocks[key], isNull);
+          await set(f.alice, true);
+          await f.alice.setShareSettings(true);
+          f.advance(const Duration(seconds: 5));
+          await set(f.alice, false);
+          await pump(f.pollAll);
+          expect(value(f.phone), isTrue);
+          await f.phone.setShareSettings(true);
+          await pump(f.pollAll);
+          f.advance(const Duration(seconds: 5));
+          await set(f.alice, true);
+          await pump(f.pollAll);
+          final before = HybridClock.parse(
+            f.alice.identity!.connectivity.settingsClocks[key],
+          )!;
+          final otherKey = key == 'storageReserveEnabled'
+              ? 'irohTransferLimitEnabled'
+              : 'storageReserveEnabled';
+          final unchanged =
+              f.alice.identity!.connectivity.settingsClocks[otherKey];
+          f.advance(const Duration(seconds: 5));
+          await set(f.alice, false);
+          final after = HybridClock.parse(
+            f.alice.identity!.connectivity.settingsClocks[key],
+          )!;
+          expect(after.isAfter(before), isTrue);
+          expect(f.alice.identity!.connectivity.settingsClocks[otherKey],
+              unchanged);
+          await _waitForIroh(() {
+            unawaited(f.pollAll());
+            return !value(f.phone);
+          }, reason: 'the dedicated setter did not reach the phone');
+          if (phoneV2) {
+            expect(f.phone.identity!.connectivity.settingsClocks[key],
+                after.encode());
+          }
+          // A sender that opts out must stop publishing changes too.
+          await f.alice.setShareSettings(false);
+          await set(f.alice, true);
+          await pump(f.pollAll);
+          expect(value(f.phone), isFalse);
+        });
+      }
+    }
+
     test(
       'two devices change different settings at once, and both stay',
       () async {
