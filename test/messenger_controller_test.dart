@@ -26971,6 +26971,9 @@ void main() {
       final bobId = bob.identity!.deviceId;
       String? id;
       BlockSourceSet? sources;
+      final blobSource = BlockSource.relayBlob(
+        alice.identity!.configuredRelays.first.routeKey,
+      );
       await _waitForIroh(
         () {
           unawaited(alice.pollNow());
@@ -26984,12 +26987,15 @@ void main() {
           }
           unawaited(bob.pollNow());
           sources = id == null ? null : alice.blockSourcesForTesting(id!);
-          return sources != null && sources!.sources.length > 1;
+          // A fast fake can already have returned corrupt bytes and been
+          // dropped before this observation. Either state proves the relay
+          // was tried; the integrity assertion below still requires drop.
+          return sources != null &&
+              (sources!.contains(blobSource) || sources!.wasDropped(blobSource));
         },
         timeout: const Duration(seconds: 45),
         reason: 'the relay did not become a source',
       );
-      final blobSource = sources!.sources.last;
       expect(blobSource.route, SourceRoute.relayBlob);
       await _waitForIroh(
         () {
