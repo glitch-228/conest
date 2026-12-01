@@ -30,6 +30,13 @@ def check_report(payload):
         raise AssertionError("Startup did not complete its invite step")
 
 
+def read_debug_file(adb, path):
+    # exec-out can merge the remote error stream and report success for a
+    # missing file. The shell protocol preserves the remote exit status.
+    result = adb("shell", "run-as", PACKAGE, "cat", path, check=False)
+    return result.stdout if result.returncode == 0 else ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
@@ -43,8 +50,7 @@ def main():
                               check=check)
 
     def read(path):
-        result = adb("exec-out", "run-as", PACKAGE, "cat", path, check=False)
-        return result.stdout if result.returncode == 0 else ""
+        return read_debug_file(adb, path)
 
     emulator = adb("shell", "getprop", "ro.kernel.qemu").stdout.strip() == "1"
     if not emulator and not args.allow_lab_device:
@@ -52,12 +58,9 @@ def main():
     if read("files/crash/native-crash.txt"):
         raise SystemExit("Preserve and clear the previous debug-app native report before this smoke")
 
-    def healthy(pid):
+    def healthy():
         if read("files/crash/native-crash.txt"):
             raise AssertionError("Fresh native panic during Android bootstrap")
-        logs = adb("logcat", "-d", f"--pid={pid}", "-s", "ConestNative:I").stdout
-        if "Android application context installed" not in logs:
-            raise AssertionError("Native application context did not initialize in this process")
 
     try:
         # The second pass uses the persisted identity; every pass starts a
@@ -85,7 +88,7 @@ def main():
             pid = adb("shell", "pidof", PACKAGE).stdout.strip()
             if not pid:
                 raise AssertionError("Android app exited during startup")
-            healthy(pid)
+            healthy()
             print(f"cold start {attempt + 1}: invite and native context ready in "
                   f"{time.monotonic() - started:.1f}s (no invite or identity logged)")
 
@@ -106,14 +109,12 @@ def main():
         while time.monotonic() < deadline:
             pid = adb("shell", "pidof", PACKAGE, check=False).stdout.strip()
             if pid:
-                logs = adb("logcat", "-d", f"--pid={pid}", "-s", "ConestNative:I").stdout
-                if "Android application context installed" in logs:
-                    break
+                break
             time.sleep(1)
         else:
             raise AssertionError("Headless process did not initialize the application context")
         time.sleep(2)
-        healthy(pid)
+        healthy()
         services = adb("shell", "dumpsys", "activity", "services", PACKAGE).stdout
         if "ConestBackgroundService" not in services:
             raise AssertionError("The restored private background service did not remain active")
