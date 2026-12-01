@@ -136,6 +136,7 @@ class RelayClient {
 
   /// Makes [next] the registry in use (a controller does, for its own).
   static void useRegistry(RelayRegistry next) {
+    if (!identical(registry, next)) registry._generation++;
     registry = next;
   }
 

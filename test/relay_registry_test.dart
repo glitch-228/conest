@@ -188,6 +188,18 @@ void main() {
       });
     }
 
+    test('switching away and back does not revive pending derivation', () async {
+      final old = RelayRegistry();
+      RelayClient.useRegistry(old);
+      RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 1));
+      final pending = RelayClient.mailboxAuthKey('dev-pending', real);
+      RelayClient.useRegistry(RelayRegistry());
+      RelayClient.useRegistry(old);
+      expect(await pending, isNull);
+      expect(old.authKeys, isEmpty);
+      expect(await RelayClient.mailboxAuthKey('dev-pending', real), isNotNull);
+    });
+
     test('replacing a mailbox secret fences pending derivation without reset', () async {
       RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 1));
       final pending = RelayClient.mailboxAuthKey('dev-pending', real);
