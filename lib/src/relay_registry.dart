@@ -16,6 +16,10 @@ part of 'relay_client.dart';
 class RelayRegistry {
   RelayRegistry();
 
+  int _generation = 0;
+
+  _RelayRegistryLease _lease() => _RelayRegistryLease(this, _generation);
+
   /// What each relay (by host and port) said in its health answers.
   final Map<String, RelayV2Info> v2Known = {};
   final Set<String> v2Learning = {};
@@ -60,6 +64,8 @@ class RelayRegistry {
 
   /// Forgets everything and closes the sessions.
   Future<void> clear() async {
+    // Invalidate pending work synchronously, before any asynchronous close.
+    _generation++;
     v2Known.clear();
     v2Learning.clear();
     mailboxSecrets.clear();
@@ -70,5 +76,20 @@ class RelayRegistry {
     wssPaths.clear();
     borrowedSites.clear();
     await v2Pool.closeAll();
+  }
+}
+
+/// A completion may only commit to the owner and reset generation it began in.
+class _RelayRegistryLease {
+  _RelayRegistryLease(this.owner, this.generation);
+
+  final RelayRegistry owner;
+  final int generation;
+
+  bool get isCurrent =>
+      identical(RelayClient.registry, owner) && owner._generation == generation;
+
+  void check() {
+    if (!isCurrent) throw StateError('Relay registry ownership ended.');
   }
 }

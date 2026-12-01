@@ -585,6 +585,7 @@ class RelayV2Pool {
   static final RelayV2Pool shared = RelayV2Pool();
 
   final int maxSessions;
+  int _generation = 0;
   final Map<String, Future<RelayV2Session>> _sessions = {};
   final Map<String, ({DateTime until, int failures})> _backoff = {};
 
@@ -598,16 +599,24 @@ class RelayV2Pool {
     String key,
     Future<RelayV2Session> Function() connect,
   ) async {
+    final generation = _generation;
+    void checkGeneration() {
+      if (generation != _generation) {
+        throw const RelayV2Unavailable('Relay session pool was cleared.');
+      }
+    }
     final existing = _sessions[key];
     if (existing != null) {
       try {
         final session = await existing;
+        checkGeneration();
         if (!session.isClosed) return session;
       } on Object {
         // Failed or closed: connect again (or back off) below.
       }
       if (identical(_sessions[key], existing)) _sessions.remove(key);
     }
+    checkGeneration();
     if (inBackoff(key)) {
       throw const RelayV2Unavailable('Relay session is backing off.');
     }
@@ -622,6 +631,10 @@ class RelayV2Pool {
     _sessions[key] = connecting;
     try {
       final session = await connecting;
+      if (generation != _generation) {
+        await session.close();
+        checkGeneration();
+      }
       _backoff.remove(key);
       unawaited(
         session.done.then((_) {
@@ -630,6 +643,7 @@ class RelayV2Pool {
       );
       return session;
     } catch (_) {
+      checkGeneration();
       if (identical(_sessions[key], connecting)) _sessions.remove(key);
       final failures = (_backoff[key]?.failures ?? 0) + 1;
       final wait = Duration(seconds: min(60, 1 << min(failures - 1, 6)));
@@ -643,6 +657,7 @@ class RelayV2Pool {
 
   /// Closes every session (tests, and when the app goes offline).
   Future<void> closeAll() async {
+    _generation++;
     final sessions = _sessions.values.toList();
     _sessions.clear();
     _backoff.clear();

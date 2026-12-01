@@ -215,7 +215,8 @@ class RelayClient {
     String mailbox,
     String relayIdentity,
   ) async {
-    final secret = _mailboxSecrets[mailbox];
+    final lease = registry._lease();
+    final secret = lease.owner.mailboxSecrets[mailbox];
     if (secret == null) return null;
     final cacheKey = '$relayIdentity|$mailbox';
     final cached = _authKeys[cacheKey];
@@ -225,6 +226,10 @@ class RelayClient {
       secretKey: SecretKey(secret),
     );
     final pair = await Ed25519().newKeyPairFromSeed(seed.bytes);
+    if (!lease.isCurrent ||
+        !identical(lease.owner.mailboxSecrets[mailbox], secret)) {
+      return null;
+    }
     if (_authKeys.length >= 64) _authKeys.remove(_authKeys.keys.first);
     return _authKeys[cacheKey] = pair;
   }
@@ -277,6 +282,7 @@ class RelayClient {
     String relayIdentity,
     Duration timeout,
   ) async {
+    final lease = registry._lease();
     if (session.provedMailboxes.contains(mailbox)) return;
     final key = await mailboxAuthKey(mailbox, relayIdentity);
     if (key == null) return;
@@ -288,7 +294,8 @@ class RelayClient {
     final authKey = (await key.extractPublicKey()).bytes;
     // The device's long-term key vouches for this owner key, bound to the
     // mailbox and to this relay (it is only ever sent inside a session).
-    final seed = _mailboxSecrets[mailbox]!;
+    lease.check();
+    final seed = lease.owner.mailboxSecrets[mailbox]!;
     final device = await Ed25519().newKeyPairFromSeed(seed);
     final vouch = await Ed25519().sign([
       ...utf8.encode('conest-mailbox-device-v1'),
@@ -309,6 +316,7 @@ class RelayClient {
     if (answer['ok'] != true) {
       throw StateError(answer['error'] as String? ?? 'Mailbox proof refused.');
     }
+    lease.check();
     session.provedMailboxes.add(mailbox);
   }
 
@@ -344,7 +352,11 @@ class RelayClient {
     return (host: host, port: port, sni: sni);
   }
 
-  static Future<void> _recordTlsCert(Object? v2, String identity) async {
+  static Future<void> _recordTlsCert(
+    Object? v2,
+    String identity,
+    _RelayRegistryLease lease,
+  ) async {
     if (v2 is! Map<String, dynamic>) return;
     final cert = v2['tls_cert'];
     if (cert is! Map<String, dynamic>) return;
@@ -375,6 +387,7 @@ class RelayClient {
         ],
         signature: signature,
       )) {
+        lease.check();
         final key = '$identity|$host';
         if (_tlsCerts.length >= 64 && !_tlsCerts.containsKey(key)) {
           _tlsCerts.remove(_tlsCerts.keys.first);
@@ -428,6 +441,7 @@ class RelayClient {
     String? password,
     Duration timeout = const Duration(seconds: 8),
   }) async {
+    final lease = registry._lease();
     final endpoint = _validateEndpoint(host: host, port: port);
     var known = _knownSessions(
       endpoint.host,
@@ -441,6 +455,7 @@ class RelayClient {
         timeout: timeout,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
+      lease.check();
       known = _knownSessions(
         endpoint.host,
         endpoint.port,
@@ -467,6 +482,7 @@ class RelayClient {
       ...session.handshakeHash,
       ...accountPublic,
     ], keyPair: account);
+    lease.check();
     final answer = await session.request({
       'action': 'register',
       'account_key': base64Encode(accountPublic),
@@ -474,6 +490,7 @@ class RelayClient {
       if (invite != null && invite.trim().isNotEmpty) 'invite': invite.trim(),
       if (password != null && password.isNotEmpty) 'password': password,
     }, timeout: timeout);
+    lease.check();
     final token = answer['token'];
     if (answer['ok'] != true || token is! String || token.length > 256) {
       throw StateError(answer['error'] as String? ?? 'Registration failed.');
@@ -887,6 +904,7 @@ class RelayClient {
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
   }) async {
+    final lease = registry._lease();
     final result = await _sendRequest(
       host: host,
       port: port,
@@ -895,6 +913,7 @@ class RelayClient {
       request: const {'action': 'health'},
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
+    lease.check();
     final stats = result.body['stats'];
     final relayId = stats is Map<String, dynamic>
         ? stats['relay_id'] as String?
@@ -909,7 +928,9 @@ class RelayClient {
         port: endpoint.port,
         stats: stats,
         identityPublicKeyBase64: vouched,
+        lease: lease,
       );
+      lease.check();
     }
     return RelayHealthInfo(
       ok: result.body['ok'] == true,
@@ -928,6 +949,7 @@ class RelayClient {
     required Map<String, dynamic> request,
     String? expectedIdentityPublicKeyBase64,
   }) async {
+    final lease = registry._lease();
     final endpoint = _validateEndpoint(host: host, port: port);
     // Per-request nonce binds the signature to this exchange. 16 bytes is
     // enough to make replay-with-different-body collisions infeasible.
@@ -958,14 +980,13 @@ class RelayClient {
           _v2Learning.add(hostPort)) {
         unawaited(
           inspectHealth(
-                host: endpoint.host,
-                port: endpoint.port,
-                timeout: timeout,
-                expectedIdentityPublicKeyBase64:
-                    expectedIdentityPublicKeyBase64,
-              )
-              .then<void>((_) {}, onError: (Object _) {})
-              .whenComplete(() => _v2Learning.remove(hostPort)),
+            host: endpoint.host,
+            port: endpoint.port,
+            timeout: timeout,
+            expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+          ).then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+            if (lease.isCurrent) lease.owner.v2Learning.remove(hostPort);
+          }),
         );
       }
     }
@@ -981,6 +1002,7 @@ class RelayClient {
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64!,
         maxResponseBytes: maxResponseBytes,
       );
+      lease.check();
       if (viaSession != null) return viaSession;
     }
     if (_blobActions.contains(action)) {
@@ -1004,6 +1026,7 @@ class RelayClient {
         );
       }
     }
+    lease.check();
     final body = await switch (protocol) {
       PeerRouteProtocol.tcp => _sendTcpRequest(
         host: endpoint.host,
@@ -1050,6 +1073,7 @@ class RelayClient {
         identity: expectedIdentityPublicKeyBase64,
       ),
     };
+    lease.check();
     return _verifyResponseSignature(
       body: body,
       action: action,
@@ -1111,6 +1135,7 @@ class RelayClient {
       onPause: () => inner?.pause(),
       onResume: () => inner?.resume(),
       onListen: () async {
+        final lease = registry._lease();
         try {
           if (!supportsSubscribe(
             host: host,
@@ -1132,6 +1157,7 @@ class RelayClient {
             known,
             timeout,
           );
+          lease.check();
           if (known.mailboxAuth) {
             await _proveMailbox(
               session,
@@ -1140,6 +1166,7 @@ class RelayClient {
               timeout,
             );
           }
+          lease.check();
           if (controller.isClosed) return;
           inner = session
               .subscribe({
@@ -1306,22 +1333,34 @@ class RelayClient {
     int port,
     RelayV2Info known,
     Duration timeout,
-  ) {
-    return v2Pool.session(
+  ) async {
+    final lease = registry._lease();
+    final session = await lease.owner.v2Pool.session(
       _sessionKey(host, port, known),
-      () async => RelayV2Session.connect(
-        // Sessions are only used with a pinned identity.
-        channel: await _channelTo(
+      () async {
+        final channel = await _channelTo(
           host,
           port,
           timeout,
           pinned: true,
           identity: known.identityPublicKeyBase64,
-        ),
-        relayNoiseKey: known.noiseKey!,
-        timeout: timeout,
-      ),
+        );
+        if (!lease.isCurrent) {
+          channel.destroy();
+          lease.check();
+        }
+        return RelayV2Session.connect(
+          channel: channel,
+          relayNoiseKey: known.noiseKey!,
+          timeout: timeout,
+        );
+      },
     );
+    if (!lease.isCurrent) {
+      await session.close();
+      lease.check();
+    }
+    return session;
   }
 
   /// A v1 request over a hidden address: one line in, one line out, as
@@ -1375,6 +1414,7 @@ class RelayClient {
     required String expectedIdentityPublicKeyBase64,
     required int maxResponseBytes,
   }) async {
+    final lease = registry._lease();
     final hostPort = '$host:$port';
     final known = _v2Known[hostPort];
     final stale =
@@ -1399,6 +1439,7 @@ class RelayClient {
                 (_) {},
                 onError: (Object _) {
                   // A relay that cannot answer now is asked again later.
+                  if (!lease.isCurrent) return;
                   _v2Known[hostPort] = RelayV2Info(
                     identityPublicKeyBase64: expectedIdentityPublicKeyBase64,
                     noiseKey: null,
@@ -1408,7 +1449,9 @@ class RelayClient {
                   );
                 },
               )
-              .whenComplete(() => _v2Learning.remove(hostPort)),
+              .whenComplete(() {
+                if (lease.isCurrent) lease.owner.v2Learning.remove(hostPort);
+              }),
         );
       }
       return null;
@@ -1436,6 +1479,7 @@ class RelayClient {
     } on Object {
       return fallback('connect failed');
     }
+    lease.check();
     final owned = request['recipient_device_id'];
     if (known.mailboxAuth &&
         _ownedActions.contains(request['action']) &&
@@ -1457,6 +1501,7 @@ class RelayClient {
         return fallback('proof failed');
       }
     }
+    lease.check();
     final token = _tokens[expectedIdentityPublicKeyBase64];
     // The token goes with stores (tier 1) and with health (so the relay can
     // tell a registered user from a passer-by before it says its hidden
@@ -1486,6 +1531,7 @@ class RelayClient {
     } on TimeoutException {
       return fallback('timed out');
     }
+    lease.check();
     if (body['ok'] == false) {
       throw StateError(body['error'] as String? ?? 'Relay request failed.');
     }
@@ -1496,7 +1542,9 @@ class RelayClient {
         port: port,
         stats: body['stats'] as Map<String, dynamic>,
         identityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+        lease: lease,
       );
+      lease.check();
     }
     // The session is authenticated by a key the pinned identity signed:
     // as good as a verified signature.
@@ -1515,11 +1563,13 @@ class RelayClient {
     required int port,
     required Map<String, dynamic> stats,
     required String identityPublicKeyBase64,
+    required _RelayRegistryLease lease,
   }) async {
+    lease.check();
     final key = '$host:$port';
     List<int>? noiseKey;
     final v2 = stats['v2'];
-    await _recordTlsCert(v2, identityPublicKeyBase64);
+    await _recordTlsCert(v2, identityPublicKeyBase64, lease);
     if (v2 is Map<String, dynamic> &&
         v2['sessions'] == 1 &&
         v2['noise'] == relayV2NoiseProtocol &&
@@ -1541,6 +1591,7 @@ class RelayClient {
         noiseKey = null;
       }
     }
+    lease.check();
     if (_v2Known.length >= 256 && !_v2Known.containsKey(key)) {
       _v2Known.remove(_v2Known.keys.first);
     }
@@ -1885,6 +1936,7 @@ class RelayClient {
     required int maxResponseBytes,
     List<int>? sealTo,
   }) async {
+    final lease = registry._lease();
     final key = '$host:$port';
     Future<Map<String, dynamic>> send(String? cookie) => _sendUdpOnce(
       host: host,
@@ -1904,6 +1956,7 @@ class RelayClient {
     try {
       return await send(_udpCookies[key]);
     } on _UdpCookieRequired catch (asked) {
+      lease.check();
       if (_udpCookies.length >= 64) _udpCookies.remove(_udpCookies.keys.first);
       _udpCookies[key] = asked.cookie;
       return send(asked.cookie);

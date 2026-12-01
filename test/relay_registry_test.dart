@@ -164,6 +164,39 @@ void main() {
       expect(RelayClient.registry.wssPaths, isEmpty);
     });
 
+    for (final replaceOwner in [false, true]) {
+      test('pending mailbox keys cannot survive ${replaceOwner ? 'owner replacement' : 'reset'}', () async {
+        final old = RelayRegistry();
+        RelayClient.useRegistry(old);
+        RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 1));
+        // HMAC/key derivation has already captured the old secret, but the
+        // first awaited cryptographic operation has not completed yet.
+        final pending = RelayClient.mailboxAuthKey('dev-pending', real);
+        if (replaceOwner) {
+          RelayClient.releaseRegistry(old);
+          RelayClient.useRegistry(RelayRegistry());
+        } else {
+          await old.clear();
+        }
+        RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 2));
+        expect(await pending, isNull);
+        expect(old.authKeys, isEmpty);
+        expect(RelayClient.registry.authKeys, isEmpty);
+        final fresh = await RelayClient.mailboxAuthKey('dev-pending', real);
+        expect(fresh, isNotNull);
+        expect(RelayClient.registry.authKeys, hasLength(1));
+      });
+    }
+
+    test('replacing a mailbox secret fences pending derivation without reset', () async {
+      RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 1));
+      final pending = RelayClient.mailboxAuthKey('dev-pending', real);
+      RelayClient.registerMailboxSecret('dev-pending', List<int>.filled(32, 2));
+      expect(await pending, isNull);
+      expect(RelayClient.registry.authKeys, isEmpty);
+      expect(await RelayClient.mailboxAuthKey('dev-pending', real), isNotNull);
+    });
+
     test('releasing one that is not in use leaves the one in use alone', () {
       final other = RelayRegistry();
       final inUse = RelayRegistry();

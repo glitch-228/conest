@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -63,6 +64,18 @@ Future<(LocalRelayNode, int, String)> _startRelay({List<int>? seed}) async {
 }
 
 void main() {
+  test('a cleared session pool does not retain late failure backoff', () async {
+    final pool = RelayV2Pool();
+    final connecting = Completer<RelayV2Session>();
+    final pending = pool.session('pending', () => connecting.future);
+    final refused = expectLater(pending, throwsA(isA<RelayV2Unavailable>()));
+    final cleared = pool.closeAll();
+    connecting.completeError(const RelayV2Unavailable('delayed refusal'));
+    await refused;
+    await cleared;
+    expect(pool.inBackoff('pending'), isFalse);
+  });
+
   setUp(RelayClient.resetSessionsForTesting);
   tearDown(RelayClient.resetSessionsForTesting);
 

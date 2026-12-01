@@ -17,6 +17,8 @@ Future<ServerSocket> _startDetachedSigningRelay({
   required String identityPublicKeyBase64,
   String Function(String rawBody)? mutateBodyAfterSigning,
   bool wrongNonce = false,
+  Future<void>? responseGate,
+  void Function()? onRequest,
 }) async {
   final algorithm = Ed25519();
   final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -25,6 +27,8 @@ Future<ServerSocket> _startDetachedSigningRelay({
       line,
     ) async {
       final request = jsonDecode(line) as Map<String, dynamic>;
+      onRequest?.call();
+      await responseGate;
       expect(request['sig_mode'], 'detached');
       final action = request['action'] as String;
       final nonce = base64Decode(request['nonce'] as String);
@@ -78,6 +82,51 @@ Future<ServerSocket> _startRawLineRelay(
 }
 
 void main() {
+  for (final replaceOwner in [false, true]) {
+    test('late signed health cannot repopulate the registry after '
+        '${replaceOwner ? 'owner replacement' : 'reset'}', () async {
+      final gate = Completer<void>();
+      final requested = Completer<void>();
+      final pair = await Ed25519().newKeyPair();
+      final identity = base64Encode((await pair.extractPublicKey()).bytes);
+      final server = await _startDetachedSigningRelay(
+        keyPair: pair,
+        identityPublicKeyBase64: identity,
+        responseGate: gate.future,
+        onRequest: () { if (!requested.isCompleted) requested.complete(); },
+      );
+      addTearDown(server.close);
+      final old = RelayRegistry();
+      RelayClient.useRegistry(old);
+      final pending = const RelayClient().inspectHealth(
+        host: '127.0.0.1', port: server.port,
+        expectedIdentityPublicKeyBase64: identity,
+      );
+      final refused = expectLater(pending, throwsStateError);
+      await requested.future.timeout(const Duration(seconds: 5));
+      if (replaceOwner) {
+        RelayClient.releaseRegistry(old);
+        RelayClient.useRegistry(RelayRegistry());
+      } else {
+        await old.clear();
+      }
+      gate.complete();
+      await refused;
+      expect(old.v2Known, isEmpty);
+      expect(old.tlsCerts, isEmpty);
+      expect(RelayClient.registry.v2Known, isEmpty);
+      expect(RelayClient.registry.tlsCerts, isEmpty);
+      // A fresh owner's request still learns verified legacy health.
+      await const RelayClient().inspectHealth(
+        host: '127.0.0.1', port: server.port,
+        expectedIdentityPublicKeyBase64: identity,
+      );
+      expect(RelayClient.sessionInfoFor('127.0.0.1', server.port)
+          ?.identityPublicKeyBase64, identity);
+      await RelayClient.resetSessionsForTesting();
+    });
+  }
+
   test('over UDP the client sends the cookie the relay asks for, and keeps '
       'it', () async {
     final socket = await RawDatagramSocket.bind(
