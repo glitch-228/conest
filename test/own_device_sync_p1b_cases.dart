@@ -107,6 +107,277 @@ void _ownDeviceSyncP1bControllerTests() {
       return f.alice.messagesFor(bobId).firstWhere((m) => m.body == body);
     }
 
+    for (final total in [25, 270]) {
+      test(
+        'review: contact repair advances beyond unchanged records ($total)',
+        () async {
+          final f = await linked();
+          final template = f.alice.contacts.single;
+          for (var i = 0; i < total; i++) {
+            final contact = ContactRecord.fromJson({
+              ...template.toJson(),
+              'deviceId': 'repair-contact-$i',
+              'accountId': 'repair-account-$i',
+              'alias': 'Repair $i',
+              'displayName': 'Repair $i',
+              'syncClock': null,
+            });
+            await f.alice.addContactWithoutTellingForTesting(contact);
+          }
+          for (var hour = 0; hour < 2; hour++) {
+            f.advance(const Duration(hours: 2));
+            f.phone.sendSyncStatusForTesting(f.alice.identity!.deviceId);
+            await _waitForIroh(() {
+              unawaited(f.pollAll());
+              return f.phone.contacts
+                      .where((c) => c.deviceId.startsWith('repair-contact-'))
+                      .length >=
+                  (hour == 0 ? 19 : (total < 40 ? total : 40));
+            }, reason: 'repair did not advance across the hourly budget');
+          }
+          expect(
+            f.phone.contactByDeviceId('repair-contact-${total - 1}'),
+            isNotNull,
+          );
+          if (total == 25) {
+            expect(
+              f.phone.contacts.where(
+                (c) => c.deviceId.startsWith('repair-contact-'),
+              ),
+              hasLength(25),
+            );
+          }
+        },
+      );
+    }
+
+    test('review: legacy settings repair reaches a second v2 device', () async {
+      final f = await linked();
+      await f.alice.setShareSettings(true);
+      await f.phone.setShareSettings(true);
+      await pump(f.pollAll);
+      final old = await f.person('Old');
+      final qr = await old.startLinkAsNewDevice();
+      await f.alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => old.linkCode != null && f.alice.linkCode != null,
+      );
+      await old.confirmLinkCode();
+      await f.alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(f.pollAll());
+        return old.linkState == LinkState.linked;
+      });
+      f.advance(const Duration(minutes: 10));
+      final at = f.alice.identity!.connectivity.settingsChangedAt!.add(
+        const Duration(minutes: 5),
+      );
+      await f.alice.updateSuppressReadReceipts(true);
+      await pump(f.pollAll);
+      await f.alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      final before = f.alice.settingsClockHashForTesting();
+      await old.sendAccountSyncForTesting(f.alice.identity!.deviceId, {
+        'type': 'settings',
+        'at': at.toIso8601String(),
+        'values': {
+          'storageReserveEnabled': false,
+          'suppressReadReceipts': false,
+        },
+      });
+      await _waitForIroh(() {
+        unawaited(f.pollAll());
+        return !f.alice.identity!.connectivity.storageReserveEnabled;
+      });
+      expect(f.alice.settingsClockHashForTesting(), isNot(before));
+      expect(
+        f.alice.identity!.connectivity.settingsClocks['storageReserveEnabled'],
+        HybridClock(at.millisecondsSinceEpoch, old.identity!.deviceId).encode(),
+        reason: 'an imported legacy bundle must not be re-stamped locally',
+      );
+      await f.alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+      // Earlier status exchanges may have spent the repair turn. A later
+      // status, beyond its existing throttle, must repair the legacy value.
+      f.advance(const Duration(minutes: 6));
+      f.phone.sendSyncStatusForTesting(f.alice.identity!.deviceId);
+      await _waitForIroh(() {
+        unawaited(f.pollAll());
+        return !f.phone.identity!.connectivity.storageReserveEnabled;
+      }, reason: 'legacy value was not repairable between v2 devices');
+      expect(
+        f.phone.identity!.connectivity.settingsClocks['storageReserveEnabled'],
+        f.alice.identity!.connectivity.settingsClocks['storageReserveEnabled'],
+      );
+      expect(f.alice.pendingSharedSettings, isEmpty);
+      // The old bundle cannot introduce keys it never supported.
+      expect(f.alice.identity!.suppressReadReceipts, isTrue);
+    });
+
+    for (final phoneFirst in [false, true]) {
+      test(
+        'review: equal-time local edits converge by device id (phone first=$phoneFirst)',
+        () async {
+          final f = await linked();
+          final message = await shared(f, 'before concurrent edits');
+          final bobId = f.bob.identity!.deviceId;
+          await f.alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await f.phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          f.advance(const Duration(seconds: 5));
+          await f.alice.editMessage(
+            contact: f.alice.contactByDeviceId(bobId)!,
+            messageId: message.id,
+            body: 'laptop edit',
+          );
+          await f.phone.editMessage(
+            contact: f.phone.contactByDeviceId(bobId)!,
+            messageId: message.id,
+            body: 'phone edit',
+          );
+          final one = f.alice
+              .messagesFor(bobId)
+              .firstWhere((m) => m.id == message.id);
+          final two = f.phone
+              .messagesFor(bobId)
+              .firstWhere((m) => m.id == message.id);
+          expect(one.editedAt, two.editedAt);
+          f.alice.restartDeletedIdsForTesting();
+          f.phone.restartDeletedIdsForTesting();
+          for (final device
+              in phoneFirst ? [f.phone, f.alice] : [f.alice, f.phone]) {
+            await device.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+            await pump(f.pollAll);
+          }
+          final winner =
+              f.alice.identity!.deviceId.compareTo(f.phone.identity!.deviceId) >
+                  0
+              ? 'laptop edit'
+              : 'phone edit';
+          await _waitForIroh(() {
+            unawaited(f.pollAll());
+            return [f.alice, f.phone].every(
+              (c) =>
+                  c
+                      .messagesFor(bobId)
+                      .firstWhere((m) => m.id == message.id)
+                      .body ==
+                  winner,
+            );
+          }, reason: 'equal-time edits did not converge');
+          expect(
+            f.alice
+                .messagesFor(bobId)
+                .firstWhere((m) => m.id == message.id)
+                .editClock,
+            f.phone
+                .messagesFor(bobId)
+                .firstWhere((m) => m.id == message.id)
+                .editClock,
+          );
+        },
+      );
+    }
+
+    for (final type in ['sent', 'rx']) {
+      test(
+        'review: delayed $type obeys overflow watermarks after restart',
+        () async {
+          final f = await linked();
+          final bobId = f.bob.identity!.deviceId;
+          final message = await shared(f, 'deleted before delayed live');
+          await f.alice.deleteMessage(
+            contact: f.alice.contactByDeviceId(bobId)!,
+            messageId: message.id,
+          );
+          for (var i = 0; i < DeletedMessage.maxEntries; i++) {
+            f.alice.recordDeletedForTesting(
+              bobId,
+              ChatMessage(
+                id: 'later-delete-$i',
+                conversationId: message.conversationId,
+                senderDeviceId: bobId,
+                recipientDeviceId: f.alice.identity!.deviceId,
+                body: '',
+                outbound: false,
+                state: DeliveryState.delivered,
+                createdAt: message.createdAt.add(Duration(milliseconds: i + 1)),
+              ),
+              'hidden',
+            );
+          }
+          expect(f.alice.deletedIdKnownForTesting(message.id), isFalse);
+          f.alice.restartDeletedIdsForTesting();
+          await f.phone.sendAccountSyncForTesting(f.alice.identity!.deviceId, {
+            'type': type,
+            'chat': bobId,
+            'id': message.id,
+            'createdAt': message.createdAt.toIso8601String(),
+            'payload': jsonEncode({'body': 'resurrected $type'}),
+          });
+          await pump(f.pollAll);
+          expect(
+            f.alice.messagesFor(bobId).any((m) => m.id == message.id),
+            isFalse,
+            reason: '$type bypassed the watermark',
+          );
+        },
+      );
+    }
+
+    test(
+      'review: editing a legacy vault message advances its full revision',
+      () async {
+        final vault = _MemoryVaultStore();
+        final now = DateTime.utc(2026, 12, 1);
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Legacy',
+          vaultStore: vault,
+          nowProvider: () => now,
+        );
+        await controller.sendMessage(
+          contact: controller.savedMessagesContact!,
+          body: 'legacy edit',
+        );
+        final snapshot = await vault.load();
+        controller.dispose();
+        final legacyAt = now.add(const Duration(microseconds: 999));
+        final seeded = snapshot.copyWith(
+          conversations: [
+            for (final conversation in snapshot.conversations)
+              conversation.copyWith(
+                messages: [
+                  for (final message in conversation.messages)
+                    message.copyWith(editedAt: legacyAt),
+                ],
+              ),
+          ],
+        );
+        await vault.save(VaultSnapshot.fromJson(seeded.toJson()));
+        final restarted = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Legacy',
+          vaultStore: vault,
+          createIdentity: false,
+          nowProvider: () => now,
+        );
+        addTearDown(restarted.dispose);
+        final saved = restarted.savedMessagesContact!;
+        final message = restarted.messagesFor(saved.deviceId).single;
+        expect(message.editClock, isNull);
+        await restarted.editMessage(
+          contact: saved,
+          messageId: message.id,
+          body: 'new revision',
+        );
+        final edited = restarted.messagesFor(saved.deviceId).single;
+        final revision = HybridClock.parse(edited.editClock)!;
+        expect(
+          revision.milliseconds,
+          greaterThan(legacyAt.millisecondsSinceEpoch),
+        );
+        expect(revision.deviceId, restarted.identity!.deviceId);
+      },
+    );
+
     // ---- edits, reactions, deletes -----------------------------------
 
     test('an edit made on one device shows on the other, and only the '

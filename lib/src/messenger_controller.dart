@@ -18371,12 +18371,21 @@ class MessengerController extends ChangeNotifier {
     if (message.state == DeliveryState.canceled) {
       throw ArgumentError('Canceled messages cannot be edited.');
     }
-    final editedAt = DateTime.now().toUtc();
+    final editClock = HybridClock.next(
+      nowMilliseconds: _now().millisecondsSinceEpoch,
+      deviceId: _requireIdentity().deviceId,
+      lastSeen: _messageEditClock(message),
+    );
+    final editedAt = DateTime.fromMillisecondsSinceEpoch(
+      editClock.milliseconds,
+      isUtc: true,
+    );
     _updateMessageBody(
       contact.deviceId,
       messageId,
       body: trimmed,
       editedAt: editedAt,
+      editClock: editClock.encode(),
     );
     _tellEdited(contact.deviceId, messageId, trimmed, editedAt);
     await _persist('Message edited locally.');
@@ -39251,6 +39260,7 @@ class MessengerController extends ChangeNotifier {
   List<ContactRecord>? _contactsSeen;
   Map<String, String>? _contactSyncState;
   final Map<String, DateTime> _contactRepairAt = {};
+  final Map<String, int> _contactRepairOffsets = {};
 
   /// Shared settings from another device that wait for the user (they
   /// lower protection), the keys just stamped with this device's clock,
@@ -39358,44 +39368,22 @@ class MessengerController extends ChangeNotifier {
         values is! Map) {
       return;
     }
-    final now = _now().toUtc();
-    final when = at.isAfter(now) ? now : at;
+    // A legacy bundle becomes the same per-key revision on every receiver.
+    // Use its authored time and authenticated sender, never a receiver's
+    // wall clock or last-seen clock (which would diverge across devices).
+    if (at.millisecondsSinceEpoch >
+        _now().millisecondsSinceEpoch + HybridClock.maxAhead.inMilliseconds) {
+      return;
+    }
     final last = me.connectivity.settingsChangedAt;
-    if (last != null && !when.isAfter(last)) return;
-    var next = me.connectivity;
-    final preset = values['autoDownloadPreset'];
-    if (preset is String) {
-      final found = AutoDownloadPreset.values
-          .where((value) => value.name == preset)
-          .firstOrNull;
-      if (found != null) next = next.copyWith(autoDownloadPreset: found);
-    }
-    if (values['storageReserveEnabled'] case final bool value) {
-      next = next.copyWith(storageReserveEnabled: value);
-    }
-    if (values['irohTransferLimitEnabled'] case final bool value) {
-      next = next.copyWith(irohTransferLimitEnabled: value);
-    }
-    final limitLifted =
-        me.connectivity.irohTransferLimitEnabled &&
-        !next.irohTransferLimitEnabled;
-    final changed = !mapEquals(
-      _sharedSettingsOf(me.connectivity),
-      _sharedSettingsOf(next),
-    );
-    _applyingSharedSettings = true;
-    try {
-      await updateGlobalConnectivity(next.copyWith(settingsChangedAt: when));
-    } finally {
-      _applyingSharedSettings = false;
-    }
-    if (limitLifted) _resumeTransfersAfterIrohLimitLifted();
-    if (changed) {
-      _lastSharedSettingsNotice =
-          'Settings were changed from your other device '
-          '${sender.deviceName ?? sender.alias}.';
-      _setTransientStatus(_lastSharedSettingsNotice!);
-    }
+    if (last != null && !at.isAfter(last)) return;
+    await _takeSharedSettingsV2(sender, {
+      'k': {
+        for (final key in _sharedSettingsOf(me.connectivity).keys)
+          if (values.containsKey(key))
+            key: [values[key], at.millisecondsSinceEpoch, sender.deviceId],
+      },
+    }, legacyChangedAt: at);
   }
 
   /// Turns sharing the general settings with own devices on or off.
@@ -41126,6 +41114,7 @@ class MessengerController extends ChangeNotifier {
             attachment: file?.descriptor,
             albumId: file?.albumId,
           );
+          if (_belowDeletionWatermark(_chatNameOf(chat), sentMessage)) continue;
           _upsertMessage(chat, sentMessage);
           if (file != null) {
             await _fetchFileFromOwnDevice(sender, chat, sentMessage);
@@ -41196,6 +41185,9 @@ class MessengerController extends ChangeNotifier {
             attachment: file?.descriptor,
             albumId: file?.albumId,
           );
+          if (_belowDeletionWatermark(_chatNameOf(chat), receivedMessage)) {
+            continue;
+          }
           _upsertMessage(chat, receivedMessage);
           if (file != null) {
             await _fetchFileFromOwnDevice(sender, chat, receivedMessage);
@@ -43154,6 +43146,7 @@ class MessengerController extends ChangeNotifier {
     String messageId, {
     required String body,
     required DateTime editedAt,
+    String? editClock,
   }) {
     if (messageId.isEmpty) {
       return;
@@ -43173,6 +43166,7 @@ class MessengerController extends ChangeNotifier {
               ? message.copyWith(
                   body: body,
                   editedAt: editedAt,
+                  editClock: editClock,
                   // An edit that changed the link drops its old preview.
                   clearLinkPreview:
                       message.linkPreview != null &&

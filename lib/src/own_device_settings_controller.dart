@@ -156,8 +156,9 @@ extension OwnDeviceSettingsController on MessengerController {
   /// one the key can have. One that lowers protection waits for the user.
   Future<void> _takeSharedSettingsV2(
     ContactRecord sender,
-    Map<String, dynamic> event,
-  ) async {
+    Map<String, dynamic> event, {
+    DateTime? legacyChangedAt,
+  }) async {
     final me = identity;
     final k = event['k'];
     if (me == null ||
@@ -227,7 +228,12 @@ extension OwnDeviceSettingsController on MessengerController {
         !next.irohTransferLimitEnabled;
     _applyingSharedSettings = true;
     try {
-      await updateGlobalConnectivity(next.copyWith(settingsClocks: clocks));
+      await updateGlobalConnectivity(
+        next.copyWith(
+          settingsClocks: clocks,
+          settingsChangedAt: legacyChangedAt,
+        ),
+      );
       if (identityRead != me.suppressReadReceipts) {
         await updateSuppressReadReceipts(identityRead);
       }
