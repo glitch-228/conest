@@ -1312,6 +1312,13 @@ class MessengerController extends ChangeNotifier {
   /// a verifiable signature.
   Map<String, String> get pinnedRelayIdentityKeys =>
       Map.unmodifiable(_snapshot.pinnedRelayIdentityKeys);
+  /// Whether the debug report observed a successfully started native Iroh
+  /// adapter, rather than only an endpoint derived from identity keys.
+  bool get nativeIrohStartedForDiagnostics {
+    final adapter = _transportRegistry?.adapterFor(TransportKind.iroh);
+    return adapter is IrohTransportAdapter && adapter.status != null;
+  }
+
   String? get statusMessage => _statusMessage;
   String get lastRelayStatus => _lastRelayStatus;
   bool get isAppForeground => _appInForeground;

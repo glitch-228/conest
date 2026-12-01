@@ -957,6 +957,7 @@ Future<String> runDebugRequest(
     'build': controller.debugBuildId,
     'deviceId': controller.identity?.deviceId,
     'name': controller.identity?.displayName,
+    'nativeIrohStarted': controller.nativeIrohStartedForDiagnostics,
     'startedAt': from.at.toIso8601String(),
     'finishedAt': DateTime.now().toUtc().toIso8601String(),
     'steps': steps.sublist(from.steps),

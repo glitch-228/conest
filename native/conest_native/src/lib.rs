@@ -2,6 +2,8 @@
 // `frb_expand` cfg. Rust's check-cfg lint cannot see that macro-owned name.
 #![allow(unexpected_cfgs)]
 
+#[cfg(target_os = "android")]
+mod android_context;
 mod api;
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 mod audio;

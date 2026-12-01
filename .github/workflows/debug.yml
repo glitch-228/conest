@@ -549,6 +549,58 @@ jobs:
           # Already compressed.
           compression-level: 0
 
+  android-bootstrap:
+    name: Android native bootstrap and cold-start invite
+    if: ${{ !inputs.quick_build }}
+    needs: cadence
+    runs-on: ubuntu-latest
+    env:
+      CON_ANDROID_TARGETS: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk@4.1.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-bootstrap-native
+      - run: flutter pub get
+      - name: Install Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
+      - name: Build native-backed emulator APK
+        run: |
+          flutter build apk --debug --target-platform android-x64 \
+            --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
+            --dart-define=CONEST_BUILD_CHANNEL=debug \
+            --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
+            --dart-define=CONEST_EXPERIMENTAL_ANDROID_BACKGROUND_RUNTIME=true
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            adb install -r build/app/outputs/flutter-apk/app-debug.apk
+            python3 -m unittest discover -s tool -p test_android_bootstrap_smoke.py
+            python3 tool/android_bootstrap_smoke.py --serial emulator-5554
+
   linux:
     name: Linux debug battle-test bundle
     # Built alongside verify (which still decides the run's result) rather
