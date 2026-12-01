@@ -158,8 +158,27 @@ extension OwnDeviceContactsController on MessengerController {
                   me.deviceId,
                 ),
           ),
-    ].take(_maxContactsSent).toList();
-    _sendContacts(contacts, only: device.deviceId);
+    ];
+    // Rotate bounded pages as well as ignoring unchanged incoming records:
+    // a large address book must not permanently hide its tail from repair.
+    final offset = contacts.isEmpty
+        ? 0
+        : (_contactRepairOffsets[device.deviceId] ?? 0) % contacts.length;
+    final page = [
+      ...contacts.skip(offset).take(_maxContactsSent),
+      if (contacts.length - offset < _maxContactsSent)
+        ...contacts.take(
+          min(offset, _maxContactsSent - (contacts.length - offset)),
+        ),
+    ];
+    if (_contactRepairOffsets.containsKey(device.deviceId) ||
+        _contactRepairOffsets.length <
+            OwnDeviceSettingsController._maxStatusTracked) {
+      _contactRepairOffsets[device.deviceId] = contacts.isEmpty
+          ? 0
+          : (offset + page.length) % contacts.length;
+    }
+    _sendContacts(page, only: device.deviceId);
     final removals = [
       for (final removal in _snapshot.contactRemovalTombstones.values)
         if (isFresh(removal.removedAt, _now(), _removalsRepaired)) removal,
@@ -197,9 +216,7 @@ extension OwnDeviceContactsController on MessengerController {
     final nowMs = _now().millisecondsSinceEpoch;
     var changed = false;
     for (final item in items) {
-      if (item is! Map ||
-          item['c'] is! Map ||
-          !_underOwnEventCap(sender.deviceId, 'contact')) {
+      if (item is! Map || item['c'] is! Map) {
         continue;
       }
       final clock = HybridClock.parse(item['clock']);
@@ -242,6 +259,7 @@ extension OwnDeviceContactsController on MessengerController {
       }
       final existing = _contactByDeviceId(id);
       if (existing == null) {
+        if (!_underOwnEventCap(sender.deviceId, 'contact')) continue;
         if (await _addSyncedContact(
           sender,
           id: id,
@@ -264,7 +282,8 @@ extension OwnDeviceContactsController on MessengerController {
           (signingKey != null &&
               existing.signingPublicKeyBase64 != null &&
               existing.signingPublicKeyBase64 != signingKey)) {
-        if (!existing.accountKeysDiffer) {
+        if (!existing.accountKeysDiffer &&
+            _underOwnEventCap(sender.deviceId, 'contact')) {
           _replaceContactRecord(existing.copyWith(accountKeysDiffer: true));
           setStatus(
             'Your other device ${sender.deviceName ?? sender.alias} has other '
@@ -286,8 +305,10 @@ extension OwnDeviceContactsController on MessengerController {
           displayName != existing.displayName;
       if (!renamed && !unarchive) {
         _replaceContactRecord(existing.copyWith(syncClock: clock.encode()));
+        changed = true;
         continue;
       }
+      if (!_underOwnEventCap(sender.deviceId, 'contact')) continue;
       var updated = existing.copyWith(
         alias: alias.trim(),
         displayName: displayName as String,

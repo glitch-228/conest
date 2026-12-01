@@ -36,6 +36,31 @@ VaultSnapshot _vault({
 );
 
 void main() {
+  test('edit clocks are optional and survive vault message round-trips', () {
+    final message = ChatMessage(
+      id: 'm',
+      conversationId: 'c',
+      senderDeviceId: 'a',
+      recipientDeviceId: 'b',
+      body: 'edited',
+      outbound: true,
+      state: DeliveryState.delivered,
+      createdAt: DateTime.utc(2026),
+      editedAt: DateTime.utc(2026, 1, 2),
+    );
+    expect(message.toJson().containsKey('editClock'), isFalse);
+    expect(ChatMessage.fromJson(message.toJson()).editClock, isNull);
+    final stamped = message.copyWith(editClock: '1767312000000|phone');
+    expect(
+      ChatMessage.fromJson(stamped.toJson()).editClock,
+      '1767312000000|phone',
+    );
+    expect(
+      stamped.copyWith(body: 'same revision').editClock,
+      stamped.editClock,
+    );
+  });
+
   group('a contact', () {
     test('without marks or an archive reads and writes as before', () {
       final json = _contact().toJson();

@@ -64,6 +64,14 @@ extension OwnDeviceMutationsController on MessengerController {
     return chat;
   }
 
+  /// Old snapshots have only editedAt; every replica uses the same lowest
+  /// device tie-break until the next authored edit supplies its full clock.
+  HybridClock? _messageEditClock(ChatMessage message) =>
+      HybridClock.parse(message.editClock) ??
+      (message.editedAt == null
+          ? null
+          : HybridClock(message.editedAt!.millisecondsSinceEpoch, ''));
+
   // ---- What this device tells the others ---------------------------------
 
   void _tellEdited(
@@ -268,10 +276,16 @@ extension OwnDeviceMutationsController on MessengerController {
           return false;
         }
         final editedAt = DateTime.fromMillisecondsSinceEpoch(at, isUtc: true);
-        final held = message.editedAt;
-        if (held != null && !editedAt.isAfter(held)) return false;
-        if (message.body == body) return false;
-        _updateMessageBody(chatId, id, body: body, editedAt: editedAt);
+        final remote = HybridClock(at, sender.deviceId);
+        final held = _messageEditClock(message);
+        if (held != null && !remote.isAfter(held)) return false;
+        _updateMessageBody(
+          chatId,
+          id,
+          body: body,
+          editedAt: editedAt,
+          editClock: remote.encode(),
+        );
         return true;
       case 'react':
         final emoji = event['emoji'];
@@ -416,9 +430,10 @@ extension OwnDeviceMutationsController on MessengerController {
   @visibleForTesting
   int get deletedIdCountForTesting => _locallyDeletedMessageIds.length;
 
-  /// What a restart leaves of the deleted ids: only what is in the vault.
+  /// Round-trips persisted state, then seeds the ids as a restart does.
   @visibleForTesting
   void restartDeletedIdsForTesting() {
+    _snapshot = VaultSnapshot.fromJson(_snapshot.toJson());
     _locallyDeletedMessageIds.clear();
     _seedDeletedMessages();
   }

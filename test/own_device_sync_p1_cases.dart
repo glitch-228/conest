@@ -777,8 +777,8 @@ void _ownDeviceSyncP1ControllerTests() {
         HybridClock.parse(
           f.phone.identity!.connectivity.settingsClocks['autoDownloadPreset'],
         )?.deviceId,
-        f.phone.identity!.deviceId,
-        reason: 'an older build was handled key by key',
+        f.alice.identity!.deviceId,
+        reason: 'the legacy bundle needs a deterministic sender clock',
       );
     });
 
