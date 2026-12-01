@@ -15045,6 +15045,58 @@ void main() {
     );
   });
 
+  for (final protocol in [PeerRouteProtocol.borrowed, PeerRouteProtocol.wss]) {
+    test('a relay link cannot replace an occupied ${protocol.name} pin', () async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        lanAddresses: const [],
+      );
+      addTearDown(alice.dispose);
+      final key = base64Encode(List<int>.filled(32, 7));
+      final other = base64Encode(List<int>.filled(32, 9));
+      final parameter = protocol == PeerRouteProtocol.borrowed ? 'borrowed' : 'wss';
+      String address(String path) => protocol == PeerRouteProtocol.borrowed
+          ? 'borrowed://203.0.113.7:443/$path'
+          : 'wss://hidden.test/${path.replaceAll('.', '-')}';
+      String link(String id, String pin, String path, {bool plain = false}) =>
+          'conest-relay://new-origin.test:7667?id=$id&key='
+          '${Uri.encodeQueryComponent(pin)}${plain ? '' : '&plain=none'}'
+          '&$parameter=${Uri.encodeQueryComponent(address(path))}';
+      await alice.addRelayFromLink(link('original', key, 'original-site.test'));
+      final routes = List<PeerEndpoint>.of(alice.identity!.configuredRelays);
+      final pins = Map<String, String>.of(alice.pinnedRelayIdentityKeys);
+      final registry = RelayClient.registry;
+      final paths = Map<String, String>.of(registry.wssPaths);
+      final sites = Map<String, String>.of(registry.borrowedSites);
+      relay.inspectHealthAttempts.clear();
+
+      // Fresh alias, new plain origin, changed metadata: none may be installed
+      // before discovering that the endpoint belongs to another identity.
+      await expectLater(
+        alice.addRelayFromLink(link('foreign', other, 'foreign-site.test', plain: true)),
+        throwsStateError,
+      );
+      expect(alice.pinnedRelayIdentityKeys, pins);
+      expect(alice.identity!.configuredRelays, routes);
+      expect(registry.wssPaths, paths);
+      expect(registry.borrowedSites, sites);
+      expect(relay.inspectHealthAttempts, isEmpty);
+
+      // A same-owner alias and path/site rotation retain the trust anchor.
+      await alice.addRelayFromLink(link('same-owner', key, 'rotated-site.test'));
+      final changed = alice.identity!.configuredRelays.single;
+      expect(changed.routeKey, routes.single.routeKey);
+      expect(changed.path, protocol == PeerRouteProtocol.wss
+          ? '/rotated-site-test' : 'rotated-site.test');
+      expect(alice.pinnedRelayIdentityKeys[changed.routeKey], key);
+      expect(alice.pinnedRelayIdentityKeys['same-owner'], key);
+      await alice.flushPendingChanges();
+    });
+  }
+
   test('a vault reset forgets the relay paths and keys the client learned '
       '(M38 S0)', () async {
     final alice = await _createController(

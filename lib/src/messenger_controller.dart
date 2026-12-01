@@ -12230,6 +12230,19 @@ class MessengerController extends ChangeNotifier {
     if (link == null) {
       throw ArgumentError('Not a Conest relay link.');
     }
+    // Validate every endpoint before changing aliases, pins, routes or caches.
+    // A new relay id is not authority to replace an endpoint's existing pin.
+    final linkedRoutes = <PeerEndpoint>[
+      if (link.hasPlainPort)
+        ...await _relayRoutesFromInput(host: link.host, port: link.port),
+      for (final address in [link.borrowedAddress, link.hiddenAddress])
+        if (address != null)
+          PeerEndpoint.normalized(
+            kind: PeerRouteKind.relay,
+            host: address,
+            port: 443,
+          ),
+    ];
     final pinned = _snapshot.pinnedRelayIdentityKeys[link.relayId];
     if (pinned != null && pinned != link.identityKeyBase64) {
       throw StateError(
@@ -12237,10 +12250,21 @@ class MessengerController extends ChangeNotifier {
         'with its operator.',
       );
     }
+    for (final route in linkedRoutes) {
+      final existing = _pinnedIdentityKeyForRoute(route);
+      if (existing != null && existing != link.identityKeyBase64) {
+        throw StateError(
+          'This relay address is known with a different identity key. '
+          'Check the link with its operator.',
+        );
+      }
+    }
     _snapshot = _snapshot.copyWith(
       pinnedRelayIdentityKeys: {
         ..._snapshot.pinnedRelayIdentityKeys,
         link.relayId: link.identityKeyBase64,
+        for (final route in linkedRoutes)
+          route.routeKey: link.identityKeyBase64,
       },
     );
     // A relay with no public plain port (the link says `plain=none`) is
@@ -12257,13 +12281,8 @@ class MessengerController extends ChangeNotifier {
         host: borrowed,
         port: 443,
       );
-      _snapshot = _snapshot.copyWith(
-        pinnedRelayIdentityKeys: {
-          ..._snapshot.pinnedRelayIdentityKeys,
-          route.routeKey: link.identityKeyBase64,
-        },
-      );
       await addRelay(host: borrowed, port: 443);
+      _replaceLinkedHiddenRoute(route, link.identityKeyBase64);
     }
     // Its hidden address too, when the link carries one (M38-A).
     if (link.hiddenAddress case final hidden?) {
@@ -12273,14 +12292,29 @@ class MessengerController extends ChangeNotifier {
         host: hidden,
         port: 443,
       );
-      _snapshot = _snapshot.copyWith(
-        pinnedRelayIdentityKeys: {
-          ..._snapshot.pinnedRelayIdentityKeys,
-          route.routeKey: link.identityKeyBase64,
-        },
-      );
       await addRelay(host: hidden, port: 443);
+      _replaceLinkedHiddenRoute(route, link.identityKeyBase64);
     }
+  }
+
+  void _replaceLinkedHiddenRoute(PeerEndpoint route, String identityKey) {
+    final me = _requireIdentity();
+    final replaced = replacedHiddenRoute(
+      relays: me.configuredRelays,
+      announced: route,
+      identityKey: identityKey,
+      pins: _snapshot.pinnedRelayIdentityKeys,
+    );
+    if (replaced != null) {
+      _snapshot = _snapshot.copyWith(
+        identity: me.copyWith(configuredRelays: [
+          for (final known in me.configuredRelays)
+            if (identical(known, replaced)) route else known,
+        ]),
+      );
+    }
+    _registerHiddenRoute(route);
+    unawaited(_saveSnapshotSilently(debounce: true));
   }
 
   Future<List<PeerEndpoint>> _relayRoutesFromInput({
