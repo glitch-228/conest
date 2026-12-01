@@ -551,6 +551,7 @@ jobs:
 
   android-bootstrap:
     name: Android native bootstrap and cold-start invite
+    timeout-minutes: 60
     if: ${{ !inputs.quick_build }}
     needs: cadence
     runs-on: ubuntu-latest
@@ -578,8 +579,16 @@ jobs:
       - run: flutter pub get
       - name: Install Android NDK
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
-      - name: Build native-backed emulator APK
+      - name: Build missing-context sabotage and corrected emulator APKs
         run: |
+          manifest=android/app/src/main/AndroidManifest.xml
+          cp "$manifest" /tmp/conest-bootstrap-manifest.xml
+          sed -i 's/android:name="dev.conest.conest.ConestApplication"/android:name="android.app.Application"/' "$manifest"
+          flutter build apk --debug --target-platform android-x64 \
+            --dart-define=CONEST_BUILD_CHANNEL=debug \
+            --dart-define=CONEST_EXPERIMENTAL_ANDROID_BACKGROUND_RUNTIME=true
+          cp build/app/outputs/flutter-apk/app-debug.apk /tmp/conest-bootstrap-negative.apk
+          cp /tmp/conest-bootstrap-manifest.xml "$manifest"
           flutter build apk --debug --target-platform android-x64 \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
@@ -597,8 +606,15 @@ jobs:
           profile: pixel_2
           disable-animations: true
           script: |
-            adb install -r build/app/outputs/flutter-apk/app-debug.apk
             python3 -m unittest discover -s tool -p test_android_bootstrap_smoke.py
+            adb install -r /tmp/conest-bootstrap-negative.apk
+            if python3 tool/android_bootstrap_smoke.py --serial emulator-5554 --activity-only > /tmp/conest-bootstrap-negative.log 2>&1; then
+              echo "Missing-context sabotage unexpectedly passed"
+              exit 1
+            fi
+            grep -F 'Fresh native panic during Android bootstrap' /tmp/conest-bootstrap-negative.log
+            adb shell run-as dev.conest.conest.debug rm -f files/crash/native-crash.txt
+            adb install -r build/app/outputs/flutter-apk/app-debug.apk
             python3 tool/android_bootstrap_smoke.py --serial emulator-5554
 
   linux:

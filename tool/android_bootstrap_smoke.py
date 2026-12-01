@@ -99,7 +99,8 @@ def main():
         adb("root")
         adb("wait-for-device")
         adb("shell", "am", "force-stop", PACKAGE)
-        adb("shell", "am", "broadcast", "-a", "android.intent.action.MY_PACKAGE_REPLACED",
+        adb("shell", "am", "broadcast", "--include-stopped-packages",
+            "-a", "android.intent.action.MY_PACKAGE_REPLACED",
             "-n", f"{PACKAGE}/dev.conest.conest.ConestBootReceiver")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
