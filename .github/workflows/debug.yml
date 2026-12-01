@@ -85,6 +85,10 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
       - run: flutter pub get
+      - name: Verify relay pin ownership and registry cleanup
+        run: |
+          flutter test test/relay_registry_test.dart test/relay_client_test.dart test/relay_v2_test.dart test/relay_link_test.dart
+          flutter test test/messenger_controller_test.dart --name 'relay link cannot replace|hidden address from a relay link|borrowed address from a relay link|relay health adopts changed hidden paths|vault reset forgets the relay paths|disposing the controller'
       - name: Verify the device-lab tools (release gate, deadlines, energy)
         run: |
           python3 -m unittest tool/device_lab/test_gate.py tool/device_lab/test_deadlines.py tool/device_lab/test_energy_summary.py
@@ -452,6 +456,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -s sh tool/install_relay.sh
+      - run: python3 tool/tests/install_relay_firewall_test.py
       - name: Install the newest nightly relay in a fresh container, then run it
         env:
           KEY: ${{ secrets.CONEST_RELEASE_MANIFEST_PUBLIC_KEY }}

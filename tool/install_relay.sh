@@ -517,30 +517,36 @@ CONF
 fi
 
 # --- Firewall -----------------------------------------------------------------
-if need ufw && as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
-  if ask "Open port $PORT (TCP and UDP) in ufw?" y; then
-    if [ "$PLAIN" = public ]; then
-      as_root ufw allow "$PORT/tcp"
-      as_root ufw allow "$PORT/udp"
+# Decide from the listener mode that was actually enabled, not the requested
+# mode: a failed 443 check keeps the safe public fallback available.
+EFFECTIVE_PLAIN=public
+configure_firewall() {
+  if need ufw && as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if ask "Open port $PORT (TCP and UDP) in ufw?" y; then
+      if [ "$EFFECTIVE_PLAIN" = public ]; then
+        as_root ufw allow "$PORT/tcp"
+        as_root ufw allow "$PORT/udp"
+      fi
+      if [ "$PORT443" -eq 1 ]; then as_root ufw allow 443/tcp; fi
     fi
-    if [ "$PORT443" -eq 1 ]; then as_root ufw allow 443/tcp; fi
-  fi
-elif need firewall-cmd && as_root firewall-cmd --state >/dev/null 2>&1; then
-  if ask "Open port $PORT (TCP and UDP) in firewalld?" y; then
-    if [ "$PLAIN" = public ]; then
-      as_root firewall-cmd --permanent --add-port="$PORT/tcp"
-      as_root firewall-cmd --permanent --add-port="$PORT/udp"
+  elif need firewall-cmd && as_root firewall-cmd --state >/dev/null 2>&1; then
+    if ask "Open port $PORT (TCP and UDP) in firewalld?" y; then
+      if [ "$EFFECTIVE_PLAIN" = public ]; then
+        as_root firewall-cmd --permanent --add-port="$PORT/tcp"
+        as_root firewall-cmd --permanent --add-port="$PORT/udp"
+      fi
+      if [ "$PORT443" -eq 1 ]; then as_root firewall-cmd --permanent --add-port=443/tcp; fi
+      as_root firewall-cmd --reload
     fi
-    if [ "$PORT443" -eq 1 ]; then as_root firewall-cmd --permanent --add-port=443/tcp; fi
-    as_root firewall-cmd --reload
+  else
+    say "No ufw or firewalld running: make sure port $PORT (TCP and UDP) is reachable, including in your provider's firewall."
+    if [ "$PORT443" -eq 1 ]; then say "Also 443 (TCP), for the hidden address."; fi
   fi
-else
-  say "No ufw or firewalld running: make sure port $PORT (TCP and UDP) is reachable, including in your provider's firewall."
-  if [ "$PORT443" -eq 1 ]; then say "Also 443 (TCP), for the hidden address."; fi
-fi
+}
 
 # --- Service --------------------------------------------------------------------
 if [ "$INIT" != systemd ]; then
+  configure_firewall
   say "No systemd here: start it yourself with"
   say "  $BUNDLE_DIR/conest_relay $BIND_HOST:$PORT --identity-seed-path $DATA_DIR/relay-identity.seed --database-path $DATA_DIR/relay.sqlite3"
   exit 0
@@ -645,6 +651,7 @@ if [ "$PLAIN" = loopback ]; then
     as_root systemctl restart conest-relay.service
     sleep 2
     PLAIN_NONE=1
+    EFFECTIVE_PLAIN=loopback
     say "The plain port $PORT is now open to this server only; 443 answers."
   elif [ "$TESTED" -eq 2 ]; then
     say "Cannot check 443 here (no openssl or curl): the plain port stays public. Add 'plain = loopback' to $DATA_DIR/relay.conf yourself once 443 works, and restart."
@@ -652,6 +659,8 @@ if [ "$PLAIN" = loopback ]; then
     say "443 did not answer on this server: the plain port stays public. Fix 443 (see: journalctl -u conest-relay), then run this installer again with --plain loopback."
   fi
 fi
+
+configure_firewall
 
 DEFAULT_ADDRESS="$BORROW_ADDRESS"
 if [ -z "$DEFAULT_ADDRESS" ]; then
