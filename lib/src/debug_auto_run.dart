@@ -988,6 +988,7 @@ Future<String> runDebugRequest(
       'frames': frames.toJson(),
       'handling': controller.envelopeHandling.toJson(),
       'handlingByKind': controller.envelopeKindTimings.toJson(),
+      'handlingStages': controller.envelopeStageTimings.toJson(),
     },
     // Timers, wakeups, sockets, rebuilds and log lines: what the app does
     // while idle (the whole run; the idle minutes alone under "idle").

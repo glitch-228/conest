@@ -76,6 +76,7 @@ import 'meshtastic_carrier.dart';
 import 'meshcore_carrier.dart';
 import 'models.dart';
 import 'envelope_timing.dart';
+import 'envelope_stage_timing.dart';
 import 'performance_samples.dart';
 import 'reticulum/identity.dart';
 import 'reticulum/rnode_interface.dart';
@@ -12599,6 +12600,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    envelopeStageTimings.clear();
     // What went wrong before belongs to the old identity: gone with it.
     _errorHistory?.discard();
     _errorHistory = null;
@@ -21152,7 +21154,10 @@ class MessengerController extends ChangeNotifier {
       // The route rides in the zone: batches overlap, and the messages it
       // marks are created deep inside processing.
       outcome = await runZoned(
-        () => _processEnvelopesInternal(envelopes, ingressKind),
+        () => _measureEnvelopeStage(
+          EnvelopeStage.batchDispatch,
+          () => _processEnvelopesInternal(envelopes, ingressKind),
+        ),
         zoneValues: {_ingressRouteKey: route},
       );
     } finally {
@@ -21180,7 +21185,10 @@ class MessengerController extends ChangeNotifier {
       // if the save fails the lease is kept (the batch fails) and the relay
       // hands the envelopes out again.
       try {
-        await _saveSnapshotSilently(notify: false);
+        await _measureEnvelopeStage(
+          EnvelopeStage.parkedSave,
+          () => _saveSnapshotSilently(notify: false),
+        );
       } catch (error) {
         recordError('vault', 'Parked envelopes not saved: $error');
         if (failOnProcessingError) rethrow;
@@ -21200,6 +21208,15 @@ class MessengerController extends ChangeNotifier {
 
   /// The same, per kind of envelope (the gate's report names the slow one).
   final EnvelopeKindTimings envelopeKindTimings = EnvelopeKindTimings();
+  final EnvelopeStageTimings envelopeStageTimings = EnvelopeStageTimings();
+
+  EnvelopeStageTimings? get _labStageTimings =>
+      Platform.isLinux && _debugBuildId != null ? envelopeStageTimings : null;
+
+  Future<T> _measureEnvelopeStage<T>(
+    EnvelopeStage stage,
+    Future<T> Function() action,
+  ) => _labStageTimings?.measure(stage, action) ?? action();
 
   static const Set<String> _highFrequencyTransferEnvelopeKinds = <String>{
     'attachment_chunk_request',
@@ -21331,7 +21348,10 @@ class MessengerController extends ChangeNotifier {
         }
         processed++;
         if (envelope.kind == 'ack') {
-          await _handleAck(envelope);
+          await _measureEnvelopeStage(
+            EnvelopeStage.ackDispatch,
+            () => _handleAck(envelope),
+          );
           _markSeen(envelope.messageId);
           continue;
         }
@@ -22032,7 +22052,10 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final decoded = jsonDecode(
-      await _crypto.decryptMessage(contact: contact, envelope: envelope),
+      await _measureEnvelopeStage(
+        EnvelopeStage.ackDecrypt,
+        () => _crypto.decryptMessage(contact: contact, envelope: envelope),
+      ),
     );
     if (decoded is! Map<String, dynamic>) return;
     if (group == null &&
@@ -22438,9 +22461,9 @@ class MessengerController extends ChangeNotifier {
     }
     Map<String, dynamic> payload;
     try {
-      final plaintext = await _crypto.decryptMessage(
-        contact: contact,
-        envelope: envelope,
+      final plaintext = await _measureEnvelopeStage(
+        EnvelopeStage.attachmentDecrypt,
+        () => _crypto.decryptMessage(contact: contact, envelope: envelope),
       );
       final decoded = jsonDecode(plaintext);
       if (decoded is! Map<String, dynamic>) {
@@ -22672,7 +22695,10 @@ class MessengerController extends ChangeNotifier {
         (!autoDownload || (requiresLan && !directAvailable));
     final preparation = awaitingAcceptance
         ? (path: null, error: null, reserveBlocked: false)
-        : await _createInboundPartialFile(descriptor);
+        : await _measureEnvelopeStage(
+            EnvelopeStage.attachmentPrepare,
+            () => _createInboundPartialFile(descriptor),
+          );
     final partialPath = preparation.path;
     final inboundState = _InboundAttachmentState(
       messageId: message.id,
@@ -22713,7 +22739,10 @@ class MessengerController extends ChangeNotifier {
         chatDeviceId: fromOwnDevice ? chatId : null,
       ),
     );
-    await _saveSnapshotSilently(notify: false);
+    await _measureEnvelopeStage(
+      EnvelopeStage.attachmentSave,
+      () => _saveSnapshotSilently(notify: false),
+    );
     // Active transfer just started — boost the poll cadence so chunk
     // envelopes that fall back to relay polling get picked up in 1 s
     // instead of the idle 15 s.
@@ -35792,6 +35821,7 @@ class MessengerController extends ChangeNotifier {
         engine: engine,
         store: await _vaultStore.openRatchetStore(),
         now: _now,
+        stageTimings: _labStageTimings,
         // Session events in debug builds (device lab): ids only.
         log: _debugBuildId == null
             ? null
@@ -43377,6 +43407,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    envelopeStageTimings.close();
     _cold.dispose();
     _peerCold.clear();
     _peerColdGone.clear();

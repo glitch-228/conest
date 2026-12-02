@@ -20961,6 +20961,7 @@ void main() {
           jsonDecode(File('${root.path}/first.json').readAsStringSync())
               as Map<String, dynamic>;
       expect(report['performance']['handlingByKind'], isA<Map>());
+      expect(report['performance']['handlingStages'], isA<Map>());
       // Files the lab kept before this field existed still work.
       expect(
         DebugRunRequest.fromArgs([
@@ -22031,10 +22032,12 @@ void main() {
       final alice = await _createController(
         relayClient: relay,
         displayName: 'Alice',
+        debugBuildId: 'stage-test',
       );
       final bob = await _createController(
         relayClient: relay,
         displayName: 'Bob',
+        debugBuildId: 'stage-test',
       );
       addTearDown(alice.dispose);
       addTearDown(bob.dispose);
@@ -22055,6 +22058,13 @@ void main() {
         reason: 'the slowest envelope is named',
       );
       expect(bob.envelopeKindTimings.slowestKind, isNotNull);
+      if (Platform.isLinux) {
+        expect(bob.envelopeStageTimings.toJson(), contains('batchDispatch'));
+        expect(alice.envelopeStageTimings.toJson(), contains('ackDecrypt'));
+        expect(alice.envelopeStageTimings.toJson(), contains('ackDispatch'));
+      } else {
+        expect(bob.envelopeStageTimings.toJson(), isEmpty);
+      }
     });
 
     test('a group message stored on a relay still goes on to a route that '

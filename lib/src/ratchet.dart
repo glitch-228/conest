@@ -7,6 +7,8 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 import 'package:ffi/ffi.dart';
 
+import 'envelope_stage_timing.dart';
+
 /// Stateless Olm operations (`native/conest_native/src/ratchet.rs`). Every
 /// request carries the pickles it needs and every result returns updated
 /// pickles, so [RatchetSessions] alone decides when a step is committed.
@@ -369,6 +371,7 @@ class RatchetSessions {
     required RatchetStore store,
     DateTime Function()? now,
     void Function(String line)? log,
+    this.stageTimings,
   }) : _engine = engine,
        _store = store,
        _now = now ?? DateTime.now,
@@ -391,6 +394,7 @@ class RatchetSessions {
   /// Old sessions are kept only to decrypt in-flight messages.
   static const int maxSessionsPerPeer = 4;
 
+  final EnvelopeStageTimings? stageTimings;
   final RatchetEngine _engine;
   final RatchetStore _store;
   final DateTime Function() _now;
@@ -817,12 +821,18 @@ class RatchetSessions {
 
   Future<RatchetPeerState?> _readPeer(String peerId) async {
     if (_peerCache.containsKey(peerId)) return _peerCache[peerId];
-    return _peerCache[peerId] = await _store.readPeer(peerId);
+    return _peerCache[peerId] = await (stageTimings?.measure(
+      EnvelopeStage.ratchetRead,
+      () => _store.readPeer(peerId),
+    ) ?? _store.readPeer(peerId));
   }
 
   Future<void> _writePeer(String peerId, RatchetPeerState state) async {
     _peerCache.remove(peerId);
-    await _store.writePeer(peerId, state);
+    await (stageTimings?.measure(
+      EnvelopeStage.ratchetWrite,
+      () => _store.writePeer(peerId, state),
+    ) ?? _store.writePeer(peerId, state));
     _peerCache[peerId] = state;
   }
 
@@ -833,7 +843,10 @@ class RatchetSessions {
   }
 
   Map<String, dynamic> _run(Map<String, Object?> request) =>
-      _engine.call({...request, 'pickleKey': _pickleKey});
+      stageTimings?.measureSync(
+        EnvelopeStage.ratchetEngine,
+        () => _engine.call({...request, 'pickleKey': _pickleKey}),
+      ) ?? _engine.call({...request, 'pickleKey': _pickleKey});
 
   int _nowMs() => _now().toUtc().millisecondsSinceEpoch;
 
@@ -868,7 +881,11 @@ class RatchetSessions {
 
   Future<T> _withPeer<T>(String peerDeviceId, Future<T> Function() action) {
     final previous = _peerTails[peerDeviceId] ?? Future<void>.value();
-    final result = previous.then((_) => action());
+    final finishQueue = stageTimings?.start(EnvelopeStage.ratchetPeerQueue);
+    final result = previous.then((_) {
+      finishQueue?.call();
+      return action();
+    });
     final tail = result.then<void>((_) {}, onError: (Object _) {});
     _peerTails[peerDeviceId] = tail;
     unawaited(

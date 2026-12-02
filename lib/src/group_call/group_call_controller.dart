@@ -375,7 +375,10 @@ extension GroupCallController on MessengerController {
     }
     try {
       final signal = GroupCallSignal.decode(
-        await _crypto.decryptMessage(contact: sender, envelope: envelope),
+        await _measureEnvelopeStage(
+          EnvelopeStage.groupCallDecrypt,
+          () => _crypto.decryptMessage(contact: sender, envelope: envelope),
+        ),
       );
       if (signal.groupId != group.groupId ||
           signal.senderDeviceId != sender.deviceId ||
@@ -384,9 +387,12 @@ extension GroupCallController on MessengerController {
         return;
       }
       _ensureGroupCallService();
-      final taken = await _groupCallService?.receiveSignal(
-        signal,
-        authenticatedSender: sender.deviceId,
+      final taken = await _measureEnvelopeStage(
+        EnvelopeStage.groupCallReceive,
+        () async => _groupCallService?.receiveSignal(
+          signal,
+          authenticatedSender: sender.deviceId,
+        ),
       );
       if (taken == false) {
         _noteGroupCallTrouble(
