@@ -1869,6 +1869,51 @@ void main() {
   _xmppControllerTests();
   _telegramControllerTests();
   _discordControllerTests();
+  test(
+    'Android bootstrap requires balanced power to observe a running Iroh adapter',
+    () async {
+      for (final (power, expectedStarted) in [
+        (null, false),
+        (EnergyBudgetSetting.balanced, true),
+      ]) {
+        final root = Directory.systemTemp.createTempSync(
+          'conest_bootstrap_power_',
+        );
+        addTearDown(() => root.deleteSync(recursive: true));
+        final network = _InProcessIrohNetwork();
+        final phone = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'unused',
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+          energyPolicy: EnergyPolicy(
+            source: _MutablePower(
+              const PowerState(hasBattery: true, charging: false),
+            ),
+            isPhone: true,
+          ),
+        );
+        addTearDown(phone.dispose);
+        final path = await runDebugRequest(
+          phone,
+          DebugRunRequest(
+            what: 'none',
+            name: 'bootstrap',
+            power: power,
+            wait: Duration.zero,
+            idle: Duration.zero,
+            linger: Duration.zero,
+          ),
+          defaultReportPath: () async => '${root.path}/report.json',
+        );
+        final report = jsonDecode(File(path).readAsStringSync()) as Map;
+        expect(File('$path.invite').readAsStringSync(), isNotEmpty);
+        expect(report['nativeIrohStarted'], expectedStarted, reason: '$power');
+        expect(phone.coldModeActive, !expectedStarted, reason: '$power');
+      }
+    },
+  );
+
   test('a desktop notifies only while Conest is not in front', () async {
     final relay = _FakeRelayClient();
     final recorder = _RecordingPlatformBridge();

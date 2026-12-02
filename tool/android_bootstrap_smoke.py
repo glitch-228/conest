@@ -103,7 +103,7 @@ def main():
             adb("shell", "am", "force-stop", PACKAGE)
             adb("shell", "run-as", PACKAGE, "rm", "-f", REPORT, f"{REPORT}.invite")
             started = time.monotonic()
-            options = ("--debug-run=none --debug-name=android-bootstrap --debug-approve "
+            options = ("--debug-run=none --debug-name=android-bootstrap --debug-approve --debug-power=balanced "
                        "--debug-wait=0 --debug-idle=0 --debug-linger=0 --debug-deadline=1 "
                        f"--debug-report=/data/user/0/{PACKAGE}/{REPORT}")
             adb("shell", "am", "start", "-n", ACTIVITY, "--es", "conestDebugArgs", f"'{options}'")
