@@ -69,6 +69,8 @@ void main() {
       });
     addTearDown(channel.stop); channel.start();
     await until(() => committed.contains(2));
+    // The batch callback records committed before the IMAP UID delete finishes.
+    await until(() => !server.mailboxes['bob@chat.test']!.any((m) => m.uid == 2));
     expect(attempts, 3); expect(prepares, 2); expect(server.fetched, [1, 2]);
     expect(channel.config.deferred.single.uid, 1);
     expect(channel.config.deferred.single.reason, 'failed');
