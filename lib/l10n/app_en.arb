@@ -9655,10 +9655,31 @@
     }
   },
   "deltaStorageFull": "Storage full. Free up space, then download this message.",
+  "@deltaStorageFull": {
+    "description": "Delta Chat message: explains why a received message needs storage space before download."
+  },
   "deltaFreeSpace": "Free up space",
+  "@deltaFreeSpace": {
+    "description": "Delta Chat storage sheet action to remove a local attachment and make room."
+  },
   "deltaSendFailed": "Some messages could not be sent.",
+  "@deltaSendFailed": {
+    "description": "Delta Chat banner for one or more outgoing messages that failed."
+  },
   "deltaEmailSignInFailed": "Email sign-in failed. Check the account, then retry.",
+  "@deltaEmailSignInFailed": {
+    "description": "Delta Chat banner shown when email authentication is suspended."
+  },
   "deltaRetrySending": "Retry sending",
+  "@deltaRetrySending": {
+    "description": "Delta Chat action to retry messages after correcting email sign-in."
+  },
   "deltaDeleteLocalFile": "Delete this local file? It may be the only copy.",
-  "deltaDownloadFailed": "Message could not be downloaded. Try Download again."
+  "@deltaDeleteLocalFile": {
+    "description": "Confirmation before deleting a local Delta Chat attachment."
+  },
+  "deltaDownloadFailed": "Message could not be downloaded. Try Download again.",
+  "@deltaDownloadFailed": {
+    "description": "Delta Chat message: explains that its download failed and can be retried."
+  }
 }
