@@ -59,7 +59,10 @@ void main() {
     () async {
       final engine = FakeRatchetEngine(random: Random(7));
       final store = _GatedStore();
-      final timings = EnvelopeStageTimings();
+      var micros = 0;
+      final timings = EnvelopeStageTimings(
+        stopwatch: () => _Watch(() => micros),
+      );
       final alice = RatchetSessions(
         engine: engine,
         store: store,
@@ -89,6 +92,7 @@ void main() {
         reason: 'peer operation waits behind the write',
       );
       expect(timings.toJson().containsKey('ratchetWrite'), isFalse);
+      micros += 7000000;
       store.gate!.complete();
       await send;
       expect(await status, isTrue);
@@ -101,6 +105,9 @@ void main() {
       expect((json['ratchetWrite']! as Map)['count'], 1);
       expect((json['ratchetPeerQueue']! as Map)['count'], 2);
       expect((json['ratchetEngine']! as Map)['count'], 1);
+      expect((json['ratchetWrite']! as Map)['maxMs'], 7000);
+      expect((json['ratchetPeerQueue']! as Map)['maxMs'], 7000);
+      expect((json['ratchetEngine']! as Map)['maxMs'], 0);
       expect(json.toString(), isNot(contains('bob')));
       expect(json.toString(), isNot(contains('one')));
     },
@@ -117,4 +124,18 @@ class _GatedStore extends MemoryRatchetStore {
     await gate?.future;
     await super.writePeer(deviceId, state);
   }
+}
+
+class _Watch extends Stopwatch {
+  _Watch(this.now);
+  final int Function() now;
+  int _started = 0;
+  int _elapsed = 0;
+
+  @override
+  void start() => _started = now();
+  @override
+  void stop() => _elapsed = now() - _started;
+  @override
+  int get elapsedMicroseconds => _elapsed;
 }

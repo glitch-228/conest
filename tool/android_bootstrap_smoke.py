@@ -30,6 +30,40 @@ def check_report(payload):
         raise AssertionError("Startup did not complete its invite step")
 
 
+def safe_startup_evidence(report_payload, log_text):
+    """Fixed labels only: raw reports/logs may contain invites and identities."""
+    try:
+        report = json.loads(report_payload)
+    except (ValueError, TypeError):
+        report = {}
+    if not isinstance(report, dict):
+        report = {}
+    failures = [line.lower() for line in log_text.splitlines()
+                if "Native transport startup failed:" in line]
+    patterns = {
+        "address_in_use": ("address already in use", "os error 98"),
+        "address_unavailable": ("cannot assign requested address", "os error 99"),
+        "permission_denied": ("permission denied", "operation not permitted"),
+        "android_context_missing": ("android context was not initialized",),
+        "identity_mismatch": ("endpoint identity does not match",),
+        "symbol_missing": ("failed to lookup symbol", "undefined symbol"),
+        "timeout": ("timeoutexception", "timed out"),
+        "dns": ("dns", "failed host lookup", "name resolution"),
+    }
+    categories = sorted({name for name, needles in patterns.items()
+                         if any(needle in line for line in failures for needle in needles)})
+    if failures and not categories:
+        categories = ["unclassified"]
+    return {
+        "reportPresent": bool(report),
+        "nativeIrohStarted": report.get("nativeIrohStarted") is True,
+        "deadlineReached": report.get("deadlineReached") is True,
+        "nativeContextLogSeen": "Android application context installed" in log_text,
+        "nativeStartupFailureSeen": bool(failures),
+        "nativeStartupFailureCategories": categories,
+    }
+
+
 def read_debug_file(adb, path):
     # exec-out can merge the remote error stream and report success for a
     # missing file. The shell protocol preserves the remote exit status.
@@ -119,6 +153,17 @@ def main():
         if "ConestBackgroundService" not in services:
             raise AssertionError("The restored private background service did not remain active")
         print("headless service: native application context ready")
+    except BaseException:
+        # Never publish the raw report/logcat: both can contain private ids.
+        try:
+            pid = adb("shell", "pidof", PACKAGE, check=False).stdout.strip()
+            log = (adb("logcat", "--pid=" + pid, "-d", "-t", "2000", "-s",
+                       "flutter:I", "ConestNative:I", check=False).stdout
+                   if pid.isdigit() else "")
+            print("bootstrap failure evidence: " + json.dumps(safe_startup_evidence(read(REPORT), log)))
+        except Exception:
+            print("bootstrap failure evidence: unavailable")
+        raise
     finally:
         adb("shell", "am", "force-stop", PACKAGE, check=False)
 

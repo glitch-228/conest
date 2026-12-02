@@ -21218,6 +21218,20 @@ class MessengerController extends ChangeNotifier {
     Future<T> Function() action,
   ) => _labStageTimings?.measure(stage, action) ?? action();
 
+  Future<T> _measureMatchedEnvelope<T>(
+    EnvelopeSampleKind kind,
+    Future<T> Function() action,
+  ) {
+    final timings = _labStageTimings;
+    if (timings == null) return action();
+    final stage = switch (kind) {
+      EnvelopeSampleKind.ack => EnvelopeStage.ackDispatch,
+      EnvelopeSampleKind.attachment => EnvelopeStage.attachmentDispatch,
+      EnvelopeSampleKind.groupCall => EnvelopeStage.groupCallDispatch,
+    };
+    return timings.measure(stage, () => timings.envelope(kind, action));
+  }
+
   static const Set<String> _highFrequencyTransferEnvelopeKinds = <String>{
     'attachment_chunk_request',
     'attachment_chunk',
@@ -21348,8 +21362,8 @@ class MessengerController extends ChangeNotifier {
         }
         processed++;
         if (envelope.kind == 'ack') {
-          await _measureEnvelopeStage(
-            EnvelopeStage.ackDispatch,
+          await _measureMatchedEnvelope(
+            EnvelopeSampleKind.ack,
             () => _handleAck(envelope),
           );
           _markSeen(envelope.messageId);
@@ -21433,7 +21447,10 @@ class MessengerController extends ChangeNotifier {
         }
 
         if (envelope.kind == 'group_call_signal') {
-          await _handleGroupCallSignal(envelope);
+          await _measureMatchedEnvelope(
+            EnvelopeSampleKind.groupCall,
+            () => _handleGroupCallSignal(envelope),
+          );
           _markSeen(envelope.messageId);
           continue;
         }
@@ -21471,7 +21488,14 @@ class MessengerController extends ChangeNotifier {
             envelope.kind == 'attachment_pause_control' ||
             envelope.kind == 'attachment_blobs' ||
             envelope.kind == 'attachment_progress') {
-          await _handleAttachmentEnvelope(envelope);
+          if (envelope.kind == 'attachment_offer') {
+            await _measureMatchedEnvelope(
+              EnvelopeSampleKind.attachment,
+              () => _handleAttachmentEnvelope(envelope),
+            );
+          } else {
+            await _handleAttachmentEnvelope(envelope);
+          }
           _markSeen(envelope.messageId);
           continue;
         }

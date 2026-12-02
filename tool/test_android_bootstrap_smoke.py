@@ -1,10 +1,28 @@
 import json
 import unittest
 from types import SimpleNamespace
-from android_bootstrap_smoke import check_invite, check_report, read_debug_file
+from android_bootstrap_smoke import check_invite, check_report, read_debug_file, safe_startup_evidence
 
 
 class AndroidBootstrapSmokeTest(unittest.TestCase):
+    def test_failure_evidence_is_fixed_labels_not_private_log_text(self):
+        report = json.dumps({"nativeIrohStarted": False, "deviceId": "private-device",
+                             "steps": [{"result": "ci7|private-invite"}]})
+        log = ("Android application context installed\n"
+               "Native transport startup failed: SocketException: Address already in use "
+               "private-host private-invite private-device\n")
+        evidence = safe_startup_evidence(report, log)
+        self.assertEqual(evidence["nativeStartupFailureCategories"], ["address_in_use"])
+        self.assertTrue(evidence["nativeContextLogSeen"])
+        self.assertFalse(evidence["nativeIrohStarted"])
+        self.assertNotIn("private", json.dumps(evidence))
+
+    def test_failure_evidence_keeps_unclassified_failure_visible(self):
+        evidence = safe_startup_evidence("invalid report", "Native transport startup failed: private-error")
+        self.assertFalse(evidence["reportPresent"])
+        self.assertTrue(evidence["nativeStartupFailureSeen"])
+        self.assertEqual(evidence["nativeStartupFailureCategories"], ["unclassified"])
+
     def test_missing_remote_file_error_is_not_a_crash_report(self):
         def missing(*args, **kwargs):
             self.assertEqual(args[0], "shell")

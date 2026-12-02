@@ -22062,6 +22062,10 @@ void main() {
         expect(bob.envelopeStageTimings.toJson(), contains('batchDispatch'));
         expect(alice.envelopeStageTimings.toJson(), contains('ackDecrypt'));
         expect(alice.envelopeStageTimings.toJson(), contains('ackDispatch'));
+        expect(
+          alice.envelopeStageTimings.matchedJson()['completedCount'],
+          greaterThan(0),
+        );
       } else {
         expect(bob.envelopeStageTimings.toJson(), isEmpty);
       }
