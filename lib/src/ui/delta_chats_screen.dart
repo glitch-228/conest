@@ -1,3 +1,4 @@
+import 'delta_storage_sheet.dart';
 import '../app_locales.dart';
 import 'dart:async';
 
@@ -639,6 +640,15 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
           ),
           body: Column(
             children: [
+              if (controller.deltaSmtpSignInRequired || controller.deltaSendFailed(chat.key))
+                MaterialBanner(
+                  content: Text(controller.deltaSmtpSignInRequired
+                    ? l10nOf(context).deltaEmailSignInFailed : l10nOf(context).deltaSendFailed),
+                  actions: [if (controller.deltaSmtpSignInRequired)
+                    TextButton(onPressed: () => _act(controller.retryDeltaOutgoing),
+                      child: Text(l10nOf(context).deltaRetrySending))
+                    else const SizedBox.shrink()],
+                ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                 child: Text(
@@ -699,8 +709,14 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                                     '${message.pending!.name}, ${(message.pending!.size / (1024 * 1024)).toStringAsFixed(1)} MB, '
                                     '${message.pendingExpired(DateTime.now()) ? 'not received' : 'downloading…'}',
                                   ),
-                                if (controller.deferredDeltaMailFor(message) !=
-                                    null)
+                                if (controller.deferredDeltaMailFor(message)?.reason == 'storage') ...[
+                                  Text(l10nOf(context).deltaStorageFull),
+                                  TextButton(onPressed: () => showDeltaStorageSheet(context, controller),
+                                    child: Text(l10nOf(context).deltaFreeSpace)),
+                                ],
+                                if (const {'failed', 'unsupported'}.contains(controller.deferredDeltaMailFor(message)?.reason))
+                                  Text(l10nOf(context).deltaDownloadFailed),
+                                if (controller.deferredDeltaMailFor(message) != null)
                                   TextButton.icon(
                                     icon: const Icon(Icons.download_outlined),
                                     label: Text(

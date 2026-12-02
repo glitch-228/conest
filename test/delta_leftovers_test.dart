@@ -89,7 +89,7 @@ void main() {
     },
   );
 
-  test('Delta startup and unchanged saves never decode avatars', () {
+  test('Delta startup and unchanged saves never decode avatars', () async {
     final avatar = base64Encode(img.encodePng(img.Image(width: 2, height: 2)));
     final store = DeltaChats.fromJson({
       'peers': [
@@ -113,6 +113,8 @@ void main() {
     copied.toJson();
     expect(peer.avatarLoaded, isFalse);
     expect(copied.chats['g:avatar']!.avatarLoaded, isFalse);
+    expect(peer.avatar, isNull);
+    await peer.prepareAvatar();
     final bytes = peer.avatar;
     expect(bytes, isNotNull);
     expect(peer.avatarLoaded, isTrue);
@@ -121,7 +123,7 @@ void main() {
 
   test(
     'Delta lazy avatars never expand the size admitted before later mutations',
-    () {
+    () async {
       final noisy = img.Image(width: 64, height: 64);
       final random = Random(24);
       for (final pixel in noisy) {
@@ -152,6 +154,7 @@ void main() {
           ),
         ),
       );
+      await store.peers['A' * 40]!.prepareAvatar();
       final avatar = store.peers['A' * 40]!.avatar;
       expect(avatar, isNotNull);
       expect(base64Encode(avatar!).length, lessThanOrEqualTo(before));

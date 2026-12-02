@@ -9653,5 +9653,12 @@
         "type": "int"
       }
     }
-  }
+  },
+  "deltaStorageFull": "Storage full. Free up space, then download this message.",
+  "deltaFreeSpace": "Free up space",
+  "deltaSendFailed": "Some messages could not be sent.",
+  "deltaEmailSignInFailed": "Email sign-in failed. Check the account, then retry.",
+  "deltaRetrySending": "Retry sending",
+  "deltaDeleteLocalFile": "Delete this local file? It may be the only copy.",
+  "deltaDownloadFailed": "Message could not be downloaded. Try Download again."
 }

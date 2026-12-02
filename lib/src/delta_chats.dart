@@ -43,6 +43,8 @@ class DeltaPeer {
   final Uint8List? _avatar;
   final DeltaStoredAvatar? _storedAvatar;
   Uint8List? get avatar => _avatar ?? _storedAvatar?.bytes;
+  Object? get avatarSource => _storedAvatar ?? _avatar;
+  Future<void> prepareAvatar() async { await _storedAvatar?.prepare(); }
   int get avatarEncodedSize =>
       _storedAvatar?.encodedSize ??
       (_avatar == null ? 0 : ((_avatar.length + 2) ~/ 3) * 4);
@@ -393,6 +395,8 @@ class DeltaChat {
   final Uint8List? _avatar;
   final DeltaStoredAvatar? _storedAvatar;
   Uint8List? get avatar => _avatar ?? _storedAvatar?.bytes;
+  Object? get avatarSource => _storedAvatar ?? _avatar;
+  Future<void> prepareAvatar() async { await _storedAvatar?.prepare(); }
   int get avatarEncodedSize =>
       _storedAvatar?.encodedSize ??
       (_avatar == null ? 0 : ((_avatar.length + 2) ~/ 3) * 4);
@@ -641,7 +645,8 @@ class DeltaChats {
             key: peer.key,
             name: peer.name,
             verified: known.verified || peer.verified,
-            avatar: peer.avatar,
+            avatar: peer._avatar,
+            storedAvatar: peer._storedAvatar,
             avatarAt: peer.avatarAt,
           );
     final next = {...peers, peer.fingerprint: merged};

@@ -6564,4 +6564,29 @@ class AppLocalizationsFa extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return 'زمان پخش مصرف‌شده در دقیقهٔ گذشته: $percent٪';
   }
+
+  @override
+  String get deltaStorageFull =>
+      'فضای ذخیره‌سازی پر است. فضا آزاد کنید و سپس این پیام را بارگیری کنید.';
+
+  @override
+  String get deltaFreeSpace => 'آزاد کردن فضا';
+
+  @override
+  String get deltaSendFailed => 'برخی پیام‌ها ارسال نشدند.';
+
+  @override
+  String get deltaEmailSignInFailed =>
+      'ورود به ایمیل ناموفق بود. حساب را بررسی و دوباره تلاش کنید.';
+
+  @override
+  String get deltaRetrySending => 'تلاش دوباره برای ارسال';
+
+  @override
+  String get deltaDeleteLocalFile =>
+      'این فایل محلی حذف شود؟ ممکن است تنها نسخه باشد.';
+
+  @override
+  String get deltaDownloadFailed =>
+      'بارگیری پیام ناموفق بود. دوباره بارگیری را امتحان کنید.';
 }

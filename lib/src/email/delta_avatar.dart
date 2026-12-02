@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
@@ -357,25 +358,34 @@ class DeltaStoredAvatar {
   String? _clean;
   int get encodedSize => (_clean ?? _encoded).length;
   String get encoded => _clean ?? _encoded;
-  Uint8List? get bytes {
-    if (!_loaded) {
-      _loaded = true;
-      final clean = deltaAvatar(
-        'base64:$_encoded',
-        maxEncodedBytes: _encoded.length,
-      );
-      if (clean != null) {
-        final encoded = base64.encode(clean);
-        final extra = encoded.length - _encoded.length;
-        if (extra <= _budget.remaining) {
-          _budget.remaining -= extra > 0 ? extra : 0;
-          _bytes = clean;
-          _clean = encoded;
-        }
+  Uint8List? get bytes => _bytes;
+  Future<void>? _preparing;
+  int _generation = 0;
+  Future<void> prepare() => _preparing ??= _prepare();
+  Future<void> _prepare() async {
+    if (_loaded) return;
+    final encoded = _encoded;
+    final generation = _generation;
+    final result = await Isolate.run(() => _prepareStoredAvatar(encoded));
+    if (generation != _generation) return;
+    _loaded = true;
+    if (result != null) {
+      final clean = result.$1.materialize().asUint8List();
+      final extra = result.$2.length - _encoded.length;
+      if (extra <= _budget.remaining) {
+        _budget.remaining -= extra > 0 ? extra : 0;
+        _bytes = clean;
+        _clean = result.$2;
       }
     }
-    return _bytes;
   }
 
+  void releasePrepared() { _generation++; _bytes = null; _loaded = false; _preparing = null; }
+
   bool get loaded => _loaded;
+}
+
+(TransferableTypedData, String)? _prepareStoredAvatar(String encoded) {
+  final clean = deltaAvatar('base64:$encoded', maxEncodedBytes: encoded.length);
+  return clean == null ? null : (TransferableTypedData.fromList([clean]), base64.encode(clean));
 }

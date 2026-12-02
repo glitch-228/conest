@@ -130,6 +130,10 @@ extension DeltaOutboxController on MessengerController {
     }
   }
 
+  int get pendingDeltaOutgoingCount => _deltaOutbox?.jobs.length ?? _publishedDeltaJobs.length;
+
+  bool get deltaSmtpSignInRequired => emailCarrierConfig?.smtpAuthSuspended ?? false;
+
   bool deltaSendFailed(String chatKey) => _deltaFailedChats.contains(chatKey);
 
   List<DeltaMailFailure> _persistedDeltaFailures() {
@@ -216,28 +220,28 @@ extension DeltaOutboxController on MessengerController {
           await channel.sendMail(turn.to, body, stillWanted: () =>
             !_disposed && epoch == _deltaEpoch && deltaChatEnabled && conestActive &&
             identical(channel, _emailChannel));
-          await store.accepted(turn);
+          await _deltaOutboxOutcome(epoch, () => store.accepted(turn));
         } on LimiterRefused catch (error) {
-          await store.retry(turn, limiterWait: error.retryIn ?? const Duration(seconds: 30));
+          await _deltaOutboxOutcome(epoch, () => store.retry(turn, limiterWait: error.retryIn ?? const Duration(seconds: 30)));
         } on SmtpException catch (error) {
           if (error.authenticationFailure) return;
           if (error.permanentFailure) {
             if (error.stage == SmtpStage.data && turn.to.length > 1 && !turn.job.split) {
-              await store.split(turn);
+              await _deltaOutboxOutcome(epoch, () => store.split(turn));
             } else {
-              await store.rejected(turn, recipient: error.recipient);
+              await _deltaOutboxOutcome(epoch, () => store.rejected(turn, recipient: error.recipient));
             }
           } else {
             if (error.recipient != null && turn.to.length > 1) {
-              await store.split(turn);
-              await store.retry(DeltaMailTurn(turn.job, [error.recipient!]));
-            } else { await store.retry(turn); }
+              await _deltaOutboxOutcome(epoch, () => store.split(turn));
+              await _deltaOutboxOutcome(epoch, () => store.retry(DeltaMailTurn(turn.job, [error.recipient!])));
+            } else { await _deltaOutboxOutcome(epoch, () => store.retry(turn)); }
           }
         } on FormatException {
-          await store.rejected(turn, reason: 'payload');
+          await _deltaOutboxOutcome(epoch, () => store.rejected(turn, reason: 'payload'));
         } catch (_) {
           if (_disposed || epoch != _deltaEpoch) return;
-          await store.retry(turn);
+          await _deltaOutboxOutcome(epoch, () => store.retry(turn));
         }
       }
       final changed = _deltaQueue.then((_) => _applyDeltaSendFailures());
@@ -256,6 +260,26 @@ extension DeltaOutboxController on MessengerController {
         if (!_disposed) _retryDeltaControls();
       }
     }
+  }
+
+  Future<void> _deltaOutboxOutcome(int epoch, Future<void> Function() outcome) {
+    final result = _deltaQueue.then((_) async {
+      if (epoch == _deltaEpoch && !_disposed) {
+        await outcome();
+        final config = _deltaConfig;
+        final store = _deltaOutbox;
+        if (config != null && store != null) {
+          _snapshot = _snapshot.copyWith(carrierAccounts: {
+            ..._snapshot.carrierAccounts,
+            'deltaChats': {...config, 'outboxJobs': [for (final job in store.jobs) job.id]},
+          });
+          // Removal is already durable in the side store. The next state
+          // checkpoint also prunes these bounded snapshot IDs.
+        }
+      }
+    });
+    _deltaQueue = result.then((_) {}, onError: (Object _) {});
+    return result;
   }
 
   Future<void> retryDeltaOutgoing() async {
@@ -278,6 +302,7 @@ extension DeltaOutboxController on MessengerController {
     final savedEmail = emailCarrierConfig;
     final published = _publishedDeltaJobs;
     final epoch = ++_deltaEpoch;
+    _deltaStarting = null;
     _deltaControlSending = false;
     _deltaControlRetry?.cancel(); _deltaControlRetry = null;
     _deltaOutboxWakeAt = null;
@@ -288,7 +313,7 @@ extension DeltaOutboxController on MessengerController {
     if (opening != null) {
       try { await opening; } catch (_) { /* opening was invalidated */ }
     }
-    if (markFailed && (store == null || store.jobs.isEmpty)) {
+    if (markFailed && store == null) {
       final account = savedConfig?['outboxAccount'];
       if (account is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(account)) {
         try {
@@ -305,12 +330,14 @@ extension DeltaOutboxController on MessengerController {
       final saved = _deltaQueue.then((_) async {
         if (epoch != _deltaEpoch || savedEmail == null ||
             !(emailCarrierConfig?.sameMailboxAs(savedEmail) ?? false)) return;
+        final retiringConfig = _deltaConfig;
+        await retiring?.reconcilePublication(_publishedDeltaJobs);
         var chats = deltaChats;
-        for (final job in retiring?.jobs ?? const <DeltaMailJob>[]) {
-          if (job.messageId != null) chats = chats.markFailed(job.chat, job.messageId!);
+        for (final job in retiring?.retainedJobs ?? const <DeltaMailJob>[]) {
+          if (job.messageId != null) { chats = chats.markFailed(job.chat, job.messageId!); }
         }
         for (final failure in retiring?.failures ?? const <DeltaMailFailure>[]) {
-          if (failure.messageId != null) chats = chats.markFailed(failure.chat, failure.messageId!);
+          if (failure.messageId != null) { chats = chats.markFailed(failure.chat, failure.messageId!); }
         }
         final config = _deltaConfig;
         if (config != null) {
@@ -319,7 +346,21 @@ extension DeltaOutboxController on MessengerController {
             'deltaChats': {...config, 'outboxJobs': const [], 'outbox': const [], 'outboxAccount': null},
           });
         }
-        await _saveDeltaChats(chats);
+        try {
+          await _saveDeltaChats(chats);
+        } catch (_) {
+          if (retiringConfig != null) {
+            _snapshot = _snapshot.copyWith(carrierAccounts: {
+              ..._snapshot.carrierAccounts, 'deltaChats': retiringConfig,
+            });
+          }
+          if (retiring != null) {
+            _deltaOutbox = retiring;
+            _deltaOutboxOpening = Future.value(retiring);
+          }
+          _retryDeltaControls(force: true);
+          rethrow;
+        }
       });
       _deltaQueue = saved.then((_) {}, onError: (Object _) {});
       await saved;
@@ -346,6 +387,7 @@ extension DeltaOutboxController on MessengerController {
   Future<void> _clearDeltaRuntime({bool delete = false}) async {
     await _stopDeltaOutgoing(delete: delete);
     _deltaProtocol = null; _deltaStarting = null;
+    _deltaAvatars.clear(); _deltaDeferredNamespace = null; _deltaTrustedHints = null;
     _emailConfigCache = null;
     _deltaChatsCache = null; _deltaIndexedChats = null;
     _deltaReferencedChats = null;

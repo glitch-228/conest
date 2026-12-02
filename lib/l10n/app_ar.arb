@@ -1745,5 +1745,12 @@
   "energyBudgetBalanced": "متوازن",
   "energyBudgetEco": "توفير: المزيد أثناء الشحن فقط",
   "energyBudgetFast": "سريع",
-  "airtimeBudgetUsed": "زمن البث المستخدم في آخر دقيقة: {percent}%"
+  "airtimeBudgetUsed": "زمن البث المستخدم في آخر دقيقة: {percent}%",
+  "deltaStorageFull": "مساحة التخزين ممتلئة. أفرغ بعض المساحة ثم نزّل هذه الرسالة.",
+  "deltaFreeSpace": "إفراغ مساحة",
+  "deltaSendFailed": "تعذّر إرسال بعض الرسائل.",
+  "deltaEmailSignInFailed": "فشل تسجيل الدخول إلى البريد. تحقّق من الحساب ثم أعد المحاولة.",
+  "deltaRetrySending": "إعادة محاولة الإرسال",
+  "deltaDeleteLocalFile": "هل تريد حذف هذا الملف المحلي؟ قد يكون النسخة الوحيدة.",
+  "deltaDownloadFailed": "تعذّر تنزيل الرسالة. حاول التنزيل مجددًا."
 }

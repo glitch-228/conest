@@ -18,6 +18,8 @@ import 'limits/network_limiter.dart';
 import 'network_errors.dart';
 import 'transport_models.dart';
 
+part 'email/email_receive.dart';
+
 /// Chatmail servers a new email carrier can create an account on. Any
 /// chatmail server works; these are run by different operators (from
 /// chatmail.at/relays, October 2026). Networks block or throttle some of
@@ -418,6 +420,10 @@ class EmailCarrierChannel
     this.onOtherMail,
     this.onOtherMailBatch,
     this.deferOtherMail,
+    this.otherMailEnabled,
+    this.prepareOtherMail,
+    this.allowClassification,
+    this.classificationMaxBytes,
     this.onOtherMailGaveUp,
     this.otherMailMaxBytes,
     MailConnector? connector,
@@ -585,6 +591,12 @@ class EmailCarrierChannel
   )?
   onOtherMailBatch;
   final bool Function(int size)? deferOtherMail;
+  final bool Function()? otherMailEnabled;
+  final Future<int> Function(FetchedDeltaMail mail)? prepareOtherMail;
+  final Future<bool> Function(int size, String hint)? allowClassification;
+  final int Function(String hint)? classificationMaxBytes;
+  bool _revisitDeferred = false;
+  bool _moreReceive = false;
   final Map<int, Completer<void>> _requestedDownloads = {};
 
   Future<void> downloadDeferred(int validity, int uid) {
@@ -623,6 +635,7 @@ class EmailCarrierChannel
 
   /// Storage capacity became available while a receive batch was waiting.
   void retryPendingMail() {
+    _revisitDeferred = true;
     _wake?.complete();
     _wake = null;
   }
@@ -717,6 +730,7 @@ class EmailCarrierChannel
   Future<void> stop() async {
     _started = false;
     _generation++;
+    _revisitDeferred = false; _moreReceive = false;
     _wake?.complete();
     _wake = null;
     for (final done in _requestedDownloads.values) {
@@ -868,7 +882,6 @@ class EmailCarrierChannel
         }
         _lastError = null;
         _setState(EmailCarrierState.connected);
-        var storageBackoff = const Duration(seconds: 2);
         while (current()) {
           step = 'reading new mail';
           final storageFull = await _readNew(client, generation);
@@ -878,23 +891,20 @@ class EmailCarrierChannel
           backoff = const Duration(seconds: 2);
           _stalls = 0;
           if (storageFull) {
+            // Three retained local retries failed. Resume on an explicit
+            // storage/policy/manual event instead of refetching on a timer.
             final wake = Completer<void>();
             _wake = wake;
-            await Future.any([
-              wake.future,
-              Future<void>.delayed(storageBackoff),
-            ]);
-            storageBackoff = storageBackoff * 2 > const Duration(minutes: 5)
-                ? const Duration(minutes: 5)
-                : storageBackoff * 2;
+            if (onOtherMailBatch == null) {
+              await Future.any([wake.future, Future<void>.delayed(const Duration(seconds: 2))]);
+            } else {
+              await wake.future;
+            }
             continue;
           }
-          storageBackoff = const Duration(seconds: 2);
           if (!current()) break;
           // Mail announced while reading: read again before waiting.
-          if (_requestedDownloads.isNotEmpty ||
-              (_config.deferredFloorUid != null &&
-                  _config.deferred.length < DeferredDeltaMail.maxCount) ||
+          if (_requestedDownloads.isNotEmpty || _moreReceive || _revisitDeferred ||
               client.takeNewMail()) {
             continue;
           }
@@ -908,6 +918,9 @@ class EmailCarrierChannel
           }
         }
       } catch (error) {
+        for (final uid in _requestedDownloads.keys.toList()) {
+          _finishDownload(uid, false);
+        }
         // Closed now, not after the wait (nor with a LOGOUT a stalled link
         // would hold up): the server counts open connections per account
         // and refused new ones once failed ones piled up (device lab).
@@ -1017,210 +1030,6 @@ class EmailCarrierChannel
       if (!current()) return false;
       _config = _config.copyWith(lastUid: uid);
       onCursor?.call(_config.uidValidity!, uid);
-    }
-    return false;
-  }
-
-  // Bounded bodies, at most twenty mails / 48 MiB per durable batch.
-  Future<bool> _readNewBatch(ImapClient client, int generation) async {
-    bool current() => _started && generation == _generation;
-    final requested = _requestedDownloads.keys.toSet();
-    final initialLast = _config.lastUid;
-    final floor = _config.deferredFloorUid;
-    final revisit =
-        floor != null &&
-        (_config.deferred.length < DeferredDeltaMail.maxCount ||
-            requested.isNotEmpty);
-    final known = _config.deferred.map((m) => m.uid).toSet();
-    final backlog = SplayTreeSet<int>();
-    if (revisit) {
-      backlog.addAll(
-        (await client.uidsAfter(
-          floor - 1,
-        )).where((uid) => uid <= initialLast && !known.contains(uid)),
-      );
-    }
-    final initialBacklog = backlog.toSet();
-    final uids = {
-      ...requested,
-      ...backlog,
-      ...await client.uidsAfter(initialLast),
-    }.toList()..sort();
-    if (uids.isEmpty && revisit) {
-      final cursor = _config.copyWith(clearDeferredFloor: true);
-      await onOtherMailBatch!(const [], cursor);
-      _config = cursor;
-      return false;
-    }
-    int? overflow = revisit ? null : floor;
-    int? oldest(int? a, int? b) => a == null
-        ? b
-        : b == null
-        ? a
-        : min(a, b);
-    var storageBackoff = const Duration(seconds: 2);
-    for (var offset = 0; offset < uids.length;) {
-      final batchStart = offset;
-      final previousOverflow = overflow;
-      var cursor = _config;
-      final external = <FetchedDeltaMail>[];
-      final handled = <int>[];
-      final completed = <int>[];
-      final batchUids = <int>[];
-      var bytes = 0;
-      var count = 0;
-      while (offset < uids.length && count < 20) {
-        if (!current()) return false;
-        final uid = uids[offset];
-        final manual = requested.contains(uid);
-        final size = await client.size(uid);
-        final maxBytes = (otherMailMaxBytes?.call() ?? maxCarrierMailBytes)
-            .clamp(maxCarrierMailBytes, 42 * 1024 * 1024);
-        if (size != null && size >= 0 && size <= maxBytes) {
-          if (bytes > 0 && bytes + size > 48 * 1024 * 1024) break;
-          var defer =
-              !manual &&
-              (_parkedOtherMail.contains(uid) ||
-                  (deferOtherMail?.call(size) ?? false));
-          if (defer &&
-              !_parkedOtherMail.contains(uid) &&
-              size <= maxCarrierMailBytes) {
-            final prefix = await client.prefix(uid);
-            if (prefix != null && hasCarrierPacketPrefix(prefix)) defer = false;
-          }
-          if (defer) {
-            if (cursor.deferred.length >= DeferredDeltaMail.maxCount) {
-              // The server is the overflow queue. Keep one durable floor;
-              // later small/carrier mail must still get through a full list.
-              overflow = oldest(overflow, uid);
-            } else {
-              var entry = DeferredDeltaMail(uid: uid, size: size);
-              try {
-                final header = await client.headers(uid);
-                if (header != null) {
-                  entry = DeferredDeltaMail.fromHeaders(uid, size, header);
-                }
-              } on FormatException {
-                /* Optional, untrusted hints. UID survives. */
-              }
-              cursor = cursor.copyWith(deferred: [...cursor.deferred, entry]);
-            }
-          } else {
-            final raw = await client.fetch(
-              uid,
-              maxBytes: min(maxBytes, 48 * 1024 * 1024 - bytes),
-            );
-            if (!current()) return false;
-            if (raw != null) {
-              bytes += raw.length;
-              final mail = CarrierMail.read(raw, _config.mailboxKey);
-              if (mail != null) {
-                onFrame(mail.from, mail.frame);
-                handled.add(uid);
-              } else {
-                external.add(FetchedDeltaMail(uid, raw, userRequested: manual));
-              }
-            }
-            cursor = cursor.copyWith(
-              deferred: [
-                for (final m in cursor.deferred)
-                  if (m.uid != uid) m,
-              ],
-            );
-          }
-        } else if (manual) {
-          cursor = cursor.copyWith(
-            deferred: [
-              for (final m in cursor.deferred)
-                if (m.uid != uid) m,
-            ],
-          );
-        }
-        if (uid > cursor.lastUid) cursor = cursor.copyWith(lastUid: uid);
-        if (manual) completed.add(uid);
-        backlog.remove(uid);
-        batchUids.add(uid);
-        offset++;
-        count++;
-      }
-      final nextFloor = oldest(
-        overflow,
-        backlog.isEmpty ? null : backlog.first,
-      );
-      cursor = cursor.copyWith(
-        deferredFloorUid: nextFloor,
-        clearDeferredFloor: nextFloor == null,
-      );
-      try {
-        final consumed = await onOtherMailBatch!(external, cursor);
-        if (consumed.length != external.length) {
-          throw const OtherMailRetryException();
-        }
-        for (var i = 0; i < consumed.length; i++) {
-          if (consumed[i]) handled.add(external[i].uid);
-        }
-      } on OtherMailRetryException catch (error) {
-        if (error.deferredUids.isNotEmpty) {
-          _parkedOtherMail.addAll(error.deferredUids.take(20));
-          offset = batchStart;
-          overflow = previousOverflow;
-          backlog.addAll(batchUids.where(initialBacklog.contains));
-          continue;
-        }
-        final uid = error.uid;
-        if (uid != null && !requested.contains(uid)) {
-          if (_otherMailAttempts.length >= 64 &&
-              !_otherMailAttempts.containsKey(uid)) {
-            _otherMailAttempts.remove(_otherMailAttempts.keys.first);
-          }
-          final attempts = (_otherMailAttempts[uid] ?? 0) + 1;
-          _otherMailAttempts[uid] = attempts;
-          if (attempts >= maxOtherMailAttempts) {
-            if (_parkedOtherMail.length >= 64) {
-              _parkedOtherMail.remove(_parkedOtherMail.first);
-            }
-            _parkedOtherMail.add(uid);
-            onOtherMailGaveUp?.call(uid);
-          }
-        }
-        for (final uid in completed) {
-          _requestedDownloads
-              .remove(uid)
-              ?.completeError(
-                StateError('Could not save this mail. Try again.'),
-              );
-        }
-        if (completed.isNotEmpty || !current()) return true;
-        offset = batchStart;
-        overflow = previousOverflow;
-        backlog.addAll(batchUids.where(initialBacklog.contains));
-        if (uid == null || !_parkedOtherMail.contains(uid)) {
-          final wake = Completer<void>();
-          _wake = wake;
-          await Future.any([wake.future, Future<void>.delayed(storageBackoff)]);
-          storageBackoff = Duration(
-            seconds: min(storageBackoff.inSeconds * 2, 300),
-          );
-        }
-        continue;
-      }
-      if (!current()) return false;
-      _config = cursor;
-      storageBackoff = const Duration(seconds: 2);
-      for (final uid in batchUids) {
-        _parkedOtherMail.remove(uid);
-        _otherMailAttempts.remove(uid);
-      }
-      for (final uid in handled) {
-        try {
-          await client.delete(uid);
-        } on ImapException {
-          /* read-only mailbox */
-        }
-      }
-      for (final uid in completed) {
-        _requestedDownloads.remove(uid)?.complete();
-      }
     }
     return false;
   }

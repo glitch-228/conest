@@ -28,28 +28,18 @@ Widget? deltaListAvatar(MessengerController controller, String seed) {
   if (!seed.startsWith(prefix)) return null;
   final chat = controller.deltaChats.chats[seed.substring(prefix.length)];
   if (chat == null) return null;
-  final bytes = chat.isGroup
-      ? chat.avatar
-      : controller.deltaChats.peers[chat.key]?.avatar;
-  return bytes == null ? null : deltaChatAvatar(controller, chat, radius: 22);
+  return deltaChatAvatar(controller, chat, radius: 22);
 }
 
-Widget deltaChatAvatar(
-  MessengerController controller,
-  DeltaChat chat, {
-  double radius = 20,
-}) {
-  final bytes = chat.isGroup
-      ? chat.avatar
-      : controller.deltaChats.peers[chat.key]?.avatar;
-  return CircleAvatar(
-    radius: radius,
-    backgroundImage: bytes == null ? null : MemoryImage(bytes),
-    child: bytes == null
-        ? Icon(chat.isGroup ? Icons.group_outlined : Icons.person)
-        : null,
+Widget deltaChatAvatar(MessengerController controller, DeltaChat chat, {double radius = 20}) =>
+  ValueListenableBuilder(
+    valueListenable: controller.deltaAvatarFor(chat),
+    builder: (context, bytes, child) => CircleAvatar(
+      radius: radius,
+      backgroundImage: bytes == null ? null : ResizeImage(MemoryImage(bytes), width: (radius * 4).round()),
+      child: bytes == null ? Icon(chat.isGroup ? Icons.group_outlined : Icons.person) : null,
+    ),
   );
-}
 
 Future<void> sendDeltaFileAsking(
   BuildContext context,

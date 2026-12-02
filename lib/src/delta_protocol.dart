@@ -11,6 +11,7 @@ import 'dart:typed_data';
 import 'delta_chats.dart';
 import 'email/carrier_mail.dart' show isPlausibleMailAddress, parseMailAddress;
 import 'email/delta_mail.dart';
+import 'email/delta_cache.dart';
 import 'email/delta_content.dart';
 import 'models.dart' show AttachmentDescriptor;
 
@@ -392,13 +393,8 @@ class DeltaProtocol {
 
   /// Reads one mail from the inbox. Mail that is not Delta Chat's (or not
   /// for this key) is left alone: `consumed` false.
-  Future<DeltaStep> receive(
-    DeltaChats chats,
-    Uint8List raw, {
-    bool allowFiles = true,
-    bool Function(DeltaIncoming mail)? filesAllowed,
-  }) async {
-    final read = await DeltaMail.read(
+  Future<DeltaIncoming?> readMail(DeltaChats chats, Uint8List raw) async {
+    return DeltaMail.read(
       raw,
       key,
       // Only the sender's keys are read, and only when needed.
@@ -419,6 +415,24 @@ class DeltaProtocol {
       ],
       now: _now(),
     );
+  }
+
+  Future<DeltaStep> receive(
+    DeltaChats chats,
+    Uint8List raw, {
+    bool allowFiles = true,
+    bool Function(DeltaIncoming mail)? filesAllowed,
+  }) async {
+    return receiveParsed(chats, await readMail(chats, raw),
+        allowFiles: allowFiles, filesAllowed: filesAllowed);
+  }
+
+  Future<DeltaStep> receiveParsed(
+    DeltaChats chats,
+    DeltaIncoming? read, {
+    bool allowFiles = true,
+    bool Function(DeltaIncoming mail)? filesAllowed,
+  }) async {
     if (read == null || read.from == self) return DeltaStep(chats);
     // Unsupported mixed control/file mail stays on the server intact.
     if (read.files.isNotEmpty &&

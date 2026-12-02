@@ -274,6 +274,8 @@ extension DeltaProtocolContent on DeltaProtocol {
       if (saveFile == null) return DeltaStep(chats, chatKey: chatKey);
       try {
         files.add(await saveFile!(file, chatKey, id, index++));
+      } on DeltaCacheFullException {
+        return DeltaStep(chats, chatKey: chatKey, deferred: true);
       } catch (_) {
         return DeltaStep(chats, chatKey: chatKey, retry: true);
       }

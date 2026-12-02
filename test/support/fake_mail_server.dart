@@ -445,7 +445,7 @@ class FakeMailServer {
           if (from < 1 || end < from || end - from >= 128 ||
               parts.skip(2).join(' ').toUpperCase() != '(UID)') {
             reply('$tag BAD bounded sequence UID fetch required');
-            continue;
+            return;
           }
           final messages = box();
           for (var seq = from; seq <= min(end, messages.length); seq++) {
@@ -519,7 +519,12 @@ class FakeMailServer {
           }
           reply('$tag OK');
         } else if (upper.startsWith('UID EXPUNGE') || upper == 'EXPUNGE') {
-          box().removeWhere((mail) => mail.deleted);
+          final messages = box();
+          for (var i = messages.length - 1; i >= 0; i--) {
+            if (!messages[i].deleted) continue;
+            reply('* ${i + 1} EXPUNGE');
+            messages.removeAt(i);
+          }
           reply('$tag OK');
         } else if (upper == 'IDLE' && idle) {
           idleTag = tag;

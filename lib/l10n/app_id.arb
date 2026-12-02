@@ -1745,5 +1745,12 @@
   "energyBudgetBalanced": "Seimbang",
   "energyBudgetEco": "Hemat: lebih banyak hanya saat mengisi daya",
   "energyBudgetFast": "Cepat",
-  "airtimeBudgetUsed": "Airtime terpakai dalam semenit terakhir: {percent}%"
+  "airtimeBudgetUsed": "Airtime terpakai dalam semenit terakhir: {percent}%",
+  "deltaStorageFull": "Penyimpanan penuh. Kosongkan ruang, lalu unduh pesan ini.",
+  "deltaFreeSpace": "Kosongkan ruang",
+  "deltaSendFailed": "Beberapa pesan tidak dapat dikirim.",
+  "deltaEmailSignInFailed": "Gagal masuk ke email. Periksa akun, lalu coba lagi.",
+  "deltaRetrySending": "Coba kirim lagi",
+  "deltaDeleteLocalFile": "Hapus berkas lokal ini? Ini mungkin satu-satunya salinan.",
+  "deltaDownloadFailed": "Pesan tidak dapat diunduh. Coba Unduh lagi."
 }

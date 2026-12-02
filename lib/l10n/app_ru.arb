@@ -1745,5 +1745,12 @@
   "energyBudgetBalanced": "Сбалансированный",
   "energyBudgetEco": "Эко: больше только при зарядке",
   "energyBudgetFast": "Быстрый",
-  "airtimeBudgetUsed": "Эфирное время за последнюю минуту: {percent}%"
+  "airtimeBudgetUsed": "Эфирное время за последнюю минуту: {percent}%",
+  "deltaStorageFull": "Память заполнена. Освободите место и загрузите сообщение.",
+  "deltaFreeSpace": "Освободить место",
+  "deltaSendFailed": "Некоторые сообщения не отправлены.",
+  "deltaEmailSignInFailed": "Не удалось войти в почту. Проверьте учётную запись и повторите.",
+  "deltaRetrySending": "Повторить отправку",
+  "deltaDeleteLocalFile": "Удалить локальный файл? Это может быть единственная копия.",
+  "deltaDownloadFailed": "Не удалось загрузить сообщение. Повторите загрузку."
 }

@@ -6,8 +6,22 @@ extension DeltaAttachmentsController on MessengerController {
   bool deltaAttachmentAvailableLocally(AttachmentDescriptor descriptor) {
     final stored = _deltaAttachmentDescriptorFor(descriptor.id);
     return stored != null &&
-        jsonEncode(stored.toJson()) == jsonEncode(descriptor.toJson()) &&
+        (identical(stored, descriptor) ||
+            (stored.fileHashBase64 == descriptor.fileHashBase64 &&
+             stored.sizeBytes == descriptor.sizeBytes &&
+             stored.fileName == descriptor.fileName &&
+             stored.mimeType == descriptor.mimeType &&
+             stored.encryptionKeyBase64 == descriptor.encryptionKeyBase64 &&
+             stored.noncePrefixBase64 == descriptor.noncePrefixBase64 &&
+             stored.protocolVersion == descriptor.protocolVersion)) &&
         attachmentAvailableLocally(descriptor.id);
+  }
+
+  List<AttachmentDescriptor> get deltaLocalFiles {
+    _deltaAttachmentDescriptorFor('');
+    final hashes = <String>{};
+    return [for (final file in _deltaDescriptorIndex.values)
+      if (attachmentAvailableLocally(file.id) && hashes.add(file.fileHashBase64)) file];
   }
 
   Iterable<AttachmentDescriptor> get _deltaAttachments sync* {

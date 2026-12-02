@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'carrier_mail.dart';
 import 'mime.dart';
+import 'delta_mail.dart';
 
 /// Untrusted routing hints for mail whose body has not been fetched. They
 /// never establish a peer, group membership, or message authorship.
@@ -12,12 +13,20 @@ class DeferredDeltaMail {
     required this.size,
     this.from = '',
     this.messageId = '',
+    this.firstSeen,
+    this.reason = 'policy',
   });
   static const maxCount = 128;
   final int uid;
   final int size;
   final String from;
   final String messageId;
+  final DateTime? firstSeen;
+  final String reason;
+
+  DeferredDeltaMail withState(DateTime seen, String why) => DeferredDeltaMail(
+    uid: uid, size: size, from: from, messageId: messageId,
+    firstSeen: firstSeen ?? seen, reason: why);
 
   static DeferredDeltaMail fromHeaders(int uid, int size, Uint8List raw) {
     final headers = MimeHeaders.parse(latin1.decode(raw));
@@ -34,6 +43,8 @@ class DeferredDeltaMail {
     'size': size,
     'from': from,
     'messageId': messageId,
+    if (firstSeen != null) 'firstSeen': firstSeen!.toUtc().toIso8601String(),
+    'reason': reason,
   };
   static DeferredDeltaMail? fromJson(Object? json) {
     if (json is! Map<String, dynamic>) return null;
@@ -53,15 +64,20 @@ class DeferredDeltaMail {
         id.length > 256) {
       return null;
     }
-    return DeferredDeltaMail(uid: uid, size: size, from: from, messageId: id);
+    return DeferredDeltaMail(uid: uid, size: size, from: from, messageId: id,
+      firstSeen: json['firstSeen'] is String ? DateTime.tryParse(json['firstSeen']) : null,
+      reason: const {'policy', 'storage', 'failed', 'unsupported', 'budget'}.contains(json['reason']) ? json['reason'] : 'policy');
   }
 }
 
 class FetchedDeltaMail {
-  const FetchedDeltaMail(this.uid, this.raw, {this.userRequested = false});
+  FetchedDeltaMail(this.uid, this.raw, {this.userRequested = false});
   final int uid;
   final Uint8List raw;
   final bool userRequested;
+  bool prepared = false;
+  DeltaIncoming? parsed;
+  int decodedBytes = 0;
 }
 
 String _boundedMailHint(String? value, int limit) {

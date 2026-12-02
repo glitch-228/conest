@@ -5,6 +5,7 @@ class _DeltaPersistenceVault extends _MemoryVaultStore {
   bool failControlSaves = false;
   bool failJoinResponseSaves = false;
   int failedControlSaves = 0;
+  int failedFileSaves = 0;
   String? blockDeltaMessage;
   Completer<void>? deltaWriteStarted;
   Completer<void>? deltaWriteRelease;
@@ -18,7 +19,7 @@ class _DeltaPersistenceVault extends _MemoryVaultStore {
                 (snapshot.networkChats['deltaChat']?['joins'] as List? ??
                         const [])
                     .isEmpty)) &&
-        ((snapshot.carrierAccounts['deltaChats'] as Map?)?['outbox'] as List? ??
+        ((snapshot.carrierAccounts['deltaChats'] as Map?)?['outboxJobs'] as List? ??
                 const [])
             .isNotEmpty) {
       failedControlSaves++;
@@ -57,6 +58,7 @@ class _DeltaPersistenceVault extends _MemoryVaultStore {
                     (m['attachments'] as List? ?? const []).isNotEmpty,
               ),
         )) {
+      failedFileSaves++;
       throw const FileSystemException('simulated Delta vault save failure');
     }
     if (!identical(
@@ -235,11 +237,8 @@ void deltaContentControllerTests() {
         const Duration(minutes: 2),
       );
       await carol.joinDeltaChat(alice.deltaInviteLink!);
-      List<dynamic> outbox() =>
-          (aliceVault._snapshot.carrierAccounts['deltaChats'] as Map)['outbox']
-              as List? ??
-          const [];
-      await until(() => outbox().isNotEmpty);
+      bool pending() => alice.pendingDeltaOutgoingCount > 0;
+      await until(() => pending());
       await until(() => (server.mailboxes[aliceMail] ?? []).isEmpty);
       expect(carol.deltaChats.peers[aliceFp]?.verified, isNot(true));
       alice.dispose();
@@ -256,7 +255,7 @@ void deltaContentControllerTests() {
             (alice.deltaChats.peers[carolFp]?.verified ?? false) &&
             (carol.deltaChats.peers[aliceFp]?.verified ?? false),
       );
-      await until(() => outbox().isEmpty);
+      await until(() => !pending());
     });
 
     test(
@@ -296,11 +295,7 @@ void deltaContentControllerTests() {
         await until(() => carol.deltaChats.peers[aliceFp]?.verified ?? false);
         await until(
           () =>
-              ((aliceVault._snapshot.carrierAccounts['deltaChats']
-                              as Map)['outbox']
-                          as List? ??
-                      const [])
-                  .isEmpty,
+              alice.pendingDeltaOutgoingCount == 0,
         );
       },
     );
@@ -323,22 +318,15 @@ void deltaContentControllerTests() {
         await carol.joinDeltaChat(alice.deltaInviteLink!);
         await until(
           () =>
-              ((aliceVault._snapshot.carrierAccounts['deltaChats']
-                              as Map)['outbox']
-                          as List? ??
-                      const [])
-                  .isNotEmpty,
+              alice.pendingDeltaOutgoingCount > 0,
         );
         await until(() => smtpFailures > 0);
+        clock = clock.add(const Duration(seconds: 2));
         smtpFailure = null;
         await until(() => carol.deltaChats.peers[aliceFp]?.verified ?? false);
         await until(
           () =>
-              ((aliceVault._snapshot.carrierAccounts['deltaChats']
-                              as Map)['outbox']
-                          as List? ??
-                      const [])
-                  .isEmpty,
+              alice.pendingDeltaOutgoingCount == 0,
         );
       },
     );
@@ -435,15 +423,16 @@ void deltaContentControllerTests() {
           await fixture(id: 'replaced@example.org', text: 'in the old mailbox'),
         );
         await vault.deltaWriteStarted!.future;
-        await bob.enableOwnEmailCarrier(
+        final replacing = bob.enableOwnEmailCarrier(
           mail: bobMail,
           password: bob.emailCarrierConfig!.password,
           imapHost: 'different.test',
           smtpHost: 'chat.test',
         );
+        vault.deltaWriteRelease!.complete();
+        await replacing;
         await bob.setCarrierPaused(TransportKind.deltaChat, true);
         final replacement = bob.emailCarrierConfig!;
-        vault.deltaWriteRelease!.complete();
         await Future<void>.delayed(const Duration(milliseconds: 100));
         expect(bob.emailCarrierConfig!.sameMailboxAs(replacement), isTrue);
         expect(bob.emailCarrierConfig!.lastUid, replacement.lastUid);
@@ -456,7 +445,7 @@ void deltaContentControllerTests() {
       (tester) async {
         late DeltaChat placeholder;
         late FakeMail target;
-        final bytes = Uint8List(200000)..[0] = 19;
+        final bytes = Uint8List(1200000)..[0] = 19;
         await tester.runAsync(() async {
           bob.onConnectivityChanged(interfaceLabel: 'mobile');
           server.deliver(
@@ -473,7 +462,7 @@ void deltaContentControllerTests() {
             ),
           );
           await bob.flushPendingChanges();
-          expect(server.fetched, isNot(contains(target.uid)));
+          expect(server.fetched, contains(target.uid));
           expect(target.deleted, isFalse);
           bob.dispose();
           bob = await _createController(
@@ -519,7 +508,7 @@ void deltaContentControllerTests() {
           ),
           bytes,
         );
-        expect(server.fetched.where((uid) => uid == target.uid), hasLength(1));
+        expect(server.fetched.where((uid) => uid == target.uid), hasLength(2));
         expect(bob.emailCarrierConfig!.deferred, isEmpty);
         await tester.pumpWidget(const SizedBox.shrink());
       },
@@ -535,19 +524,19 @@ void deltaContentControllerTests() {
         bobMail,
         await fixture(
           id: 'preset@example.org',
-          files: [DeltaFile(name: 'large.bin', bytes: Uint8List(700000))],
+          files: [DeltaFile(name: 'large.bin', bytes: Uint8List(1200000))],
         ),
       );
       final mail = server.mailboxes[bobMail]!.last;
       await until(
         () => bob.emailCarrierConfig!.deferred.any((m) => m.uid == mail.uid),
       );
-      expect(server.fetched, isNot(contains(mail.uid)));
+      expect(server.fetched, contains(mail.uid));
       expect(mail.deleted, isFalse);
     });
 
     test(
-      'Delta opening a cached file updates the LRU used by admission',
+      'Delta full cache preserves originals and Download resumes after explicit deletion',
       () async {
         bob.deltaAttachmentCacheLimitBytes = 12;
         for (var i = 1; i <= 2; i++) {
@@ -591,13 +580,21 @@ void deltaContentControllerTests() {
             ],
           ),
         );
-        await until(
-          () => bob.deltaChats.chats[aliceFp]!.messages.any(
-            (m) => m.id == 'lru-3@example.org',
-          ),
-        );
+        final incoming = server.mailboxes[bobMail]!.last;
+        await until(() => bob.emailCarrierConfig!.deferred.any((m) => m.uid == incoming.uid));
+        expect(bob.attachmentAvailableLocally(first.id), isTrue);
+        expect(bob.attachmentAvailableLocally(second.id), isTrue);
+        expect(bob.emailCarrierConfig!.deferred.single.reason, 'storage');
+        final pending = bob.deltaChats.chats.values.firstWhere((c) => c.key.startsWith('deferred:')).messages.single;
+        await bob.setAttachmentKeepOffline(second.id, true);
+        await expectLater(bob.evictAttachment(second.id), throwsStateError);
+        await bob.setAttachmentKeepOffline(second.id, false);
+        await bob.evictAttachment(second.id);
+        await bob.downloadDeltaMail(pending);
+        await until(() => bob.deltaChats.chats[aliceFp]!.messages.any((m) => m.id == 'lru-3@example.org'));
         expect(bob.attachmentAvailableLocally(first.id), isTrue);
         expect(bob.attachmentAvailableLocally(second.id), isFalse);
+
       },
     );
 
@@ -731,42 +728,16 @@ void deltaContentControllerTests() {
     }
 
     test(
-      'Delta small metered attachments wait for explicit Download after the bounded control read',
+      'Delta small metered attachments follow the actual document allowance',
       () async {
         bob.onConnectivityChanged(interfaceLabel: 'mobile');
-        server.deliver(
-          bobMail,
-          await fixture(
-            id: 'small-metered@example.org',
-            files: [
-              DeltaFile(
-                name: 'small.bin',
-                bytes: Uint8List.fromList([1, 2, 3, 4]),
-              ),
-            ],
-          ),
-        );
+        server.deliver(bobMail, await fixture(id: 'small-metered@example.org',
+          files: [DeltaFile(name: 'small.bin', bytes: Uint8List.fromList([1, 2, 3, 4]))]));
         final mail = server.mailboxes[bobMail]!.last;
-        await until(
-          () => bob.emailCarrierConfig!.deferred.any((m) => m.uid == mail.uid),
-        );
-        expect(mail.deleted, isFalse);
-        expect(
-          bob.deltaChats.chats[aliceFp]!.messages.where(
-            (m) => m.attachments.isNotEmpty,
-          ),
-          isEmpty,
-        );
-        final message = bob.deltaChats.chats.values
-            .firstWhere((c) => c.key.startsWith('deferred:'))
-            .messages
-            .single;
-        await bob.downloadDeltaMail(message);
-        expect(mail.deleted, isTrue);
-        expect(
-          bob.deltaChats.chats[aliceFp]!.messages.last.attachments,
-          hasLength(1),
-        );
+        await until(() => bob.deltaChats.chats[aliceFp]!.messages.any((m) => m.id == 'small-metered@example.org'));
+        expect(bob.emailCarrierConfig!.deferred, isEmpty);
+        await until(() => mail.deleted);
+        expect(bob.deltaChats.chats[aliceFp]!.messages.last.attachments, hasLength(1));
       },
     );
 
@@ -890,11 +861,12 @@ void deltaContentControllerTests() {
             ],
           ),
         );
-        await until(
-          () => bob.deltaChats.chats[aliceFp]!.messages.any(
-            (m) => m.id == 'new-owner@example.org',
-          ),
-        );
+        final incoming = server.mailboxes[bobMail]!.last;
+        await until(() => bob.emailCarrierConfig!.deferred.any((m) => m.uid == incoming.uid));
+        expect(bob.attachmentAvailableLocally(delta.id), isTrue);
+        await bob.evictAttachment(delta.id);
+        final placeholder = bob.deltaChats.chats.values.firstWhere((c) => c.key.startsWith('deferred:')).messages.single;
+        await bob.downloadDeltaMail(placeholder);
         expect(bob.attachmentAvailableLocally(delta.id), isFalse);
         expect(await File(conestPath).readAsBytes(), bytes);
       },
@@ -1283,7 +1255,7 @@ void deltaContentControllerTests() {
     );
 
     test(
-      'unsaved file keeps its UID and retries after storage recovers',
+      'unsaved file keeps its UID and resumes after a storage event',
       () async {
         final photo = Uint8List.fromList(
           img.encodePng(img.Image(width: 3, height: 2)),
@@ -1296,7 +1268,7 @@ void deltaContentControllerTests() {
         await until(() => server.mailboxes[bobMail]?.any(isFile) ?? false);
         final uid = server.mailboxes[bobMail]!.firstWhere(isFile).uid;
         await until(
-          () => server.fetched.where((value) => value == uid).length >= 2,
+          () => bob.emailCarrierConfig!.deferred.any((m) => m.uid == uid),
         );
         expect(
           bob.deltaChats.chats[aliceFp]!.messages.where(
@@ -1304,12 +1276,13 @@ void deltaContentControllerTests() {
           ),
           isEmpty,
         );
-        expect(bob.emailCarrierConfig!.lastUid, lessThan(uid));
+        expect(bob.emailCarrierConfig!.deferred.single.reason, 'storage');
         expect(
           server.mailboxes[bobMail]!.where((m) => m.uid == uid),
           hasLength(1),
         );
         storageFails = false;
+        bob.onConnectivityChanged(interfaceLabel: 'wifi');
         await until(
           () => bob.deltaChats.chats[aliceFp]!.messages.any(
             (m) => m.attachments.isNotEmpty,
@@ -1320,7 +1293,7 @@ void deltaContentControllerTests() {
         );
         expect(
           server.fetched.where((value) => value == uid).length,
-          greaterThanOrEqualTo(2),
+          2,
         );
       },
     );
@@ -1343,7 +1316,7 @@ void deltaContentControllerTests() {
         await until(() => server.mailboxes[bobMail]?.any(isFile) ?? false);
         final uid = server.mailboxes[bobMail]!.firstWhere(isFile).uid;
         await until(
-          () => server.fetched.where((value) => value == uid).length >= 2,
+          () => vault.failedFileSaves >= 1,
         );
         expect(
           server.mailboxes[bobMail]!.where((m) => m.uid == uid),
@@ -1417,11 +1390,12 @@ void deltaContentControllerTests() {
         release.complete();
         await failedSetting!;
         await until(
-          () => server.fetched.where((value) => value == uid).length >= 2,
+          () => bob.emailCarrierConfig!.deferred.any((m) => m.uid == uid),
         );
-        expect(bob.emailCarrierConfig!.lastUid, lessThan(uid));
+        expect(bob.emailCarrierConfig!.deferred.single.uid, uid);
         expect(target.deleted, isFalse);
         storageFails = false;
+        bob.onConnectivityChanged(interfaceLabel: 'wifi');
         await until(() => target.deleted);
         final persisted = DeltaChats.fromJson(
           vault._snapshot.networkChats['deltaChat'],

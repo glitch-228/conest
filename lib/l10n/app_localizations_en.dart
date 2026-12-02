@@ -6562,4 +6562,29 @@ class AppLocalizationsEn extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return 'Airtime used in the last minute: $percent%';
   }
+
+  @override
+  String get deltaStorageFull =>
+      'Storage full. Free up space, then download this message.';
+
+  @override
+  String get deltaFreeSpace => 'Free up space';
+
+  @override
+  String get deltaSendFailed => 'Some messages could not be sent.';
+
+  @override
+  String get deltaEmailSignInFailed =>
+      'Email sign-in failed. Check the account, then retry.';
+
+  @override
+  String get deltaRetrySending => 'Retry sending';
+
+  @override
+  String get deltaDeleteLocalFile =>
+      'Delete this local file? It may be the only copy.';
+
+  @override
+  String get deltaDownloadFailed =>
+      'Message could not be downloaded. Try Download again.';
 }

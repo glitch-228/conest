@@ -54,6 +54,8 @@ class ImapClient {
   int _tag = 0;
   Set<String> _capabilities = const {};
   bool _newMail = false;
+  int _messageCount = 0;
+  int _sequenceEpoch = 0;
 
   bool get supportsIdle => _capabilities.contains('IDLE');
   bool get supportsUidPlus => _capabilities.contains('UIDPLUS');
@@ -114,6 +116,45 @@ class ImapClient {
     }
     uids.sort();
     return uids;
+  }
+
+  /// Bounded message-count discovery, including classic mail. Sequence
+  /// numbers follow UID order even when the UID space is sparse (RFC 3501).
+  /// EXPUNGE invalidates a binary-search position, so restart if announced.
+  Future<List<int>> uidPageAfter(int after, {int limit = 128}) async {
+    if (limit < 1 || limit > 128) throw ArgumentError.value(limit);
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final epoch = _sequenceEpoch;
+      final count = _messageCount;
+      if (count == 0) return const [];
+      var lo = 1, hi = count + 1;
+      if (after > 0) {
+        while (lo < hi) {
+          final mid = (lo + hi) ~/ 2;
+          if (mid > count) break;
+          final rows = await _command('FETCH $mid (UID)');
+          final uid = rows.map((r) => _uidOf(r.text)).nonNulls.firstOrNull;
+          if (epoch != _sequenceEpoch || uid == null) break;
+          if (uid <= after) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+      }
+      if (epoch != _sequenceEpoch) continue;
+      if (lo > count) return const [];
+      final end = min(count, lo + limit - 1);
+      final rows = await _command('FETCH $lo:$end (UID)');
+      if (epoch != _sequenceEpoch) continue;
+      final result = <int>{
+        for (final row in rows)
+          if (_uidOf(row.text) case final uid? when uid > after) uid,
+      }.toList()..sort();
+      if (result.length > limit) throw const ImapException('UID page overflow');
+      return result;
+    }
+    throw const ImapException('mailbox changed during UID discovery');
   }
 
   /// The size of message [uid], or null when it is gone.
@@ -237,6 +278,7 @@ class ImapClient {
       if (line.startsWith('+')) break;
       if (line.startsWith('$tag ')) throw ImapException('IDLE refused: $line');
       // Untagged news before the continuation still counts.
+      _recordMailboxUpdate(line);
       if (_isExists(line)) arrived = true;
     }
     final deadline = DateTime.now().add(timeout);
@@ -254,7 +296,8 @@ class ImapClient {
       if (left <= Duration.zero) break;
       try {
         final line = await _reader.readLine(timeout: left);
-        if (_isExists(line)) arrived = true;
+        _recordMailboxUpdate(line);
+      if (_isExists(line)) arrived = true;
       } on TimeoutException {
         break;
       }
@@ -307,11 +350,23 @@ class ImapClient {
         return responses;
       }
       // New mail announced in the middle of another command.
-      if (_isExists(response.text)) _newMail = true;
+      _recordMailboxUpdate(response.text);
       if (responses.length >= _maxResponses) {
         throw const ImapException('too many responses');
       }
       responses.add(response);
+    }
+  }
+
+  void _recordMailboxUpdate(String line) {
+    final exists = RegExp(r'^\* (\d+) EXISTS').firstMatch(line);
+    if (exists != null) {
+      _messageCount = int.parse(exists.group(1)!);
+      _newMail = true;
+    }
+    if (RegExp(r'^\* \d+ EXPUNGE').hasMatch(line)) {
+      _messageCount = max(0, _messageCount - 1);
+      _sequenceEpoch++;
     }
   }
 

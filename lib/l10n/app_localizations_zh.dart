@@ -6278,4 +6278,25 @@ class AppLocalizationsZh extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return '最近一分钟已用空中时间：$percent%';
   }
+
+  @override
+  String get deltaStorageFull => '存储空间已满。请释放空间后下载此消息。';
+
+  @override
+  String get deltaFreeSpace => '释放空间';
+
+  @override
+  String get deltaSendFailed => '部分消息未能发送。';
+
+  @override
+  String get deltaEmailSignInFailed => '邮件登录失败。请检查账户后重试。';
+
+  @override
+  String get deltaRetrySending => '重试发送';
+
+  @override
+  String get deltaDeleteLocalFile => '删除此本地文件？这可能是唯一的副本。';
+
+  @override
+  String get deltaDownloadFailed => '无法下载消息。请再次尝试下载。';
 }

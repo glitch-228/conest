@@ -40,6 +40,7 @@ import 'nostr/nip17.dart';
 import 'nostr/nip19.dart';
 import 'nostr_chats.dart';
 import 'delta_chats.dart';
+import 'delta_avatar_cache.dart';
 import 'delta_protocol.dart';
 import 'email/pgp.dart';
 import 'email/delta_content.dart';
@@ -6827,6 +6828,11 @@ class MessengerController extends ChangeNotifier {
   Future<DeltaOutboxStore>? _deltaOutboxOpening;
   DeltaOutboxStore? _deltaOutbox;
   int _deltaEpoch = 0;
+  final DeltaAvatarCache _deltaAvatars = DeltaAvatarCache();
+  ValueListenable<Uint8List?> deltaAvatarFor(DeltaChat chat) =>
+      _deltaAvatars.request(chat.isGroup ? chat.avatarSource : deltaChats.peers[chat.key]?.avatarSource);
+  (EmailCarrierConfig, String)? _deltaDeferredNamespace;
+  (DeltaChats, Set<String>)? _deltaTrustedHints;
   DateTime? _deltaOutboxWakeAt;
   final Set<String> _deltaFailedChats = {};
   int _deltaOutboxIOFailures = 0;
@@ -6953,11 +6959,14 @@ class MessengerController extends ChangeNotifier {
     bool retryMailOnSaveFailure = false,
     EmailCarrierConfig? mailCursor,
   }) {
+    final requestedEpoch = _deltaEpoch;
     final result = _deltaQueue.then((_) async {
+      if (requestedEpoch != _deltaEpoch || _disposed) throw const OtherMailRetryException();
       final DeltaProtocol? protocol;
       try {
         protocol = await _startDeltaChat();
         await flushPendingChanges();
+        if (requestedEpoch != _deltaEpoch || _disposed) throw const OtherMailRetryException();
       } catch (_) {
         if (retryMailOnSaveFailure) throw const OtherMailRetryException();
         rethrow;
@@ -6968,8 +6977,9 @@ class MessengerController extends ChangeNotifier {
       } catch (_) {
         if (!retryMailOnSaveFailure) rethrow;
       }
+      if (requestedEpoch != _deltaEpoch || _disposed) throw const OtherMailRetryException();
       final account = _deltaConfig?['addr'];
-      final epoch = _deltaEpoch;
+      final epoch = requestedEpoch;
       final tokens = protocol.tokens;
       final rollback = protocol.rollbackPoint();
       late final DeltaStep step;
@@ -6981,6 +6991,10 @@ class MessengerController extends ChangeNotifier {
         }
         outgoing = await _prepareDeltaOutgoing(step, remote: retryMailOnSaveFailure);
         if (epoch != _deltaEpoch || !deltaChatEnabled) throw const OtherMailRetryException();
+        if (mailCursor != null && identical(step.chats, deltaChats) &&
+            outgoing == null && protocol.tokens == tokens && !step.consumed) {
+          await _saveDeltaMailPosition(mailCursor);
+        } else {
         await _saveDeltaChats(
           mailCursor == null
               ? step.chats
@@ -6989,6 +7003,7 @@ class MessengerController extends ChangeNotifier {
           tokens: protocol.tokens == tokens ? null : protocol.tokens,
           outgoing: outgoing,
         );
+        }
       } catch (error) {
         if (outgoing != null) {
           await _deltaOutbox?.abort(outgoing).catchError((Object _) {});
@@ -8939,7 +8954,10 @@ class MessengerController extends ChangeNotifier {
       readTimeout: emailReadTimeout,
       onOtherMail: _onOtherMail,
       onOtherMailBatch: _onDeltaMailBatch,
-      deferOtherMail: _deferDeltaMail,
+      otherMailEnabled: () => deltaChatEnabled,
+      prepareOtherMail: _prepareDeltaMail,
+      allowClassification: _allowDeltaClassification,
+      classificationMaxBytes: _deltaClassificationCeiling,
       onOtherMailGaveUp: (_) {
         recordError(
           'delta',
@@ -11974,11 +11992,13 @@ class MessengerController extends ChangeNotifier {
     );
     final refusalsChanged =
         me.connectivity.contentRefusals != prefs.contentRefusals;
+    final deltaPolicyChanged = me.connectivity.autoDownloadPreset != prefs.autoDownloadPreset;
     // The settings shared with own devices: a change here is told to them.
     final tellSettings = _sharedSettingsChanged(me.connectivity, prefs);
     if (tellSettings) prefs = prefs.copyWith(settingsChangedAt: _now().toUtc());
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
     if (tellSettings) _tellSharedSettings(prefs);
+    if (deltaPolicyChanged) _emailChannel?.retryPendingMail();
     if (restartNative) {
       await _stopTransportRegistry();
     }
@@ -16194,8 +16214,16 @@ class MessengerController extends ChangeNotifier {
   Future<void> evictAttachment(String attachmentId) async {
     final descriptor = attachmentDescriptorFor(attachmentId);
     if (descriptor == null) return;
+    final epoch = _deltaEpoch;
+    final delta = _deltaAttachmentDescriptorFor(attachmentId) != null;
+    final cache = await _attachmentCacheFile(attachmentId);
+    if (delta && epoch != _deltaEpoch) throw StateError('Delta account changed.');
+    final separateDelta = delta && p.basename(cache.path).startsWith('delta-');
     final sameContent = <String>{
-      for (final conversation in _snapshot.conversations)
+      descriptor.id,
+      if (delta) for (final file in _deltaAttachments)
+        if (file.fileHashBase64 == descriptor.fileHashBase64) file.id,
+      if (!separateDelta) for (final conversation in _snapshot.conversations)
         for (final message in conversation.messages)
           if (message.attachment?.fileHashBase64 == descriptor.fileHashBase64)
             message.attachment!.id,
@@ -16217,7 +16245,7 @@ class MessengerController extends ChangeNotifier {
         'This attachment is saved or marked Keep offline and cannot be evicted.',
       );
     }
-    if (_archiveHoldsAttachment(attachmentId, descriptor.fileHashBase64)) {
+    if (!separateDelta && _archiveHoldsAttachment(attachmentId, descriptor.fileHashBase64)) {
       throw StateError(
         'This file belongs to an archive of old chats and cannot be evicted.',
       );
@@ -16237,7 +16265,6 @@ class MessengerController extends ChangeNotifier {
         'This attachment still has an active transfer session ($activeStates).',
       );
     }
-    final cache = await _attachmentCacheFile(attachmentId);
     if (_deltaAttachmentDescriptorFor(attachmentId) != null) {
       await (await _openDeltaFileCache()).delete(p.basename(cache.path), () async {
         if (await cache.exists()) await cache.delete();
@@ -18064,6 +18091,7 @@ class MessengerController extends ChangeNotifier {
         : normalizedLabel.contains('mobile')
         ? NetworkCostClass.metered
         : NetworkCostClass.unmetered;
+    _emailChannel?.retryPendingMail();
     _wakeBlobWaiters();
     appendDebugLog(
       'Connectivity changed ($label) — kicking active transfers + polling.',

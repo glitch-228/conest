@@ -364,3 +364,8 @@ Progress 2026-11-02: reread the approved design review and formatter warning. Th
 - Large MIME/file worker transfers now use TransferableTypedData in both directions; incoming avatar sanitation is performed in the parser worker. The actual 20 MiB encrypted-file regression passes. Avatar widget preparation is still pending.
 - G8 is available as reviewed origin/agent/g8-gate-regressions at 5a1ebc0, but is not on the current feature base. Integrate it into this task branch for the approved inbound prerequisite without modifying its branch; the maintainer retains control of merging feature/matrix-client. Final base integration/qualification remains required.
 - Still required: connect durable outbox/manifest/failure UI and lifecycle, bounded UID discovery and retained retries, preset/policy events plus durable metered budget, prepared avatar listenables/config cache, interoperability fixtures, storage-full actions, sabotage proofs, cleanup of review/, full-suite/analyzer/qualified CI and final independent review. Current green tests are component checkpoints, not a handoff.
+
+
+### WIP publication checkpoint — 2 December 2026
+
+Preserved the outstanding Delta Chat receive/download/avatar/outbox/storage UI and translation work at the user's request. This is a work-in-progress snapshot, not completion of the review or qualification. The existing fix-round design/review requirements remain; no new tests, builds or CI were run for this publication-only checkpoint. Source and test edits were preserved without implementation changes.

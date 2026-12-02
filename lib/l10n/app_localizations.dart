@@ -10598,6 +10598,48 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Airtime used in the last minute: {percent}%'**
   String airtimeBudgetUsed(int percent);
+
+  /// No description provided for @deltaStorageFull.
+  ///
+  /// In en, this message translates to:
+  /// **'Storage full. Free up space, then download this message.'**
+  String get deltaStorageFull;
+
+  /// No description provided for @deltaFreeSpace.
+  ///
+  /// In en, this message translates to:
+  /// **'Free up space'**
+  String get deltaFreeSpace;
+
+  /// No description provided for @deltaSendFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Some messages could not be sent.'**
+  String get deltaSendFailed;
+
+  /// No description provided for @deltaEmailSignInFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Email sign-in failed. Check the account, then retry.'**
+  String get deltaEmailSignInFailed;
+
+  /// No description provided for @deltaRetrySending.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry sending'**
+  String get deltaRetrySending;
+
+  /// No description provided for @deltaDeleteLocalFile.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete this local file? It may be the only copy.'**
+  String get deltaDeleteLocalFile;
+
+  /// No description provided for @deltaDownloadFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Message could not be downloaded. Try Download again.'**
+  String get deltaDownloadFailed;
 }
 
 class _AppLocalizationsDelegate

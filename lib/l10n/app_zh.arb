@@ -1745,5 +1745,12 @@
   "energyBudgetBalanced": "均衡",
   "energyBudgetEco": "节能：仅在充电时增加",
   "energyBudgetFast": "快速",
-  "airtimeBudgetUsed": "最近一分钟已用空中时间：{percent}%"
+  "airtimeBudgetUsed": "最近一分钟已用空中时间：{percent}%",
+  "deltaStorageFull": "存储空间已满。请释放空间后下载此消息。",
+  "deltaFreeSpace": "释放空间",
+  "deltaSendFailed": "部分消息未能发送。",
+  "deltaEmailSignInFailed": "邮件登录失败。请检查账户后重试。",
+  "deltaRetrySending": "重试发送",
+  "deltaDeleteLocalFile": "删除此本地文件？这可能是唯一的副本。",
+  "deltaDownloadFailed": "无法下载消息。请再次尝试下载。"
 }

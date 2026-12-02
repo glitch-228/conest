@@ -6696,4 +6696,29 @@ class AppLocalizationsRu extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return 'Эфирное время за последнюю минуту: $percent%';
   }
+
+  @override
+  String get deltaStorageFull =>
+      'Память заполнена. Освободите место и загрузите сообщение.';
+
+  @override
+  String get deltaFreeSpace => 'Освободить место';
+
+  @override
+  String get deltaSendFailed => 'Некоторые сообщения не отправлены.';
+
+  @override
+  String get deltaEmailSignInFailed =>
+      'Не удалось войти в почту. Проверьте учётную запись и повторите.';
+
+  @override
+  String get deltaRetrySending => 'Повторить отправку';
+
+  @override
+  String get deltaDeleteLocalFile =>
+      'Удалить локальный файл? Это может быть единственная копия.';
+
+  @override
+  String get deltaDownloadFailed =>
+      'Не удалось загрузить сообщение. Повторите загрузку.';
 }

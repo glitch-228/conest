@@ -1745,5 +1745,12 @@
   "energyBudgetBalanced": "متعادل",
   "energyBudgetEco": "صرفه‌جویی: بیشتر فقط هنگام شارژ",
   "energyBudgetFast": "سریع",
-  "airtimeBudgetUsed": "زمان پخش مصرف‌شده در دقیقهٔ گذشته: {percent}٪"
+  "airtimeBudgetUsed": "زمان پخش مصرف‌شده در دقیقهٔ گذشته: {percent}٪",
+  "deltaStorageFull": "فضای ذخیره‌سازی پر است. فضا آزاد کنید و سپس این پیام را بارگیری کنید.",
+  "deltaFreeSpace": "آزاد کردن فضا",
+  "deltaSendFailed": "برخی پیام‌ها ارسال نشدند.",
+  "deltaEmailSignInFailed": "ورود به ایمیل ناموفق بود. حساب را بررسی و دوباره تلاش کنید.",
+  "deltaRetrySending": "تلاش دوباره برای ارسال",
+  "deltaDeleteLocalFile": "این فایل محلی حذف شود؟ ممکن است تنها نسخه باشد.",
+  "deltaDownloadFailed": "بارگیری پیام ناموفق بود. دوباره بارگیری را امتحان کنید."
 }

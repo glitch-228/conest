@@ -145,6 +145,7 @@ class DeltaOutboxStore {
 
   int get count => _ready.length;
   List<DeltaMailJob> get jobs => [for (final id in _ready) ?_jobs[id]];
+  List<DeltaMailJob> get retainedJobs => _jobs.values.toList();
   List<DeltaMailFailure> get failures => List.unmodifiable(_failures);
   Set<String> get ids => Set.of(_ready);
   bool ownsStage(DeltaOutboxStage stage) => identical(_stage, stage);
@@ -321,8 +322,12 @@ class DeltaOutboxStore {
         }
         if (to.isEmpty) continue;
         bool fits() {
+          // Published payloads replaced by this stage still exist until the
+          // vault commits. Include them in the physical staging ceiling.
+          final retainedBytes = _jobs.values.fold<int>(0, (n, j) => n + j.size);
           final rows = [for (final id in chosen) _jobs[id]!];
-          return chosen.length < maxJobs &&
+          return retainedBytes + inputSize <= payloadLimit &&
+              chosen.length < maxJobs &&
               rows.fold<int>(0, (n, j) => n + j.size) + inputSize <=
                   payloadLimit &&
               (draft.remote
@@ -451,6 +456,16 @@ class DeltaOutboxStore {
       rethrow;
     }
   });
+
+  Future<void> reconcilePublication(Set<String> published) async {
+    final stage = _stage;
+    if (stage == null) return;
+    if (stage.ids.length == published.length && stage.ids.containsAll(published)) {
+      await publish(stage);
+    } else {
+      await abort(stage);
+    }
+  }
 
   Future<void> publish(DeltaOutboxStage stage) => _serial(() async {
     if (!identical(_stage, stage)) {

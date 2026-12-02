@@ -6559,4 +6559,29 @@ class AppLocalizationsId extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return 'Airtime terpakai dalam semenit terakhir: $percent%';
   }
+
+  @override
+  String get deltaStorageFull =>
+      'Penyimpanan penuh. Kosongkan ruang, lalu unduh pesan ini.';
+
+  @override
+  String get deltaFreeSpace => 'Kosongkan ruang';
+
+  @override
+  String get deltaSendFailed => 'Beberapa pesan tidak dapat dikirim.';
+
+  @override
+  String get deltaEmailSignInFailed =>
+      'Gagal masuk ke email. Periksa akun, lalu coba lagi.';
+
+  @override
+  String get deltaRetrySending => 'Coba kirim lagi';
+
+  @override
+  String get deltaDeleteLocalFile =>
+      'Hapus berkas lokal ini? Ini mungkin satu-satunya salinan.';
+
+  @override
+  String get deltaDownloadFailed =>
+      'Pesan tidak dapat diunduh. Coba Unduh lagi.';
 }

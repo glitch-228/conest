@@ -6687,4 +6687,28 @@ class AppLocalizationsAr extends AppLocalizations {
   String airtimeBudgetUsed(int percent) {
     return 'زمن البث المستخدم في آخر دقيقة: $percent%';
   }
+
+  @override
+  String get deltaStorageFull =>
+      'مساحة التخزين ممتلئة. أفرغ بعض المساحة ثم نزّل هذه الرسالة.';
+
+  @override
+  String get deltaFreeSpace => 'إفراغ مساحة';
+
+  @override
+  String get deltaSendFailed => 'تعذّر إرسال بعض الرسائل.';
+
+  @override
+  String get deltaEmailSignInFailed =>
+      'فشل تسجيل الدخول إلى البريد. تحقّق من الحساب ثم أعد المحاولة.';
+
+  @override
+  String get deltaRetrySending => 'إعادة محاولة الإرسال';
+
+  @override
+  String get deltaDeleteLocalFile =>
+      'هل تريد حذف هذا الملف المحلي؟ قد يكون النسخة الوحيدة.';
+
+  @override
+  String get deltaDownloadFailed => 'تعذّر تنزيل الرسالة. حاول التنزيل مجددًا.';
 }
