@@ -1,0 +1,12 @@
+# Recovery handoff — 2 December 2026
+
+Publishable work is preserved on separate branches; no feature was merged into main, integration or a release branch during this recovery.
+
+- Android bootstrap: `agent/android-context-bootstrap` at `fc8d49a`; debug run [46701384375](https://github.com/glitch-228/conest/actions/runs/46701384375), build 334, passed all 14 jobs. Missing-context negative control failed as expected; corrected cold starts and headless-service restore passed. Two source-equivalent physical debug-app cold starts created invites with native Iroh running and no new native panic. Headless checks establish service survival/no new panic, not an explicit native-Iroh-running assertion.
+- M33 own-device sync: `agent/m33-own-device-sync` at `7686625`; [debug CI](https://github.com/glitch-228/conest/actions/runs/46700072169) passed. Local suite: 2,479 passes, 24 skips, only the documented local native-Iroh failure. Settings setters/per-key clocks, repair convergence and the relay-blob test observation race are corrected; original independent review is retained.
+- M38: `agent/m38-stealth` at `779d0fc`; [debug CI](https://github.com/glitch-228/conest/actions/runs/46656616162) passed. Borrowed-route performance still misses the planned desktop target; automatic enablement and phone qualification remain separate decisions.
+- G9: updated `agent/g9-gate-308` handoff records the build-326 comparison and corrected build-334 quick gate. The gate remains failed: Linux handling tails/readiness and Nostr/email deadlines need diagnosis. Do not infer an email-routing cause or promote a release from the current measurements. Next is reviewed bounded diagnostic instrumentation and independently verified lab readiness, not a speculative delivery change.
+- M24c: the existing `agent/m24c-delta-leftovers` branch preserves its pending source/tests/translations as WIP. It is not a reviewed/qualified final implementation and needs reconciliation with its existing design review before merge.
+- M29 and M54a remain separate reviewed feature branches; their previously recorded device/group qualification requirements still apply.
+
+The local private restore point and publication bundles are intentionally not stored in Git. Consult the private recovery journal on the original machine for exact restore manifests, full lab evidence, ownership and checkpoint hashes. Historical workspace design notes are under `docs/recovery/workspace-20261202/root-notes/`.
