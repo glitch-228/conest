@@ -898,6 +898,9 @@ void main() {
     expect(chats.peers[fp(alice)]!.avatar, photo);
     expect(chats.chats[groupKey]!.avatar, photo);
     final restored = DeltaChats.fromJson(chats.toJson());
+    expect(restored.chats[groupKey]!.avatar, isNull);
+    expect(restored.chats[groupKey]!.avatarSource, isNotNull);
+    await restored.chats[groupKey]!.prepareAvatar();
     expect(restored.chats[groupKey]!.avatar, photo);
     await receive(
       await coreMail(

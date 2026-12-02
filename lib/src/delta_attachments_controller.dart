@@ -175,7 +175,7 @@ extension DeltaAttachmentsController on MessengerController {
       if (!await cache.exists()) {
       final capacity = await _storageCapacityProvider(root.path);
       if (!_canAllocateStorage(capacity, file.bytes.length)) {
-        throw StateError('Not enough free storage.');
+        throw const DeltaCacheFullException();
       }
       final temporary = File(
         p.join(directory.path, '${_randomId('delta')}.tmp'),

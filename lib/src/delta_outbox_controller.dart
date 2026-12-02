@@ -132,6 +132,9 @@ extension DeltaOutboxController on MessengerController {
 
   int get pendingDeltaOutgoingCount => _deltaOutbox?.jobs.length ?? _publishedDeltaJobs.length;
 
+  @visibleForTesting
+  DateTime? get deltaOutgoingNextDeadlineForTesting => _deltaOutbox?.nextDeadline;
+
   bool get deltaSmtpSignInRequired => emailCarrierConfig?.smtpAuthSuspended ?? false;
 
   bool deltaSendFailed(String chatKey) => _deltaFailedChats.contains(chatKey);

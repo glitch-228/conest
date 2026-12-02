@@ -25268,6 +25268,9 @@ void main() {
       final bobId = bob.identity!.deviceId;
       String? id;
       BlockSourceSet? sources;
+      final blobSource = BlockSource.relayBlob(
+        alice.identity!.configuredRelays.first.routeKey,
+      );
       await _waitForIroh(
         () {
           unawaited(alice.pollNow());
@@ -25281,12 +25284,15 @@ void main() {
           }
           unawaited(bob.pollNow());
           sources = id == null ? null : alice.blockSourcesForTesting(id!);
-          return sources != null && sources!.sources.length > 1;
+          // A fast fake can already have returned corrupt bytes and been
+          // dropped before this observation. Either state proves the relay
+          // was tried; the integrity assertion below still requires drop.
+          return sources != null &&
+              (sources!.contains(blobSource) || sources!.wasDropped(blobSource));
         },
         timeout: const Duration(seconds: 45),
         reason: 'the relay did not become a source',
       );
-      final blobSource = sources!.sources.last;
       expect(blobSource.route, SourceRoute.relayBlob);
       await _waitForIroh(
         () {
@@ -31334,7 +31340,11 @@ void main() {
       final parkedHere = aliceFirst ? alice : bob;
       for (
         var i = 0;
-        i < 40 && parkedHere.parkedUnreadableCountForTesting == 0;
+        i < 40 &&
+            (parkedHere.parkedUnreadableCountForTesting == 0 ||
+                // (A route update ahead of its bundle parks first; wait for
+                // the hello this test is about.)
+                !relay.storedEnvelopes.any((e) => e.kind == 'ratchet_hello'));
         i++
       ) {
         clock = clock.add(const Duration(minutes: 1));
@@ -31423,8 +31433,9 @@ void main() {
     RelayEnvelope garbagePreKey(
       MessengerController to,
       MessengerController from,
-      String id,
-    ) => RelayEnvelope(
+      String id, {
+      DateTime? at,
+    }) => RelayEnvelope(
       protocolVersion: 3,
       kind: 'ratchet_hello',
       messageId: id,
@@ -31432,7 +31443,7 @@ void main() {
       senderAccountId: from.identity!.accountId,
       senderDeviceId: from.identity!.deviceId,
       recipientDeviceId: to.identity!.deviceId,
-      createdAt: DateTime.now().toUtc(),
+      createdAt: at ?? DateTime.now().toUtc(),
       ciphertextBase64: base64Encode(utf8.encode('x')),
       ratchetType: 0,
     );
@@ -31490,7 +31501,9 @@ void main() {
       addTearDown(bob.dispose);
       relay.shouldFailStore = (_, _, _, _, e) => e.kind == 'ratchet_bundle';
       await _pairControllers(alice, bob);
-      await alice.processEnvelopesForTesting([garbagePreKey(alice, bob, 'h1')]);
+      await alice.processEnvelopesForTesting([
+        garbagePreKey(alice, bob, 'h1', at: clock),
+      ]);
       final first = alice.firstParkedAtForTesting;
       expect(first, isNotNull);
       for (var i = 0; i < 2; i++) {
@@ -31505,7 +31518,9 @@ void main() {
       await alice.settleReplaysForTesting();
       expect(alice.parkedUnreadableCountForTesting, 0, reason: 'no cap');
       // Old ones go on load.
-      await alice.processEnvelopesForTesting([garbagePreKey(alice, bob, 'h2')]);
+      await alice.processEnvelopesForTesting([
+        garbagePreKey(alice, bob, 'h2', at: clock),
+      ]);
       expect(alice.parkedUnreadableCountForTesting, 1);
       alice.dispose();
       clock = clock.add(const Duration(hours: 25));

@@ -102,7 +102,7 @@ void main() {
 
   test(
     'restoring legacy avatar stores shares count and preserves trusted priorities',
-    () {
+    () async {
       final avatar = Uint8List.fromList(
         img.encodePng(img.Image(width: 2, height: 2)),
       );
@@ -124,6 +124,16 @@ void main() {
         },
       );
       final store = DeltaChats.fromJson(old.toJson());
+      // Startup retains bounded encoded sources without eager image work.
+      expect(images(store), isEmpty);
+      expect(
+        store.peers.values.where((peer) => peer.avatarSource != null),
+        isNotEmpty,
+      );
+      await Future.wait([
+        for (final peer in store.peers.values) peer.prepareAvatar(),
+        for (final chat in store.chats.values) chat.prepareAvatar(),
+      ]);
       bounded(store);
       expect(images(store), hasLength(DeltaChats.maxAvatars));
       expect(store.peers[fingerprint(900)]!.avatar, avatar);
@@ -134,7 +144,7 @@ void main() {
     },
   );
 
-  test('restoring legacy large avatars enforces one encoded byte budget', () {
+  test('restoring legacy large avatars enforces one encoded byte budget', () async {
     final random = Random(24);
     final image = img.Image(width: 240, height: 240, numChannels: 3);
     for (final pixel in image) {
@@ -156,6 +166,15 @@ void main() {
       },
     );
     final store = DeltaChats.fromJson(old.toJson());
+    expect(images(store), isEmpty);
+    expect(
+      store.peers.values.where((peer) => peer.avatarSource != null),
+      isNotEmpty,
+    );
+    await Future.wait([
+      for (final peer in store.peers.values) peer.prepareAvatar(),
+      for (final chat in store.chats.values) chat.prepareAvatar(),
+    ]);
     bounded(store);
     expect(images(store), isNotEmpty);
     expect(images(store).length, lessThan(70));

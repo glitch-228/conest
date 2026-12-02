@@ -226,6 +226,7 @@ void deltaContentControllerTests() {
       final carol = await _createController(
         relayClient: _FakeRelayClient(),
         displayName: 'Carol',
+        nowProvider: () => clock,
         mailConnector: server.connect,
       );
       addTearDown(carol.dispose);
@@ -241,12 +242,19 @@ void deltaContentControllerTests() {
       await until(() => pending());
       await until(() => (server.mailboxes[aliceMail] ?? []).isEmpty);
       expect(carol.deltaChats.peers[aliceFp]?.verified, isNot(true));
+      // A refused turn persists its deadline asynchronously. Restart only
+      // after that boundary, then advance the same clock beyond the refusal.
+      await until(
+        () => alice.deltaOutgoingNextDeadlineForTesting?.isAfter(clock) ?? false,
+      );
       alice.dispose();
+      clock = clock.add(const Duration(minutes: 3));
       alice = await _createController(
         relayClient: _FakeRelayClient(),
         displayName: 'Alice',
         vaultStore: aliceVault,
         createIdentity: false,
+        nowProvider: () => clock,
         mailConnector: server.connect,
         attachmentRootProvider: () async => Directory('${root.path}/alice'),
       );

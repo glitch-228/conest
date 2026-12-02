@@ -369,3 +369,19 @@ Progress 2026-11-02: reread the approved design review and formatter warning. Th
 ### WIP publication checkpoint — 2 December 2026
 
 Preserved the outstanding Delta Chat receive/download/avatar/outbox/storage UI and translation work at the user's request. This is a work-in-progress snapshot, not completion of the review or qualification. The existing fix-round design/review requirements remain; no new tests, builds or CI were run for this publication-only checkpoint. Source and test edits were preserved without implementation changes.
+
+
+## Corrective local qualification round — 2 December 2026
+
+Base272a8be retains reviewed widget checkpoint9ec9839 and Luna's English metadata-only correction. Sole Delta source/test writer owns this round; l10n unchanged. Source/status/initial dirty patch preserved with SHA256 manifest in a local writable restore folder before edits. No device, service or network operation required.
+
+Reproduced/classified seven reported Delta failures:
+- Physical reserve refusal threw generic StateError, classifying a retryable storage UID as poison/failed. Emit existing typed DeltaCacheFullException instead. This preserves incoming mail and visible storage action.
+- Storage-deferred UIDs were parked but never released on explicit storage/policy events. On the next receive batch's latest committed cursor, unpark only reason=storage; preserve poison-mail parking. No polling, bypass of presets/budgets, or broader retry storm.
+- Overflow discovery filled its last free slot at the end of a bounded page but left an artificial next-UID floor. Clear only when the page truly ends and discovery reached its lastUID; retain floor for a partial128UIDpage. Existing final-page regression + new partial-page case cover both directions.
+- Two legacy-avatar tests and the signed-avatar restore assertion expected eager bytes. The live signed avatar assertions pass; restored encoded sources intentionally stay lazy. Tests now assert source retained/bytes not yet prepared, explicitly prepare, then verify exact bytes, priority/count/byte limits and serialization. No eager decoding added to startup/build paths.
+- Durable-reply restart was intermittent here (two isolated passes then a failure). It raced the asynchronous refusal-deadline commit and expected delivery within15s despite a persisted2min backoff. Add a read-only test deadline hook; wait for refused-turn boundary and advance one shared clock3min before restarting. No product retry/backoff semantics changed. Corrected isolated test passes3repetitions.
+
+Focused evidence:7affected Delta component files99pass; affected controller fake-mail group25pass; deferred queue suite8pass including storage-vs-poison and partialpage additions; signed-avatar exact fixture1pass. Analyzer29existingissues, no new changed-path finding. Existing local full-suite/CI failures unrelated to these seven are not claimed fixed. Full suite and exact-head CI still required before qualification. Sabotage/restored evidence recorded locally after these focused passes.
+
+Narrow non-Delta test-only ports requested by coordinator:7562150 waits for ratchet_hello itself (a route_update may park first);7fc3f7e stamps parked h1/h2 with the fixed test clock;7686625 observes configured relay source active-or-dropped after fast completion. Only test/messenger_controller_test.dart hunks applied, no M33 production source or unrelated plan changes. All3ported tests pass; original lease/restart/expiry/integrity/drop/no-file/sender-fallback assertions retained. Each3Delta source correction sabotage fails its corresponding regression; allsource restored, exact4targeted regressions pass again.99component+25controller checks green; no fullsuite/device run in this local round.

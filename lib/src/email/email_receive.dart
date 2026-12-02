@@ -7,6 +7,16 @@ extension _BoundedEmailReceive on EmailCarrierChannel {
     final known = {for (final m in _config.deferred) m.uid: m};
     final reconsider = _revisitDeferred;
     _revisitDeferred = false;
+    if (reconsider) {
+      // Apply the event to the latest committed cursor, not the config from
+      // when a capacity event interrupted an in-flight batch's vault save.
+      // Poison-mail parking is independent and must not be released here.
+      _parkedOtherMail.removeAll(
+        known.values
+            .where((mail) => mail.reason == 'storage')
+            .map((mail) => mail.uid),
+      );
+    }
     _moreReceive = false;
     final candidates = <int>{...manual, if (reconsider) ...known.keys};
     final initialLast = _config.lastUid;
@@ -128,7 +138,12 @@ extension _BoundedEmailReceive on EmailCarrierChannel {
         final reachedEnd = backlog.length < 128 ||
             (backlog.isNotEmpty && backlog.last >= initialLast);
         if (slotsUsed >= free || offset >= uids.length) {
-          floor = reachedEnd && slotsUsed < free ? null : discoveredThrough + 1;
+          // Filling the final slot does not imply undiscovered mail remains.
+          // Clear only when this bounded page was exhausted through its last UID.
+          floor = reachedEnd &&
+                  (backlog.isEmpty || discoveredThrough >= backlog.last)
+              ? null
+              : discoveredThrough + 1;
           revisitFinished = true;
           if (floor != null && floor > initialLast) floor = null;
         }

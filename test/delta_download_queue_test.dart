@@ -82,6 +82,77 @@ void main() {
     },
   );
 
+  test('Delta partial overflow page keeps its next undiscovered UID', () async {
+    var saved = account();
+    final channel = EmailCarrierChannel(
+      config: saved,
+      connector: server.connect,
+      onFrame: (_, _) {},
+      deferOtherMail: (size) => size > 64000,
+      onOtherMailBatch: (mails, cursor) async {
+        saved = cursor;
+        return List.filled(mails.length, true);
+      },
+    );
+    channels.add(channel);
+    for (var i = 0; i < 257; i++) {
+      server.deliver(user, message('large-$i', bytes: 65000));
+    }
+    server.deliver(user, message('tail'));
+    final tail = server.mailboxes[user]!.last;
+    channel.start();
+    await until(() => tail.deleted);
+    expect(saved.deferredFloorUid, 129);
+    await channel.downloadDeferred(7, saved.deferred.first.uid);
+    await until(() => saved.deferred.any((mail) => mail.uid == 129));
+    expect(
+      saved.deferredFloorUid, 130,
+      reason: 'unvisited backlog must remain discoverable',
+    );
+    expect(EmailCarrierConfig.fromJson(saved.toJson())!.deferredFloorUid, 130);
+  });
+
+  test('Delta storage retry releases storage UIDs but preserves poison parking', () async {
+    var saved = account();
+    var capacityAvailable = false;
+    var poisonAttempts = 0;
+    final channel = EmailCarrierChannel(
+      config: saved,
+      connector: server.connect,
+      onFrame: (_, _) {},
+      deferOtherMail: (_) => false,
+      onOtherMailBatch: (mails, cursor) async {
+        if (mails.any((mail) => mail.uid == 1)) {
+          poisonAttempts++;
+          throw const OtherMailRetryException(uid: 1);
+        }
+        if (!capacityAvailable && mails.any((mail) => mail.uid == 2)) {
+          throw const OtherMailRetryException(deferredUids: [2]);
+        }
+        saved = cursor;
+        return List.filled(mails.length, true);
+      },
+    );
+    channels.add(channel);
+    server.deliver(user, message('poison'));
+    server.deliver(user, message('storage'));
+    server.deliver(user, message('tail'));
+    final storage = server.mailboxes[user]![1];
+    final tail = server.mailboxes[user]!.last;
+    channel.start();
+    await until(() => tail.deleted);
+    expect(saved.deferred.map((mail) => mail.reason), ['failed', 'storage']);
+    expect(poisonAttempts, EmailCarrierChannel.maxOtherMailAttempts);
+    expect(storage.deleted, isFalse);
+    capacityAvailable = true;
+    channel.retryPendingMail();
+    await until(() => storage.deleted);
+    expect(saved.deferred.single.uid, 1);
+    expect(poisonAttempts, EmailCarrierChannel.maxOtherMailAttempts);
+    expect(server.fetched.where((uid) => uid == 1), hasLength(1));
+    expect(server.fetched.where((uid) => uid == 2), hasLength(2));
+  });
+
   test('Delta parking each batch reuses its UID discovery work', () async {
     var saved = account();
     final channel = EmailCarrierChannel(
