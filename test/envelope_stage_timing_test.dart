@@ -80,7 +80,7 @@ void main() {
       });
       await store.entered!.future;
       var inspected = false;
-      final status = alice.hasSession('bob').then((value) {
+      final status = timings.envelope(EnvelopeSampleKind.ack, () => alice.hasSession('bob')).then((value) {
         inspected = true;
         return value;
       });
@@ -92,6 +92,7 @@ void main() {
         reason: 'peer operation waits behind the write',
       );
       expect(timings.toJson().containsKey('ratchetWrite'), isFalse);
+      expect(await timings.envelope(EnvelopeSampleKind.ack, () => alice.hasSession('unrelated')), isFalse);
       micros += 7000000;
       store.gate!.complete();
       await send;
@@ -103,11 +104,24 @@ void main() {
         reason: 'the actual durable write is observed',
       );
       expect((json['ratchetWrite']! as Map)['count'], 1);
-      expect((json['ratchetPeerQueue']! as Map)['count'], 2);
+      expect((json['ratchetPeerQueue']! as Map)['count'], 3);
       expect((json['ratchetEngine']! as Map)['count'], 1);
       expect((json['ratchetWrite']! as Map)['maxMs'], 7000);
       expect((json['ratchetPeerQueue']! as Map)['maxMs'], 7000);
       expect((json['ratchetEngine']! as Map)['maxMs'], 0);
+      final matched = timings.matchedJson();
+      final sample = (matched['samples'] as List).single as Map;
+      final owner = (sample['queueOwners'] as List).single as Map;
+      expect(owner['operation'], 'encrypt');
+      expect(owner['incomplete'], isFalse);
+      expect(owner['failed'], isFalse);
+      expect(owner['enqueueMs'] as num, lessThanOrEqualTo(owner['startMs'] as num));
+      expect(owner['startMs'] as num, lessThanOrEqualTo(owner['endMs'] as num));
+      expect((owner['overlappingStageTotalsMs'] as Map)['ratchetWrite'], 7000);
+      expect(sample['queueOwnersOverflow'], isFalse);
+      expect(matched['activeOperations'], 0);
+      expect(matched.toString(), isNot(contains('unrelated')));
+      expect(matched.toString(), isNot(contains('bob')));
       expect(json.toString(), isNot(contains('bob')));
       expect(json.toString(), isNot(contains('one')));
     },
@@ -131,11 +145,12 @@ class _Watch extends Stopwatch {
   final int Function() now;
   int _started = 0;
   int _elapsed = 0;
+  bool _running = false;
 
   @override
-  void start() => _started = now();
+  void start() { _started = now(); _running = true; }
   @override
-  void stop() => _elapsed = now() - _started;
+  void stop() { _elapsed = now() - _started; _running = false; }
   @override
-  int get elapsedMicroseconds => _elapsed;
+  int get elapsedMicroseconds => _running ? now() - _started : _elapsed;
 }

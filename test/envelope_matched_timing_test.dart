@@ -166,12 +166,12 @@ void main() {
       );
       await Future<void>.delayed(const Duration(milliseconds: 125));
     });
-    final before = timings.matchedJson().toString();
+    final before = timings.matchedJson()['samples'].toString();
     final sample = (timings.matchedJson()['samples']! as List).single;
     expect((sample['spans'] as List).single['incomplete'], isTrue);
     gate.complete();
     await detached;
-    expect(timings.matchedJson().toString(), before);
+    expect(timings.matchedJson()['samples'].toString(), before);
   });
 }
 

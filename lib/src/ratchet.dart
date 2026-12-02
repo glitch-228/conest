@@ -435,7 +435,7 @@ class RatchetSessions {
   });
 
   Future<bool> hasSession(String peerDeviceId) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.status, () async {
         return (await _readPeer(peerDeviceId))?.sessions.isNotEmpty ?? false;
       });
 
@@ -443,7 +443,7 @@ class RatchetSessions {
   /// identity from an answer. A message that cannot open yet before this is
   /// early, not a broken session.
   Future<bool> knowsPeer(String peerDeviceId) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.status, () async {
         final state = await _readPeer(peerDeviceId);
         return state != null &&
             (state.sessions.isNotEmpty || state.peerIdentityKey != null);
@@ -451,7 +451,7 @@ class RatchetSessions {
 
   /// When a ratcheted message from this peer first decrypted, if ever.
   Future<DateTime?> confirmedAt(String peerDeviceId) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.status, () async {
         final ms = (await _readPeer(peerDeviceId))?.confirmedAtMs;
         return ms == null
             ? null
@@ -462,7 +462,7 @@ class RatchetSessions {
   /// identity means the peer replaced its ratchet account, so every old
   /// session with it is dropped.
   Future<void> rememberPeerIdentity(String peerDeviceId, String identityKey) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.identity, () async {
         final state = await _readPeer(peerDeviceId);
         final known = state?.peerIdentityKey;
         if (known == identityKey) return;
@@ -487,7 +487,7 @@ class RatchetSessions {
 
   /// Opens an outbound session from [bundle]; it becomes the send session.
   Future<void> startSession(String peerDeviceId, RatchetBundle bundle) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.session, () async {
         final account = await _withAccount(
           (account) async => (account, account),
         );
@@ -519,7 +519,7 @@ class RatchetSessions {
   /// Encrypts with the most recently used session. Throws [StateError]
   /// when no session exists yet.
   Future<RatchetMessage> encrypt(String peerDeviceId, List<int> plaintext) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.encrypt, () async {
         final state = await _readPeer(peerDeviceId);
         final session = state?.sessions.firstOrNull;
         if (state == null || session == null) {
@@ -549,7 +549,7 @@ class RatchetSessions {
     String peerDeviceId,
     RatchetMessage message, {
     String? peerIdentityKey,
-  }) => _withPeer(peerDeviceId, () async {
+  }) => _withPeer(peerDeviceId, RatchetOperation.decrypt, () async {
     final state = await _readPeer(peerDeviceId);
     final request = {
       'messageType': message.type,
@@ -673,7 +673,7 @@ class RatchetSessions {
   /// This device's current bulk key toward a peer, creating a new one when
   /// none is fresh. `created` tells the caller to deliver it first.
   Future<(RatchetBulkKey, bool created)> sendBulkKey(String peerDeviceId) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.bulkSend, () async {
         final state = await _readPeer(peerDeviceId);
         final ring = await _readBulkRing(peerDeviceId, state);
         final nowMs = _nowMs();
@@ -710,7 +710,7 @@ class RatchetSessions {
   Future<void> rememberReceivedBulkKey(
     String peerDeviceId,
     RatchetBulkKey key,
-  ) => _withPeer(peerDeviceId, () async {
+  ) => _withPeer(peerDeviceId, RatchetOperation.bulkReceive, () async {
     final state = await _readPeer(peerDeviceId);
     final ring = await _readBulkRing(peerDeviceId, state);
     final nowMs = _nowMs();
@@ -733,7 +733,7 @@ class RatchetSessions {
 
   /// A received bulk key by id, if it is still retained.
   Future<List<int>?> receivedBulkKey(String peerDeviceId, String id) =>
-      _withPeer(peerDeviceId, () async {
+      _withPeer(peerDeviceId, RatchetOperation.bulkRead, () async {
         final ring = await _readBulkRing(
           peerDeviceId,
           await _readPeer(peerDeviceId),
@@ -808,7 +808,7 @@ class RatchetSessions {
   }
 
   /// Drops every session with a peer (reset or contact removal).
-  Future<void> forget(String peerDeviceId) => _withPeer(peerDeviceId, () {
+  Future<void> forget(String peerDeviceId) => _withPeer(peerDeviceId, RatchetOperation.forget, () {
     _log?.call('forgetting every session with ${_peerLabel(peerDeviceId)}');
     _lastDecryptedAtMs.remove(peerDeviceId);
     return _deletePeer(peerDeviceId);
@@ -879,14 +879,16 @@ class RatchetSessions {
     );
   }
 
-  Future<T> _withPeer<T>(String peerDeviceId, Future<T> Function() action) {
+  Future<T> _withPeer<T>(String peerDeviceId, RatchetOperation kind, Future<T> Function() action) {
     final previous = _peerTails[peerDeviceId] ?? Future<void>.value();
+    final ticket = stageTimings?.queueOperation(previous, kind);
     final finishQueue = stageTimings?.start(EnvelopeStage.ratchetPeerQueue);
     final result = previous.then((_) {
       finishQueue?.call();
-      return action();
+      return ticket == null ? action() : stageTimings!.runOperation(ticket, action);
     });
     final tail = result.then<void>((_) {}, onError: (Object _) {});
+    if (ticket != null) ticket.tail = tail;
     _peerTails[peerDeviceId] = tail;
     unawaited(
       tail.then((_) {
@@ -903,14 +905,16 @@ class RatchetSessions {
   Future<T> _withAccount<T>(
     Future<(String, T)> Function(String account) action,
   ) {
+    final finishQueue = stageTimings?.start(EnvelopeStage.ratchetAccountQueue);
     final result = _accountTail.then((_) async {
-      var account = await _store.readAccount();
+      finishQueue?.call();
+      var account = await (stageTimings?.measure(EnvelopeStage.ratchetAccountRead, _store.readAccount) ?? _store.readAccount());
       if (account == null) {
         account = _run({'op': 'account_new'})['account'] as String;
-        await _store.writeAccount(account);
+        await (stageTimings?.measure(EnvelopeStage.ratchetAccountWrite, () => _store.writeAccount(account!)) ?? _store.writeAccount(account));
       }
       final (updated, value) = await action(account);
-      if (updated != account) await _store.writeAccount(updated);
+      if (updated != account) await (stageTimings?.measure(EnvelopeStage.ratchetAccountWrite, () => _store.writeAccount(updated)) ?? _store.writeAccount(updated));
       return value;
     });
     _accountTail = result.then<void>((_) {}, onError: (Object _) {});

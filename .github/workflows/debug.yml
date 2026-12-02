@@ -88,7 +88,7 @@ jobs:
       - name: Verify the device-lab tools (release gate, deadlines, energy)
         run: |
           python3 -m unittest tool/device_lab/test_gate.py tool/device_lab/test_deadlines.py tool/device_lab/test_energy_summary.py
-          flutter test test/performance_samples_test.dart test/envelope_timing_test.dart test/envelope_stage_timing_test.dart test/envelope_matched_timing_test.dart
+          flutter test test/performance_samples_test.dart test/envelope_timing_test.dart test/envelope_stage_timing_test.dart test/envelope_matched_timing_test.dart test/ratchet_queue_owner_timing_test.dart
           flutter test test/messenger_controller_test.dart --plain-name 'the time spent on incoming envelopes'
       - name: Verify desktop Bluetooth links and hostile-input negative checks
         run: |
