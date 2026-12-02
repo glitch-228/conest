@@ -590,10 +590,41 @@ void deltaContentControllerTests() {
         await expectLater(bob.evictAttachment(second.id), throwsStateError);
         await bob.setAttachmentKeepOffline(second.id, false);
         await bob.evictAttachment(second.id);
+        expect(bob.attachmentAvailableLocally(second.id), isFalse);
+        expect(bob.emailCarrierConfig!.deferred.single.uid, incoming.uid);
         await bob.downloadDeltaMail(pending);
+        await until(() => incoming.deleted);
         await until(() => bob.deltaChats.chats[aliceFp]!.messages.any((m) => m.id == 'lru-3@example.org'));
+        await bob.flushPendingChanges();
         expect(bob.attachmentAvailableLocally(first.id), isTrue);
         expect(bob.attachmentAvailableLocally(second.id), isFalse);
+        expect(bob.emailCarrierConfig!.deferred, isEmpty);
+        expect(server.fetched.where((uid) => uid == incoming.uid), hasLength(2));
+        final received = bob.deltaChats.chats[aliceFp]!.messages
+            .singleWhere((m) => m.id == 'lru-3@example.org').attachments.single;
+        expect(bob.attachmentAvailableLocally(received.id), isTrue);
+        expect(
+          await File((await bob.attachmentCachePathFor(received.id))!).readAsBytes(),
+          Uint8List.fromList(List.filled(8, 3)),
+        );
+        bob.dispose();
+        bob = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Bob',
+          vaultStore: bobVault,
+          createIdentity: false,
+          mailConnector: server.connect,
+          attachmentRootProvider: () async => Directory('${root.path}/bob'),
+        );
+        await until(() => bob.deltaFingerprint != null);
+        final restored = bob.deltaChats.chats[aliceFp]!.messages
+            .singleWhere((m) => m.id == 'lru-3@example.org').attachments.single;
+        expect(bob.emailCarrierConfig!.deferred, isEmpty);
+        expect(bob.attachmentAvailableLocally(restored.id), isTrue);
+        expect(
+          await File((await bob.attachmentCachePathFor(restored.id))!).readAsBytes(),
+          Uint8List.fromList(List.filled(8, 3)),
+        );
 
       },
     );

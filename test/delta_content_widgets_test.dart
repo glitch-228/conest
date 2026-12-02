@@ -1,5 +1,7 @@
 import 'package:conest/src/ui/delta_content_widgets.dart';
+import 'package:conest/src/ui/delta_storage_sheet.dart';
 import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/models.dart';
 import 'package:conest/src/file_metadata_consent.dart';
 import 'package:conest/src/voice_message_service.dart';
 import 'package:flutter/material.dart';
@@ -125,4 +127,48 @@ void main() {
       expect(service.startedFor, 'delta:chat');
     },
   );
+
+  testWidgets('Delta storage sheet evicts only after confirmation', (
+    tester,
+  ) async {
+    final deleted = <String>[];
+    final file = AttachmentDescriptor(
+      id: 'delta-file',
+      fileName: 'large.bin',
+      mimeType: 'application/octet-stream',
+      sizeBytes: 1024 * 1024,
+      chunkSize: 64 * 1024,
+      chunkHashes: const [],
+      encryptionKeyBase64: '',
+      createdAt: DateTime.utc(2026),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DeltaStorageSheetContent(
+            files: [file],
+            onEvict: (id) async => deleted.add(id),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Delete this local file? It may be the only copy.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(deleted, isEmpty);
+    expect(find.text('large.bin'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(deleted, ['delta-file']);
+    expect(find.text('large.bin'), findsNothing);
+  });
 }
