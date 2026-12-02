@@ -21,6 +21,7 @@ extension _BoundedEmailReceive on EmailCarrierChannel {
     final candidates = <int>{...manual, if (reconsider) ...known.keys};
     final initialLast = _config.lastUid;
     var floor = _config.deferredFloorUid;
+    final initialFloor = floor;
     final free = DeferredDeltaMail.maxCount - known.length;
     // Overflow discovery stops as soon as available slots have been filled.
     // A single freed slot costs one bounded page, never the whole backlog.
@@ -218,8 +219,14 @@ extension _BoundedEmailReceive on EmailCarrierChannel {
       final next = cursor.copyWith(clearDeferredFloor: true);
       await onOtherMailBatch!(const [], next); _config = next;
     }
+    // A handled page advances floor beyond discoveredThrough. Compare with
+    // the pass's starting floor, or observe a slot actually freed this pass.
+    // Continue only with progress and room; a full/parked queue stays idle.
     if (floor != null && entries.length < DeferredDeltaMail.maxCount &&
-        (discoveredThrough >= floor || manual.any((uid) => !entries.containsKey(uid)))) { _moreReceive = true; }
+        ((initialFloor != null && discoveredThrough >= initialFloor) ||
+            entries.length < known.length)) {
+      _moreReceive = true;
+    }
     return false;
   }
 

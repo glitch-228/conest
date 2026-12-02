@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:conest/src/email/carrier_mail.dart';
+import 'package:conest/src/email/delta_download.dart';
 import 'package:conest/src/email_carrier.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -151,6 +152,94 @@ void main() {
     expect(poisonAttempts, EmailCarrierChannel.maxOtherMailAttempts);
     expect(server.fetched.where((uid) => uid == 1), hasLength(1));
     expect(server.fetched.where((uid) => uid == 2), hasLength(2));
+  });
+
+  test('Delta capacity event fills overflow after a full queue frees one slot', () async {
+    var saved = account().copyWith(
+      lastUid: 129,
+      deferredFloorUid: 129,
+      deferred: [
+        for (var uid = 1; uid <= 128; uid++)
+          DeferredDeltaMail(
+            uid: uid, size: uid == 1 ? 10 : 65000,
+            reason: uid == 1 ? 'storage' : 'policy',
+          ),
+      ],
+    );
+    final channel = EmailCarrierChannel(
+      config: saved,
+      connector: server.connect,
+      onFrame: (_, _) {},
+      deferOtherMail: (size) => size > 64000,
+      onOtherMailBatch: (mails, cursor) async {
+        saved = cursor;
+        return List.filled(mails.length, true);
+      },
+    );
+    channels.add(channel);
+    server.deliver(user, message('storage-retry'));
+    for (var i = 2; i <= 129; i++) {
+      server.deliver(user, message('large-$i', bytes: 65000));
+    }
+    final first = server.mailboxes[user]!.first;
+    channel.start();
+    await until(() => server.idleCommands > 0);
+    channel.retryPendingMail();
+    await until(() => first.deleted);
+    await until(() => saved.deferred.any((mail) => mail.uid == 129));
+    expect(saved.deferred, hasLength(128));
+    expect(saved.deferredFloorUid, isNull);
+    expect(
+      server.sequenceFetchRanges.every((range) => range.$2 - range.$1 < 128),
+      isTrue, reason: 'continuation retains the bounded UID page size',
+    );
+    expect(server.fetched, [1]);
+  });
+
+  test('Delta overflow continues after a full page of handled carrier UIDs', () async {
+    var saved = account().copyWith(
+      lastUid: 258,
+      deferredFloorUid: 129,
+      deferred: [
+        for (var uid = 1; uid <= 128; uid++)
+          DeferredDeltaMail(uid: uid, size: 65000),
+      ],
+    );
+    final frames = <Uint8List>[];
+    final channel = EmailCarrierChannel(
+      config: saved,
+      connector: server.connect,
+      onFrame: (_, frame) => frames.add(frame),
+      deferOtherMail: (size) => size > 64000,
+      onOtherMailBatch: (mails, cursor) async {
+        saved = cursor;
+        return List.filled(mails.length, true);
+      },
+    );
+    channels.add(channel);
+    for (var uid = 1; uid <= 128; uid++) {
+      server.deliver(user, message('large-$uid', bytes: 65000));
+    }
+    for (var uid = 129; uid <= 257; uid++) {
+      server.deliver(user, CarrierMail.build(
+        from: 'alice@chat.test', to: user, mailboxKey: saved.mailboxKey,
+        frame: Uint8List.fromList([17, uid % 256]), date: DateTime.utc(2026, 12, 2),
+      ));
+    }
+    server.deliver(user, message('hidden-delta', bytes: 65000));
+    channel.start();
+    await until(() => channel.state == EmailCarrierState.connected);
+    await channel.downloadDeferred(7, 1);
+    await until(() => saved.deferred.any((mail) => mail.uid == 258));
+    expect(saved.deferred, hasLength(128));
+    expect(saved.deferredFloorUid, isNull);
+    expect(
+      server.sequenceFetchRanges.every((range) => range.$2 - range.$1 < 128),
+      isTrue, reason: 'continuation retains the bounded UID page size',
+    );
+    expect(frames, hasLength(129));
+    expect(server.fetched.where((uid) => uid == 258), isEmpty,
+      reason: 'large Delta mail stays deferred, not consumed while scanning');
   });
 
   test('Delta parking each batch reuses its UID discovery work', () async {

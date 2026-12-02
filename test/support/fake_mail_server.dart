@@ -80,6 +80,7 @@ class FakeMailServer {
   int _nextUid = 1;
   int uidValidity = 7;
   int uidSearches = 0;
+  int idleCommands = 0;
 
   int get imapPort => _imap.port;
   int get smtpPort => _smtp.port;
@@ -527,6 +528,7 @@ class FakeMailServer {
           }
           reply('$tag OK');
         } else if (upper == 'IDLE' && idle) {
+          idleCommands++;
           idleTag = tag;
           reply('+ idling');
           if (unannounced()) {
