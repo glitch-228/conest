@@ -61,6 +61,9 @@ def metrics(folder):
             f"{task} {group}"
             for task, group, _, _, _, _, _, ok in deadlines.evaluate(reports)
             if not ok}),
+        # Additive diagnostics only. The legacy deadline and baseline
+        # comparison above remain unchanged until schema-1 coverage exists.
+        "file_delivery": deadlines.file_delivery_metrics(reports),
         "frame_trouble": 0,
         # Per device: the app's own frames and message handling.
         "performance": {},

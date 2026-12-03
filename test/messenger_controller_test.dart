@@ -9143,6 +9143,8 @@ void main() {
         members: [alice.contacts.single],
       );
       await _waitForIroh(() => bob.groups.isNotEmpty);
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
       final source = await File(
         '${aliceRoot.path}/photo.bin',
       ).writeAsBytes([4, 8, 15, 16, 23, 42]);
@@ -9156,6 +9158,11 @@ void main() {
           .messagesForGroup(group.groupId)
           .singleWhere((message) => message.groupFile != null)
           .id;
+      await _waitForIroh(
+        () => bob.groupFileSession(eventId) != null,
+        reason: 'the receiver has the file offer before transfer completes',
+      );
+      expect(bob.debugFileCompletionMs(eventId), isNull);
       final bobId = bob.identity!.deviceId;
       ChatMessage aliceCopy() => alice
           .messagesForGroup(group.groupId)
@@ -9167,11 +9174,24 @@ void main() {
             bob.groupFileSession(eventId)?.download.state ==
             GroupFileDownloadState.complete,
       );
+      expect(bob.debugFileCompletionMs(eventId), isNotNull);
       await _waitForIroh(
         () => aliceCopy().recipientStates[bobId] == DeliveryState.delivered,
         reason: 'Bob tells Alice he has the file',
       );
+      await _waitForIroh(
+        () => alice.debugFileConfirmationMs(eventId).length == 1,
+        reason: 'the sender records Bob\'s complete-file receipt once',
+      );
+      expect(alice.debugFileConfirmationMs(eventId), hasLength(1));
       expect(aliceCopy().state, DeliveryState.delivered);
+
+      // Starting a later diagnostic run clears the old run's capture, while
+      // reports already built from it remain independent copies.
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
+      expect(alice.debugFileConfirmationMs(eventId), isEmpty);
+      expect(bob.debugFileCompletionMs(eventId), isNull);
 
       // Nobody else is reachable when Bob starts again.
       alice.dispose();
@@ -30430,6 +30450,8 @@ void main() {
     test('a file records how much of it each route carried, on both '
         'sides', () async {
       final (alice, bob, root) = await pair();
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
       final data = Uint8List.fromList(
         List<int>.generate(300 * 1024, (i) => i % 251),
       );
@@ -30450,6 +30472,7 @@ void main() {
       final inbound = bob
           .messagesFor(aliceId)
           .singleWhere((m) => m.attachment != null);
+      expect(bob.debugFileCompletionMs(inbound.id), isNotNull);
       final inboundBytes = inbound.routeTrace
           .where((trace) => trace.bytes != null)
           .fold<int>(0, (sum, trace) => sum + trace.bytes!);
@@ -30463,12 +30486,17 @@ void main() {
             .messagesFor(bobId)
             .singleWhere((m) => m.attachment != null);
         return outbound.routeTrace.any(
-          (trace) =>
-              trace.bytes != null &&
-              trace.bytes! > 0 &&
-              trace.mark == MessageRouteMark.confirmed,
-        );
+              (trace) =>
+                  trace.bytes != null &&
+                  trace.bytes! > 0 &&
+                  trace.mark == MessageRouteMark.confirmed,
+            ) &&
+            alice.debugFileConfirmationMs(outbound.id).length == 1;
       }, reason: 'the sender did not record the file\'s routes');
+      final outbound = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.attachment != null);
+      expect(alice.debugFileConfirmationMs(outbound.id), hasLength(1));
     });
 
     test('photos go without their location unless the user keeps it, '

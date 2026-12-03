@@ -144,6 +144,7 @@ Future<void> _startDebugRunIfAsked(
 }) async {
   final request = _debugRequest;
   if (request == null) return;
+  controller.beginDebugFileTimingCapture();
   try {
     final path = await runDebugRequest(
       controller,
@@ -156,6 +157,8 @@ Future<void> _startDebugRunIfAsked(
     stdout.writeln('Conest debug report: $path');
   } catch (error) {
     controller.recordError('test', 'Automatic run failed: $error');
+  } finally {
+    controller.endDebugFileTimingCapture();
   }
   if (request.exitAfter && !Platform.isAndroid) {
     controller.savePendingChangesForLifecycle();

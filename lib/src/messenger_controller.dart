@@ -78,6 +78,7 @@ import 'models.dart';
 import 'envelope_timing.dart';
 import 'envelope_stage_timing.dart';
 import 'performance_samples.dart';
+import 'debug_file_timings.dart';
 import 'reticulum/identity.dart';
 import 'reticulum/rnode_interface.dart';
 import 'reticulum_carrier.dart';
@@ -2916,6 +2917,7 @@ class MessengerController extends ChangeNotifier {
   Future<GroupFileService>? _groupFileService;
   final _groupFileSessions = <String, GroupFileSession>{};
   final _groupFileLastStates = <String, GroupFileDownloadState>{};
+  final _debugFileTimings = DebugFileTimings();
   final _groupFileDiscoveryTimers = <String, Timer>{};
   final _groupFileDiscoveryInFlight = <String>{};
   final _groupFileSends = <String, Future<void>>{};
@@ -2924,6 +2926,46 @@ class MessengerController extends ChangeNotifier {
 
   GroupFileSession? groupFileSession(String eventId) =>
       _groupFileSessions[eventId];
+
+  void beginDebugFileTimingCapture() {
+    _debugFileTimings.begin();
+  }
+
+  void endDebugFileTimingCapture() => _debugFileTimings.end();
+
+  int? debugFileCompletionMs(String messageId) =>
+      _debugFileTimings.completionMs(messageId);
+
+  List<int> debugFileConfirmationMs(String messageId) =>
+      _debugFileTimings.confirmationMs(messageId);
+
+  int? _debugElapsedSinceCreated(ChatMessage? message) {
+    if (!_debugFileTimings.capturing || message == null) return null;
+    final elapsed = _now()
+        .toUtc()
+        .difference(message.createdAt.toUtc())
+        .inMilliseconds;
+    return elapsed;
+  }
+
+  void _recordDebugFileCompletion(String messageId, ChatMessage? message) {
+    _debugFileTimings.recordCompletion(
+      messageId,
+      _debugElapsedSinceCreated(message),
+    );
+  }
+
+  void _recordDebugFileConfirmation(
+    String messageId,
+    String recipientDeviceId,
+    ChatMessage? message,
+  ) {
+    _debugFileTimings.recordConfirmation(
+      messageId,
+      recipientDeviceId,
+      _debugElapsedSinceCreated(message),
+    );
+  }
 
   /// A projected manifest can briefly exist before its durable session opens.
   /// Keep that window distinguishable from "no provider is available" so the
@@ -3205,6 +3247,10 @@ class MessengerController extends ChangeNotifier {
             // Fetched here just now (not read back after a restart): tell
             // the sender this member has it.
             if (session != null && groupFileJustFinished(previous, state)) {
+              _recordDebugFileCompletion(
+                eventId,
+                _groupMessageById(session.event.groupId, eventId),
+              );
               unawaited(_acknowledgeGroupFile(session.event));
             }
             if (previous != state) {
@@ -12600,6 +12646,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    _debugFileTimings.clear();
     envelopeStageTimings.clear();
     // What went wrong before belongs to the old identity: gone with it.
     _errorHistory?.discard();
@@ -22138,6 +22185,16 @@ class MessengerController extends ChangeNotifier {
         ),
       )) {
         applied = true;
+        if (group != null && receipt == 'delivered') {
+          final message = _groupMessageById(group.groupId, id);
+          if (message?.groupFile != null) {
+            _recordDebugFileConfirmation(
+              id,
+              contact.deviceId,
+              message,
+            );
+          }
+        }
       }
     }
     if (!applied) return;
@@ -24085,6 +24142,10 @@ class MessengerController extends ChangeNotifier {
       // A file an own device passed on keeps the message's own state (what
       // the contact did with it is that device's to say).
       if (!state.fromOwnDevice) {
+        _recordDebugFileCompletion(
+          state.messageId,
+          _messageById(sender.deviceId, state.messageId),
+        );
         _updateMessageState(
           sender.deviceId,
           state.messageId,
@@ -25330,6 +25391,13 @@ class MessengerController extends ChangeNotifier {
     }
     final state = _outboundAttachments[attachmentId];
     if (state != null && state.peerDeviceId != sender.deviceId) return;
+    if (state != null) {
+      _recordDebugFileConfirmation(
+        state.messageId,
+        sender.deviceId,
+        _messageById(sender.deviceId, state.messageId),
+      );
+    }
     // The file is whole: the relays need not keep its blobs.
     _dropLeftBlobs(attachmentId, fromDeviceId: sender.deviceId);
     if (state == null) {
@@ -43432,6 +43500,7 @@ class MessengerController extends ChangeNotifier {
   @override
   void dispose() {
     envelopeStageTimings.close();
+    _debugFileTimings.clear();
     _cold.dispose();
     _peerCold.clear();
     _peerColdGone.clear();
