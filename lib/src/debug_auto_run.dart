@@ -952,6 +952,7 @@ Future<String> runDebugRequest(
     bool deadlineReached = false,
   }) => {
     'kind': what,
+    'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,
     'build': controller.debugBuildId,
@@ -1799,6 +1800,19 @@ List<Map<String, Object?>> _chatReport(
     'recipients': {
       for (final entry in message.recipientStates.entries)
         entry.key: entry.value.name,
+    },
+    if (message.attachment != null || message.groupFile != null) ...{
+      'fileTimingClockQuality': message.outbound
+          ? 'sender-local-wall-clock'
+          : 'receiver-wall-clock; sender-offset provenance unavailable',
+      if (!message.outbound)
+        'fileCompletionMs': controller.debugFileCompletionMs(message.id),
+      if (message.outbound) ...{
+        'fileConfirmationExpected': message.groupFile != null
+            ? message.recipientStates.length
+            : 1,
+        'fileConfirmationsMs': controller.debugFileConfirmationMs(message.id),
+      },
     },
     if (message.isEdited) 'edited': true,
     if (message.replyToMessageId != null) 'replyTo': message.replyToMessageId,

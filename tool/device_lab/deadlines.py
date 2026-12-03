@@ -181,3 +181,126 @@ def missed(reports):
     return [f"{task} {group} p95 {_fmt(p95)} > {_fmt(deadline)}"
             for task, group, _, _, p95, _, deadline, ok in evaluate(reports)
             if not ok]
+
+
+def file_delivery_metrics(reports):
+    """Receiver full-file completion and sender confirmation, without
+    changing the legacy route-mark deadline or baseline comparison.
+
+    New debug reports provide fileCompletionMs on incoming file records and
+    fileConfirmationsMs plus fileConfirmationExpected on outgoing records.
+    Missing timestamps count as missing samples. Reports without schema 1 are
+    reported as legacy coverage and never silently treated as a pass.
+    """
+    buckets = {}
+    run_starts = []
+    for report in reports.values():
+        value = report.get("startedAt")
+        if isinstance(value, str):
+            try:
+                run_starts.append(_at(value))
+            except ValueError:
+                continue
+    earliest_run_start = min(run_starts) if run_starts else None
+
+    def bucket(group, size, side):
+        key = (group, size, side)
+        return buckets.setdefault(key, {
+            "samples": [], "observed": 0, "missing": 0,
+            "legacy": 0, "skewed": 0, "preRun": 0,
+        })
+
+    for report in reports.values():
+        group = run_group(report)
+        current_schema = report.get("fileTimingSchema") == 1
+        for chat in report.get("chats", []):
+            for message in chat.get("messages", []):
+                if not message.get("file"):
+                    continue
+                size = message.get("bytes") or 0
+                size = "1 MB" if size <= ONE_MB else f"{size // ONE_MB} MB"
+                # Match _chatReport's own phase filter: sender-local creation
+                # for outgoing messages, receiver-local arrival for incoming.
+                # Using the remote createdAt on a receiver would hide skewed
+                # samples from the explicit clock-quality accounting below.
+                message_at = message.get(
+                    "at" if message.get("outbound") else "arrivedAt"
+                )
+                if earliest_run_start is not None and isinstance(message_at, str):
+                    try:
+                        if _at(message_at) < earliest_run_start:
+                            side = ("receiverCompletion" if not message.get("outbound")
+                                    else "senderConfirmation")
+                            bucket(group, size, side)["preRun"] += 1
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                if not message.get("outbound"):
+                    out = bucket(group, size, "receiverCompletion")
+                    if not current_schema or "fileCompletionMs" not in message:
+                        out["legacy"] += 1
+                        continue
+                    out["samples"].append(message.get("fileCompletionMs"))
+                    value = message.get("fileCompletionMs")
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        if value < 0:
+                            out["skewed"] += 1
+                            out["missing"] += 1
+                        else:
+                            out["observed"] += 1
+                    else:
+                        out["missing"] += 1
+                    continue
+
+                out = bucket(group, size, "senderConfirmation")
+                expected = message.get("fileConfirmationExpected")
+                confirmations = message.get("fileConfirmationsMs")
+                if (not current_schema or not isinstance(expected, int) or
+                        isinstance(expected, bool) or expected < 0 or
+                        not isinstance(confirmations, list)):
+                    out["legacy"] += 1
+                    continue
+                values = confirmations
+                out["samples"].extend(values)
+                missing = max(0, expected - len(values))
+                out["samples"].extend([None] * missing)
+                out["missing"] += missing
+                for value in values:
+                    if not isinstance(value, int) or isinstance(value, bool):
+                        out["missing"] += 1
+                    elif value < 0:
+                        out["skewed"] += 1
+                        out["missing"] += 1
+                    else:
+                        out["observed"] += 1
+
+    result = {}
+    for (group, size, side), data in sorted(buckets.items()):
+        values = data["samples"]
+        p95 = percentile(values, .95)
+        deadline = 15_000 if size == "1 MB" and group == "fast" else None
+        result.setdefault(group, {}).setdefault(side, {})[size] = {
+            "n": len(values) + data["legacy"],
+            "observed": data["observed"],
+            "missing": data["missing"],
+            "legacy": data["legacy"],
+            "skewed": data["skewed"],
+            "preRunExcluded": data["preRun"],
+            "p95Ms": p95,
+            "deadlineMs": deadline,
+            "clockQuality": (
+                "receiver-local; sender clock correction provenance unavailable"
+                if side == "receiverCompletion" else "sender-local wall clock"
+            ),
+            "elapsedWithinDeadline": (
+                p95 is not None and p95 <= deadline and
+                data["missing"] == 0 and data["legacy"] == 0
+                if deadline is not None else None
+            ),
+            "deadlineMet": (
+                p95 is not None and p95 <= deadline and
+                data["missing"] == 0 and data["legacy"] == 0
+                if deadline is not None and side == "senderConfirmation" else None
+            ),
+        }
+    return {"schema": 1, "byRunGroup": result}
