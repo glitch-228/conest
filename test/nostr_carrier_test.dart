@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/carrier.dart';
+import 'package:conest/src/limits/network_limiter.dart';
 import 'package:conest/src/nostr/event.dart';
 import 'package:conest/src/nostr/relay.dart';
 import 'package:conest/src/nostr/secp256k1.dart';
@@ -487,6 +488,49 @@ void main() {
     );
     expect(relays.relay('wss://good.test').stored, isNotEmpty);
   });
+
+  test(
+    'explicit Nostr slow-down remains a limiter signal at the carrier boundary',
+    () async {
+      relays.relay('wss://limited.test').rejectWith = 'rate-limited: slow down';
+      final bob = channel(['wss://limited.test'], []);
+      final alice = channel(['wss://limited.test'], [])..start();
+      Object? failure;
+      try {
+        await alice.sendFrame(bob.localAddress!, frame);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure, isNotNull);
+      expect(serverSlowDownOf(failure!), Duration.zero);
+    },
+  );
+
+  test(
+    'Nostr aggregate preserves mixed slow-down but ordinary refusal is not a limiter',
+    () async {
+      relays.relay('wss://limited.test').rejectWith = 'rate-limited: slow down';
+      relays.relay('wss://blocked.test').rejectWith = 'blocked: no';
+      final mixed = channel(['wss://limited.test', 'wss://blocked.test'], []);
+      final ordinary = channel(['wss://blocked.test'], []);
+      final alice = channel(['wss://blocked.test'], [])..start();
+      Object? mixedFailure;
+      try {
+        await alice.sendFrame(mixed.localAddress!, frame);
+      } catch (error) {
+        mixedFailure = error;
+      }
+      expect(serverSlowDownOf(mixedFailure!), Duration.zero);
+      Object? ordinaryFailure;
+      try {
+        await alice.sendFrame(ordinary.localAddress!, frame);
+      } catch (error) {
+        ordinaryFailure = error;
+      }
+      expect(ordinaryFailure, isA<StateError>());
+      expect(serverSlowDownOf(ordinaryFailure!), isNull);
+    },
+  );
 
   test('sending fails only when no relay stores the frame', () async {
     relays.relay('wss://good.test');

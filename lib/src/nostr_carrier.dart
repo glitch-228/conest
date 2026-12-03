@@ -6,11 +6,21 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'carrier.dart';
+import 'limits/network_limiter.dart';
 import 'nostr/event.dart';
 import 'nostr/nip44.dart';
 import 'nostr/relay.dart';
 import 'nostr/secp256k1.dart';
 import 'transport_models.dart';
+
+/// No relay accepted the frame and at least one explicitly asked to wait.
+/// Keep that signal through the carrier boundary: it is not route damage.
+class NostrCarrierRateLimited extends StateError implements ServerSlowDown {
+  NostrCarrierRateLimited() : super('Nostr relays asked to slow down.');
+
+  @override
+  Duration get slowDownFor => Duration.zero;
+}
 
 /// Relays a new Nostr carrier starts with: public relays that accept and
 /// store gift-wrapped events and serve them without signing in, run by
@@ -407,11 +417,8 @@ class NostrCarrierChannel
       final rateLimited = errors.whereType<NostrRelayException>().any(
         (error) => error.rateLimited,
       );
-      throw StateError(
-        rateLimited
-            ? 'Nostr relays asked to slow down.'
-            : 'No Nostr relay stored the message: ${errors.join('; ')}',
-      );
+      if (rateLimited) throw NostrCarrierRateLimited();
+      throw StateError('No Nostr relay stored the message: ${errors.join('; ')}');
     }
     final solo = used.length == 1;
     // Kept by the send the frame belongs to (all its frames together), so a

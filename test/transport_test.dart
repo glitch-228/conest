@@ -3,9 +3,15 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/iroh_transport.dart';
+import 'package:conest/src/limits/network_limiter.dart';
+import 'package:conest/src/nostr/secp256k1.dart';
+import 'package:conest/src/nostr_carrier.dart';
+
 import 'package:conest/src/models.dart';
 import 'package:conest/src/transport.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_nostr_relay.dart';
 
 void main() {
   final peer = const TransportPeer(
@@ -13,6 +19,63 @@ void main() {
     transportIdentity: 'endpoint-peer',
     identityPinned: true,
   );
+
+  test('Nostr relay rate limits delay without damaging route health', () async {
+    final relays = FakeNostrRelays();
+    final remote = NostrCarrierChannel(
+      secretKey: Secp256k1.generateSecretKey(),
+      relays: [Uri.parse('wss://limited.test')],
+      connector: relays.connect,
+      onFrame: (_, _) {},
+    );
+    final channel = NostrCarrierChannel(
+      secretKey: Secp256k1.generateSecretKey(),
+      relays: [Uri.parse('wss://limited.test')],
+      connector: relays.connect,
+      onFrame: (_, _) {},
+    )..start();
+    addTearDown(remote.stop);
+    addTearDown(channel.stop);
+    relays.relay('wss://limited.test').rejectWith = 'rate-limited: slow down';
+    Object? failure;
+    try {
+      await channel.sendFrame(remote.localAddress!, Uint8List.fromList([1]));
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure, isNotNull);
+    final adapter = _FakeAdapter(
+      kind: TransportKind.nostr,
+      route: _route(TransportKind.nostr, TransportPathKind.storeForward),
+      onSend: () => throw failure!,
+    );
+    final registry = TransportRegistry([adapter]);
+    await expectLater(
+      registry.deliverEnvelope(
+        peer: peer,
+        envelope: _envelope(),
+        policies: const {},
+      ),
+      throwsA(isA<LimiterRefused>()),
+    );
+    expect(
+      registry.statsFor(peer.deviceId, TransportKind.nostr)?.failureStreak ?? 0,
+      0,
+    );
+    failure = StateError('ordinary failure');
+    await expectLater(
+      registry.deliverEnvelope(
+        peer: peer,
+        envelope: _envelope(),
+        policies: const {},
+      ),
+      throwsStateError,
+    );
+    expect(
+      registry.statsFor(peer.deviceId, TransportKind.nostr)!.failureStreak,
+      1,
+    );
+  });
 
   test(
     'Iroh delivery can finish after four seconds and explicit timeouts still apply',
