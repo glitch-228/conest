@@ -24,6 +24,7 @@ gate_dir=${GATE_DIR:-$HOME/conest-lab/gate}
 mkdir -p "$gate_dir"
 baseline="$gate_dir/$mode-last-pass.json"
 labels=()
+lab_failures=()
 
 run_lab() { # label, then env assignments for lab.sh
   local label=$1
@@ -31,15 +32,20 @@ run_lab() { # label, then env assignments for lab.sh
   local before run
   before=$(ls device-lab-reports 2>/dev/null | tail -1)
   echo "=== $label $(date -u +%FT%TZ)"
+  local status=0
   env -u ANDROID_CARRIERS -u LINUX_CARRIERS -u WINDOWS_CARRIERS \
     LINGER="${LINGER:-180}" WAIT="${WAIT:-20}" "$@" \
-    "$here/lab.sh" >"gate-$label.log" 2>&1
+    "$here/lab.sh" >"gate-$label.log" 2>&1 || status=$?
   run=$(ls device-lab-reports 2>/dev/null | tail -1)
   if [ "$run" = "$before" ]; then
     echo "$label: no reports (see gate-$label.log)"
     labels+=("$label=device-lab-reports/missing-$label")
   else
     labels+=("$label=device-lab-reports/$run")
+  fi
+  if [ "$status" -ne 0 ]; then
+    echo "$label: lab.sh exited $status; reports retained (see gate-$label.log)" >&2
+    lab_failures+=("$label=$status")
   fi
 }
 
@@ -94,6 +100,10 @@ budgets=()
 # fixed budgets (gate.py), whatever the last run did.
 [ "$mode" = full ] && budgets=(--budgets)
 if python3 "$here/gate.py" check "$baseline" "${budgets[@]}" "${labels[@]}"; then
+  if [ "${#lab_failures[@]}" -gt 0 ]; then
+    echo "gate FAILED: lab runs exited nonzero (${lab_failures[*]}); no baseline recorded" >&2
+    exit 1
+  fi
   python3 "$here/gate.py" record "$baseline" "${labels[@]}"
   cp "$baseline" "$gate_dir/$mode-$(date -u +%Y%m%dT%H%M%SZ).json"
   echo "gate passed"
