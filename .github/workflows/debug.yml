@@ -87,9 +87,13 @@ jobs:
       - run: flutter pub get
       - name: Verify the device-lab tools (release gate, deadlines, energy)
         run: |
-          python3 -m unittest tool/device_lab/test_gate.py tool/device_lab/test_deadlines.py tool/device_lab/test_energy_summary.py tool/device_lab/test_release_gate_shell.py tool/device_lab/test_flutter_test_shards.py
+          python3 -m unittest tool/device_lab/test_gate.py tool/device_lab/test_deadlines.py tool/device_lab/test_energy_summary.py tool/device_lab/test_release_gate_shell.py tool/device_lab/test_flutter_test_shards.py tool/device_lab/test_lab_cleanup.py
           flutter test test/performance_samples_test.dart test/envelope_timing_test.dart test/envelope_stage_timing_test.dart test/envelope_matched_timing_test.dart test/ratchet_queue_owner_timing_test.dart
           flutter test test/messenger_controller_test.dart --plain-name 'the time spent on incoming envelopes'
+      - name: Verify G9 receipt deferrals and durable file diagnostics
+        run: |
+          flutter test test/limiter_deferral_metadata_test.dart test/nostr_deferral_test.dart test/ratchet_storage_timing_test.dart
+          flutter test test/messenger_controller_test.dart --plain-name 'G9 Nostr receipt limiter'
       - name: Verify desktop Bluetooth links and hostile-input negative checks
         run: |
           flutter test test/desktop_bitchat_links_test.dart
