@@ -165,10 +165,14 @@ class NostrRelay {
     if (last != null && now.difference(last) > _restForget) {
       _restStep = _restFirst;
     }
-    diagnostic?.record(
+    final observation = routeDiagnostics;
+    observation?.record(
       NostrRouteStage.rest,
       generation: _connectionGeneration,
       value: _restStep.inMicroseconds,
+      outcome: identical(observation, diagnostic)
+          ? NostrRouteOutcome.done
+          : NostrRouteOutcome.observed,
     );
     _restUntil = now.add(_restStep);
     _lastRefusalAt = now;
@@ -418,7 +422,12 @@ class NostrRelay {
     );
     final completer = _pendingOk[event.id] = Completer<(bool, String)>();
     if (diagnostic != null && attempt != null) {
-      diagnostic.trace.expectOk(diagnostic.instance, event.id, attempt);
+      diagnostic.trace.expectOk(
+        diagnostic.instance,
+        _socketGeneration,
+        event.id,
+        attempt,
+      );
     }
     diagnostic?.record(
       NostrRouteStage.eventWrite,
@@ -496,30 +505,38 @@ class NostrRelay {
       _authResubscribes = 0;
       _subscription = socket.messages.listen(
         (raw) => _handle(raw, generation),
-        onDone: () => _lost(generation, diagnostic),
+        onDone: () => _lost(generation),
         onError: (Object error) {
           _lastError = describeNetworkError(error);
-          _lost(generation, diagnostic);
+          _lost(generation);
         },
         cancelOnError: true,
       );
       _lastError = null;
       _backoff = const Duration(seconds: 2);
-      diagnostic?.record(NostrRouteStage.connected, generation: generation);
+      routeDiagnostics?.record(
+        NostrRouteStage.connected,
+        generation: generation,
+        outcome: generation == _connectionGeneration
+            ? NostrRouteOutcome.done
+            : NostrRouteOutcome.stale,
+      );
       _setState(NostrRelayState.connected);
       _subscribe();
       for (final waiter in List.of(_connectionWaiters)) {
         if (!waiter.isCompleted) waiter.complete();
       }
     } catch (error) {
-      diagnostic?.record(
+      routeDiagnostics?.record(
         NostrRouteStage.connectFailed,
         generation: generation,
-        outcome: nostrRouteFailure(error),
+        outcome: generation == _connectionGeneration
+            ? nostrRouteFailure(error)
+            : NostrRouteOutcome.stale,
       );
       _lastError = describeNetworkError(error);
       _setState(NostrRelayState.disconnected);
-      _scheduleRetry(diagnostic);
+      _scheduleRetry();
     }
   }
 
@@ -530,8 +547,15 @@ class NostrRelay {
     _socket?.send(jsonEncode(['REQ', _subscriptionId, current]));
   }
 
-  void _lost(int generation, NostrRouteRelay? diagnostic) {
-    diagnostic?.record(NostrRouteStage.disconnected, generation: generation);
+  void _lost(int generation) {
+    routeDiagnostics?.record(
+      NostrRouteStage.disconnected,
+      generation: generation,
+      socket: _socketGeneration,
+      outcome: generation == _socketGeneration
+          ? NostrRouteOutcome.done
+          : NostrRouteOutcome.stale,
+    );
     _reading = false;
     unawaited(_closeSocket());
     for (final pending in _pendingOk.values) {
@@ -540,13 +564,13 @@ class NostrRelay {
       }
     }
     _setState(NostrRelayState.disconnected);
-    _scheduleRetry(diagnostic);
+    _scheduleRetry();
   }
 
-  void _scheduleRetry(NostrRouteRelay? diagnostic) {
+  void _scheduleRetry() {
     if (!_running) return;
     _retryTimer?.cancel();
-    diagnostic?.record(
+    routeDiagnostics?.record(
       NostrRouteStage.backoff,
       generation: _connectionGeneration,
       value: _backoff.inMicroseconds,

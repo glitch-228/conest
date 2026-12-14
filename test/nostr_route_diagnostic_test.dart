@@ -302,7 +302,7 @@ void main() {
         isTrue,
       );
       for (var i = 0; i < 256; i++) {
-        trace.expectOk(1, 'secret-event-$i', old);
+        trace.expectOk(1, 1, 'secret-event-$i', old);
       }
       expect(trace.toJson()['pendingOverflow'], greaterThan(0));
       expect(trace.toJson()['okSlots'], NostrRouteDiagnostics.maxPending);
@@ -423,6 +423,148 @@ void main() {
     },
   );
 
+  for (final scenario in [
+    (false, false),
+    (false, true),
+    (true, false),
+    (true, true),
+  ]) {
+    final fail = scenario.$1;
+    final replace = scenario.$2;
+    test(
+      '${replace ? 'replacing' : 'attaching'} while a connector is pending observes its ${fail ? 'failure' : 'socket lifetime'}',
+      () async {
+        final gate = Completer<NostrSocket>();
+        final settled = Completer<void>();
+        late final NostrCarrierChannel channel;
+        channel = NostrCarrierChannel(
+          secretKey: Secp256k1.generateSecretKey(),
+          relays: [Uri.parse('wss://private.test')],
+          connector: (_) => gate.future,
+          onFrame: (_, _) {},
+          onStatusChanged: () {
+            final state = channel.relayStates.values.single.$1;
+            if (state ==
+                    (fail
+                        ? NostrRelayState.disconnected
+                        : NostrRelayState.connected) &&
+                !settled.isCompleted) {
+              settled.complete();
+            }
+          },
+        );
+        addTearDown(channel.stop);
+        final old = NostrRouteDiagnostics();
+        if (replace) channel.setRouteDiagnostics(old);
+        channel.start();
+        old.close();
+        final oldSnapshot = jsonEncode(old.toJson());
+        final trace = NostrRouteDiagnostics();
+        channel.setRouteDiagnostics(trace);
+        final socket = _ManualSocket();
+        if (fail) {
+          gate.completeError(StateError('private-error'));
+        } else {
+          gate.complete(socket);
+        }
+        await settled.future.timeout(const Duration(seconds: 1));
+        expect(jsonEncode(old.toJson()), oldSnapshot);
+        var events = trace.toJson()['events'] as List;
+        expect(events.where((e) => e['stage'] == 'connect'), isEmpty);
+        expect(
+          events.singleWhere(
+            (e) => e['stage'] == (fail ? 'connectFailed' : 'connected'),
+          )['generation'],
+          1,
+        );
+        await socket.close();
+        events = trace.toJson()['events'] as List;
+        expect(
+          events.any((e) => e['stage'] == 'backoff' && e['value'] == 2000000),
+          isTrue,
+        );
+        if (!fail) {
+          expect(
+            events.any(
+              (e) => e['stage'] == 'disconnected' && e['generation'] == 1,
+            ),
+            isTrue,
+          );
+        }
+      },
+    );
+  }
+
+  test(
+    'an unowned connector finishing after stop cannot enter a replacement trace',
+    () async {
+      final gate = Completer<NostrSocket>();
+      final channel = NostrCarrierChannel(
+        secretKey: Secp256k1.generateSecretKey(),
+        relays: [Uri.parse('wss://private.test')],
+        connector: (_) => gate.future,
+        onFrame: (_, _) {},
+      );
+      channel.start();
+      await channel.stop();
+      final replacement = NostrRouteDiagnostics();
+      channel.setRouteDiagnostics(replacement);
+      final socket = _ManualSocket();
+      gate.complete(socket);
+      await socket.closed.future.timeout(const Duration(seconds: 1));
+      expect(replacement.toJson()['events'], isEmpty);
+      await channel.stop();
+    },
+  );
+
+  test(
+    'replacement after connection observes owned state and disabling stops observation',
+    () async {
+      final firstSocket = _ManualSocket();
+      final secondSocket = _ManualSocket();
+      final firstConnected = Completer<void>();
+      final secondConnected = Completer<void>();
+      var connectors = 0;
+      late final NostrCarrierChannel channel;
+      channel = NostrCarrierChannel(
+        secretKey: Secp256k1.generateSecretKey(),
+        relays: [Uri.parse('wss://private.test')],
+        connector: (_) async => ++connectors == 1 ? firstSocket : secondSocket,
+        onFrame: (_, _) {},
+        onStatusChanged: () {
+          if (channel.relayStates.values.single.$1 ==
+              NostrRelayState.connected) {
+            final target = connectors == 1 ? firstConnected : secondConnected;
+            if (!target.isCompleted) target.complete();
+          }
+        },
+      );
+      addTearDown(channel.stop);
+      channel.start();
+      await firstConnected.future.timeout(const Duration(seconds: 1));
+      final old = NostrRouteDiagnostics();
+      channel.setRouteDiagnostics(old);
+      old.close();
+      final oldSnapshot = jsonEncode(old.toJson());
+      final active = NostrRouteDiagnostics();
+      channel.setRouteDiagnostics(active);
+      await firstSocket.close();
+      expect(jsonEncode(old.toJson()), oldSnapshot);
+      final events = active.toJson()['events'] as List;
+      expect(events.where((e) => e['stage'] == 'connect'), isEmpty);
+      expect(
+        events.any((e) => e['stage'] == 'disconnected' && e['generation'] == 1),
+        isTrue,
+      );
+      expect(events.any((e) => e['stage'] == 'backoff'), isTrue);
+      channel.setRouteDiagnostics(null);
+      final disabledSnapshot = jsonEncode(active.toJson());
+      await secondConnected.future.timeout(const Duration(seconds: 3));
+      await secondSocket.close();
+      expect(jsonEncode(active.toJson()), disabledSnapshot);
+    },
+  );
+
   test(
     'late matching OK retains its local attempt and cannot enter a new trace',
     () async {
@@ -446,6 +588,19 @@ void main() {
       await expectLater(
         relay.publishLazy(() async => event, diagnosticAttempt: attempt),
         throwsA(isA<TimeoutException>()),
+      );
+      final binding = relay.routeDiagnostics!;
+      trace.ok(
+        binding.ordinal,
+        binding.instance,
+        event.id,
+        0,
+        NostrRouteOutcome.accepted,
+        late: true,
+      );
+      expect(
+        (trace.toJson()['events'] as List).where((e) => e['stage'] == 'lateOk'),
+        isEmpty,
       );
       socket.messagesController.add(
         jsonEncode(['OK', event.id, true, 'private-error']),
@@ -485,8 +640,9 @@ class _ManualSocket implements NostrSocket {
   final closed = Completer<void>();
   @override
   Stream<String> get messages => messagesController.stream;
+  void Function(String raw)? onSend;
   @override
-  void send(String raw) {}
+  void send(String raw) => onSend?.call(raw);
   @override
   Future<void> close() async {
     await messagesController.close();

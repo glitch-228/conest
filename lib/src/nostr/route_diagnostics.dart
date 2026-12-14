@@ -30,6 +30,7 @@ enum NostrRouteStage {
 enum NostrRouteOutcome {
   begin,
   observed,
+  stale,
   done,
   accepted,
   rejected,
@@ -76,7 +77,7 @@ class NostrRouteDiagnostics {
   final _counts = List<int>.filled(NostrRouteStage.values.length, 0);
   final _maxWait = List<int>.filled(NostrRouteStage.values.length, 0);
   final _waitCounts = List<int>.filled(NostrRouteStage.values.length, 0);
-  final _pending = <(int, String), NostrRouteAttempt?>{};
+  final _pending = <(int, int, String), NostrRouteAttempt?>{};
   bool _closed = false;
   int _nextAttempt = 0;
   int _nextInstance = 0;
@@ -200,9 +201,14 @@ class NostrRouteDiagnostics {
     });
   }
 
-  void expectOk(int instance, String eventId, NostrRouteAttempt attempt) {
+  void expectOk(
+    int instance,
+    int generation,
+    String eventId,
+    NostrRouteAttempt attempt,
+  ) {
     if (_closed) return;
-    final key = (instance, eventId);
+    final key = (instance, generation, eventId);
     if (!_pending.containsKey(key) && _pending.length == maxPending) {
       _pending.remove(_pending.keys.first);
       pendingOverflow++;
@@ -224,7 +230,7 @@ class NostrRouteDiagnostics {
     required bool late,
   }) {
     if (_closed) return;
-    final attempt = _pending[(instance, eventId)];
+    final attempt = _pending[(instance, generation, eventId)];
     if (attempt == null) return;
     record(
       late ? NostrRouteStage.lateOk : NostrRouteStage.ok,
