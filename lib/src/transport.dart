@@ -507,7 +507,13 @@ class TransportRegistry {
           soonest = wait;
         }
       }
-      throw LimiterRefused(LimiterRefusal.wouldWait, retryIn: soonest);
+      throw LimiterRefused(
+        LimiterRefusal.wouldWait,
+        retryIn: soonest,
+        sendAttempted: failures.any(
+          (error) => error is! LimiterRefused || error.sendAttempted,
+        ),
+      );
     }
     throw StateError(
       routes.isEmpty

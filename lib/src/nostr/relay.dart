@@ -63,10 +63,13 @@ enum NostrRelayState { disconnected, connecting, connected }
 
 /// A relay refused an event; [rateLimited] when it asked to slow down.
 class NostrRelayException implements Exception {
-  const NostrRelayException(this.relay, this.message);
+  const NostrRelayException(this.relay, this.message, {this.localRefusal});
 
   final String relay;
   final String message;
+
+  /// Positive proof that this call never reached relay publication.
+  final LimiterRefused? localRefusal;
 
   bool get rateLimited => message.startsWith('rate-limited');
 
@@ -261,12 +264,20 @@ class NostrRelay {
     // Time must remain after the turn for the relay's answer.
     final wait = deadline.difference(DateTime.now()) - _answerAllowance;
     if (wait.isNegative) {
-      throw NostrRelayException(url.host, 'rate-limited: too many events');
+      throw NostrRelayException(
+        url.host,
+        'rate-limited: too many events',
+        localRefusal: const LimiterRefused(LimiterRefusal.expired),
+      );
     }
     try {
       await _limiter.acquire(maxWait: wait);
-    } on LimiterRefused {
-      throw NostrRelayException(url.host, 'rate-limited: too many events');
+    } on LimiterRefused catch (error) {
+      throw NostrRelayException(
+        url.host,
+        'rate-limited: too many events',
+        localRefusal: error,
+      );
     }
   }
 

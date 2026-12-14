@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard07() {
+  _g9NostrReceiptTests();
   group('Matrix carrier', () {
     Future<void> settle(List<MessengerController> controllers) async {
       for (var round = 0; round < 6; round++) {

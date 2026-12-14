@@ -58,6 +58,7 @@ import 'package:conest/src/ui/error_history_screen.dart';
 import 'package:conest/src/ui/user_mode_screen.dart';
 import 'package:conest/src/ui/link_cleaning.dart';
 import 'package:conest/src/limits/network_limiter.dart';
+import 'package:conest/src/limits/network_budgets.dart';
 import 'package:conest/src/links/link_cleaner.dart';
 import 'package:conest/src/links/link_preview.dart';
 import 'package:conest/src/group_file_crypto.dart';
@@ -158,6 +159,8 @@ import 'package:conest/src/ui/xmpp_carrier_panel.dart';
 import 'package:conest/src/ui/xmpp_chats_screen.dart';
 import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:conest/src/conest_theme.dart';
+
+part 'g9_nostr_receipt_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
@@ -1705,6 +1708,7 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
       accepted: true,
     );
   }
+
   @override
   Future<IrohBridgeReceipt> sendEnvelope({
     required String remoteEndpointId,
@@ -1742,9 +1746,9 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     if (range == null) {
       final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
       final envelope = RelayEnvelope.fromJson(
-          decoded['conestForwarded'] == 1
-              ? decoded['envelope'] as Map<String, dynamic>
-              : decoded,
+        decoded['conestForwarded'] == 1
+            ? decoded['envelope'] as Map<String, dynamic>
+            : decoded,
       );
       network.envelopes.add(envelope);
       if (envelope.kind == 'ratchet_hello' &&
@@ -1946,6 +1950,7 @@ class _VoiceRecordingBridge extends _RecordingPlatformBridge {
     opens++;
     return true;
   }
+
   @override
   Future<void> closeVoiceCallMedia() async {}
 
@@ -2375,7 +2380,11 @@ class _FakeBitchatPhone {
 
   /// Hands [event] for [geohash] to the gateway [gatewayId], signed as
   /// bitchat signs such deposits.
-  Future<void> deposit(String gatewayId, String geohash, NostrEvent event) async {
+  Future<void> deposit(
+    String gatewayId,
+    String geohash,
+    NostrEvent event,
+  ) async {
     final unsigned = BitchatPacket(
       type: bitchatNostrCarrierType,
       senderId: direct.peerId,

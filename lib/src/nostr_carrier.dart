@@ -240,6 +240,11 @@ class NostrCarrierChannel
   final String _publicKey;
   final List<Uri> _relayUrls;
   final NostrSocketConnector? _connector;
+
+  /// A test can move this channel's real relay limiters on its own clock.
+  @visibleForTesting
+  NetworkLimiter Function(Uri)? relayLimiterForTesting;
+
   final DateTime Function() _now;
 
   /// A frame from the contact whose carrier key is [senderPublicKey].
@@ -414,6 +419,24 @@ class NostrCarrierChannel
       ]);
     }
     if (stored == 0) {
+      // Only all-local refusals prove that no relay publication was tried.
+      // Mixed failures and server rejections retain normal retry accounting.
+      if (errors.isNotEmpty &&
+          errors.every(
+            (error) =>
+                error is NostrRelayException &&
+                error.localRefusal != null &&
+                !error.localRefusal!.sendAttempted,
+          )) {
+        Duration? soonest;
+        for (final error in errors.cast<NostrRelayException>()) {
+          final wait = error.localRefusal!.retryIn;
+          if (wait != null && (soonest == null || wait < soonest)) {
+            soonest = wait;
+          }
+        }
+        throw LimiterRefused(LimiterRefusal.wouldWait, retryIn: soonest);
+      }
       final rateLimited = errors.whereType<NostrRelayException>().any(
         (error) => error.rateLimited,
       );
@@ -556,6 +579,7 @@ class NostrCarrierChannel
         url: url,
         authKey: () => throwaway,
         connector: _connector,
+        limiter: relayLimiterForTesting?.call(url),
       )..start();
     });
   }

@@ -22,6 +22,13 @@ enum EnvelopeStage {
   ratchetAccountQueue,
   ratchetAccountRead,
   ratchetAccountWrite,
+  ratchetFilePrepare,
+  ratchetFileOpen,
+  ratchetFileWrite,
+  ratchetFileFlush,
+  ratchetFileClose,
+  ratchetFileRestrict,
+  ratchetFileCommit,
 }
 
 /// Bounded, aggregate wall times for the Linux lab's awaited processing stages.
@@ -32,6 +39,20 @@ class EnvelopeStageTimings {
 
   final bool enabled;
   final Stopwatch Function() _stopwatch;
+  /// The existing diagnostic operation owns nested filesystem timings too.
+  /// Ordinary writes do not create an owner or retain any samples.
+  static EnvelopeStageTimings? get currentOperation {
+    final operation = Zone.current[_operationKey];
+    if (operation is! QueueOperationTiming) return null;
+    final owner = operation.owner;
+    return owner.enabled &&
+            !owner._closed &&
+            operation.end == null &&
+            operation.epoch == owner._epoch
+        ? owner
+        : null;
+  }
+
   final Map<EnvelopeStage, DurationSamples> _samples = {};
   static final Object _scopeKey = Object();
   static final Object _operationKey = Object();

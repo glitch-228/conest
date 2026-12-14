@@ -10,6 +10,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_storage.dart';
+import 'envelope_stage_timing.dart';
 import 'models.dart';
 import 'group_history_journal.dart';
 import 'posix_permissions.dart';
@@ -655,6 +656,37 @@ class VaultStore {
     await _restrictOwnerOnly(file);
   }
 
+  // Diagnostic runs only. Keep the same permissions, durable flush, close
+  // and replacement ordering as the ordinary write above.
+  Future<void> _writeFlushedMeasured(
+    File file,
+    String contents,
+    EnvelopeStageTimings timings,
+  ) async {
+    await timings.measure(EnvelopeStage.ratchetFilePrepare, () async {
+      await file.parent.create(recursive: true);
+      await file.create();
+      await _restrictOwnerOnly(file);
+    });
+    final handle = await timings.measure(
+      EnvelopeStage.ratchetFileOpen,
+      () => file.open(mode: FileMode.write),
+    );
+    try {
+      await timings.measure(
+        EnvelopeStage.ratchetFileWrite,
+        () => handle.writeString(contents),
+      );
+      await timings.measure(EnvelopeStage.ratchetFileFlush, handle.flush);
+    } finally {
+      await timings.measure(EnvelopeStage.ratchetFileClose, handle.close);
+    }
+    await timings.measure(
+      EnvelopeStage.ratchetFileRestrict,
+      () => _restrictOwnerOnly(file),
+    );
+  }
+
   Future<void> _copyFlushed(File source, File target) async {
     await target.create(recursive: true);
     await _restrictOwnerOnly(target);
@@ -752,8 +784,17 @@ class _FileRatchetStore implements RatchetStore {
     if (_vault._ratchetEpoch != _epoch) return Future<void>.value();
     final write = () async {
       final temporary = File('${file.path}.tmp');
-      await _vault._writeFlushed(temporary, contents);
-      await _vault._atomicReplace(temporary, file);
+      final timings = EnvelopeStageTimings.currentOperation;
+      if (timings == null) {
+        await _vault._writeFlushed(temporary, contents);
+        await _vault._atomicReplace(temporary, file);
+      } else {
+        await _vault._writeFlushedMeasured(temporary, contents, timings);
+        await timings.measure(
+          EnvelopeStage.ratchetFileCommit,
+          () => _vault._atomicReplace(temporary, file),
+        );
+      }
     }();
     _vault._ratchetWrites.add(write);
     return write.whenComplete(() => _vault._ratchetWrites.remove(write));

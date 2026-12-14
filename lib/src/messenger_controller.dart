@@ -27980,6 +27980,28 @@ class MessengerController extends ChangeNotifier {
         : null;
   }
 
+  /// An admission refusal did not spend the attempt allowance. Keep its
+  /// timestamp for pacing, and never replace a newer obligation or re-add one.
+  void _restoreUnsentReceiptAttempts(
+    List<PendingAckDelivery> entries,
+    Object error,
+  ) {
+    if (error is! LimiterRefused || error.sendAttempted) return;
+    final attempts = {
+      for (final entry in entries) _receiptKey(entry): entry.attempts,
+    };
+    _snapshot = _snapshot.copyWith(
+      pendingAckDeliveries: [
+        for (final current in _snapshot.pendingAckDeliveries)
+          if (attempts[_receiptKey(current)] case final previous?
+              when current.attempts == previous + 1)
+            current.copyWith(attempts: previous)
+          else
+            current,
+      ],
+    );
+  }
+
   /// Receipt envelopes sent (a batched one counts once).
   @visibleForTesting
   int receiptEnvelopesSent = 0;
@@ -27999,6 +28021,7 @@ class MessengerController extends ChangeNotifier {
     required String messageId,
     required String conversationId,
     bool send = true,
+    int attempts = 1,
   }) {
     _enqueuePendingAckDelivery(
       PendingAckDelivery(
@@ -28007,7 +28030,7 @@ class MessengerController extends ChangeNotifier {
         conversationId: conversationId,
         kind: PendingAckKind.delivered,
         lastAttemptedAt: _now(),
-        attempts: 1,
+        attempts: attempts,
       ),
     );
     if (send) _scheduleReceiptSend(contactDeviceId, conversationId);
@@ -28334,7 +28357,8 @@ class MessengerController extends ChangeNotifier {
       }
       return true;
     } catch (error) {
-      // Stays queued (attempts counted); the retry loop will pick it up.
+      // Stays queued; only an actual send spends its attempt allowance.
+      _restoreUnsentReceiptAttempts(entries, error);
       _noteReceiptFailure(error);
       return false;
     }
@@ -28359,6 +28383,7 @@ class MessengerController extends ChangeNotifier {
       return true;
     } catch (error) {
       // Stays queued; the retry loop will pick it up.
+      _restoreUnsentReceiptAttempts([entry], error);
       _noteReceiptFailure(error);
       return false;
     }
@@ -31789,6 +31814,7 @@ class MessengerController extends ChangeNotifier {
         )
         .toList(growable: false);
     Object? lastError;
+    var sendMayHaveStarted = false;
     _DeliveryRoute? deliveredVia;
     final attemptedRouteKeys = <String>{...excludeRouteKeys};
     // Routes that took messages no receipt confirmed (a one-way link: a
@@ -31817,6 +31843,7 @@ class MessengerController extends ChangeNotifier {
           })
           .toList(growable: false);
       if (untried.isEmpty) return;
+      sendMayHaveStarted = true;
       try {
         final endpoint = await _deliverAcrossRoutes(
           routes: untried,
@@ -31879,6 +31906,9 @@ class MessengerController extends ChangeNotifier {
         // It arrived another way: no other route takes over.
         rethrow;
       } catch (error) {
+        if (error is! LimiterRefused || error.sendAttempted) {
+          sendMayHaveStarted = true;
+        }
         // "No eligible route" says nothing new when another route already
         // failed for a reason (a relay's rate limit, say): keep that one.
         if (lastError == null || !'$error'.contains('No eligible transport')) {
@@ -32007,6 +32037,7 @@ class MessengerController extends ChangeNotifier {
     if (result == null) {
       // No route of ours reaches them: a contact who carries for us might.
       if (allowForwarding && !_receiptCameFor(contact.deviceId, envelope)) {
+        if (_forwardersFor(contact).isNotEmpty) sendMayHaveStarted = true;
         final forwarded = await _deliverViaForwarders(
           contact,
           envelope,
@@ -32029,6 +32060,16 @@ class MessengerController extends ChangeNotifier {
               '$lastError'.contains('No eligible transport'))) {
         lastError = StateError(
           'Routes wait after earlier failures (${waiting.take(3).join('; ')}).',
+        );
+      }
+      final failure = lastError;
+      if (failure is LimiterRefused &&
+          !failure.sendAttempted &&
+          sendMayHaveStarted) {
+        lastError = LimiterRefused(
+          failure.reason,
+          retryIn: failure.retryIn,
+          sendAttempted: true,
         );
       }
       if (!background &&
