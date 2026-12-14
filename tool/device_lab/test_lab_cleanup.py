@@ -11,7 +11,7 @@ FUNCTIONS = SOURCE[SOURCE.index("cleanup_step() {"):SOURCE.index("trap cleanup_l
 
 
 class LabCleanupTest(unittest.TestCase):
-    def run_cleanup(self, failure="", workload=0, body=None):
+    def run_cleanup(self, failure="", workload=0, body=None, unchanged=False):
         with tempfile.TemporaryDirectory(prefix="conest-cleanup-") as temporary:
             root = Path(temporary)
             trace = root / "trace"
@@ -43,6 +43,21 @@ adb() {
     *bluetooth*) stage=bluetooth ;;
     *) stage=unexpected ;;
   esac
+  if [[ "$*" == *'settings get'* ]]; then
+    printf '%s_get\n' "$stage" >>"$TRACE_PATH"
+    [ "$FAIL_STAGE" != "${stage}_get" ] || return 251
+    if [ "$SETTINGS_MATCH" = 1 ]; then
+      case "$*" in
+        *'-s stub'*screen_off_timeout*) printf '2\r\n' ;;
+        *screen_off_timeout*) printf '1\r\n' ;;
+        *'-s stub'*stay_on_while_plugged_in*) printf '4\r\n' ;;
+        *stay_on_while_plugged_in*) printf '3\r\n' ;;
+      esac
+    else
+      printf 'changed\r\n'
+    fi
+    return 0
+  fi
   printf '%s\n' "$stage" >>"$TRACE_PATH"
   printf 'SENSITIVE-COMMAND-OUTPUT\n' >&2
   [ "$FAIL_STAGE" != "$stage" ] || return 255
@@ -54,7 +69,8 @@ kill() {
 """ + FUNCTIONS + (body if body is not None else
                 "trap cleanup_lab EXIT\nexit " + str(workload) + "\n"))
             environment = dict(os.environ, TRACE_PATH=str(trace),
-                               FIXTURE_ROOT=str(root), FAIL_STAGE=failure)
+                               FIXTURE_ROOT=str(root), FAIL_STAGE=failure,
+                               SETTINGS_MATCH="1" if unchanged else "0")
             result = subprocess.run(["bash", str(fixture)], env=environment,
                                     capture_output=True, text=True, timeout=5)
             return result, trace.read_text().splitlines() if trace.exists() else []
@@ -64,8 +80,9 @@ kill() {
         self.assertEqual(SOURCE.count("trap cleanup_lab EXIT"), 1)
         result, calls = self.run_cleanup()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["tunnel", "reverse", "reverse", "screen",
-                                 "screen", "stay", "stay", "bluetooth", "energy"])
+        self.assertEqual(calls, ["tunnel", "reverse", "reverse", "screen_get", "screen",
+                                 "screen_get", "screen", "stay_get", "stay",
+                                 "stay_get", "stay", "bluetooth", "energy"])
         self.assertNotIn("SENSITIVE", result.stderr)
 
     def test_each_failed_stage_keeps_later_cleanup_running(self):
@@ -74,12 +91,32 @@ kill() {
             with self.subTest(stage=stage):
                 result, calls = self.run_cleanup(stage)
                 self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(len(calls), 9)
+                self.assertEqual(len(calls), 13)
                 self.assertEqual(calls[-1], "energy")
                 self.assertIn("LAB_CLEANUP_FAILURE stage=", result.stderr)
                 self.assertIn("status=" + str(status), result.stderr)
                 self.assertNotIn("SENSITIVE", result.stderr)
                 self.assertNotIn("stub", result.stderr)
+
+    def test_unchanged_settings_skip_denied_writes(self):
+        for failure in ("screen", "stay"):
+            with self.subTest(failure=failure):
+                result, calls = self.run_cleanup(failure, unchanged=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["tunnel", "reverse", "reverse",
+                                         "screen_get", "screen_get", "stay_get",
+                                         "stay_get", "bluetooth", "energy"])
+                self.assertNotIn("LAB_CLEANUP_FAILURE", result.stderr)
+
+    def test_failed_setting_read_still_fails_and_continues_cleanup(self):
+        for stage in ("screen_get", "stay_get"):
+            with self.subTest(stage=stage):
+                result, calls = self.run_cleanup(stage, unchanged=True)
+                self.assertEqual(result.returncode, 251, result.stderr)
+                self.assertEqual(calls[-1], "energy")
+                self.assertNotIn("screen", calls)
+                self.assertNotIn("stay", calls)
+                self.assertIn("status=251", result.stderr)
 
     def test_original_workload_failure_wins(self):
         result, calls = self.run_cleanup("reverse", workload=42)

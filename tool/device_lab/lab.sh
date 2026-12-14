@@ -170,6 +170,17 @@ cleanup_step() {
   return 0
 }
 
+# Some Android shells can read a setting but cannot write it. Restore only
+# changed values; read/write failures still make cleanup fail visibly.
+restore_android_setting() {
+  local namespace=$1 setting=$2 saved=$3 current
+  shift 3
+  current=$("$@" shell settings get "$namespace" "$setting") || return $?
+  current=${current//$'\r'/}
+  [ "$current" != "$saved" ] || return 0
+  "$@" shell settings put "$namespace" "$setting" "$saved"
+}
+
 cleanup_lab() {
   local workload_status=$?
   local cleanup_status=0 port
@@ -186,17 +197,17 @@ cleanup_lab() {
     fi
   done
   if [ -n "$screen_timeout" ]; then
-    cleanup_step android_screen_timeout adb shell settings put system screen_off_timeout "$screen_timeout"
+    cleanup_step android_screen_timeout restore_android_setting system screen_off_timeout "$screen_timeout" adb
   fi
   if [ -n "$screen_timeout2" ]; then
-    cleanup_step android2_screen_timeout adb -s "$ANDROID2" shell settings put system screen_off_timeout "$screen_timeout2"
+    cleanup_step android2_screen_timeout restore_android_setting system screen_off_timeout "$screen_timeout2" adb -s "$ANDROID2"
   fi
   if [ -n "$stay_on" ]; then
-    cleanup_step android_stay_on adb shell settings put global stay_on_while_plugged_in "$stay_on"
+    cleanup_step android_stay_on restore_android_setting global stay_on_while_plugged_in "$stay_on" adb
   fi
   if [ -n "${ANDROID2:-}" ]; then
     if [ -n "$stay_on2" ]; then
-      cleanup_step android2_stay_on adb -s "$ANDROID2" shell settings put global stay_on_while_plugged_in "$stay_on2"
+      cleanup_step android2_stay_on restore_android_setting global stay_on_while_plugged_in "$stay_on2" adb -s "$ANDROID2"
     fi
     if [ "$bluetooth2" = 0 ]; then
       cleanup_step android2_bluetooth adb -s "$ANDROID2" shell svc bluetooth disable
