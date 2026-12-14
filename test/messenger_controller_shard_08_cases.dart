@@ -1,0 +1,865 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard08() {
+  test(
+    'a route that takes messages but never delivers them gives way',
+    () async {
+      var now = DateTime.utc(2026, 10, 13, 12);
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      // Bob's firewall drops what Alice sends directly; Bob to Alice works.
+      network.droppedPairs.add((
+        alice.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      await alice.sendMessage(contact: alice.contacts.single, body: 'one way');
+      final aliceId = alice.identity!.deviceId;
+      await bob.pollNow();
+      expect(
+        bob.messagesFor(aliceId).where((m) => m.body == 'one way'),
+        isEmpty,
+      );
+
+      // No receipt within the timeout: the next try takes another route.
+      now = now.add(const Duration(seconds: 9));
+      await alice.retryUnacknowledgedMessagesNow();
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.messagesFor(aliceId).any((m) => m.body == 'one way');
+      }, reason: 'the message did not take another route');
+      final bobId = bob.identity!.deviceId;
+      await _waitForIroh(
+        () => {DeliveryState.delivered, DeliveryState.read}.contains(
+          alice
+              .messagesFor(bobId)
+              .singleWhere((m) => m.body == 'one way')
+              .state,
+        ),
+        reason: 'the receipt did not come back',
+      );
+    },
+  );
+
+  group('Several routes', () {
+    Future<
+      (
+        MessengerController,
+        MessengerController,
+        _FakeRelayClient,
+        _InProcessIrohNetwork,
+      )
+    >
+    pair({EnergyPolicy? alicePolicy}) async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        energyPolicy: alicePolicy,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      return (alice, bob, relay, network);
+    }
+
+    Set<MessageRoute> families(Iterable<RouteTrace> traces) => {
+      for (final trace in traces) trace.route.family,
+    };
+
+    test('on mains power a message goes on every route, and the receipt '
+        'names each one', () async {
+      final (alice, bob, relay, _) = await pair(
+        alicePolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'twice');
+      final sent = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.body == 'twice');
+      // The copy went to the relay as well as straight to Bob.
+      await _waitForIroh(
+        () => relay.storedEnvelopes.any((e) => e.messageId == sent.id),
+        reason: 'no copy went to the relay',
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        final received = bob
+            .messagesFor(aliceId)
+            .where((m) => m.body == 'twice')
+            .firstOrNull;
+        return received != null && received.routeTrace.length >= 2;
+      }, reason: 'Bob did not list both routes');
+      final received = bob
+          .messagesFor(aliceId)
+          .singleWhere((m) => m.body == 'twice');
+      final arrivedBy = families(received.routeTrace);
+      expect(arrivedBy, contains(MessageRoute.irohDirect));
+      expect(arrivedBy.length, greaterThanOrEqualTo(2));
+      expect(
+        received.routeTrace.every(
+          (trace) => trace.mark == MessageRouteMark.confirmed,
+        ),
+        isTrue,
+      );
+      // Alice learns that both routes reached Bob.
+      await _waitForIroh(() {
+        final traces = alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.body == 'twice')
+            .routeTrace
+            .where((trace) => trace.mark == MessageRouteMark.confirmed);
+        return families(traces).containsAll(arrivedBy);
+      }, reason: 'the receipts did not name every route');
+      // One message, however many copies.
+      expect(
+        bob.messagesFor(aliceId).where((m) => m.body == 'twice').length,
+        1,
+      );
+    });
+
+    test('in battery saver a message goes on one route, as before', () async {
+      final (alice, bob, relay, _) = await pair(
+        alicePolicy: EnergyPolicy.fixed(EnergyMode.saver),
+      );
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'once');
+      final sent = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.body == 'once');
+      await _waitForIroh(
+        () => bob.messagesFor(aliceId).any((m) => m.body == 'once'),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(
+        relay.storedEnvelopes.where((e) => e.messageId == sent.id),
+        isEmpty,
+      );
+    });
+
+    test('on battery a copy waits for the receipt first', () async {
+      final (alice, bob, relay, _) = await pair(
+        alicePolicy: EnergyPolicy.fixed(
+          EnergyMode.limited,
+          escalateInterval: const Duration(seconds: 30),
+        ),
+      );
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'patient');
+      final sent = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.body == 'patient');
+      await _waitForIroh(
+        () => {DeliveryState.delivered, DeliveryState.read}.contains(
+          alice.messagesFor(bobId).singleWhere((m) => m.id == sent.id).state,
+        ),
+      );
+      // The receipt came within the interval: no copy went anywhere.
+      expect(
+        relay.storedEnvelopes.where((e) => e.messageId == sent.id),
+        isEmpty,
+      );
+      expect(
+        alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.id == sent.id)
+            .routeTrace
+            .map((trace) => trace.route.family)
+            .toSet(),
+        {MessageRoute.irohDirect},
+      );
+      expect(
+        bob.messagesFor(aliceId).where((m) => m.body == 'patient').length,
+        1,
+      );
+    });
+
+    test('on battery, no receipt within the interval sends a copy on the '
+        'next route', () async {
+      final (alice, bob, _, network) = await pair(
+        alicePolicy: EnergyPolicy.fixed(
+          EnergyMode.limited,
+          escalateInterval: const Duration(seconds: 1),
+        ),
+      );
+      // What Alice sends straight to Bob is lost on the way.
+      network.droppedPairs.add((
+        alice.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      final aliceId = alice.identity!.deviceId;
+      await alice.sendMessage(
+        contact: alice.contacts.single,
+        body: 'lost once',
+      );
+      // No retry pass: the copy alone gets it there.
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.messagesFor(aliceId).any((m) => m.body == 'lost once');
+      }, reason: 'no copy went on another route');
+    });
+
+    test('copies arriving together get one receipt', () async {
+      final (alice, bob, relay, _) = await pair(
+        alicePolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      final aliceId = alice.identity!.deviceId;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'thrice');
+      final id = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.body == 'thrice')
+          .id;
+      // The copies left on the relay and the LAN queue wait for one poll.
+      await _waitForIroh(
+        () => relay.storedEnvelopes.where((e) => e.messageId == id).length >= 2,
+        reason: 'the copies did not go out',
+      );
+      await _waitForIroh(
+        () => bob.messagesFor(aliceId).any((m) => m.body == 'thrice'),
+      );
+      // Two more copies come by two other routes, one right after the
+      // other: one more receipt names both.
+      final copy = relay.storedEnvelopes.firstWhere((e) => e.messageId == id);
+      final before = bob.messageReceiptsSent;
+      await bob.processEnvelopesForTesting([
+        copy,
+      ], route: MessageRoute.nostrCarrier);
+      await bob.processEnvelopesForTesting([
+        copy,
+      ], route: MessageRoute.emailCarrier);
+      // The same copy again from the other relay, same route: no extra.
+      await bob.processEnvelopesForTesting([
+        copy,
+      ], route: MessageRoute.emailCarrier);
+      // Bob is in battery saver (the test default): it gathers for 3 s.
+      await Future<void>.delayed(const Duration(milliseconds: 3500));
+      final received = bob
+          .messagesFor(aliceId)
+          .singleWhere((m) => m.body == 'thrice');
+      expect(
+        received.routeTrace.map((trace) => trace.route),
+        containsAll([MessageRoute.nostrCarrier, MessageRoute.emailCarrier]),
+      );
+      expect(bob.messageReceiptsSent - before, 1);
+    });
+
+    test('retries do not send the same copies again', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobId = bob.identity!.deviceId;
+      // Bob is away: nothing reaches him, nothing comes back.
+      network.droppedPairs.add((
+        alice.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      await alice.sendMessage(contact: alice.contacts.single, body: 'away');
+      final id = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.body == 'away')
+          .id;
+      int stores() =>
+          relay.storedEnvelopes.where((e) => e.messageId == id).length;
+      await Future<void>.delayed(const Duration(seconds: 2));
+      final afterFirst = stores();
+      for (var pass = 0; pass < 3; pass++) {
+        now = now.add(const Duration(minutes: 6));
+        await alice.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(const Duration(seconds: 2));
+      }
+      // Each retry may hand the message to one route again; copies to the
+      // other routes went once, on the first pass.
+      final perRetry = (stores() - afterFirst) / 3;
+      expect(perRetry, lessThan(2));
+      expect(id, isNotEmpty);
+    });
+
+    test('copies reach every member of a group', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        // Answers copies after 1 s (3 s in battery saver).
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Both ways',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(
+        () => bob.groups.any((g) => g.groupId == group.groupId),
+        reason: 'Bob did not join',
+      );
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'all routes');
+      final bobId = bob.identity!.deviceId;
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        final traces = alice
+            .messagesForGroup(group.groupId)
+            .singleWhere((m) => m.body == 'all routes')
+            .routeTrace
+            .where(
+              (trace) =>
+                  trace.deviceId == bobId &&
+                  trace.mark == MessageRouteMark.confirmed,
+            );
+        return families(traces).length >= 2;
+      }, reason: 'the group receipt did not name two routes');
+    });
+
+    group('Bluetooth mesh copies', () {
+      Future<
+        (
+          MessengerController,
+          MessengerController,
+          _KeepingAdapter,
+          _KeepingAdapter,
+        )
+      >
+      meshPair(DateTime Function() now) async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        final mesh = _KeepingAdapter(
+          kind: TransportKind.bitchat,
+          path: TransportPathKind.direct,
+        );
+        final mailbox = _KeepingAdapter();
+        Future<TransportRegistry?> withMesh(IdentityRecord identity) async {
+          final base = (await network.registry(identity))!;
+          return TransportRegistry([...base.adapters, mesh, mailbox]);
+        }
+
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          transportRegistryFactory: withMesh,
+          nowProvider: now,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          transportRegistryFactory: network.registry,
+          nowProvider: now,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bobId = bob.identity!.deviceId;
+        // A first exchange: Bob answers, so a route works with him lately.
+        await alice.sendMessage(contact: alice.contacts.single, body: 'warm');
+        await _waitForIroh(
+          () => alice
+              .messagesFor(bobId)
+              .any((m) => m.body == 'warm' && !m.state.awaitsRecipientAck),
+          reason: 'the first message was never confirmed',
+        );
+        return (alice, bob, mesh, mailbox);
+      }
+
+      Future<String> sendAndWaitForCopies(
+        MessengerController alice,
+        String bobId,
+        String body,
+        _KeepingAdapter mailbox,
+      ) async {
+        await alice.sendMessage(contact: alice.contacts.single, body: body);
+        final id = alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.body == body)
+            .id;
+        // The mailbox copy shows that the copies went out.
+        await _waitForIroh(
+          () => mailbox.stored.contains(id),
+          reason: 'no copy went out at all',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        return id;
+      }
+
+      test('a contact not heard on the mesh gets no mesh copy while another '
+          'route works', () async {
+        final now = DateTime.now().toUtc();
+        final (alice, bob, mesh, mailbox) = await meshPair(() => now);
+        final id = await sendAndWaitForCopies(
+          alice,
+          bob.identity!.deviceId,
+          'far away',
+          mailbox,
+        );
+        expect(mesh.stored, isNot(contains(id)));
+      });
+
+      test('a contact heard on the mesh lately gets a mesh copy', () async {
+        final now = DateTime.now().toUtc();
+        final (alice, bob, mesh, mailbox) = await meshPair(() => now);
+        alice.noteMeshHeardForTesting(bob.identity!.deviceId);
+        final id = await sendAndWaitForCopies(
+          alice,
+          bob.identity!.deviceId,
+          'next door',
+          mailbox,
+        );
+        expect(mesh.stored, contains(id));
+      });
+
+      test('when no other route has worked lately the mesh gets a copy '
+          'too', () async {
+        var now = DateTime.now().toUtc();
+        final (alice, bob, mesh, mailbox) = await meshPair(() => now);
+        now = now.add(const Duration(minutes: 10));
+        final id = await sendAndWaitForCopies(
+          alice,
+          bob.identity!.deviceId,
+          'silence',
+          mailbox,
+        );
+        expect(mesh.stored, contains(id));
+      });
+    });
+
+    // A relay that stores a message has not delivered it. The message keeps
+    // going to the other routes, in every energy mode.
+    // Iroh plus a mailbox carrier that takes every message and keeps it
+    // from the contact (a server that stores, the contact never fetches).
+    Future<
+      (
+        MessengerController,
+        MessengerController,
+        _InProcessIrohNetwork,
+        _KeepingAdapter,
+        _KeepingAdapter,
+        _KeepingAdapter,
+      )
+    >
+    storeOnlyPair(EnergyMode mode, DateTime Function() now) async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      // The LAN and the relay are not ways to Bob here.
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'direct_message';
+      final keeper = _KeepingAdapter();
+      // A second route, behind the first, that takes the message and
+      // loses it (a firewall dropping what arrives).
+      final swallower = _KeepingAdapter(
+        kind: TransportKind.tor,
+        path: TransportPathKind.manual,
+      );
+      final swallower2 = _KeepingAdapter(
+        kind: TransportKind.telegram,
+        path: TransportPathKind.manual,
+      );
+      Future<TransportRegistry?> withKeeper(IdentityRecord identity) async {
+        final base = (await network.registry(identity))!;
+        return TransportRegistry([
+          ...base.adapters,
+          keeper,
+          swallower,
+          swallower2,
+        ]);
+      }
+
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: withKeeper,
+        nowProvider: now,
+        energyPolicy: EnergyPolicy.fixed(
+          mode,
+          escalateInterval: const Duration(milliseconds: 100),
+        ),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        nowProvider: now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      return (alice, bob, network, keeper, swallower, swallower2);
+    }
+
+    for (final (label, mode) in [
+      ('battery saver', EnergyMode.saver),
+      ('on battery', EnergyMode.limited),
+      ('on mains power', EnergyMode.unconstrained),
+    ]) {
+      test('a message stored on a relay still goes on to a route that was '
+          'failing ($label)', () async {
+        var now = DateTime.now().toUtc();
+        final (alice, bob, network, _, _, _) = await storeOnlyPair(
+          mode,
+          () => now,
+        );
+        final aliceId = alice.identity!.deviceId;
+        final bobId = bob.identity!.deviceId;
+        // Straight to Bob fails for now; the relay takes the message and
+        // keeps it from him.
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!,
+          bob.identity!.irohEndpointId!,
+        ));
+        await alice.sendMessage(contact: alice.contacts.single, body: 'kept');
+        ChatMessage sent() =>
+            alice.messagesFor(bobId).singleWhere((m) => m.body == 'kept');
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await bob.pollNow();
+        expect(
+          bob.messagesFor(aliceId).where((m) => m.body == 'kept'),
+          isEmpty,
+        );
+        // Stored on a relay is not delivered: no tick.
+        expect(sent().state.awaitsRecipientAck, isTrue);
+
+        // The direct route works again. The next try must find it, though
+        // it just failed and the relay would take the message again.
+        network.blockedPairs.clear();
+        // Each pass goes on to a route not tried yet.
+        for (var pass = 0; pass < 3; pass++) {
+          now = now.add(const Duration(seconds: 20));
+          await alice.retryUnacknowledgedMessagesNow();
+          await bob.pollNow();
+          if (bob.messagesFor(aliceId).any((m) => m.body == 'kept')) break;
+        }
+        await _waitForIroh(() {
+          unawaited(bob.pollNow());
+          return bob.messagesFor(aliceId).any((m) => m.body == 'kept');
+        }, reason: 'the message stayed on the relay that held it');
+        await _waitForIroh(
+          () => {
+            DeliveryState.delivered,
+            DeliveryState.read,
+          }.contains(sent().state),
+          reason: 'no receipt came back',
+        );
+      });
+    }
+
+    test('a retry that finds only the store that holds the message is '
+        'quiet: no send error for every pass', () async {
+      // Build 308, Matrix alone: 40 "found no route: No eligible transport
+      // route" per device, one for each forced pass over messages that the
+      // carrier already stored. The pass is right to leave them; it is not
+      // an error.
+      final relay = _FakeRelayClient();
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'direct_message';
+      // The store is the only route for messages; the relay carries the
+      // pairing while the store is down.
+      final keeper = _KeepingAdapter()..accepting = false;
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        keepErrorHistory: true,
+        transportRegistryFactory: (_) async => TransportRegistry([keeper]),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      keeper.accepting = true;
+      // Only this carrier, as the gate's single-transport runs.
+      await alice.updateGlobalConnectivity(
+        alice.identity!.connectivity.copyWith(
+          lanEnabled: false,
+          transportPolicies: {
+            for (final kind in TransportKind.values)
+              kind: kind == keeper.kind
+                  ? TransportPolicy.automatic
+                  : TransportPolicy.disabled,
+          },
+        ),
+      );
+      await alice.sendMessage(contact: alice.contacts.single, body: 'stored');
+      final id = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.body == 'stored')
+          .id;
+      expect(keeper.stored, contains(id));
+      expect(
+        alice.errorHistoryEntries.where(
+          (e) => e.kind == 'send' && e.text.contains('No eligible'),
+        ),
+        isEmpty,
+        reason: 'the first send found a route',
+      );
+      for (var pass = 0; pass < 3; pass++) {
+        await alice.retryUnacknowledgedMessagesNow();
+      }
+      expect(
+        alice.errorHistoryEntries.where(
+          (e) => e.kind == 'send' && e.text.contains('No eligible'),
+        ),
+        isEmpty,
+        reason: 'a pass that only finds the store holding it is no error',
+      );
+      // It was not sent again to the store: held there, not forgotten.
+      expect(keeper.stored.where((stored) => stored == id), hasLength(1));
+    });
+
+    test('the time spent on incoming envelopes is kept per kind, for the '
+        'gate\'s report', () async {
+      // Linux batches took up to 35 s on the gate and nothing said which
+      // handler held them.
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        debugBuildId: 'stage-test',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        debugBuildId: 'stage-test',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await alice.sendMessage(contact: alice.contacts.single, body: 'timed');
+      for (var i = 0; i < 20; i++) {
+        await bob.pollNow();
+        await alice.pollNow();
+        if (bob.messagesFor(alice.identity!.deviceId).isNotEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final kinds = bob.envelopeKindTimings.toJson(top: 64);
+      expect(kinds, contains('direct_message'));
+      expect((kinds['direct_message']! as Map)['count'], greaterThan(0));
+      expect(
+        bob.envelopeKindTimings.slowestMicros,
+        greaterThanOrEqualTo(0),
+        reason: 'the slowest envelope is named',
+      );
+      expect(bob.envelopeKindTimings.slowestKind, isNotNull);
+      if (Platform.isLinux) {
+        expect(bob.envelopeStageTimings.toJson(), contains('batchDispatch'));
+        expect(alice.envelopeStageTimings.toJson(), contains('ackDecrypt'));
+        expect(alice.envelopeStageTimings.toJson(), contains('ackDispatch'));
+        expect(
+          alice.envelopeStageTimings.matchedJson()['completedCount'],
+          greaterThan(0),
+        );
+      } else {
+        expect(bob.envelopeStageTimings.toJson(), isEmpty);
+      }
+    });
+
+    test('a group message stored on a relay still goes on to a route that '
+        'was failing', () async {
+      var now = DateTime.now().toUtc();
+      final (alice, bob, network, _, _, _) = await storeOnlyPair(
+        EnergyMode.saver,
+        () => now,
+      );
+      final group = await alice.createGroup(
+        title: 'Kept',
+        members: alice.contacts,
+      );
+      await _waitForIroh(
+        () => bob.groups.any((g) => g.groupId == group.groupId),
+        reason: 'Bob did not join',
+      );
+      network.blockedPairs.add((
+        alice.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'kept');
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(
+        bob.messagesForGroup(group.groupId).where((m) => m.body == 'kept'),
+        isEmpty,
+      );
+      network.blockedPairs.clear();
+      for (var pass = 0; pass < 3; pass++) {
+        now = now.add(const Duration(seconds: 20));
+        await alice.retryUnacknowledgedMessagesNow();
+        await bob.pollNow();
+        if (bob.messagesForGroup(group.groupId).any((m) => m.body == 'kept')) {
+          break;
+        }
+      }
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.messagesForGroup(group.groupId).any((m) => m.body == 'kept');
+      }, reason: 'the group message stayed on the relay that held it');
+    });
+
+    test('a stale store is stored again on its own, not every store at each '
+        'pass', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'direct_message';
+      final first = _KeepingAdapter();
+      final second = _KeepingAdapter(kind: TransportKind.telegram);
+      Future<TransportRegistry?> withStores(IdentityRecord identity) async {
+        final base = (await network.registry(identity))!;
+        return TransportRegistry([...base.adapters, first, second]);
+      }
+
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: withStores,
+        nowProvider: () => now,
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.saver),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      // Bob cannot be reached directly, only through the two stores.
+      network.blockedPairs.add((
+        alice.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      second.accepting = false;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'stores');
+      final id = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.body == 'stores')
+          .id;
+      int stores(_KeepingAdapter a) => a.stored.where((e) => e == id).length;
+      Future<void> pass(Duration after) async {
+        now = now.add(after);
+        await alice.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+
+      await pass(const Duration(minutes: 1));
+      expect(stores(first), 1);
+      expect(stores(second), 0);
+      // The second store comes back 20 minutes on and takes it.
+      second.accepting = true;
+      await pass(const Duration(minutes: 20));
+      expect(stores(first), 1);
+      expect(stores(second), 1);
+      // 20 minutes later the first copy is stale, the second is not.
+      await pass(const Duration(minutes: 20));
+      expect(stores(first), 2);
+      expect(stores(second), 1);
+      await pass(const Duration(minutes: 1));
+      expect(stores(first), 2, reason: 'stored again too soon');
+      expect(stores(second), 1, reason: 'a fresh store was stored again');
+    });
+
+    for (final (label, mode) in [
+      ('on battery', EnergyMode.limited),
+      ('on mains power', EnergyMode.unconstrained),
+    ]) {
+      test('every route took the message and none delivered it: the routes '
+          'are tried over later ($label)', () async {
+        var now = DateTime.now().toUtc();
+        final (alice, bob, network, keeper, swallower, swallower2) =
+            await storeOnlyPair(mode, () => now);
+        final bobId = bob.identity!.deviceId;
+        // Straight to Bob nothing works; the mailbox keeps the message and
+        // the other route takes it and loses it.
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!,
+          bob.identity!.irohEndpointId!,
+        ));
+        await alice.sendMessage(
+          contact: alice.contacts.single,
+          body: 'swallowed',
+        );
+        final id = alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.body == 'swallowed')
+            .id;
+        int triesOnLosingRoute() => [
+          swallower.stored.where((e) => e == id).length,
+          swallower2.stored.where((e) => e == id).length,
+        ].reduce(min);
+        await _waitForIroh(
+          () => triesOnLosingRoute() >= 1,
+          reason: 'the first pass never used the second route',
+        );
+        // Passes follow with backoff; after a while the routes that only
+        // took it are tried over (the mailbox that holds it is not).
+        final keptBefore = keeper.stored.where((e) => e == id).length;
+        for (var pass = 0; pass < 4; pass++) {
+          now = now.add(const Duration(minutes: 5));
+          await alice.retryUnacknowledgedMessagesNow();
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+        }
+        expect(
+          triesOnLosingRoute(),
+          greaterThanOrEqualTo(2),
+          reason: 'a route that took the message was never tried again',
+        );
+        expect(
+          alice
+              .messagesFor(bobId)
+              .singleWhere((m) => m.id == id)
+              .state
+              .awaitsRecipientAck,
+          isTrue,
+        );
+        expect(keptBefore, greaterThanOrEqualTo(1));
+      });
+    }
+  });
+}

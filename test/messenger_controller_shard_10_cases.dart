@@ -1,0 +1,3749 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard10() {
+  group('Accounts with several devices', () {
+    Future<
+      (
+        MessengerController,
+        MessengerController,
+        MessengerController,
+        void Function(Duration),
+      )
+    >
+    threeDevices() async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('New phone');
+      await _pairControllers(alice, bob);
+      return (alice, bob, phone, (Duration by) => now = now.add(by));
+    }
+
+    test('a new device is linked after both confirm the same code', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final phoneId = phone.identity!.deviceId;
+
+      final qr = await phone.startLinkAsNewDevice();
+      expect(phone.linkState, LinkState.showingQrCode);
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+        reason: 'the codes did not show',
+      );
+      expect(phone.linkCode, alice.linkCode, reason: 'both show the same code');
+
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(
+        () => phone.linkState == LinkState.linked,
+        reason: 'the phone was not linked',
+      );
+      expect(phone.identity!.accountId, alice.identity!.accountId);
+      expect(phone.identity!.displayName, 'Alice');
+      expect(
+        phone.identity!.accountKeyPublicBase64,
+        alice.identity!.accountKeyPublicBase64,
+      );
+      expect(phone.contacts.map((c) => c.displayName), contains('Bob'));
+      expect(
+        alice.accountDevices!.devices.map((d) => d.deviceId),
+        containsAll([aliceId, phoneId]),
+      );
+      // Bob learns the phone is Alice's.
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).any((d) => d.deviceId == phoneId);
+      }, reason: 'Bob did not learn the phone');
+      expect(bob.contacts.length, 1);
+    });
+
+    test('the account\'s first device links and removes devices at once, '
+        'even on a new identity; a device it linked waits a day', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final phone = await make('New phone');
+      final tablet = await make('Tablet');
+      Future<void> link(MessengerController added) async {
+        final qr = await added.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () => added.linkCode != null && alice.linkCode != null,
+          reason: 'the codes did not show',
+        );
+        await added.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(
+          () => added.linkState == LinkState.linked,
+          reason: '${added.identity!.displayName} was not linked',
+        );
+      }
+
+      await link(phone);
+      expect(alice.mayManageAccountDevices, isTrue);
+      expect(phone.mayManageAccountDevices, isFalse);
+      final tabletQr = await tablet.startLinkAsNewDevice();
+      await expectLater(phone.startLinkFromQrCode(tabletQr), throwsStateError);
+      tablet.cancelLink();
+
+      await link(tablet);
+      final tabletId = tablet.identity!.deviceId;
+      await _waitForIroh(() {
+        unawaited(phone.pollNow());
+        return phone.accountDevices?.deviceFor(tabletId) != null;
+      }, reason: 'the phone did not learn the tablet');
+      // The first device's removal counts on the phone at once.
+      await alice.revokeAccountDevice(tabletId);
+      await _waitForIroh(() {
+        unawaited(phone.pollNow());
+        return phone.accountDevices?.revoked.containsKey(tabletId) ?? false;
+      }, reason: 'the phone did not take the removal');
+    });
+
+    test('someone who photographed the QR code cannot pass for the real '
+        'device', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final qr = await phone.startLinkAsNewDevice();
+      // Bob (any stranger with the QR code) offers first.
+      await bob.startLinkFromQrCode(qr);
+      await _waitForIroh(() => phone.linkState == LinkState.compareCode);
+      await alice.startLinkFromQrCode(qr);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      // The phone answered Bob only: Alice shows no code at all, so the
+      // user sees that the devices do not match.
+      expect(alice.linkCode, isNull);
+      expect(alice.linkState, LinkState.connecting);
+      await _waitForIroh(() => bob.linkCode != null);
+      expect(bob.linkCode, phone.linkCode);
+    });
+
+    test('messages reach every device of the account, and one chat shows '
+        'them all', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return phone.linkState == LinkState.linked &&
+            bob.linkedDevicesOf(aliceId).isNotEmpty;
+      }, reason: 'the phone was not linked and known');
+
+      // Bob writes to Alice: both her devices get it.
+      await bob.sendMessage(contact: bob.contacts.single, body: 'hi both');
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return alice.messagesFor(bobId).any((m) => m.body == 'hi both') &&
+            phone.messagesFor(bobId).any((m) => m.body == 'hi both');
+      }, reason: 'not every device of Alice got it');
+
+      // Alice answers from her phone: Bob sees it in Alice's chat, and the
+      // phone gets his receipt.
+      await phone.sendMessage(
+        contact: phone.contacts.firstWhere((c) => c.deviceId == bobId),
+        body: 'from my phone',
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        unawaited(phone.pollNow());
+        final mine = phone
+            .messagesFor(bobId)
+            .where((m) => m.body == 'from my phone')
+            .firstOrNull;
+        return bob.messagesFor(aliceId).any((m) => m.body == 'from my phone') &&
+            mine != null &&
+            {DeliveryState.delivered, DeliveryState.read}.contains(mine.state);
+      }, reason: 'the phone\'s message did not reach Alice\'s chat at Bob');
+      expect(bob.contacts.length, 1);
+    });
+
+    test('what one device sends, reads and saves shows on the others, '
+        'and only the sending device sends it', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final phoneId = phone.identity!.deviceId;
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return phone.linkState == LinkState.linked &&
+            bob.linkedDevicesOf(aliceId).isNotEmpty;
+      }, reason: 'the phone was not linked and known');
+      // Each knows the other as its own device, never as a contact.
+      expect(alice.ownDevices.map((d) => d.deviceId), [phoneId]);
+      expect(phone.ownDevices.map((d) => d.deviceId), [aliceId]);
+      expect(alice.contacts.map((c) => c.deviceId), [bobId]);
+      expect(phone.contacts.map((c) => c.deviceId), [bobId]);
+
+      // Sent from the phone: the laptop shows it in the chat with Bob, and
+      // its receipt once the phone gets it.
+      await phone.sendMessage(
+        contact: phone.contacts.single,
+        body: 'from my phone',
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(bob.pollNow());
+        unawaited(phone.pollNow());
+        final copy = alice
+            .messagesFor(bobId)
+            .where((m) => m.body == 'from my phone')
+            .firstOrNull;
+        return copy != null &&
+            copy.outbound &&
+            copy.senderDeviceId == phoneId &&
+            {DeliveryState.delivered, DeliveryState.read}.contains(copy.state);
+      }, reason: 'the laptop did not show the phone\'s message as delivered');
+      // The laptop never sends it itself.
+      await alice.pollNow();
+      await bob.pollNow();
+      expect(
+        bob.messagesFor(aliceId).where((m) => m.body == 'from my phone'),
+        hasLength(1),
+      );
+
+      // Read on the phone: read on the laptop too.
+      advance(const Duration(minutes: 1));
+      await bob.sendMessage(contact: bob.contacts.single, body: 'did you?');
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return alice.unreadCountFor(bobId) == 1 &&
+            phone.messagesFor(bobId).any((m) => m.body == 'did you?');
+      }, reason: 'Bob\'s message did not reach both devices');
+      await phone.markConversationReadThroughMessage(
+        bobId,
+        phone.messagesFor(bobId).firstWhere((m) => m.body == 'did you?'),
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.unreadCountFor(bobId) == 0;
+      }, reason: 'reading on the phone did not reach the laptop');
+
+      // Saved on the phone: in the laptop's Saved messages.
+      await phone.sendMessage(
+        contact: phone.savedMessagesContact!,
+        body: 'note to self',
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.messagesFor(aliceId).any((m) => m.body == 'note to self');
+      }, reason: 'the saved note did not reach the laptop');
+
+      // A receipt that overtakes its message is kept until the message
+      // comes.
+      await phone.sendAccountSyncForTesting(aliceId, {
+        'type': 'state',
+        'chat': bobId,
+        'id': 'msg-late',
+        'state': 'delivered',
+      });
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return phone.ownDevices.isNotEmpty;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await alice.pollNow();
+      await phone.sendAccountSyncForTesting(aliceId, {
+        'type': 'sent',
+        'chat': bobId,
+        'id': 'msg-late',
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+        'payload': 'came late',
+      });
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice
+                .messagesFor(bobId)
+                .where((m) => m.id == 'msg-late')
+                .firstOrNull
+                ?.state ==
+            DeliveryState.delivered;
+      }, reason: 'the early receipt was lost');
+    });
+
+    test('a message sent from another own device is never sent again from '
+        'this one', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      now = now.add(const Duration(hours: 25));
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() => phone.linkState == LinkState.linked);
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      // What the phone sends Bob is lost on the way, so it stays unreceipted.
+      network.droppedPairs.add((
+        phone.identity!.irohEndpointId!,
+        bob.identity!.irohEndpointId!,
+      ));
+      await phone.sendMessage(
+        contact: phone.contacts.single,
+        body: 'lost on the way',
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.messagesFor(bobId).any((m) => m.body == 'lost on the way');
+      }, reason: 'the laptop did not get the phone\'s message');
+      final id = alice
+          .messagesFor(bobId)
+          .firstWhere((m) => m.body == 'lost on the way')
+          .id;
+      now = now.add(const Duration(hours: 1));
+      await alice.retryUnacknowledgedMessagesNow();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(
+        [
+          ...network.envelopes,
+          ...relay.storedEnvelopes,
+        ].where((e) => e.senderDeviceId == aliceId && e.messageId == id),
+        isEmpty,
+        reason: 'the laptop sent the phone\'s message itself',
+      );
+
+      // Read on the phone: the laptop marks it read and tells Bob nothing.
+      now = now.add(const Duration(minutes: 1));
+      await bob.sendMessage(contact: bob.contacts.single, body: 'seen it?');
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return alice.unreadCountFor(bobId) == 1 &&
+            phone.messagesFor(bobId).any((m) => m.body == 'seen it?');
+      });
+      final receiptsBefore = alice.readReceiptsSent;
+      await phone.markConversationReadThroughMessage(
+        bobId,
+        phone.messagesFor(bobId).firstWhere((m) => m.body == 'seen it?'),
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.unreadCountFor(bobId) == 0;
+      }, reason: 'the read did not reach the laptop');
+      // Long enough for a receipt to have gone out after the read.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await alice.pollNow();
+      expect(
+        alice.readReceiptsSent,
+        receiptsBefore,
+        reason: 'the laptop sent Bob a read receipt',
+      );
+    });
+
+    test('only the account\'s own devices sync, and a list that takes '
+        'over a device is refused', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final phoneId = phone.identity!.deviceId;
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() => phone.linkState == LinkState.linked);
+
+      // A contact cannot make a message appear as sent by Alice.
+      await bob.sendAccountSyncForTesting(aliceId, {
+        'type': 'sent',
+        'chat': bobId,
+        'id': 'forged-1',
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+        'payload': 'forged text',
+      });
+      await bob.sendMessage(contact: bob.contacts.single, body: 'after it');
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.messagesFor(bobId).any((m) => m.body == 'after it');
+      });
+      expect(alice.messagesFor(bobId).any((m) => m.id == 'forged-1'), isFalse);
+
+      final me = phone.identity!;
+      final account = AccountKeys(
+        publicKeyBase64: me.accountKeyPublicBase64!,
+        privateKeyBase64: me.accountKeyPrivateBase64!,
+      );
+      final current = alice.accountDevices!;
+      Future<Map<String, Object?>> statement({
+        List<DeviceCert>? devices,
+        Map<String, DateTime> revoked = const {},
+        int? version,
+      }) async => {
+        'devices': (await AccountDeviceList.issue(
+          account: account,
+          accountId: me.accountId,
+          version: version ?? current.version + 1,
+          devices: devices ?? current.devices,
+          revoked: revoked,
+          issuedAt: DateTime.now().toUtc(),
+        )).toJson(),
+      };
+      Future<DeviceCert> certWithKeysOf(
+        String deviceId,
+        IdentityRecord keys, {
+        DateTime? linkedAt,
+      }) async => DeviceCert.issue(
+        account: account,
+        accountId: me.accountId,
+        deviceId: deviceId,
+        encryptionKeyBase64: keys.publicKeyBase64,
+        signingKeyBase64: keys.signingPublicKeyBase64!,
+        irohEndpointId: keys.irohEndpointId,
+        name: 'Swapped',
+        linkedAt: linkedAt ?? DateTime.now().toUtc(),
+        proofSignatureBase64: await signEd25519(
+          DeviceCert.proofBytes(
+            accountId: me.accountId,
+            accountKeyBase64: account.publicKeyBase64,
+            deviceId: deviceId,
+            encryptionKeyBase64: keys.publicKeyBase64,
+            signingKeyBase64: keys.signingPublicKeyBase64!,
+            irohEndpointId: keys.irohEndpointId,
+          ),
+          publicKeyBase64: keys.signingPublicKeyBase64!,
+          privateKeyBase64: keys.signingPrivateKeyBase64!,
+        ),
+      );
+      final aliceCert = current.deviceFor(aliceId)!;
+      final phoneCert = current.deviceFor(phoneId)!;
+
+      // Linked minutes ago: the phone's revocations do not count yet.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(revoked: {'dev-gone': DateTime.now().toUtc()}),
+      );
+      expect(alice.accountDevices!.version, current.version);
+      // Nor can it add a device that claims to be a year old.
+      final yearAgo = DateTime.now().toUtc().subtract(
+        const Duration(days: 365),
+      );
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          devices: [
+            ...current.devices,
+            await certWithKeysOf(
+              'dev-puppet',
+              bob.identity!,
+              linkedAt: yearAgo,
+            ),
+          ],
+        ),
+      );
+      expect(alice.accountDevices!.deviceFor('dev-puppet'), isNull);
+      advance(const Duration(hours: 25));
+      // Revoking this (the original) device, or swapping its keys or the
+      // phone's for someone else's: refused.
+      for (final forged in [
+        await statement(
+          devices: [phoneCert],
+          revoked: {aliceId: DateTime.now().toUtc()},
+        ),
+        // Still listed, and revoked too.
+        await statement(revoked: {aliceId: DateTime.now().toUtc()}),
+        await statement(
+          devices: [await certWithKeysOf(aliceId, me), phoneCert],
+        ),
+        await statement(
+          devices: [aliceCert, await certWithKeysOf(phoneId, bob.identity!)],
+        ),
+        // Its own keys, but linked long ago.
+        await statement(
+          devices: [
+            aliceCert,
+            await certWithKeysOf(phoneId, me, linkedAt: yearAgo),
+          ],
+        ),
+      ]) {
+        await alice.receiveOwnDeviceListForTesting(phoneId, forged);
+        expect(alice.accountDevices!.version, current.version);
+        expect(
+          alice.accountDevices!.deviceFor(aliceId)!.encryptionKeyBase64,
+          alice.identity!.publicKeyBase64,
+        );
+        expect(
+          alice.ownDevices.single.publicKeyBase64,
+          phone.identity!.publicKeyBase64,
+        );
+      }
+      // A revocation dated in the future (to keep its place in the bounded
+      // table over real ones): left out, and the list is not taken.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(revoked: {'dev-made-up': DateTime.utc(2099)}),
+      );
+      expect(alice.accountDevices!.version, current.version);
+      // Nor can other devices fill the places kept for this one's own
+      // revocations, or add many devices in a day.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          revoked: {
+            for (var i = 0; i < 961; i++) 'dev-junk-$i': DateTime.now().toUtc(),
+          },
+        ),
+      );
+      expect(alice.accountDevices!.revoked, isEmpty);
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          devices: [
+            aliceCert,
+            phoneCert,
+            for (var i = 0; i < 5; i++)
+              await certWithKeysOf('dev-many-$i', bob.identity!),
+          ],
+        ),
+      );
+      expect(alice.accountDevices!.version, current.version);
+      // A newer list that adds devices: taken.
+      final devA = await certWithKeysOf('dev-a', bob.identity!);
+      final devB = await certWithKeysOf('dev-b', bob.identity!);
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(devices: [aliceCert, phoneCert, devA, devB]),
+      );
+      expect(alice.accountDevices!.version, current.version + 1);
+      expect(
+        alice.ownDevices.map((d) => d.deviceId),
+        unorderedEquals([phoneId, 'dev-a', 'dev-b']),
+      );
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          version: current.version + 2,
+          devices: [aliceCert, phoneCert, devB],
+          revoked: {'dev-a': DateTime.utc(2099)},
+        ),
+      );
+      expect(alice.accountDevices!.version, current.version + 1);
+      // Revoking one: taken.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          version: current.version + 2,
+          devices: [aliceCert, phoneCert, devB],
+          revoked: {'dev-a': DateTime.now().toUtc()},
+        ),
+      );
+      expect(alice.accountDevices!.version, current.version + 2);
+      expect(alice.accountDevices!.revoked.keys, contains('dev-a'));
+      // The phone revoked the other one without seeing that list: the laptop
+      // signs one with both, a version above.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          version: current.version + 2,
+          devices: [aliceCert, phoneCert, devA],
+          revoked: {'dev-b': DateTime.now().toUtc()},
+        ),
+      );
+      final merged = alice.accountDevices!;
+      expect(merged.version, current.version + 3);
+      expect(merged.revoked.keys, containsAll(['dev-a', 'dev-b']));
+      expect(merged.devices.map((d) => d.deviceId), [aliceId, phoneId]);
+      expect(await merged.verify(account.publicKeyBase64), isTrue);
+      // A higher version that only leaves a device out is not taken.
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          version: current.version + 6,
+          devices: [aliceCert],
+          revoked: merged.revoked,
+        ),
+      );
+      expect(alice.accountDevices!.version, current.version + 3);
+      expect(alice.ownDevices.single.deviceId, phoneId);
+      // A device added through the phone counts as new here, whatever date
+      // its certificate says: its revocations wait a day.
+      final latest = alice.accountDevices!;
+      await alice.receiveOwnDeviceListForTesting(
+        phoneId,
+        await statement(
+          version: latest.version + 1,
+          devices: [
+            ...latest.devices,
+            await certWithKeysOf(
+              'dev-puppet',
+              bob.identity!,
+              linkedAt: yearAgo,
+            ),
+          ],
+          revoked: latest.revoked,
+        ),
+      );
+      expect(alice.accountDevices!.deviceFor('dev-puppet'), isNotNull);
+      Future<Map<String, Object?>> revokePhone() => statement(
+        version: alice.accountDevices!.version + 1,
+        devices: [
+          for (final d in alice.accountDevices!.devices)
+            if (d.deviceId != phoneId) d,
+        ],
+        revoked: {
+          ...alice.accountDevices!.revoked,
+          phoneId: DateTime.now().toUtc(),
+        },
+      );
+      await alice.receiveOwnDeviceListForTesting(
+        'dev-puppet',
+        await revokePhone(),
+      );
+      expect(alice.accountDevices!.revoked.keys, isNot(contains(phoneId)));
+      advance(const Duration(hours: 25));
+      await alice.receiveOwnDeviceListForTesting(
+        'dev-puppet',
+        await revokePhone(),
+      );
+      expect(alice.accountDevices!.revoked.keys, contains(phoneId));
+      // A real revocation always gets through, even in a list padded with
+      // made-up ones (which are left out).
+      final before = alice.accountDevices!;
+      await alice.receiveOwnDeviceListForTesting(
+        'dev-puppet',
+        await statement(
+          version: before.version + 1,
+          devices: [
+            for (final d in before.devices)
+              if (d.deviceId != 'dev-puppet') d,
+          ],
+          revoked: {
+            ...before.revoked,
+            'dev-puppet': DateTime.now().toUtc(),
+            for (var i = 0; i < 900; i++)
+              'dev-padding-$i': DateTime.now().toUtc(),
+          },
+        ),
+      );
+      expect(alice.accountDevices!.revoked.keys, contains('dev-puppet'));
+      expect(
+        alice.accountDevices!.revoked.keys.where(
+          (id) => id.startsWith('dev-padding'),
+        ),
+        isEmpty,
+      );
+    });
+
+    test(
+      'a device long out of touch syncs nothing until confirmed on both',
+      () async {
+        final (alice, bob, phone, advance) = await threeDevices();
+        advance(const Duration(hours: 25));
+        final aliceId = alice.identity!.deviceId;
+        final bobId = bob.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        final qr = await phone.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () =>
+              phone.linkState == LinkState.compareCode &&
+              alice.linkState == LinkState.compareCode,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(() => phone.linkState == LinkState.linked);
+        expect(alice.unconfirmedOwnDevices, isEmpty);
+
+        // Eight days with no word between them.
+        advance(const Duration(days: 8));
+        expect(alice.unconfirmedOwnDevices.map((d) => d.deviceId), [phoneId]);
+        expect(phone.unconfirmedOwnDevices.map((d) => d.deviceId), [aliceId]);
+        await phone.sendMessage(contact: phone.contacts.single, body: 'unsure');
+        for (var i = 0; i < 10; i++) {
+          await Future.wait([alice.pollNow(), phone.pollNow(), bob.pollNow()]);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(
+          alice.messagesFor(bobId).any((m) => m.body == 'unsure'),
+          isFalse,
+          reason: 'an unconfirmed device synced',
+        );
+        // Even one that sends anyway (it may not follow the rules) is not
+        // listened to.
+        await phone.sendAccountSyncForTesting(aliceId, {
+          'type': 'sent',
+          'chat': bobId,
+          'id': 'msg-forced',
+          'createdAt': DateTime.now().toUtc().toIso8601String(),
+          'payload': 'forced',
+        });
+        for (var i = 0; i < 10; i++) {
+          await alice.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(
+          alice.messagesFor(bobId).any((m) => m.id == 'msg-forced'),
+          isFalse,
+        );
+
+        // Confirmed on the phone first: what it held back goes to the
+        // laptop, which keeps it until confirmed there too.
+        await phone.confirmOwnDevice(aliceId);
+        for (var i = 0; i < 20; i++) {
+          await Future.wait([alice.pollNow(), phone.pollNow()]);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(
+          alice.messagesFor(bobId).any((m) => m.body == 'unsure'),
+          isFalse,
+        );
+        await alice.confirmOwnDevice(phoneId);
+        expect(alice.unconfirmedOwnDevices, isEmpty);
+        expect(
+          alice.messagesFor(bobId).any((m) => m.body == 'unsure'),
+          isTrue,
+          reason: 'what was sent while unconfirmed was lost',
+        );
+        await phone.sendMessage(contact: phone.contacts.single, body: 'sure');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.messagesFor(bobId).any((m) => m.body == 'sure');
+        }, reason: 'syncing did not resume');
+      },
+    );
+
+    test('a contact device its account lost touch with is flagged', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      now = now.add(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final phoneId = phone.identity!.deviceId;
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return phone.linkState == LinkState.linked &&
+            bob.linkedDevicesOf(aliceId).isNotEmpty;
+      });
+      ContactRecord bobAt(MessengerController device) =>
+          device.contacts.firstWhere((c) => c.deviceId == bobId);
+      Future<void> bobReads() async {
+        for (var i = 0; i < 10; i++) {
+          await bob.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
+
+      // The laptop tells Bob it counts the phone as Alice's.
+      await alice.checkContactRoutes(bobAt(alice));
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).single.siblingsHeardAt != null;
+      }, reason: 'Bob never heard the laptop vouch for the phone');
+      expect(bob.contactDeviceOutOfTouchSince(phoneId), isNull);
+
+      // Nine days later the laptop no longer counts the phone (they have
+      // not been in touch): the phone is flagged.
+      now = now.add(const Duration(days: 9));
+      await alice.checkContactRoutes(bobAt(alice));
+      await bobReads();
+      expect(bob.contactDeviceOutOfTouchSince(phoneId), isNotNull);
+
+      // Then the laptop goes in a drawer (gone from the network) and only
+      // the phone talks: the laptop is flagged, the active phone (which no
+      // other device has reported on lately) is not.
+      final laptopIroh = alice.identity!.irohEndpointId!;
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.senderDeviceId == aliceId;
+      for (final other in [bob, phone]) {
+        network.blockedPairs
+          ..add((laptopIroh, other.identity!.irohEndpointId!))
+          ..add((other.identity!.irohEndpointId!, laptopIroh));
+      }
+      now = now.add(const Duration(days: 3));
+      await phone.checkContactRoutes(bobAt(phone));
+      await bobReads();
+      expect(bob.contactDeviceOutOfTouchSince(aliceId), isNotNull);
+      expect(bob.contactDeviceOutOfTouchSince(phoneId), isNull);
+    });
+
+    test('own devices carry for each other: a message the laptop cannot '
+        'deliver goes through the phone', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      var now = DateTime.now().toUtc();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      now = now.add(const Duration(hours: 25));
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      final phoneId = phone.identity!.deviceId;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        unawaited(bob.pollNow());
+        return phone.linkState == LinkState.linked &&
+            alice.ownDevices.any(
+              (d) =>
+                  d.deviceId == phoneId &&
+                  d.featureCapabilities.contains(
+                    ApplicationCapability.forwardForContactsV1,
+                  ),
+            ) &&
+            bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty;
+      }, reason: 'the phone never offered to carry');
+      // The laptop reaches neither Bob nor any relay; the phone reaches Bob.
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      network.blockedPairs
+        ..add((alice.identity!.irohEndpointId!, bob.identity!.irohEndpointId!))
+        ..add((bob.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+      await alice.sendMessage(
+        contact: alice.contacts.single,
+        body: 'via my phone',
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        unawaited(bob.pollNow());
+        return bob
+            .messagesFor(alice.identity!.deviceId)
+            .any((m) => m.body == 'via my phone');
+      }, reason: 'the phone did not carry it');
+    });
+
+    group('a contact\'s messages reach every device of the account', () {
+      Future<
+        (
+          MessengerController,
+          MessengerController,
+          MessengerController,
+          _InProcessIrohNetwork,
+          _FakeRelayClient,
+          void Function(Duration),
+        )
+      >
+      linkedPair({PlatformBridge? phoneBridge}) async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        var now = DateTime.now().toUtc();
+        Future<MessengerController> make(
+          String name, [
+          PlatformBridge? bridge,
+        ]) async {
+          final controller = await _createController(
+            relayClient: relay,
+            displayName: name,
+            transportRegistryFactory: network.registry,
+            nowProvider: () => now,
+            platformBridge: bridge,
+          );
+          addTearDown(controller.dispose);
+          return controller;
+        }
+
+        final alice = await make('Alice');
+        final bob = await make('Bob');
+        final phone = await make('Phone', phoneBridge);
+        await _pairControllers(alice, bob);
+        final qr = await phone.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () => phone.linkCode != null && alice.linkCode != null,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        final phoneId = phone.identity!.deviceId;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          unawaited(bob.pollNow());
+          return phone.linkState == LinkState.linked &&
+              alice.ownDevices.any((d) => d.deviceId == phoneId) &&
+              bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty;
+        }, reason: 'the phone was not linked');
+        return (
+          alice,
+          bob,
+          phone,
+          network,
+          relay,
+          (Duration by) {
+            now = now.add(by);
+          },
+        );
+      }
+
+      test('read on one device, its notification goes on the other', () async {
+        final recorder = _RecordingPlatformBridge();
+        final (alice, bob, phone, _, _, advance) = await linkedPair(
+          phoneBridge: recorder,
+        );
+        phone.setAppForegroundState(false);
+        final bobId = bob.identity!.deviceId;
+        await bob.sendMessage(contact: bob.contacts.single, body: 'see me');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          advance(const Duration(seconds: 5));
+          return recorder.shown.any((call) => call.body == 'see me');
+        }, reason: 'the phone never notified');
+        final notified = recorder.shown
+            .firstWhere((call) => call.body == 'see me')
+            .conversationId;
+        final message = alice
+            .messagesFor(bobId)
+            .firstWhere((m) => m.body == 'see me');
+        await alice.markConversationReadThroughMessage(bobId, message);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return recorder.dismissed.contains(notified);
+        }, reason: 'the phone kept the notification');
+      });
+
+      test('one that reached only the laptop shows on the phone, once, '
+          'from the contact', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        // Bob reaches the laptop, not the phone.
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == phoneId;
+        network.blockedPairs
+          ..add((
+            bob.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ))
+          ..add((
+            phone.identity!.irohEndpointId!,
+            bob.identity!.irohEndpointId!,
+          ));
+        await bob.sendMessage(contact: bob.contacts.single, body: 'to both');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.messagesFor(bobId).any((m) => m.body == 'to both');
+        }, reason: 'the laptop did not get it');
+        // Passed on once its wait is over.
+        advance(const Duration(seconds: 20));
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.messagesFor(bobId).any((m) => m.body == 'to both');
+        }, reason: 'the phone never got it');
+        final onPhone = phone
+            .messagesFor(bobId)
+            .where((m) => m.body == 'to both')
+            .toList();
+        expect(onPhone, hasLength(1));
+        expect(onPhone.single.outbound, isFalse);
+        expect(onPhone.single.senderDeviceId, bobId);
+        expect(onPhone.single.route, MessageRoute.viaOwnDevice);
+        // The phone does not pass it back.
+        await phone.pollNow();
+        await alice.pollNow();
+        expect(
+          alice.messagesFor(bobId).where((m) => m.body == 'to both'),
+          hasLength(1),
+        );
+        expect(phone.queuedReceivedSyncForTesting, 0);
+      });
+
+      test(
+        'what waits for a device out of reach is bounded, newest kept',
+        () async {
+          final saved = MessengerController.maxQueuedReceived;
+          MessengerController.maxQueuedReceived = 3;
+          addTearDown(() => MessengerController.maxQueuedReceived = saved);
+          final (alice, bob, phone, network, relay, _) = await linkedPair();
+          final bobId = bob.identity!.deviceId;
+          final phoneId = phone.identity!.deviceId;
+          final phoneIroh = phone.identity!.irohEndpointId!;
+          // The phone is out of reach of both.
+          relay.shouldFailStore = (_, _, _, _, envelope) =>
+              envelope.recipientDeviceId == phoneId;
+          for (final other in [alice, bob]) {
+            network.blockedPairs
+              ..add((other.identity!.irohEndpointId!, phoneIroh))
+              ..add((phoneIroh, other.identity!.irohEndpointId!));
+          }
+          for (var i = 0; i < 5; i++) {
+            await bob.sendMessage(contact: bob.contacts.single, body: 'm$i');
+          }
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice
+                    .messagesFor(bobId)
+                    .where((m) => m.body.startsWith('m'))
+                    .length ==
+                5;
+          }, reason: 'the laptop did not get them');
+          expect(alice.queuedReceivedSyncForTesting, 3);
+        },
+      );
+
+      test('a device does not take a contact\'s message by another device '
+          'that it would refuse from the contact itself', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        // On the phone, Bob is reached over the local network only.
+        final bobOnPhone = phone.contacts.firstWhere(
+          (c) => c.deviceId == bobId,
+        );
+        await phone.updateContactRoutingPreferences(
+          bobId,
+          bobOnPhone.routing.copyWith(onlineEnabled: false),
+        );
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == phoneId;
+        network.blockedPairs
+          ..add((
+            bob.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ))
+          ..add((
+            phone.identity!.irohEndpointId!,
+            bob.identity!.irohEndpointId!,
+          ));
+        await bob.sendMessage(contact: bob.contacts.single, body: 'not here');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.messagesFor(bobId).any((m) => m.body == 'not here');
+        }, reason: 'the laptop did not get it');
+        advance(const Duration(seconds: 20));
+        // Passed on and taken in (acknowledged), yet not shown.
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.queuedReceivedSyncForTesting == 0;
+        }, reason: 'it was never passed on');
+        expect(
+          phone.messagesFor(bobId).where((m) => m.body == 'not here'),
+          isEmpty,
+        );
+      });
+
+      test('a history page takes only what the chat can hold, and leaves '
+          'what arrived here unread', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        await bob.sendMessage(contact: bob.contacts.single, body: 'live');
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.messagesFor(bobId).any((m) => m.body == 'live');
+        }, reason: 'the phone did not get it');
+        expect(phone.unreadCountFor(bobId), 1);
+        final now = DateTime.now().toUtc();
+        String page(
+          String id,
+          String from, {
+          required bool outbound,
+          DateTime? at,
+          DateTime? received,
+        }) => jsonEncode(
+          ChatMessage(
+            id: id,
+            conversationId: phone.contactByDeviceId(bobId)!.deviceId == bobId
+                ? 'conv'
+                : 'conv',
+            senderDeviceId: from,
+            recipientDeviceId: phone.identity!.deviceId,
+            body: 'history $id',
+            outbound: outbound,
+            state: DeliveryState.delivered,
+            createdAt: at ?? now.subtract(const Duration(hours: 1)),
+          ).copyWith(receivedAt: received).toJson(),
+        );
+        phone.importHistoryPageForTesting(aliceId, {
+          'chat': bobId,
+          'messages': [
+            // From Bob, "arrived" in the future on the other device.
+            page(
+              'h1',
+              bobId,
+              outbound: false,
+              received: now.add(const Duration(hours: 1)),
+            ),
+            // From someone who is not Bob.
+            page('h2', 'dev-stranger', outbound: false),
+            // "Sent" by Bob, which only this account can send.
+            page('h3', bobId, outbound: true),
+            // From the future.
+            page(
+              'h4',
+              bobId,
+              outbound: false,
+              at: now.add(const Duration(days: 1)),
+            ),
+          ],
+          'more': false,
+        });
+        final ids = phone.messagesFor(bobId).map((m) => m.id).toSet();
+        expect(ids.containsAll({'h1', 'h4'}), isTrue);
+        expect(ids.intersection({'h2', 'h3'}), isEmpty);
+        final future = phone
+            .messagesFor(bobId)
+            .singleWhere((m) => m.id == 'h4');
+        expect(
+          future.createdAt.isAfter(
+            DateTime.now().toUtc().add(const Duration(seconds: 5)),
+          ),
+          isFalse,
+        );
+        // What arrived here unread is still unread.
+        expect(phone.unreadCountFor(bobId), greaterThanOrEqualTo(1));
+        expect(
+          phone.messagesFor(bobId).singleWhere((m) => m.body == 'live').body,
+          'live',
+        );
+      });
+
+      test('one that reached every device is not passed on', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        await bob.sendMessage(contact: bob.contacts.single, body: 'to all');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.messagesFor(bobId).any((m) => m.body == 'to all') &&
+              phone.messagesFor(bobId).any((m) => m.body == 'to all');
+        }, reason: 'both did not get it');
+        // Each says it has it, before the wait is over (the clock stands).
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.queuedReceivedSyncForTesting == 0 &&
+              phone.queuedReceivedSyncForTesting == 0;
+        }, reason: 'what was queued to pass on was not dropped');
+        expect(
+          phone.messagesFor(bobId).single.route,
+          isNot(MessageRoute.viaOwnDevice),
+        );
+      });
+
+      Future<Uint8List> fileBytes() async {
+        final bytes = Uint8List(200 * 1024);
+        for (var i = 0; i < bytes.length; i += 7) {
+          bytes[i] = (i * 31) & 0xff;
+        }
+        return bytes;
+      }
+
+      Future<String> waitForFile(
+        MessengerController who,
+        String chatId,
+        String name,
+        MessengerController alice,
+        MessengerController phone,
+        MessengerController bob,
+      ) async {
+        String? id;
+        await _waitForIroh(
+          () {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            unawaited(bob.pollNow());
+            final m = who
+                .messagesFor(chatId)
+                .where((m) => m.attachment?.fileName == name)
+                .firstOrNull;
+            id = m?.attachment?.id;
+            return id != null && who.attachmentAvailableLocally(id!);
+          },
+          reason: 'the file did not reach the device',
+          timeout: const Duration(seconds: 30),
+        );
+        return id!;
+      }
+
+      test('a file sent from the phone shows on the laptop, fetched from '
+          'the phone, and only own devices are served', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final bytes = await fileBytes();
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: bytes,
+          fileName: 'from_phone.bin',
+          albumId: 'album-1',
+        );
+        final id = await waitForFile(
+          alice,
+          bobId,
+          'from_phone.bin',
+          alice,
+          phone,
+          bob,
+        );
+        final copy = alice
+            .messagesFor(bobId)
+            .firstWhere((m) => m.attachment?.id == id);
+        expect(copy.outbound, isTrue);
+        expect(copy.albumId, 'album-1');
+        expect(copy.senderDeviceId, phone.identity!.deviceId);
+        expect(
+          await File((await alice.attachmentCachePathFor(id))!).readAsBytes(),
+          bytes,
+        );
+        // A contact is not served the phone's file by this path.
+        expect(await phone.ownDeviceServesForTesting(bobId, id), isFalse);
+        expect(
+          await phone.ownDeviceServesForTesting(alice.identity!.deviceId, id),
+          isTrue,
+        );
+        // Bob has it too, from the phone (not twice).
+        await _waitForIroh(() {
+          unawaited(bob.pollNow());
+          return bob.messageForAttachment(id) != null;
+        }, reason: 'Bob did not get the file');
+      });
+
+      test('serving a file to an own device follows the file and the '
+          'message: both must still be there', () async {
+        final (alice, bob, phone, _, _, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: await fileBytes(),
+          fileName: 'gone.bin',
+        );
+        final id = await waitForFile(
+          alice,
+          bobId,
+          'gone.bin',
+          alice,
+          phone,
+          bob,
+        );
+        expect(await phone.ownDeviceServesForTesting(aliceId, id), isTrue);
+        // Asked again: served from the same state.
+        expect(await phone.ownDeviceServesForTesting(aliceId, id), isTrue);
+        // The file leaves the disk: no longer served from a stale path.
+        // Blocks in flight see the entry stay while it is being checked.
+        advance(const Duration(seconds: 6));
+        final checking = phone.ownDeviceServesForTesting(aliceId, id);
+        expect(phone.ownServingHeldForTesting(aliceId, id), isTrue);
+        expect(await checking, isTrue);
+        final path = (await phone.attachmentCachePathFor(id))!;
+        await File(path).delete();
+        advance(const Duration(seconds: 6));
+        expect(await phone.ownDeviceServesForTesting(aliceId, id), isFalse);
+      });
+
+      test('a reach report is bounded, and digests leave out what history '
+          'does not carry and are not recomputed at once', () async {
+        final (alice, bob, phone, _, _, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        await phone.sendAccountSyncForTesting(aliceId, {
+          'type': 'reach',
+          'heard': {bobId: 1 << 62, 'other': 30},
+        });
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.ownReachForTesting(phoneId) != null;
+        }, reason: 'the report did not come');
+        expect(alice.ownReachForTesting(phoneId), {'other': 30});
+        // A group file is not in the digest; a text is, and not at once.
+        final group = await alice.createGroup(
+          title: 'G',
+          members: [alice.contacts.single],
+        );
+        final root = await Directory.systemTemp.createTemp('conest-dg-');
+        addTearDown(() => root.delete(recursive: true));
+        final file = await File('${root.path}/f.bin').writeAsBytes([1, 2, 3]);
+        await alice.publishGroupFile(
+          groupId: group.groupId,
+          path: file.path,
+          fileName: 'f.bin',
+          mimeType: 'application/octet-stream',
+        );
+        final first = alice.chatDigestsForTesting();
+        expect(first.containsKey('group:${group.groupId}'), isFalse);
+        await alice.sendGroupMessage(groupId: group.groupId, body: 'hello');
+        // (A message arrived: the cached digests are dropped.)
+        expect(
+          alice.chatDigestsForTesting().containsKey('group:${group.groupId}'),
+          isTrue,
+          reason: 'a new message makes the digests current again',
+        );
+      });
+
+      test('a file that reached only the laptop shows on the phone, '
+          'fetched from the laptop', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == phoneId;
+        network.blockedPairs
+          ..add((
+            bob.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ))
+          ..add((
+            phone.identity!.irohEndpointId!,
+            bob.identity!.irohEndpointId!,
+          ));
+        final bytes = await fileBytes();
+        await bob.sendAttachment(
+          contact: bob.contacts.single,
+          bytes: bytes,
+          fileName: 'to_laptop.bin',
+        );
+        await _waitForIroh(
+          () {
+            unawaited(alice.pollNow());
+            return alice
+                .messagesFor(bobId)
+                .any(
+                  (m) =>
+                      m.attachment?.fileName == 'to_laptop.bin' &&
+                      alice.attachmentAvailableLocally(m.attachment!.id),
+                );
+          },
+          reason: 'the laptop did not get the file',
+          timeout: const Duration(seconds: 30),
+        );
+        // The laptop passes the message on to the phone after a wait on the
+        // devices' clock, counted from when the file was here (which can be
+        // a moment after it shows as here): the clock keeps going while the
+        // phone waits for it, not once before the pass-on is queued.
+        final clock = Timer.periodic(
+          const Duration(milliseconds: 100),
+          (_) => advance(const Duration(seconds: 1)),
+        );
+        final String id;
+        try {
+          id = await waitForFile(
+            phone,
+            bobId,
+            'to_laptop.bin',
+            alice,
+            phone,
+            bob,
+          );
+        } finally {
+          clock.cancel();
+        }
+        final copy = phone
+            .messagesFor(bobId)
+            .firstWhere((m) => m.attachment?.id == id);
+        expect(copy.outbound, isFalse);
+        expect(copy.senderDeviceId, bobId);
+        expect(
+          await File((await phone.attachmentCachePathFor(id))!).readAsBytes(),
+          bytes,
+        );
+      });
+
+      group('one file from several sources', () {
+        /// The laptop and two more devices of the account (the phone and
+        /// the tablet), and Bob, who sends a 9 MiB file (three blocks) to
+        /// the account. The laptop has the file; the phone and the tablet
+        /// wait for the user, each with the laptop as the device to fetch
+        /// it from.
+        Future<
+          ({
+            MessengerController laptop,
+            MessengerController bob,
+            MessengerController phone,
+            MessengerController tablet,
+            _InProcessIrohNetwork network,
+            _FakeRelayClient relay,
+            String id,
+            Uint8List bytes,
+          })
+        >
+        accountWithTwoWaiting() async {
+          final network = _InProcessIrohNetwork();
+          final relay = _FakeRelayClient();
+          var now = DateTime.now().toUtc();
+          Future<MessengerController> make(String name) async {
+            final controller = await _createController(
+              relayClient: relay,
+              displayName: name,
+              transportRegistryFactory: network.registry,
+              nowProvider: () => now,
+            );
+            addTearDown(controller.dispose);
+            return controller;
+          }
+
+          final laptop = await make('Alice');
+          final bob = await make('Bob');
+          final phone = await make('Phone');
+          final tablet = await make('Tablet');
+          final all = [laptop, bob, phone, tablet];
+          Future<void> pollAll() async {
+            for (final c in all) {
+              unawaited(c.pollNow());
+            }
+          }
+
+          await _pairControllers(laptop, bob);
+          for (final newDevice in [phone, tablet]) {
+            final qr = await newDevice.startLinkAsNewDevice();
+            await laptop.startLinkFromQrCode(qr);
+            await _waitForIroh(
+              () => newDevice.linkCode != null && laptop.linkCode != null,
+            );
+            await newDevice.confirmLinkCode();
+            await laptop.confirmLinkCode();
+            final deviceId = newDevice.identity!.deviceId;
+            await _waitForIroh(() {
+              unawaited(pollAll());
+              return newDevice.linkState == LinkState.linked &&
+                  laptop.ownDevices.any((d) => d.deviceId == deviceId);
+            }, reason: 'a device was not linked');
+          }
+          await _waitForIroh(
+            () {
+              unawaited(pollAll());
+              return phone.ownDevices.length == 2 &&
+                  tablet.ownDevices.length == 2;
+            },
+            reason: 'the devices did not learn of each other',
+            timeout: const Duration(seconds: 30),
+          );
+          for (final waiting in [phone, tablet]) {
+            await waiting.updateGlobalConnectivity(
+              waiting.identity!.connectivity.copyWith(
+                autoDownloadPreset: AutoDownloadPreset.custom,
+              ),
+            );
+          }
+          final bobId = bob.identity!.deviceId;
+          final bytes = Uint8List(9 * 1024 * 1024);
+          for (var i = 0; i < bytes.length; i += 3) {
+            bytes[i] = (i * 131 + (i >> 9)) & 0xff;
+          }
+          await bob.sendAttachment(
+            contact: bob.contacts.single,
+            bytes: bytes,
+            fileName: 'big.bin',
+          );
+          String? id;
+          await _waitForIroh(
+            () {
+              unawaited(pollAll());
+              final m = laptop
+                  .messagesFor(bobId)
+                  .where((m) => m.attachment?.fileName == 'big.bin')
+                  .firstOrNull;
+              id = m?.attachment?.id;
+              if (id != null && laptop.attachmentAwaitingAcceptance(id!)) {
+                unawaited(laptop.acceptIncomingAttachment(id!));
+              }
+              return id != null && laptop.attachmentAvailableLocally(id!);
+            },
+            reason: 'the laptop did not get the file',
+            timeout: const Duration(seconds: 40),
+          );
+          await _waitForIroh(
+            () {
+              unawaited(pollAll());
+              now = now.add(const Duration(seconds: 5));
+              return phone.blockSourcesForTesting(id!) != null &&
+                  tablet.blockSourcesForTesting(id!) != null;
+            },
+            reason:
+                'the phone and the tablet did not hear of the file: '
+                'phone=${phone.blockSourcesForTesting(id!)} '
+                'tablet=${tablet.blockSourcesForTesting(id!)} '
+                'phoneLog=${phone.recentDebugLog.reversed.take(5).join(' | ')}',
+            timeout: const Duration(seconds: 40),
+          );
+          return (
+            laptop: laptop,
+            bob: bob,
+            phone: phone,
+            tablet: tablet,
+            network: network,
+            relay: relay,
+            id: id!,
+            bytes: bytes,
+          );
+        }
+
+        void cutOff(
+          _InProcessIrohNetwork network,
+          _FakeRelayClient relay,
+          MessengerController a,
+          MessengerController b,
+        ) {
+          final one = a.identity!.deviceId;
+          final two = b.identity!.deviceId;
+          network.blockedPairs
+            ..add((a.identity!.irohEndpointId!, b.identity!.irohEndpointId!))
+            ..add((b.identity!.irohEndpointId!, a.identity!.irohEndpointId!));
+          final before = relay.shouldFailStore;
+          relay.shouldFailStore = (host, port, protocol, to, envelope) =>
+              (before?.call(host, port, protocol, to, envelope) ?? false) ||
+              (envelope.senderDeviceId == one && to == two) ||
+              (envelope.senderDeviceId == two && to == one);
+        }
+
+        Future<void> finish(
+          MessengerController who,
+          List<MessengerController> all,
+          String id,
+        ) => _waitForIroh(
+          () {
+            for (final other in all) {
+              unawaited(other.pollNow());
+            }
+            return who.attachmentAvailableLocally(id);
+          },
+          reason: 'the device did not get the file',
+          timeout: const Duration(seconds: 60),
+        );
+
+        /// The phone has the file; the tablet, still waiting, has taken the
+        /// phone as a second source from its "have".
+        Future<void> phoneFetchesAndTabletLearns(
+          ({
+            MessengerController laptop,
+            MessengerController bob,
+            MessengerController phone,
+            MessengerController tablet,
+            _InProcessIrohNetwork network,
+            _FakeRelayClient relay,
+            String id,
+            Uint8List bytes,
+          })
+          s,
+        ) async {
+          final all = [s.laptop, s.bob, s.phone, s.tablet];
+          await s.phone.acceptIncomingAttachment(s.id);
+          await finish(s.phone, all, s.id);
+          final phoneSource = BlockSource.peer(s.phone.identity!.deviceId);
+          await _waitForIroh(
+            () {
+              for (final c in all) {
+                unawaited(c.pollNow());
+              }
+              return s.tablet
+                      .blockSourcesForTesting(s.id)
+                      ?.contains(phoneSource) ==
+                  true;
+            },
+            reason: 'the tablet did not take the phone as a source',
+            timeout: const Duration(seconds: 40),
+          );
+        }
+
+        test('an own device that holds the file is a second source, and '
+            'both serve it', () async {
+          final s = await accountWithTwoWaiting();
+          await phoneFetchesAndTabletLearns(s);
+          final sources = s.tablet.blockSourcesForTesting(s.id)!;
+          final laptop = BlockSource.peer(s.laptop.identity!.deviceId);
+          final phone = BlockSource.peer(s.phone.identity!.deviceId);
+          expect(sources.sources, [laptop, phone]);
+          await s.tablet.acceptIncomingAttachment(s.id);
+          await finish(s.tablet, [s.laptop, s.bob, s.phone], s.id);
+          expect(
+            await File(
+              (await s.tablet.attachmentCachePathFor(s.id))!,
+            ).readAsBytes(),
+            s.bytes,
+          );
+          final blocks = s.tablet
+              .messageForAttachment(s.id)!
+              .attachment!
+              .effectiveChunkCount;
+          expect(blocks, greaterThan(2));
+          expect(
+            sources.deliveredBy(laptop) + sources.deliveredBy(phone),
+            blocks,
+          );
+          expect(sources.deliveredBy(laptop), greaterThan(0));
+          expect(
+            sources.deliveredBy(phone),
+            greaterThan(0),
+            reason: 'the phone was not asked for any block',
+          );
+        }, timeout: const Timeout(Duration(seconds: 240)));
+
+        test('a device that starts or resumes a fetch asks the others who '
+            'hold the file', () async {
+          final s = await accountWithTwoWaiting();
+          await phoneFetchesAndTabletLearns(s);
+          final sources = s.tablet.blockSourcesForTesting(s.id)!;
+          final phone = BlockSource.peer(s.phone.identity!.deviceId);
+          s.tablet.askForOtherSourcesForTesting(
+            s.id,
+            forgetDevice: s.phone.identity!.deviceId,
+          );
+          expect(sources.contains(phone), isFalse);
+          await _waitForIroh(
+            () {
+              for (final c in [s.laptop, s.bob, s.phone, s.tablet]) {
+                unawaited(c.pollNow());
+              }
+              return sources.contains(phone);
+            },
+            reason: 'the phone did not answer that it has the file',
+            timeout: const Duration(seconds: 40),
+          );
+        }, timeout: const Timeout(Duration(seconds: 240)));
+
+        test('the first source gone before the file is fetched: the other '
+            'serves all of it', () async {
+          final s = await accountWithTwoWaiting();
+          await phoneFetchesAndTabletLearns(s);
+          final sources = s.tablet.blockSourcesForTesting(s.id)!;
+          cutOff(s.network, s.relay, s.laptop, s.tablet);
+          await s.tablet.acceptIncomingAttachment(s.id);
+          await finish(s.tablet, [s.laptop, s.bob, s.phone], s.id);
+          expect(
+            await File(
+              (await s.tablet.attachmentCachePathFor(s.id))!,
+            ).readAsBytes(),
+            s.bytes,
+          );
+          expect(
+            sources.deliveredBy(BlockSource.peer(s.laptop.identity!.deviceId)),
+            0,
+          );
+        }, timeout: const Timeout(Duration(seconds: 240)));
+
+        test('a source that serves a bad block is dropped for the file and '
+            'the block is fetched again from the other', () async {
+          final s = await accountWithTwoWaiting();
+          await phoneFetchesAndTabletLearns(s);
+          final sources = s.tablet.blockSourcesForTesting(s.id)!;
+          final laptopId = s.laptop.identity!.deviceId;
+          final phoneId = s.phone.identity!.deviceId;
+          cutOff(s.network, s.relay, s.laptop, s.tablet);
+          cutOff(s.network, s.relay, s.phone, s.tablet);
+          await s.tablet.acceptIncomingAttachment(s.id);
+          final descriptor = s.tablet.messageForAttachment(s.id)!.attachment!;
+          // A block of the right size that does not verify, "from" the
+          // phone.
+          await s.tablet.receiveBlockForTesting(
+            phoneId,
+            s.id,
+            0,
+            Uint8List(descriptor.chunkSize + 16),
+            Uint8List(32),
+          );
+          expect(sources.contains(BlockSource.peer(phoneId)), isFalse);
+          expect(sources.wasDropped(BlockSource.peer(phoneId)), isTrue);
+          expect(sources.contains(BlockSource.peer(laptopId)), isTrue);
+          // Told again that the phone has it: not taken back.
+          s.tablet.ownDeviceHasFileForTesting(phoneId, s.id);
+          expect(sources.contains(BlockSource.peer(phoneId)), isFalse);
+          // A block from a dropped source is not taken, even a good one.
+          await s.tablet.receiveBlockForTesting(
+            phoneId,
+            s.id,
+            1,
+            Uint8List(descriptor.chunkSize + 16),
+            Uint8List(32),
+          );
+          expect(sources.deliveredBy(BlockSource.peer(phoneId)), 0);
+          // A bad block from the only source left does not drop it.
+          await s.tablet.receiveBlockForTesting(
+            laptopId,
+            s.id,
+            1,
+            Uint8List(descriptor.chunkSize + 16),
+            Uint8List(32),
+          );
+          expect(sources.contains(BlockSource.peer(laptopId)), isTrue);
+          // The laptop comes back: the whole file is fetched from it.
+          s.network.blockedPairs.clear();
+          s.relay.shouldFailStore = null;
+          await finish(s.tablet, [s.laptop, s.bob, s.phone], s.id);
+          expect(
+            await File(
+              (await s.tablet.attachmentCachePathFor(s.id))!,
+            ).readAsBytes(),
+            s.bytes,
+          );
+          expect(sources.deliveredBy(BlockSource.peer(phoneId)), 0);
+        }, timeout: const Timeout(Duration(seconds: 240)));
+      });
+
+      /// A phone that was off while Bob wrote to the laptop, and was not
+      /// told afterwards (what waited to be passed on is dropped).
+      Future<
+        (
+          MessengerController,
+          MessengerController,
+          MessengerController,
+          void Function(Duration),
+        )
+      >
+      phoneThatMissedOne() async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final phoneId = phone.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        final saved = MessengerController.maxQueuedReceived;
+        MessengerController.maxQueuedReceived = 0;
+        addTearDown(() => MessengerController.maxQueuedReceived = saved);
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == phoneId;
+        final phoneIroh = phone.identity!.irohEndpointId!;
+        final blocked = [
+          for (final other in [alice, bob]) ...[
+            (other.identity!.irohEndpointId!, phoneIroh),
+            (phoneIroh, other.identity!.irohEndpointId!),
+          ],
+        ];
+        network.blockedPairs.addAll(blocked);
+        await bob.sendMessage(contact: bob.contacts.single, body: 'missed');
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice
+              .messagesFor(bob.identity!.deviceId)
+              .any((m) => m.body == 'missed');
+        }, reason: 'the laptop did not get it');
+        advance(const Duration(seconds: 30));
+        await alice.pollNow();
+        relay.shouldFailStore = null;
+        network.blockedPairs.removeAll(blocked);
+        for (var i = 0; i < 20; i++) {
+          await alice.pollNow();
+          await phone.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(
+          phone
+              .messagesFor(bob.identity!.deviceId)
+              .where((m) => m.body == 'missed'),
+          isEmpty,
+        );
+        expect(aliceId, isNotEmpty);
+        return (alice, bob, phone, advance);
+      }
+
+      test(
+        'devices compare what they hold and fetch what is missing',
+        () async {
+          final (alice, bob, phone, _) = await phoneThatMissedOne();
+          final bobId = bob.identity!.deviceId;
+          alice.sendSyncStatusForTesting(phone.identity!.deviceId);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            return phone.messagesFor(bobId).any((m) => m.body == 'missed');
+          }, reason: 'the phone did not catch up from the digest');
+        },
+      );
+
+      test('a paused device answers no history, a steady one does', () async {
+        final (alice, bob, phone, advance) = await phoneThatMissedOne();
+        final bobId = bob.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        expect(alice.ownDeviceSyncPermission.allowed, isFalse);
+        phone.askHistoryForTesting(aliceId);
+        for (var i = 0; i < 30; i++) {
+          await alice.pollNow();
+          await phone.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(
+          phone.messagesFor(bobId).where((m) => m.body == 'missed'),
+          isEmpty,
+        );
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        advance(const Duration(minutes: 10));
+        phone.forgetHistoryAsksForTesting();
+        phone.askHistoryForTesting(aliceId);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.messagesFor(bobId).any((m) => m.body == 'missed');
+        }, reason: 'the steady laptop did not answer');
+      });
+
+      for (final hears in [false, true]) {
+        test(
+          hears
+              ? 'a device that can hear the contact is left to say it has '
+                    'the message first'
+              : 'a device that cannot hear the contact is told at once',
+          () async {
+            final (alice, bob, phone, network, relay, advance) =
+                await linkedPair();
+            final bobId = bob.identity!.deviceId;
+            final aliceId = alice.identity!.deviceId;
+            final phoneId = phone.identity!.deviceId;
+            if (hears) {
+              await bob.sendMessage(contact: bob.contacts.single, body: 'warm');
+              await _waitForIroh(() {
+                unawaited(alice.pollNow());
+                unawaited(phone.pollNow());
+                return phone.messagesFor(bobId).any((m) => m.body == 'warm');
+              }, reason: 'the phone did not hear Bob');
+            }
+            // Not heard for a while: out of reach.
+            if (!hears) advance(const Duration(minutes: 16));
+            phone.sendSyncStatusForTesting(aliceId);
+            for (var i = 0; i < 10; i++) {
+              await alice.pollNow();
+              await phone.pollNow();
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+            relay.shouldFailStore = (_, _, _, _, envelope) =>
+                envelope.recipientDeviceId == phoneId &&
+                envelope.senderDeviceId == bobId;
+            network.blockedPairs
+              ..add((
+                bob.identity!.irohEndpointId!,
+                phone.identity!.irohEndpointId!,
+              ))
+              ..add((
+                phone.identity!.irohEndpointId!,
+                bob.identity!.irohEndpointId!,
+              ));
+            await bob.sendMessage(contact: bob.contacts.single, body: 'now');
+            // Shorter than any wait to hear that it has it.
+            for (var i = 0; i < 10; i++) {
+              await alice.pollNow();
+              await phone.pollNow();
+              advance(const Duration(milliseconds: 100));
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            }
+            bool phoneHas() =>
+                phone.messagesFor(bobId).any((m) => m.body == 'now');
+            expect(phoneHas(), !hears);
+            if (hears) {
+              advance(const Duration(seconds: 20));
+              await _waitForIroh(() {
+                unawaited(alice.pollNow());
+                unawaited(phone.pollNow());
+                return phoneHas();
+              }, reason: 'it was never passed on');
+            }
+          },
+        );
+      }
+
+      test('settings are shared only between devices that opt in, the newest '
+          'change winning', () async {
+        final (alice, bob, phone, _, _, advance) = await linkedPair();
+        expect(bob, isNotNull);
+        AutoDownloadPreset presetOf(MessengerController c) =>
+            c.identity!.connectivity.autoDownloadPreset;
+        Future<void> settle(bool Function() done, String why) =>
+            _waitForIroh(() {
+              unawaited(alice.pollNow());
+              unawaited(phone.pollNow());
+              return done();
+            }, reason: why);
+        // Alice shares, the phone does not: nothing changes there.
+        await alice.updateGlobalConnectivity(
+          alice.identity!.connectivity.copyWith(
+            shareSettings: true,
+            autoDownloadPreset: AutoDownloadPreset.low,
+          ),
+        );
+        for (var i = 0; i < 10; i++) {
+          await alice.pollNow();
+          await phone.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(presetOf(phone), AutoDownloadPreset.medium);
+        // The phone opts in, then a later change on the laptop arrives.
+        await phone.updateGlobalConnectivity(
+          phone.identity!.connectivity.copyWith(shareSettings: true),
+        );
+        advance(const Duration(minutes: 1));
+        await alice.updateGlobalConnectivity(
+          alice.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.high,
+          ),
+        );
+        await settle(
+          () => presetOf(phone) == AutoDownloadPreset.high,
+          'the phone did not take the change',
+        );
+        // The dedicated toggles are shared too, and the user is told.
+        advance(const Duration(minutes: 1));
+        await alice.updateStorageReserveEnabled(false);
+        await settle(
+          () => !phone.identity!.connectivity.storageReserveEnabled,
+          'the phone did not take the storage reserve',
+        );
+        expect(
+          phone.lastSharedSettingsNoticeForTesting,
+          contains('Settings were changed'),
+        );
+        advance(const Duration(minutes: 1));
+        await alice.updateIrohTransferLimitEnabled(false);
+        await settle(
+          () => !phone.identity!.connectivity.irohTransferLimitEnabled,
+          'the phone did not take the Iroh limit',
+        );
+        // And back, from the phone.
+        advance(const Duration(minutes: 1));
+        await phone.updateGlobalConnectivity(
+          phone.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.low,
+          ),
+        );
+        await settle(
+          () => presetOf(alice) == AutoDownloadPreset.low,
+          'the laptop did not take the change',
+        );
+        // A change older than the last one is ignored.
+        final aliceId = alice.identity!.deviceId;
+        await phone.sendAccountSyncForTesting(aliceId, {
+          'type': 'settings',
+          'at': DateTime.utc(2020).toIso8601String(),
+          'values': {'autoDownloadPreset': 'high'},
+        });
+        for (var i = 0; i < 10; i++) {
+          await alice.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(presetOf(alice), AutoDownloadPreset.low);
+      });
+    });
+
+    test('groups show on the account\'s other devices through the one that '
+        'is a member, both ways', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      final before = await alice.createGroup(
+        title: 'Before',
+        members: [alice.contacts.single],
+      );
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      Future<void> settle(bool Function() done, String reason) =>
+          _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            unawaited(bob.pollNow());
+            return done();
+          }, reason: reason);
+      await settle(
+        () => phone.linkState == LinkState.linked,
+        'the phone was not linked',
+      );
+      final aliceId = alice.identity!.deviceId;
+      // A group from before the link comes with it.
+      final mirrored = phone.groups.firstWhere(
+        (g) => g.groupId == before.groupId,
+      );
+      expect(mirrored.mirroredVia, aliceId);
+      expect(phone.isActiveInGroup(mirrored), isTrue);
+      // One made later follows.
+      final later = await alice.createGroup(
+        title: 'Later',
+        members: [alice.contacts.firstWhere((c) => c.alias == 'Bob')],
+      );
+      await settle(
+        () => phone.groups.any((g) => g.groupId == later.groupId),
+        'the later group did not reach the phone',
+      );
+      await settle(
+        () => bob.groups.any((g) => g.groupId == later.groupId),
+        'Bob was not added',
+      );
+      // Bob writes: the phone shows it, from Bob.
+      await bob.sendGroupMessage(groupId: later.groupId, body: 'from Bob');
+      await settle(
+        () => phone
+            .messagesForGroup(later.groupId)
+            .any((m) => m.body == 'from Bob'),
+        'the phone did not show Bob\'s message',
+      );
+      final fromBob = phone
+          .messagesForGroup(later.groupId)
+          .singleWhere((m) => m.body == 'from Bob');
+      expect(fromBob.outbound, isFalse);
+      expect(fromBob.senderDeviceId, bob.identity!.deviceId);
+      expect(fromBob.route, MessageRoute.viaOwnDevice);
+      // Reading it on the phone tells Bob nothing from the phone (it is
+      // not in the group).
+      final phoneId = phone.identity!.deviceId;
+      await phone.markGroupReadThroughMessage(later.groupId, fromBob);
+      for (var i = 0; i < 5; i++) {
+        await phone.pollNow();
+        await bob.pollNow();
+      }
+      expect(
+        [...network.envelopes, ...relay.storedEnvelopes].where(
+          (e) =>
+              e.senderDeviceId == phoneId &&
+              e.recipientDeviceId == bob.identity!.deviceId &&
+              e.conversationId == later.groupId,
+        ),
+        isEmpty,
+      );
+      // A change to it (a reaction) follows too.
+      await bob.toggleGroupReaction(
+        groupId: later.groupId,
+        messageId: fromBob.id,
+        emoji: '👍',
+      );
+      await settle(
+        () =>
+            phone
+                .messagesForGroup(later.groupId)
+                .singleWhere((m) => m.id == fromBob.id)
+                .reactions['👍']
+                ?.isNotEmpty ??
+            false,
+        'the reaction did not reach the phone',
+      );
+      // The phone writes: it goes out through the laptop, as Alice.
+      await phone.sendGroupMessage(groupId: later.groupId, body: 'from phone');
+      await settle(
+        () => bob
+            .messagesForGroup(later.groupId)
+            .any((m) => m.body == 'from phone'),
+        'Bob did not get the phone\'s message',
+      );
+      final onBob = bob
+          .messagesForGroup(later.groupId)
+          .singleWhere((m) => m.body == 'from phone');
+      expect(onBob.senderDeviceId, aliceId);
+      final onPhone = phone
+          .messagesForGroup(later.groupId)
+          .where((m) => m.body == 'from phone');
+      expect(onPhone, hasLength(1));
+      await settle(
+        () => onPhoneState(phone, later.groupId) != DeliveryState.pending,
+        'the phone\'s copy did not learn its state',
+      );
+      // A member cannot change (or freeze) the group on a device that only
+      // shows it: a leave sent straight to the phone is not followed.
+      final shown = phone.groups.singleWhere((g) => g.groupId == later.groupId);
+      final bobCrypto = CryptoService(identityProvider: () => bob.identity!);
+      final leave = await bobCrypto.encryptPayloadEnvelope(
+        kind: 'group_leave',
+        messageId: 'forged-leave',
+        conversationId: later.groupId,
+        senderAccountId: bob.identity!.accountId,
+        senderDeviceId: bob.identity!.deviceId,
+        recipientDeviceId: phoneId,
+        contact: bob.contactByDeviceId(phoneId)!,
+        plaintext: jsonEncode({
+          'groupId': later.groupId,
+          'membershipVersion': 1 << 52,
+        }),
+      );
+      network.inject(phone.identity!, bob.identity!.irohEndpointId!, leave);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final after = phone.groups.singleWhere((g) => g.groupId == later.groupId);
+      expect(after.membershipVersion, shown.membershipVersion);
+      expect(after.hasActiveMember(bob.identity!.deviceId), isTrue);
+    });
+
+    test('group content goes only to own devices shown the group', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      final phoneId = phone.identity!.deviceId;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(bob.pollNow());
+        unawaited(phone.pollNow());
+        return phone.linkState == LinkState.linked &&
+            bob.contactByDeviceId(phoneId)?.canSendOutbound == true;
+      }, reason: 'linked, and Bob knows the phone');
+      // The phone is a member itself here: it gets the group from Bob.
+      final group = await bob.createGroup(
+        title: 'Both of Alice',
+        members: [
+          bob.contactByDeviceId(alice.identity!.deviceId)!,
+          bob.contactByDeviceId(phoneId)!,
+        ],
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.groups.any((g) => g.groupId == group.groupId);
+      }, reason: 'Alice in the group');
+      await _waitForIroh(() {
+        unawaited(phone.pollNow());
+        return phone.groups.any((g) => g.groupId == group.groupId);
+      }, reason: 'the phone in the group');
+      // A device that is a member itself does not post through Alice.
+      await phone.postThroughGatewayForTesting(
+        group.groupId,
+        alice.identity!.deviceId,
+        'as Alice, from a member',
+      );
+      for (var i = 0; i < 10; i++) {
+        await alice.pollNow();
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(
+        bob
+            .messagesForGroup(group.groupId)
+            .where((m) => m.body == 'as Alice, from a member'),
+        isEmpty,
+      );
+      // The phone is away from here on: what is meant for it waits.
+      final phoneIroh = phone.identity!.irohEndpointId!;
+      for (final other in [alice, bob]) {
+        network.blockedPairs
+          ..add((other.identity!.irohEndpointId!, phoneIroh))
+          ..add((phoneIroh, other.identity!.irohEndpointId!));
+      }
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.recipientDeviceId == phoneId;
+      Future<void> bobWrites(String body) async {
+        await bob.sendGroupMessage(groupId: group.groupId, body: body);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice
+              .messagesForGroup(group.groupId)
+              .any((m) => m.body == body);
+        }, reason: 'Alice got "$body"');
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+
+      await bobWrites('to members');
+      expect(alice.queuedSyncForTesting('group_message', phoneId), 0);
+      expect(alice.queuedSyncForTesting('group_state', phoneId), 0);
+      // Removed from the group: nothing of it through Alice either.
+      await bob.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: phoneId,
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.groups
+            .singleWhere((g) => g.groupId == group.groupId)
+            .removedDeviceIds
+            .contains(phoneId);
+      }, reason: 'Alice saw the phone removed');
+      await bobWrites('after the removal');
+      expect(alice.queuedSyncForTesting('group_message', phoneId), 0);
+      expect(alice.queuedSyncForTesting('group_state', phoneId), 0);
+    });
+
+    test('a device linked later catches up: each chat\'s recent history, '
+        'page by page, already read', () async {
+      final saved = MessengerController.historyPageMessages;
+      MessengerController.historyPageMessages = 2;
+      addTearDown(() => MessengerController.historyPageMessages = saved);
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      final bobId = bob.identity!.deviceId;
+      final aliceId = alice.identity!.deviceId;
+      Future<void> settle(bool Function() done, String reason) =>
+          _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            unawaited(bob.pollNow());
+            return done();
+          }, reason: reason);
+      for (var i = 0; i < 3; i++) {
+        await alice.sendMessage(contact: alice.contacts.single, body: 'a$i');
+        await bob.sendMessage(contact: bob.contacts.single, body: 'b$i');
+      }
+      await settle(
+        () =>
+            alice
+                .messagesFor(bobId)
+                .where((m) => m.body.startsWith('b'))
+                .length ==
+            3,
+        'Alice did not get Bob\'s',
+      );
+      await alice.sendMessage(
+        contact: alice.savedMessagesContact!,
+        body: 'kept for myself',
+      );
+      final group = await alice.createGroup(
+        title: 'Old group',
+        members: [alice.contacts.single],
+      );
+      await settle(() => bob.groups.isNotEmpty, 'Bob was not added');
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'g0');
+      await bob.sendGroupMessage(groupId: group.groupId, body: 'g1');
+      await settle(
+        () => alice.messagesForGroup(group.groupId).length >= 2,
+        'the group messages did not arrive',
+      );
+      await alice.markConversationRead(bobId);
+
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await settle(
+        () =>
+            phone.messagesFor(bobId).length >= 6 &&
+            phone
+                .messagesFor(phone.identity!.deviceId)
+                .any((m) => m.body == 'kept for myself') &&
+            phone.messagesForGroup(group.groupId).length >= 2,
+        'the history did not come',
+      );
+      final withBob = phone.messagesFor(bobId);
+      expect(withBob.map((m) => m.body).toSet(), {
+        'a0',
+        'a1',
+        'a2',
+        'b0',
+        'b1',
+        'b2',
+      });
+      expect(withBob.where((m) => m.outbound).map((m) => m.body).toSet(), {
+        'a0',
+        'a1',
+        'a2',
+      });
+      expect(phone.unreadCountFor(bobId), 0);
+      expect(phone.unreadGroupCountFor(group.groupId), 0);
+      expect(aliceId, isNotEmpty);
+    });
+
+    test('a device linked later sees the files of old chats with their '
+        'details, and fetches one when the user accepts', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      final bobId = bob.identity!.deviceId;
+      final bytes = Uint8List.fromList(
+        List<int>.generate(150 * 1024, (i) => (i * 7) & 0xff),
+      );
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: bytes,
+        fileName: 'old_photo.bin',
+      );
+      String? sentId;
+      await _waitForIroh(
+        () {
+          unawaited(bob.pollNow());
+          unawaited(alice.pollNow());
+          sentId = alice
+              .messagesFor(bobId)
+              .where((m) => m.attachment?.fileName == 'old_photo.bin')
+              .firstOrNull
+              ?.attachment
+              ?.id;
+          return sentId != null && alice.attachmentAvailableLocally(sentId!);
+        },
+        reason: 'the file was not sent',
+        timeout: const Duration(seconds: 30),
+      );
+      await alice.sendAttachment(
+        contact: alice.savedMessagesContact!,
+        bytes: bytes,
+        fileName: 'saved_note.bin',
+      );
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      ChatMessage? old;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        unawaited(bob.pollNow());
+        old = phone
+            .messagesFor(bobId)
+            .where((m) => m.attachment?.fileName == 'old_photo.bin')
+            .firstOrNull;
+        return old != null &&
+            phone
+                .messagesFor(phone.identity!.deviceId)
+                .any((m) => m.attachment?.fileName == 'saved_note.bin');
+      }, reason: 'the files did not show in the history');
+      final id = old!.attachment!.id;
+      // Details only: nothing is fetched until the user says so.
+      expect(phone.attachmentAvailableLocally(id), isFalse);
+      expect(phone.attachmentAwaitingAcceptance(id), isTrue);
+      await phone.acceptIncomingAttachment(id);
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.attachmentAvailableLocally(id);
+        },
+        reason: 'the accepted file did not come',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(
+        await File((await phone.attachmentCachePathFor(id))!).readAsBytes(),
+        bytes,
+      );
+    });
+
+    test('history pages one device serves another are limited', () async {
+      final pages = MessengerController.historyPagesPerHour;
+      final size = MessengerController.historyPageMessages;
+      MessengerController.historyPagesPerHour = 1;
+      MessengerController.historyPageMessages = 2;
+      addTearDown(() {
+        MessengerController.historyPagesPerHour = pages;
+        MessengerController.historyPageMessages = size;
+      });
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      for (var i = 0; i < 4; i++) {
+        await alice.sendMessage(contact: alice.contacts.single, body: 'a$i');
+        await alice.sendMessage(
+          contact: alice.savedMessagesContact!,
+          body: 's$i',
+        );
+      }
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      int imported() =>
+          phone.messagesFor(bob.identity!.deviceId).length +
+          phone.messagesFor(phone.identity!.deviceId).length;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return imported() > 0;
+      }, reason: 'no history came');
+      for (var i = 0; i < 10; i++) {
+        await alice.pollNow();
+        await phone.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      // One page of two, in this hour.
+      expect(imported(), 2);
+    });
+
+    test('history goes on past a message too large for any page', () async {
+      final size = MessengerController.historyPageMessages;
+      MessengerController.historyPageMessages = 2;
+      addTearDown(() => MessengerController.historyPageMessages = size);
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      final toBob = alice.contacts.single;
+      // Newest first: a3, a2 | the large one, a0.
+      await alice.sendMessage(contact: toBob, body: 'a0');
+      await alice.sendMessage(contact: toBob, body: 'x' * (60 * 1024));
+      await alice.sendMessage(contact: toBob, body: 'a2');
+      await alice.sendMessage(contact: toBob, body: 'a3');
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      final bobId = bob.identity!.deviceId;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return phone.messagesFor(bobId).any((m) => m.body == 'a0');
+      }, reason: 'history stopped at the large message');
+      expect(
+        phone.messagesFor(bobId).map((m) => m.body),
+        containsAll(['a0', 'a2', 'a3']),
+      );
+    });
+
+    test('history on its way goes on after a restart', () async {
+      final size = MessengerController.historyPageMessages;
+      MessengerController.historyPageMessages = 1;
+      addTearDown(() => MessengerController.historyPageMessages = size);
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      await _pairControllers(alice, bob);
+      for (var i = 0; i < 6; i++) {
+        await alice.sendMessage(contact: alice.contacts.single, body: 'h$i');
+      }
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      final bobId = bob.identity!.deviceId;
+      int got() =>
+          phone.messagesFor(bobId).where((m) => m.body.startsWith('h')).length;
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return got() > 0;
+      }, reason: 'no history came');
+      phone.forgetHistoryAsksForTesting();
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return got() == 6;
+      }, reason: 'history stopped at the restart');
+    });
+
+    test('history not answered in time is asked for again', () async {
+      final timeout = MessengerController.historyAskTimeout;
+      final pages = MessengerController.historyPagesPerHour;
+      MessengerController.historyAskTimeout = const Duration(milliseconds: 200);
+      // No device serves pages: nothing comes back in time.
+      MessengerController.historyPagesPerHour = 0;
+      addTearDown(() {
+        MessengerController.historyAskTimeout = timeout;
+        MessengerController.historyPagesPerHour = pages;
+      });
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final phone = await make('Phone');
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => phone.linkCode != null && alice.linkCode != null,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(phone.pollNow());
+        return phone.linkState == LinkState.linked &&
+            phone.historyAsksForTesting > 0;
+      }, reason: 'linked, and history asked for');
+      final asked = phone.historyAsksForTesting;
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(phone.historyAsksForTesting, greaterThan(asked));
+    });
+
+    test('a device removed on one device is removed on the others', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final phone = await make('Phone');
+      final tablet = await make('Tablet');
+      await _pairControllers(alice, bob);
+      now = now.add(const Duration(hours: 25));
+      Future<void> link(MessengerController device) async {
+        final qr = await device.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () =>
+              device.linkState == LinkState.compareCode &&
+              alice.linkState == LinkState.compareCode,
+        );
+        await device.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(() => device.linkState == LinkState.linked);
+        alice.cancelLink();
+        device.cancelLink();
+      }
+
+      await link(phone);
+      await link(tablet);
+      final aliceId = alice.identity!.deviceId;
+      final phoneId = phone.identity!.deviceId;
+      final tabletId = tablet.identity!.deviceId;
+      // The phone learns of the tablet from the laptop.
+      await _waitForIroh(() {
+        unawaited(phone.pollNow());
+        return phone.ownDevices.any((d) => d.deviceId == tabletId);
+      }, reason: 'the phone did not learn of the tablet');
+      expect(
+        tablet.ownDevices.map((d) => d.deviceId),
+        unorderedEquals([aliceId, phoneId]),
+      );
+
+      now = now.add(const Duration(hours: 25));
+      await alice.revokeAccountDevice(phoneId);
+      expect(alice.ownDevices.map((d) => d.deviceId), [tabletId]);
+      await _waitForIroh(() {
+        unawaited(tablet.pollNow());
+        return tablet.accountDevices!.revoked.containsKey(phoneId);
+      }, reason: 'the tablet did not learn the phone was removed');
+      expect(tablet.ownDevices.map((d) => d.deviceId), [aliceId]);
+
+      // Nothing the removed phone sends is taken as the account's.
+      await phone.sendMessage(
+        contact: phone.contacts.single,
+        body: 'after removal',
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).every((d) => d.deviceId != phoneId);
+      }, reason: 'Bob kept the removed phone');
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await alice.pollNow();
+      await tablet.pollNow();
+      await bob.pollNow();
+      final bobId = bob.identity!.deviceId;
+      for (final device in [alice, tablet]) {
+        expect(
+          device.messagesFor(bobId).any((m) => m.body == 'after removal'),
+          isFalse,
+        );
+      }
+      expect(
+        bob.messagesFor(aliceId).any((m) => m.body == 'after removal'),
+        isFalse,
+      );
+    });
+
+    test('removing a contact removes their other devices', () async {
+      final (alice, bob, phone, advance) = await threeDevices();
+      advance(const Duration(hours: 25));
+      final aliceId = alice.identity!.deviceId;
+      final qr = await phone.startLinkAsNewDevice();
+      await alice.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () =>
+            phone.linkState == LinkState.compareCode &&
+            alice.linkState == LinkState.compareCode,
+      );
+      await phone.confirmLinkCode();
+      await alice.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).isNotEmpty;
+      });
+      await bob.removeContact(aliceId);
+      expect(bob.linkedDevicesOf(aliceId), isEmpty);
+    });
+
+    testWidgets('Settings lists the devices and shows a link code', (
+      tester,
+    ) async {
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.runAsync(() => alice.createAccount(deviceName: 'Laptop'));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: alice,
+              builder: (context, _) => DevicesPanel(controller: alice),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Laptop'), findsOneWidget);
+      expect(find.text('This device'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('link-this-device')));
+      await tester.pump();
+      // First it says what linking does to this device.
+      expect(find.textContaining('keeps its 0 chats'), findsOneWidget);
+      expect(find.byKey(const ValueKey('link-leaves-account')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('link-continue')));
+      await tester.pump();
+      for (
+        var i = 0;
+        i < 20 && find.byKey(const ValueKey('link-qr-text')).evaluate().isEmpty;
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      final qr = tester.widget<SelectableText>(
+        find.byKey(const ValueKey('link-qr-text')),
+      );
+      expect(qr.data, startsWith('cl1|'));
+      expect(alice.linkState, LinkState.showingQrCode);
+      alice.cancelLink();
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('Settings has the sync speed and the share-settings switch '
+        'with other devices', (tester) async {
+      final (alice, phone) = (await tester.runAsync(() async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          transportRegistryFactory: network.registry,
+        );
+        final phone = await _createController(
+          relayClient: relay,
+          displayName: 'Phone',
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(phone.dispose);
+        final qr = await phone.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () => phone.linkCode != null && alice.linkCode != null,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(() => phone.linkState == LinkState.linked);
+        return (alice, phone);
+      }))!;
+      expect(phone.identity, isNotNull);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ListenableBuilder(
+                listenable: alice,
+                builder: (context, _) => DevicesPanel(controller: alice),
+              ),
+            ),
+          ),
+        ),
+      );
+      SyncSpeed speed() => alice.identity!.connectivity.syncSpeed;
+      expect(speed(), SyncSpeed.steady);
+      await tester.tap(find.text('Paused'));
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+      expect(speed(), SyncSpeed.paused);
+      expect(alice.ownDeviceSyncPermission.allowed, isFalse);
+      // Fast asks first.
+      await tester.tap(find.text('Fast'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(speed(), SyncSpeed.paused, reason: 'not before the user agrees');
+      await tester.tap(find.byKey(const ValueKey('sync-fast-confirm')));
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+      expect(speed(), SyncSpeed.fast);
+      expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+      // Sharing settings is opt in.
+      expect(alice.identity!.connectivity.shareSettings, isFalse);
+      await tester.tap(find.byKey(const ValueKey('share-settings')));
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+      expect(alice.identity!.connectivity.shareSettings, isTrue);
+      await tester.pumpWidget(const SizedBox());
+      // Stops the timers the settings changes started.
+      await tester.runAsync(() async => alice.dispose());
+    });
+
+    test(
+      'nothing secret is sent unless the new device confirmed too',
+      () async {
+        final (alice, _, phone, advance) = await threeDevices();
+        advance(const Duration(hours: 25));
+        final qr = await phone.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(
+          () =>
+              phone.linkState == LinkState.compareCode &&
+              alice.linkState == LinkState.compareCode,
+        );
+        // Only the existing device confirms.
+        await alice.confirmLinkCode();
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(phone.linkState, isNot(LinkState.linked));
+        expect(phone.identity!.accountKeyPrivateBase64, isNull);
+        expect(alice.accountDevices!.devices.length, 1);
+        // A code from another device's QR does not start a link.
+        await expectLater(
+          alice.startLinkFromQrCode('cl1|not|a|real|code|x'),
+          throwsArgumentError,
+        );
+      },
+    );
+
+    test('a contact learns the account\'s other devices, and loses revoked '
+        'ones', () async {
+      var now = DateTime.now().toUtc();
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final aliceId = alice.identity!.deviceId;
+
+      await alice.createAccount(deviceName: 'Laptop');
+      expect(alice.accountDevices?.devices.single.name, 'Laptop');
+      // The device that made the account adds devices at once, even on a
+      // brand-new identity (only devices linked later wait a day).
+      expect(alice.mayManageAccountDevices, isTrue);
+      now = now.add(const Duration(hours: 25));
+      expect(alice.mayManageAccountDevices, isTrue);
+
+      final phoneSigning = await Ed25519().newKeyPair();
+      final phoneSigningKey = base64Encode(
+        (await phoneSigning.extractPublicKey()).bytes,
+      );
+      final phoneEncryption = await X25519().newKeyPair();
+      final phoneEncryptionKey = base64Encode(
+        (await phoneEncryption.extractPublicKey()).bytes,
+      );
+      Future<String> phoneProof() async => base64Encode(
+        (await Ed25519().sign(
+          DeviceCert.proofBytes(
+            accountId: alice.identity!.accountId,
+            accountKeyBase64: alice.identity!.accountKeyPublicBase64!,
+            deviceId: 'alice-phone',
+            encryptionKeyBase64: phoneEncryptionKey,
+            signingKeyBase64: phoneSigningKey,
+          ),
+          keyPair: phoneSigning,
+        )).bytes,
+      );
+      // Without the phone's own proof it is refused.
+      await expectLater(
+        alice.addAccountDevice(
+          deviceId: 'alice-phone',
+          encryptionKeyBase64: phoneEncryptionKey,
+          signingKeyBase64: phoneSigningKey,
+          name: 'Pixel 8',
+          proofSignatureBase64: base64Encode(List<int>.filled(64, 1)),
+        ),
+        throwsArgumentError,
+      );
+      await alice.addAccountDevice(
+        deviceId: 'alice-phone',
+        encryptionKeyBase64: phoneEncryptionKey,
+        signingKeyBase64: phoneSigningKey,
+        name: 'Pixel 8',
+        proofSignatureBase64: await phoneProof(),
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).isNotEmpty;
+      }, reason: 'Bob did not learn Alice\'s phone');
+      final phone = bob.linkedDevicesOf(aliceId).single;
+      expect(phone.deviceId, 'alice-phone');
+      expect(phone.deviceName, 'Pixel 8');
+      expect(phone.signingPublicKeyBase64, phoneSigningKey);
+      // Listed once: the phone is Alice, not a new contact.
+      expect(bob.contacts.map((c) => c.deviceId), [aliceId]);
+      expect(
+        bob.contacts.single.accountKeyBase64,
+        alice.identity!.accountKeyPublicBase64,
+      );
+
+      await alice.revokeAccountDevice('alice-phone');
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).isEmpty;
+      }, reason: 'Bob kept the revoked phone');
+      expect(
+        bob.contacts.single.accountRevokedDeviceIds,
+        contains('alice-phone'),
+      );
+      // It cannot come back.
+      await expectLater(
+        alice.addAccountDevice(
+          deviceId: 'alice-phone',
+          encryptionKeyBase64: phoneEncryptionKey,
+          signingKeyBase64: phoneSigningKey,
+          name: 'Pixel 8',
+          proofSignatureBase64: await phoneProof(),
+        ),
+        throwsStateError,
+      );
+      // The original device stays: contacts know the account through it.
+      expect(() => alice.revokeAccountDevice(aliceId), throwsArgumentError);
+    });
+  });
+
+  group('relay blobs (M27 tier 2)', () {
+    /// Bob sends Alice a 400 KB file while nothing of the file's own
+    /// traffic reaches him (his relay takes only the offer and the blob
+    /// announcement); the blocks are left on the relay as blobs.
+    Future<
+      ({
+        MessengerController alice,
+        MessengerController bob,
+        _FakeRelayClient relay,
+        String id,
+        Uint8List bytes,
+      })
+    >
+    offlineSender({bool accept = true, bool holdGets = false}) async {
+      final saved = MessengerController.blobLeaveDelay;
+      MessengerController.blobLeaveDelay = Duration.zero;
+      addTearDown(() => MessengerController.blobLeaveDelay = saved);
+      final relay = _FakeRelayClient()..holdBlobGets = holdGets;
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      await _pairControllers(alice, bob);
+      for (final c in [alice, bob]) {
+        await c.registerWithRelay(c.identity!.configuredRelays.first);
+      }
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return bob.contacts.single.featureCapabilities.contains(
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        },
+        reason: 'Bob did not learn what Alice can do',
+        timeout: const Duration(seconds: 20),
+      );
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' ||
+          envelope.kind == 'attachment_chunk';
+      final bytes = Uint8List(400 * 1024);
+      for (var i = 0; i < bytes.length; i += 5) {
+        bytes[i] = (i * 37 + (i >> 8)) & 0xff;
+      }
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: bytes,
+        fileName: 'blobbed.bin',
+      );
+      final bobId = bob.identity!.deviceId;
+      String? id;
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          final m = alice
+              .messagesFor(bobId)
+              .where((m) => m.attachment?.fileName == 'blobbed.bin')
+              .firstOrNull;
+          unawaited(bob.pollNow());
+          id = m?.attachment?.id;
+          if (accept && id != null && alice.attachmentAwaitingAcceptance(id!)) {
+            unawaited(alice.acceptIncomingAttachment(id!));
+          }
+          return id != null &&
+              relay.blobs.length >= 4 &&
+              (accept ||
+                  (alice.blockSourcesForTesting(id!)?.sources.length ?? 0) > 1);
+        },
+        timeout: const Duration(seconds: 20),
+        reason:
+            'the blocks were not left on the relay: blobs=${relay.blobs.length} chunk=${alice.messagesFor(bobId).map((m) => m.attachment?.chunkSize)} caps=${bob.contacts.single.featureCapabilities.contains(ApplicationCapability.relayBlobAttachmentsV1)} bobLog=${bob.recentDebugLog.reversed.take(8).join(' | ')}',
+      );
+      return (alice: alice, bob: bob, relay: relay, id: id!, bytes: bytes);
+    }
+
+    test('a receiver that cannot reach the sender gets the file from '
+        'blobs alone', () async {
+      final s = await offlineSender();
+      await _waitForIroh(
+        () {
+          unawaited(s.alice.pollNow());
+          return s.alice.attachmentAvailableLocally(s.id);
+        },
+        reason:
+            'the file did not arrive from blobs: '
+            '${s.alice.recentDebugLog.reversed.take(6).join(' | ')}',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(
+        await File((await s.alice.attachmentCachePathFor(s.id))!).readAsBytes(),
+        s.bytes,
+      );
+      expect(s.relay.blobGets, greaterThanOrEqualTo(4));
+      // One random read secret for the file, long enough to be unguessable.
+      final secrets = s.relay.blobSecrets.values.toSet();
+      expect(secrets, hasLength(1));
+      expect(secrets.single.length, greaterThanOrEqualTo(32));
+      // The relay holds ciphertext, never the file.
+      expect(
+        s.relay.blobs.values.any((blob) => blob.length == 128 * 1024 + 16),
+        isTrue,
+      );
+    }, timeout: const Timeout(Duration(seconds: 90)));
+
+    test('a tampered blob is refused, the relay dropped for the file, and '
+        'the sender serves it once reachable', () async {
+      final relay = _FakeRelayClient()
+        ..tamperBlobs = (bytes) => bytes..[5] ^= 1;
+      final saved = MessengerController.blobLeaveDelay;
+      MessengerController.blobLeaveDelay = Duration.zero;
+      addTearDown(() => MessengerController.blobLeaveDelay = saved);
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      await _pairControllers(alice, bob);
+      for (final c in [alice, bob]) {
+        await c.registerWithRelay(c.identity!.configuredRelays.first);
+      }
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return bob.contacts.single.featureCapabilities.contains(
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        },
+        reason: 'Bob did not learn what Alice can do',
+        timeout: const Duration(seconds: 20),
+      );
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' ||
+          envelope.kind == 'attachment_chunk';
+      final bytes = Uint8List(400 * 1024)..fillRange(0, 400 * 1024, 9);
+      for (var i = 0; i < bytes.length; i += 7) {
+        bytes[i] = i & 0xff;
+      }
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: bytes,
+        fileName: 'tampered.bin',
+      );
+      final bobId = bob.identity!.deviceId;
+      String? id;
+      BlockSourceSet? sources;
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          final m = alice
+              .messagesFor(bobId)
+              .where((m) => m.attachment?.fileName == 'tampered.bin')
+              .firstOrNull;
+          id = m?.attachment?.id;
+          if (id != null && alice.attachmentAwaitingAcceptance(id!)) {
+            unawaited(alice.acceptIncomingAttachment(id!));
+          }
+          unawaited(bob.pollNow());
+          sources = id == null ? null : alice.blockSourcesForTesting(id!);
+          return sources != null && sources!.sources.length > 1;
+        },
+        timeout: const Duration(seconds: 45),
+        reason: 'the relay did not become a source',
+      );
+      final blobSource = sources!.sources.last;
+      expect(blobSource.route, SourceRoute.relayBlob);
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          return sources!.wasDropped(blobSource);
+        },
+        reason: 'the tampered blob was not refused',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(alice.attachmentAvailableLocally(id!), isFalse);
+      expect(sources!.deliveredBy(blobSource), 0);
+      // The sender is reachable again: the file comes from it.
+      relay.shouldFailStore = null;
+      alice.onConnectivityChanged(interfaceLabel: 'back');
+      bob.onConnectivityChanged(interfaceLabel: 'back');
+      await _waitForIroh(
+        () {
+          unawaited(bob.pollNow());
+          unawaited(alice.pollNow());
+          return alice.attachmentAvailableLocally(id!);
+        },
+        reason:
+            'the sender did not serve the file: ${alice.inboundTransferDebugForTesting(id!)} sources=${sources!.sources} aliceLog=${alice.recentDebugLog.reversed.take(8).join(' | ')} bobLog=${bob.recentDebugLog.reversed.take(5).join(' | ')}',
+        timeout: const Duration(seconds: 60),
+      );
+      expect(
+        await File((await alice.attachmentCachePathFor(id!))!).readAsBytes(),
+        bytes,
+      );
+    }, timeout: const Timeout(Duration(seconds: 150)));
+
+    test(
+      'the sender takes its blobs back when the receiver declines',
+      () async {
+        final s = await offlineSender(accept: false);
+        expect(s.relay.blobs.length, greaterThanOrEqualTo(4));
+        expect(s.relay.blobSecrets.length, s.relay.blobs.length);
+        // The network is back, so the cancel can reach the sender.
+        s.relay.shouldFailStore = null;
+        s.alice.onConnectivityChanged(interfaceLabel: 'back');
+        s.bob.onConnectivityChanged(interfaceLabel: 'back');
+        await s.alice.cancelTransfer(s.id);
+        await _waitForIroh(
+          () {
+            unawaited(s.alice.pollNow());
+            unawaited(s.bob.pollNow());
+            return s.relay.blobs.isEmpty;
+          },
+          reason: 'the blobs stayed on the relay: ${s.relay.blobs.length}',
+          timeout: const Duration(seconds: 30),
+        );
+        expect(s.relay.blobDeletes, isNotEmpty);
+        // One request for the file's blocks, not one for each.
+        expect(
+          s.relay.blobDeleteBatches.length,
+          lessThan(s.relay.blobDeletes.length),
+        );
+        // One request for the file's blocks, not one for each.
+        expect(
+          s.relay.blobDeleteBatches.length,
+          lessThan(s.relay.blobDeletes.length),
+        );
+        expect(s.bob.leftBlobCountForTesting(s.id), 0);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+    test('a blob the relay skipped as busy is asked for again, and the other '
+        'blobs are not held up', () async {
+      final saved = MessengerController.blobSlowAfter;
+      MessengerController.blobSlowAfter = const Duration(seconds: 1);
+      addTearDown(() => MessengerController.blobSlowAfter = saved);
+      final s = await offlineSender(accept: false, holdGets: true);
+      final busy = s.relay.blobs.keys.first;
+      // Busy for each relay's first request (the file is on up to two).
+      s.relay.blobDeleteBusyTimes[busy] = 2;
+      s.relay.shouldFailStore = null;
+      s.alice.onConnectivityChanged(interfaceLabel: 'back');
+      s.bob.onConnectivityChanged(interfaceLabel: 'back');
+      await s.alice.cancelTransfer(s.id);
+      await _waitForIroh(
+        () {
+          unawaited(s.alice.pollNow());
+          unawaited(s.bob.pollNow());
+          return s.relay.blobs.isEmpty;
+        },
+        reason: 'blobs stayed: ${s.relay.blobs.length}',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(s.relay.blobDeletes, contains(busy));
+      // The others went in the first request, the busy one in a second.
+      expect(s.relay.blobDeleteBatches.length, greaterThanOrEqualTo(2));
+    }, timeout: const Timeout(Duration(seconds: 90)));
+
+    test(
+      'the sender takes its blobs back once the file is complete',
+      () async {
+        final s = await offlineSender();
+        await _waitForIroh(
+          () {
+            unawaited(s.alice.pollNow());
+            return s.alice.attachmentAvailableLocally(s.id);
+          },
+          reason: 'the file did not arrive from blobs',
+          timeout: const Duration(seconds: 30),
+        );
+        // The network is back, so the receiver's completion reaches the sender.
+        s.relay.shouldFailStore = null;
+        s.alice.onConnectivityChanged(interfaceLabel: 'back');
+        s.bob.onConnectivityChanged(interfaceLabel: 'back');
+        await _waitForIroh(
+          () {
+            unawaited(s.alice.pollNow());
+            unawaited(s.bob.pollNow());
+            return s.alice.attachmentAvailableLocally(s.id) &&
+                s.relay.blobs.isEmpty;
+          },
+          reason:
+              'the blobs stayed after completion: ${s.relay.blobs.length} '
+              '${s.bob.recentDebugLog.reversed.take(5).join(' | ')}',
+          timeout: const Duration(seconds: 40),
+        );
+        expect(s.bob.leftBlobCountForTesting(s.id), 0);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+    test('a receiver that stops fetching mid-transfer gets the file from '
+        'blobs too', () async {
+      final savedDelay = MessengerController.blobLeaveDelay;
+      final savedSlow = MessengerController.blobSlowAfter;
+      MessengerController.blobLeaveDelay = const Duration(seconds: 4);
+      MessengerController.blobSlowAfter = const Duration(seconds: 1);
+      addTearDown(() {
+        MessengerController.blobLeaveDelay = savedDelay;
+        MessengerController.blobSlowAfter = savedSlow;
+      });
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      await _pairControllers(alice, bob);
+      for (final c in [alice, bob]) {
+        await c.registerWithRelay(c.identity!.configuredRelays.first);
+      }
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return bob.contacts.single.featureCapabilities.contains(
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        },
+        reason: 'Bob did not learn what Alice can do',
+        timeout: const Duration(seconds: 20),
+      );
+      // The receiver's first request gets through, then none does.
+      var served = 0;
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' && ++served > 1;
+      final bytes = Uint8List(400 * 1024);
+      for (var i = 0; i < bytes.length; i += 5) {
+        bytes[i] = (i * 29 + (i >> 8)) & 0xff;
+      }
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: bytes,
+        fileName: 'slow.bin',
+      );
+      final bobId = bob.identity!.deviceId;
+      String? id;
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          id = alice
+              .messagesFor(bobId)
+              .where((m) => m.attachment?.fileName == 'slow.bin')
+              .firstOrNull
+              ?.attachment
+              ?.id;
+          if (id != null && alice.attachmentAwaitingAcceptance(id!)) {
+            unawaited(alice.acceptIncomingAttachment(id!));
+          }
+          return id != null && alice.attachmentAvailableLocally(id!);
+        },
+        reason:
+            'the slow receiver did not get the file: blobs=${relay.blobs.length} '
+            'gets=${relay.blobGets} served=$served '
+            'bob: ${bob.recentDebugLog.reversed.take(8).join(' | ')} '
+            'alice: ${alice.recentDebugLog.reversed.take(8).join(' | ')}',
+        timeout: const Duration(seconds: 25),
+      );
+      expect(served, greaterThan(1), reason: 'the receiver had started');
+      expect(relay.blobGets, greaterThan(0));
+      expect(
+        await File((await alice.attachmentCachePathFor(id!))!).readAsBytes(),
+        bytes,
+      );
+    }, timeout: const Timeout(Duration(seconds: 120)));
+
+    test('a sender that restarts keeps the same read secret and the receiver '
+        'still gets the file from blobs alone', () async {
+      final s = await offlineSender(accept: false, holdGets: true);
+      final first = s.alice.blobReadSecretForTesting(s.id);
+      expect(first, isNotNull);
+      expect(s.relay.blobSecretsSeen, hasLength(1));
+      // The sender forgets what it left (a restart) and uploads again.
+      s.bob.forgetLeftBlobsForTesting();
+      await s.bob.leaveBlobsForTesting(s.id);
+      expect(
+        s.relay.blobSecretsSeen,
+        hasLength(1),
+        reason: 'the secret is derived from the file key, not drawn again',
+      );
+      await _waitForIroh(
+        () {
+          unawaited(s.alice.pollNow());
+          return s.alice.blobReadSecretForTesting(s.id) == first;
+        },
+        reason: 'the second announcement did not arrive',
+        timeout: const Duration(seconds: 20),
+      );
+      s.relay.holdBlobGets = false;
+      await _waitForIroh(
+        () {
+          unawaited(s.alice.pollNow());
+          return s.alice.attachmentAvailableLocally(s.id);
+        },
+        reason: 'the file did not arrive from blobs after the restart',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(
+        await File((await s.alice.attachmentCachePathFor(s.id))!).readAsBytes(),
+        s.bytes,
+      );
+    }, timeout: const Timeout(Duration(seconds: 90)));
+
+    test(
+      'a later announcement from the sender replaces the earlier one',
+      () async {
+        final s = await offlineSender(accept: false);
+        final old = s.alice.blobReadSecretForTesting(s.id);
+        final fresh = newReadSecret();
+        expect(fresh, isNot(old));
+        s.alice.handleBlobAnnouncementForTesting(s.bob.identity!.deviceId, {
+          'attachmentId': s.id,
+          'relays': [s.alice.identity!.configuredRelays.first.routeKey],
+          'blobs': [for (var i = 0; i < 4; i++) '$i' * 64],
+          'plain': [for (var i = 0; i < 4; i++) base64Encode(Uint8List(32))],
+          'secret': fresh,
+        });
+        expect(s.alice.blobReadSecretForTesting(s.id), fresh);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+    test('a file offered on a metered network gets its blobs once the network '
+        'is unmetered', () async {
+      final savedDelay = MessengerController.blobLeaveDelay;
+      final savedSlow = MessengerController.blobSlowAfter;
+      MessengerController.blobLeaveDelay = Duration.zero;
+      MessengerController.blobSlowAfter = const Duration(seconds: 1);
+      addTearDown(() {
+        MessengerController.blobLeaveDelay = savedDelay;
+        MessengerController.blobSlowAfter = savedSlow;
+      });
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      await _pairControllers(alice, bob);
+      for (final c in [alice, bob]) {
+        await c.registerWithRelay(c.identity!.configuredRelays.first);
+      }
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return bob.contacts.single.featureCapabilities.contains(
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        },
+        reason: 'Bob did not learn what Alice can do',
+        timeout: const Duration(seconds: 20),
+      );
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' ||
+          envelope.kind == 'attachment_chunk';
+      bob.onConnectivityChanged(interfaceLabel: 'mobile');
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: Uint8List(300 * 1024),
+        fileName: 'metered.bin',
+      );
+      for (var i = 0; i < 30; i++) {
+        await alice.pollNow();
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(
+        relay.blobs,
+        isEmpty,
+        reason: 'nothing is uploaded on mobile data',
+      );
+      expect(
+        bob.blobTimersArmedForTesting,
+        0,
+        reason: 'a file waiting for the network arms no timer',
+      );
+      bob.onConnectivityChanged(interfaceLabel: 'wifi');
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return relay.blobs.length >= 3;
+        },
+        reason: 'no blobs after the network became unmetered',
+        timeout: const Duration(seconds: 30),
+      );
+    }, timeout: const Timeout(Duration(seconds: 90)));
+
+    test(
+      'without a registered relay no timer keeps running for blobs',
+      () async {
+        final savedDelay = MessengerController.blobLeaveDelay;
+        MessengerController.blobLeaveDelay = Duration.zero;
+        addTearDown(() => MessengerController.blobLeaveDelay = savedDelay);
+        final relay = _FakeRelayClient();
+        Future<MessengerController> make(String name) async {
+          final controller = await _createController(
+            relayClient: relay,
+            displayName: name,
+            energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+          );
+          addTearDown(controller.dispose);
+          return controller;
+        }
+
+        final alice = await make('Alice');
+        final bob = await make('Bob');
+        await _pairControllers(alice, bob);
+        // Only Alice registers: Bob has no token, so nowhere to leave blobs.
+        await alice.registerWithRelay(alice.identity!.configuredRelays.first);
+        await _waitForIroh(
+          () {
+            unawaited(alice.pollNow());
+            unawaited(bob.pollNow());
+            return bob.contacts.single.featureCapabilities.contains(
+              ApplicationCapability.relayBlobAttachmentsV1,
+            );
+          },
+          reason: 'Bob did not learn what Alice can do',
+          timeout: const Duration(seconds: 20),
+        );
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.kind == 'attachment_chunk_request' ||
+            envelope.kind == 'attachment_chunk';
+        await bob.sendAttachment(
+          contact: bob.contacts.single,
+          bytes: Uint8List(300 * 1024),
+          fileName: 'untokened.bin',
+        );
+        for (var i = 0; i < 20; i++) {
+          await alice.pollNow();
+          await bob.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(relay.blobs, isEmpty);
+        expect(bob.blobTimersArmedForTesting, 0);
+      },
+    );
+
+    test('on battery saver nothing is left on relays', () async {
+      final saved = MessengerController.blobLeaveDelay;
+      MessengerController.blobLeaveDelay = Duration.zero;
+      addTearDown(() => MessengerController.blobLeaveDelay = saved);
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name, EnergyMode mode) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          energyPolicy: EnergyPolicy.fixed(mode),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice', EnergyMode.unconstrained);
+      final bob = await make('Bob', EnergyMode.saver);
+      await _pairControllers(alice, bob);
+      for (final c in [alice, bob]) {
+        await c.registerWithRelay(c.identity!.configuredRelays.first);
+      }
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          return bob.contacts.single.featureCapabilities.contains(
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        },
+        reason: 'Bob did not learn what Alice can do',
+        timeout: const Duration(seconds: 20),
+      );
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' ||
+          envelope.kind == 'attachment_chunk';
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: Uint8List(300 * 1024),
+        fileName: 'saver.bin',
+      );
+      for (var i = 0; i < 40; i++) {
+        await alice.pollNow();
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(relay.blobs, isEmpty);
+    });
+
+    test('an announcement is taken only from the sender', () async {
+      final saved = MessengerController.blobLeaveDelay;
+      MessengerController.blobLeaveDelay = const Duration(hours: 1);
+      addTearDown(() => MessengerController.blobLeaveDelay = saved);
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final carol = await make('Carol');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk_request' ||
+          envelope.kind == 'attachment_chunk';
+      await bob.sendAttachment(
+        contact: bob.contacts.single,
+        bytes: Uint8List(400 * 1024),
+        fileName: 'who.bin',
+      );
+      final bobId = bob.identity!.deviceId;
+      String? id;
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          id = alice
+              .messagesFor(bobId)
+              .where((m) => m.attachment?.fileName == 'who.bin')
+              .firstOrNull
+              ?.attachment
+              ?.id;
+          if (id != null && alice.attachmentAwaitingAcceptance(id!)) {
+            unawaited(alice.acceptIncomingAttachment(id!));
+          }
+          return id != null && alice.blockSourcesForTesting(id!) != null;
+        },
+        reason: 'the offer did not arrive',
+        timeout: const Duration(seconds: 20),
+      );
+      final announcement = {
+        'attachmentId': id,
+        'relays': [alice.identity!.configuredRelays.first.routeKey],
+        'blobs': [for (var i = 0; i < 4; i++) '$i' * 64],
+        'plain': [for (var i = 0; i < 4; i++) base64Encode(Uint8List(32))],
+        'secret': newReadSecret(),
+      };
+      alice.handleBlobAnnouncementForTesting(
+        carol.identity!.deviceId,
+        announcement,
+      );
+      expect(alice.blockSourcesForTesting(id!)!.sources.length, 1);
+      alice.handleBlobAnnouncementForTesting(bobId, announcement);
+      expect(alice.blockSourcesForTesting(id!)!.sources.length, 2);
+      // A relay this device has not configured is not taken.
+      alice.handleBlobAnnouncementForTesting(bobId, {
+        ...announcement,
+        'relays': ['relay:tcp:other.example:1'],
+      });
+      expect(alice.blockSourcesForTesting(id!)!.sources.length, 2);
+    });
+
+    test('an announcement is taken only within bounds', () {
+      final good = BlobAnnouncement(
+        attachmentId: 'a',
+        relays: const ['relay:tcp:relay.example:7667'],
+        blobHashes: [for (var i = 0; i < 3; i++) 'a' * 63 + '$i'],
+        plainHashes: [for (var i = 0; i < 3; i++) Uint8List(32)],
+        readSecret: newReadSecret(),
+      );
+      expect(BlobAnnouncement.parse(good.toJson(), blocks: 3), isNotNull);
+      expect(
+        BlobAnnouncement.parse(good.toJson(), blocks: 3)!.readSecret,
+        good.readSecret,
+      );
+      expect(BlobAnnouncement.parse(good.toJson(), blocks: 4), isNull);
+      for (final bad in [
+        {...good.toJson(), 'relays': <String>[]},
+        {
+          ...good.toJson(),
+          'relays': ['a', 'b', 'c'],
+        },
+        {
+          ...good.toJson(),
+          'blobs': ['../etc', 'b', 'c'],
+        },
+        {
+          ...good.toJson(),
+          'blobs': ['A' * 64, 'b', 'c'],
+        },
+        {
+          ...good.toJson(),
+          'plain': ['AA==', 'AA==', 'AA=='],
+        },
+        {...good.toJson(), 'attachmentId': 'x' * 161},
+        // Without a read secret (or with a weak or odd one) nothing is taken.
+        {...good.toJson()}..remove('secret'),
+        {...good.toJson(), 'secret': 'short'},
+        {...good.toJson(), 'secret': 'x' * 129},
+        {...good.toJson(), 'secret': 'has a space inside it......'},
+        {...good.toJson(), 'secret': 12345678901234567},
+      ]) {
+        expect(BlobAnnouncement.parse(bad, blocks: 3), isNull);
+      }
+    });
+  });
+}

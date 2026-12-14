@@ -1,0 +1,1579 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard13() {
+  group('lab devices link into one account through files', () {
+    Future<(Map, Map, MessengerController, MessengerController)> link({
+      required bool sameCode,
+    }) async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> device({required bool identity}) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: 'main',
+          createIdentity: identity,
+          transportRegistryFactory: network.registry,
+          debugBuildId: 'test@abc',
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      // Both start from nothing, as on a fresh lab run.
+      final main = await device(identity: false);
+      final added = await device(identity: false);
+      var polling = true;
+      addTearDown(() => polling = false);
+      unawaited(() async {
+        while (polling) {
+          await Future.wait([
+            if (main.hasIdentity) main.pollNow(),
+            if (added.hasIdentity) added.pollNow(),
+          ]).catchError((_) => const <void>[]);
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }());
+      final root = Directory.systemTemp.createTempSync('conest_link_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final addedRun = runDebugRequest(
+        added,
+        const DebugRunRequest(
+          what: 'none',
+          name: 'added',
+          linkNew: true,
+          serve: Duration(seconds: 20),
+          wait: Duration.zero,
+        ),
+        defaultReportPath: () async => '${root.path}/added.json',
+      );
+      Future<String> whenWritten(String path) async {
+        final file = File(path);
+        for (var i = 0; i < 400 && !file.existsSync(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        return file.readAsStringSync();
+      }
+
+      final linkText = await whenWritten('${root.path}/added.json.link');
+      final mainRun = runDebugRequest(
+        main,
+        DebugRunRequest(
+          what: 'none',
+          name: 'main',
+          linkFrom: linkText,
+          serve: const Duration(seconds: 20),
+          wait: Duration.zero,
+        ),
+        defaultReportPath: () async => '${root.path}/main.json',
+      );
+      // The lab: each side gets the other's code (or a wrong one).
+      final mainCode = await whenWritten('${root.path}/main.json.code');
+      final addedCode = await whenWritten('${root.path}/added.json.code');
+      File(
+        '${root.path}/added.json.peer-code',
+      ).writeAsStringSync(sameCode ? mainCode : '000000');
+      File('${root.path}/main.json.peer-code').writeAsStringSync(addedCode);
+      Map report(String path) =>
+          jsonDecode(File(path).readAsStringSync()) as Map;
+      return (report(await mainRun), report(await addedRun), main, added);
+    }
+
+    Map linkStep(Map report) =>
+        (report['steps'] as List).firstWhere((step) => step['step'] == 'link')
+            as Map;
+
+    test('--debug-link-new and --debug-link-from parse', () {
+      final parsed = DebugRunRequest.fromArgs(const [
+        '--debug-run=none',
+        '--debug-link-new',
+        '--debug-link-from=cl1|a|b|c||d',
+      ])!;
+      expect(parsed.linkNew, isTrue);
+      expect(parsed.linkFrom, 'cl1|a|b|c||d');
+      expect(
+        DebugRunRequest.fromArgs(const ['--debug-run=none'])!.linkFrom,
+        isNull,
+      );
+    });
+
+    test(
+      'with the same code on both, they link',
+      () async {
+        final (mainReport, addedReport, main, added) = await link(
+          sameCode: true,
+        );
+        expect(linkStep(mainReport)['ok'], isTrue, reason: '$mainReport');
+        expect(linkStep(addedReport)['ok'], isTrue, reason: '$addedReport');
+        expect(added.identity!.accountId, main.identity!.accountId);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'a different code is never confirmed',
+      () async {
+        final (_, addedReport, main, added) = await link(sameCode: false);
+        expect(linkStep(addedReport)['ok'], isFalse);
+        expect(
+          '${linkStep(addedReport)['error']}',
+          contains('different codes'),
+        );
+        expect(added.identity!.accountId, isNot(main.identity!.accountId));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+  });
+
+  Future<(Map, Map)> labPair({
+    required String laptopRun,
+    Duration linger = const Duration(seconds: 60),
+    List<int> burstFileSizes = const [64 * 1024],
+    TransportKind? only = TransportKind.conestRelay,
+    PlatformBridge Function()? bridge,
+    Duration messageStoreDelay = Duration.zero,
+    void Function(MessengerController laptop)? watchLaptop,
+  }) async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    if (messageStoreDelay > Duration.zero) {
+      relay.storeDelayFor = (e) =>
+          e.kind == 'direct_message' || e.kind == 'group_message'
+          ? messageStoreDelay
+          : Duration.zero;
+    }
+    Future<MessengerController> device() async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'test@abc',
+        platformBridge: bridge?.call(),
+        groupCallMedia: bridge == null ? null : FakeCallMedia(),
+        ratchetEngine: bridge == null ? null : FakeRatchetEngine(),
+      );
+      addTearDown(controller.dispose);
+      return controller;
+    }
+
+    final phone = await device();
+    final laptop = await device();
+    watchLaptop?.call(laptop);
+    var polling = true;
+    addTearDown(() => polling = false);
+    unawaited(() async {
+      while (polling) {
+        await Future.wait([
+          if (phone.hasIdentity) phone.pollNow(),
+          if (laptop.hasIdentity) laptop.pollNow(),
+        ]).catchError((_) => const <void>[]);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }());
+    final root = Directory.systemTemp.createTempSync('conest_lab_t0_');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final phoneRun = runDebugRequest(
+      phone,
+      DebugRunRequest(
+        // As in the lab, the same run (calls: it answers and joins).
+        what: laptopRun == 'calls' ? 'calls' : 'none',
+        name: 'phone',
+        approve: true,
+        serve: const Duration(seconds: 30),
+        expectContacts: 1,
+        expectGroup: 'lab-all',
+        wait: const Duration(seconds: 1),
+        linger: linger,
+        onlyTransport: only,
+        relay: 'relay.example:7667',
+      ),
+      defaultReportPath: () async => '${root.path}/phone.json',
+    );
+    final inviteFile = File('${root.path}/phone.json.invite');
+    for (var i = 0; i < 100 && !inviteFile.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    final laptopPath = await runDebugRequest(
+      laptop,
+      DebugRunRequest(
+        what: laptopRun,
+        name: 'laptop',
+        invites: [inviteFile.readAsStringSync()],
+        serve: const Duration(seconds: 30),
+        expectContacts: 1,
+        group: 'lab-all',
+        wait: const Duration(seconds: 1),
+        onlyTransport: only,
+        relay: 'relay.example:7667',
+        burstFileSizes: burstFileSizes,
+        callLength: const Duration(seconds: 3),
+      ),
+      defaultReportPath: () async => '${root.path}/laptop.json',
+    );
+    final phoneReport = jsonDecode(File(await phoneRun).readAsStringSync());
+    final laptopReport = jsonDecode(File(laptopPath).readAsStringSync());
+    return (phoneReport as Map, laptopReport as Map);
+  }
+
+  test(
+    'a lab contacts run removes and adds back, and both sides time it',
+    () async {
+      final (phone, laptop) = await labPair(laptopRun: 'contacts');
+      expect(laptop['onlyTransport'], 'conestRelay');
+      expect((laptop['pairedAfterInviteMs'] as Map).values.single, isA<int>());
+      final timings = {
+        for (final timing in laptop['timings'] as List) timing['task']: timing,
+      };
+      expect(
+        timings.keys,
+        containsAll([
+          'remove',
+          'add-back',
+          'message-after-add-back',
+          'remove-member',
+          'add-member',
+        ]),
+      );
+      expect(timings['add-back']['ms'], isA<int>());
+      expect(timings['message-after-add-back']['ms'], isA<int>());
+      // The phone saw the laptop go and come back, and its membership too.
+      final seen = [
+        for (final event in phone['events'] as List) event['event'],
+      ];
+      expect(seen, containsAllInOrder(['contact', 'contact-gone', 'contact']));
+      expect(seen, containsAllInOrder(['member', 'member-gone', 'member']));
+      final steps = laptop['steps'] as List;
+      expect(
+        steps.where((step) => step['ok'] != true).map((step) => step['step']),
+        isEmpty,
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'a lab calls run calls each contact, then the group, with statistics',
+    () async {
+      final (phone, laptop) = await labPair(
+        laptopRun: 'calls',
+        only: null,
+        bridge: _StatsVoiceBridge.new,
+      );
+      final timings = laptop['timings'] as List;
+      final call = timings.firstWhere((t) => t['task'] == 'call') as Map;
+      expect(call['ms'], isA<int>(), reason: 'connected, and how fast');
+      expect((call['stats'] as Map)['received'], 150);
+      final groupCall =
+          timings.firstWhere((t) => t['task'] == 'group-call') as Map;
+      expect(groupCall['stats'], isNotNull);
+      // The phone answered and joined, and wrote down its side of each.
+      final phoneCalls = phone['calls'] as List;
+      expect(phoneCalls.where((c) => c['call'] != null), isNotEmpty);
+      expect(phoneCalls.where((c) => c['groupCall'] != null), isNotEmpty);
+      expect(
+        phoneCalls.map((c) => (c['stats'] as Map?)?['received']),
+        everyElement(150),
+      );
+      // A member writes down its frames too, not only who started the call.
+      final phoneGroup =
+          phoneCalls.firstWhere((c) => c['groupCall'] != null) as Map;
+      final frames = phoneGroup['frames'] as Map;
+      expect((frames['heard'] as Map)[laptop['deviceId']], greaterThan(0));
+      expect(frames['trouble'], isA<Map>());
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'a lab burst sends twenty to each chat and group, and files, timed',
+    () async {
+      final (phone, laptop) = await labPair(laptopRun: 'burst');
+      final chats = laptop['chats'] as List;
+      final direct = chats.firstWhere((chat) => chat['contact'] != null) as Map;
+      final group =
+          chats.firstWhere((chat) => chat['group'] == 'lab-all') as Map;
+      List bursts(Map chat) => [
+        for (final m in chat['messages'] as List)
+          if ((m['body'] as String).startsWith('lab burst')) m,
+      ];
+      expect(bursts(direct), hasLength(20));
+      expect(bursts(group), hasLength(20));
+      // Each confirmed one says when, per member in the group.
+      final confirmed = [
+        for (final m in bursts(direct))
+          for (final t in m['traces'] as List)
+            if (t['mark'] == 'confirmed') t['ms'],
+      ];
+      expect(confirmed, hasLength(greaterThanOrEqualTo(20)));
+      expect([
+        for (final m in bursts(group))
+          for (final t in m['traces'] as List)
+            if (t['mark'] == 'confirmed') t['device'],
+      ], everyElement(isNotNull));
+      expect(
+        (direct['messages'] as List).where(
+          (m) => m['file'] == 'lab-65536.bin' && m['bytes'] == 65536,
+        ),
+        hasLength(1),
+      );
+      // A file that came in says whether all of it is here.
+      final received = [
+        for (final chat in phone['chats'] as List)
+          for (final m in chat['messages'] as List)
+            if (m['outbound'] == false && m['file'] != null) m,
+      ];
+      expect(received.map((m) => m['file']), contains('lab-65536.bin'));
+      expect(received.map((m) => m['available']), everyElement(isTrue));
+      // How long the app took with the messages that came in, for the gate.
+      final handling = (phone['performance'] as Map)['handling'] as Map;
+      expect(handling['count'], greaterThan(0));
+      expect(handling['p95Ms'], isA<num>());
+      expect(phone['events'], isNotEmpty);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'a lab burst does not wait for a slow route to take each message',
+    () async {
+      final watch = Stopwatch()..start();
+      Duration? allMade;
+      final (_, laptop) = await labPair(
+        laptopRun: 'burst',
+        messageStoreDelay: const Duration(seconds: 10),
+        watchLaptop: (laptop) => unawaited(() async {
+          while (allMade == null &&
+              watch.elapsed < const Duration(minutes: 8)) {
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            if (!laptop.hasIdentity) continue;
+            var made = 0;
+            for (final contact in laptop.contacts) {
+              made += laptop
+                  .messagesFor(contact.deviceId)
+                  .where((m) => m.outbound && m.body.startsWith('lab burst'))
+                  .length;
+            }
+            for (final group in laptop.groups) {
+              made += laptop
+                  .messagesForGroup(group.groupId)
+                  .where((m) => m.outbound && m.body.startsWith('lab burst'))
+                  .length;
+            }
+            if (made >= 40) allMade = watch.elapsed;
+          }
+        }()),
+      );
+      expect(allMade, isNotNull);
+      // (After the pairing, ~20 s, the burst is 20 rounds half a second apart.)
+      expect(
+        allMade!,
+        lessThan(const Duration(seconds: 90)),
+        reason: 'the burst waited for every send (40 x 10 s)',
+      );
+      final bursts = [
+        for (final chat in laptop['chats'] as List)
+          for (final m in chat['messages'] as List)
+            if ((m['body'] as String).startsWith('lab burst')) m,
+      ];
+      expect(bursts, hasLength(40));
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
+  test(
+    'lab interactions reach the other device, in chats and groups',
+    () async {
+      final relay = _FakeRelayClient();
+      final root = Directory.systemTemp.createTempSync('conest_lab_do_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      Future<MessengerController> device(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          debugBuildId: 'test@abc',
+          keepErrorHistory: true,
+          attachmentRootProvider: () async =>
+              Directory('${root.path}/$name')..createSync(recursive: true),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await device('Alice');
+      final bob = await device('Bob');
+      await _pairControllers(alice, bob);
+      var polling = true;
+      addTearDown(() => polling = false);
+      unawaited(() async {
+        while (polling) {
+          await Future.wait([
+            alice.pollNow(),
+            bob.pollNow(),
+          ]).catchError((_) => const <void>[]);
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }());
+      Future<void> until(bool Function() ready, String what) async {
+        for (var i = 0; i < 200 && !ready(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(ready(), isTrue, reason: what);
+      }
+
+      await alice.createGroup(
+        title: 'lab-all',
+        members: [alice.contacts.single],
+      );
+      await until(() => bob.groups.isNotEmpty, 'Bob is in the group');
+      final groupId = bob.groups.single.groupId;
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      await bob.sendMessage(
+        contact: bob.contacts.single,
+        body: 'lab 1 from Bob',
+      );
+      await bob.sendGroupMessage(groupId: groupId, body: 'lab 1 from Bob to g');
+      await until(
+        () =>
+            alice.messagesFor(bobId).any((m) => m.body == 'lab 1 from Bob') &&
+            alice
+                .messagesForGroup(groupId)
+                .any((m) => m.body == 'lab 1 from Bob to g'),
+        'Alice has both',
+      );
+
+      final path = await runDebugRequest(
+        alice,
+        const DebugRunRequest(what: 'interactions', wait: Duration(seconds: 1)),
+        defaultReportPath: () async => '${root.path}/alice.json',
+      );
+      final report = jsonDecode(File(path).readAsStringSync()) as Map;
+      final failed = [
+        for (final step in report['steps'] as List)
+          if (step['ok'] != true) step,
+      ];
+      expect(failed, isEmpty);
+
+      ChatMessage? bobSees(Iterable<ChatMessage> messages, String body) =>
+          messages.where((m) => m.body == body).firstOrNull;
+      List<ChatMessage> direct() => bob.messagesFor(aliceId);
+      List<ChatMessage> group() => bob.messagesForGroup(groupId);
+      for (final (where, messages) in [('chat', direct), ('group', group)]) {
+        await until(
+          () => bobSees(messages(), 'lab edited from Alice')?.isEdited == true,
+          'the edit reaches Bob ($where)',
+        );
+        await until(
+          () => bobSees(messages(), 'lab delete-me from Alice') == null,
+          'the deletion reaches Bob ($where)',
+        );
+        final mine = messages().firstWhere(
+          (m) => m.outbound && m.body.startsWith('lab 1 from Bob'),
+        );
+        expect(
+          bobSees(messages(), 'lab reply from Alice')?.replyToMessageId,
+          mine.id,
+          reason: 'the reply quotes Bob ($where)',
+        );
+        await until(
+          () => messages()
+              .firstWhere((m) => m.id == mine.id)
+              .reactions
+              .containsKey('👍'),
+          'the reaction reaches Bob ($where)',
+        );
+      }
+      await until(
+        () =>
+            bob
+                .messagesFor(aliceId)
+                .firstWhere((m) => m.body == 'lab 1 from Bob')
+                .state ==
+            DeliveryState.read,
+        'Bob sees his message read',
+      );
+      final cancelled = alice
+          .messagesFor(bobId)
+          .lastWhere((m) => m.attachment?.fileName == 'lab-cancel.bin');
+      expect(cancelled.state, DeliveryState.canceled);
+      expect(bob.attachmentAvailableLocally(cancelled.attachment!.id), isFalse);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'background upkeep slows down on battery and more in battery saver',
+    () async {
+      Future<MessengerController> device(EnergyMode mode) async {
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: mode.name,
+          energyPolicy: EnergyPolicy.fixed(mode),
+        );
+        addTearDown(controller.dispose);
+        controller.setAppForegroundState(false);
+        return controller;
+      }
+
+      final mains = await device(EnergyMode.unconstrained);
+      final battery = await device(EnergyMode.limited);
+      final saver = await device(EnergyMode.saver);
+      expect(
+        battery.heartbeatIntervalForTesting(),
+        mains.heartbeatIntervalForTesting() * 2,
+      );
+      expect(
+        saver.heartbeatIntervalForTesting(),
+        mains.heartbeatIntervalForTesting() * 8,
+      );
+      final mainsPoll = mains.pollIntervalForTesting;
+      if (mainsPoll != null) {
+        expect(saver.pollIntervalForTesting, mainsPoll * 8);
+      }
+      // In the foreground nothing slows down.
+      saver.setAppForegroundState(true);
+      mains.setAppForegroundState(true);
+      expect(saver.pollIntervalForTesting, mains.pollIntervalForTesting);
+      expect(
+        saver.heartbeatIntervalForTesting(),
+        mains.heartbeatIntervalForTesting(),
+      );
+    },
+  );
+
+  test('after a network change the usual contacts are re-checked, not in '
+      'battery saver', () async {
+    final relay = _FakeRelayClient();
+    Future<MessengerController> device(String name, EnergyMode mode) async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: name,
+        energyPolicy: EnergyPolicy.fixed(mode),
+      );
+      addTearDown(controller.dispose);
+      return controller;
+    }
+
+    final alice = await device('Alice', EnergyMode.limited);
+    final saver = await device('Saver', EnergyMode.saver);
+    final bob = await device('Bob', EnergyMode.limited);
+    await _pairControllers(alice, bob);
+    await _pairControllers(saver, bob);
+    for (final sender in [alice, saver]) {
+      await sender.sendMessage(contact: sender.contacts.single, body: 'hello');
+    }
+    alice.onConnectivityChanged(interfaceLabel: 'wifi');
+    saver.onConnectivityChanged(interfaceLabel: 'wifi');
+    await Future<void>.delayed(const Duration(seconds: 7));
+    expect(alice.quietlyRecheckedForTesting, {bob.identity!.deviceId});
+    expect(saver.quietlyRecheckedForTesting, isEmpty);
+  });
+
+  testWidgets('the connection map shows links reported by group mates, and '
+      'nobody else', (tester) async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final (alice, bob, carol, dan, group) = (await tester.runAsync(() async {
+      Future<MessengerController> device(String name) => _createController(
+        relayClient: relay,
+        displayName: name,
+        transportRegistryFactory: network.registry,
+      );
+      final alice = await device('Alice');
+      final bob = await device('Bob');
+      final carol = await device('Carol');
+      final dan = await device('Dan');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      await _pairControllers(alice, dan);
+      final group = await alice.createGroup(
+        title: 'Map',
+        members: alice.contacts
+            .where((c) => c.deviceId != dan.identity!.deviceId)
+            .toList(),
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        unawaited(carol.pollNow());
+        return bob.visibleGroups.isNotEmpty && carol.visibleGroups.isNotEmpty;
+      });
+      // Alice hears from everyone, then tells Bob how her links fare.
+      for (final contact in alice.contacts) {
+        await alice.checkContactRoutes(contact);
+      }
+      await Future.wait([bob.pollNow(), carol.pollNow(), dan.pollNow()]);
+      await alice.pollNow();
+      await alice.checkContactRoutes(
+        alice.contacts.firstWhere((c) => c.deviceId == bob.identity!.deviceId),
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob
+                .connectionMap
+                .reported[alice.identity!.deviceId]
+                ?.isNotEmpty ??
+            false;
+      }, reason: 'Bob never heard how Alice is linked');
+      return (alice, bob, carol, dan, group);
+    }))!;
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    addTearDown(dan.dispose);
+    expect(group.groupId, isNotEmpty);
+    // What Alice would tell Bob names only devices Bob knows from their
+    // group (never Dan, whom she talks to as well).
+    final shared = alice.linksToShareWithForTesting(
+      alice.contacts.firstWhere((c) => c.deviceId == bob.identity!.deviceId),
+    )!;
+    expect(shared.keys, contains(carol.identity!.deviceId));
+    expect(shared.keys, isNot(contains(dan.identity!.deviceId)));
+    final reported = bob.connectionMap.reported[alice.identity!.deviceId]!;
+    expect(reported.keys, contains(carol.identity!.deviceId));
+    expect(reported.keys, isNot(contains(dan.identity!.deviceId)));
+    // Whatever Alice sends, Bob keeps nothing about devices he does not
+    // share a group with her (Dan): a report naming him is dropped.
+    bob.receiveLinksForTesting(alice.identity!.deviceId, {
+      dan.identity!.deviceId: 'twoWay',
+      carol.identity!.deviceId: 'failing',
+    });
+    final kept = bob.connectionMap.reported[alice.identity!.deviceId]!;
+    expect(kept.keys, isNot(contains(dan.identity!.deviceId)));
+    expect(kept[carol.identity!.deviceId]?.status, LinkStatus.failing);
+    await tester.runAsync(() => bob.noteNetwork('wifi'));
+    await tester.pumpWidget(
+      MaterialApp(home: ConnectionsScreen(controller: bob)),
+    );
+    expect(find.text('As Alice sees it'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('connections-networks')),
+      200,
+    );
+    expect(find.text('In use now'), findsOneWidget);
+  });
+
+  group('Clocks that are off', () {
+    Future<(MessengerController, MessengerController, MessengerController)>
+    threeWithBobBehind() async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(
+        String name, {
+        Duration behind = Duration.zero,
+      }) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => DateTime.now().toUtc().subtract(behind),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob', behind: const Duration(hours: 2));
+      final carol = await make('Carol');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      return (alice, bob, carol);
+    }
+
+    test('a message from a device whose clock is behind still sorts after '
+        'what it answers, in a group', () async {
+      final (alice, bob, carol) = await threeWithBobBehind();
+      final group = await alice.createGroup(
+        title: 'Clocks',
+        members: alice.contacts,
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        unawaited(carol.pollNow());
+        return bob.visibleGroups.isNotEmpty && carol.visibleGroups.isNotEmpty;
+      });
+      // Two from Alice, so Bob's journal (which has neither) would place his
+      // answer between them unless he counts what he has seen.
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'zero');
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'first');
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob
+            .messagesForGroup(group.groupId)
+            .any((m) => m.body == 'first');
+      });
+      await bob.sendGroupMessage(groupId: group.groupId, body: 'second');
+      await _waitForIroh(() {
+        unawaited(carol.pollNow());
+        unawaited(alice.pollNow());
+        return [alice, carol].every(
+          (device) => device
+              .messagesForGroup(group.groupId)
+              .any((m) => m.body == 'second'),
+        );
+      }, reason: 'Bob\'s message did not arrive');
+      for (final device in [alice, carol]) {
+        final bodies = [
+          for (final message in device.messagesForGroup(group.groupId))
+            if (message.body == 'first' || message.body == 'second')
+              message.body,
+        ];
+        expect(bodies, ['first', 'second']);
+      }
+    });
+
+    test('times from a contact whose clock is behind are corrected once '
+        'its route updates agree on it', () async {
+      final (alice, bob, _) = await threeWithBobBehind();
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      for (var i = 0; i < 3; i++) {
+        await bob.checkContactRoutes(
+          bob.contacts.firstWhere((c) => c.deviceId == aliceId),
+        );
+        await alice.pollNow();
+      }
+      // Alice's own route checks come back with her time echoed: they say
+      // nothing about Bob's clock and must not unsettle the estimate.
+      await alice.checkContactRoutes(
+        alice.contacts.firstWhere((c) => c.deviceId == bobId),
+      );
+      // Bob reads it and answers; Alice reads the answer.
+      await bob.pollNow();
+      for (var i = 0; i < 5; i++) {
+        await alice.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      final offset = alice.clockOffsetFor(bobId);
+      expect(offset, isNotNull);
+      expect(
+        (offset! - const Duration(hours: 2)).abs(),
+        lessThan(const Duration(seconds: 30)),
+      );
+      await bob.sendMessage(
+        contact: bob.contacts.firstWhere((c) => c.deviceId == aliceId),
+        body: 'now',
+      );
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        return alice.messagesFor(bobId).any((m) => m.body == 'now');
+      });
+      final received = alice
+          .messagesFor(bobId)
+          .firstWhere((m) => m.body == 'now');
+      expect(
+        DateTime.now().toUtc().difference(received.createdAt).abs(),
+        lessThan(const Duration(minutes: 1)),
+      );
+    });
+  });
+
+  group('Route tests', () {
+    test('a capability list that was lost arrives with the next route '
+        'update', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final aliceId = alice.identity!.deviceId;
+      // Alice's list reached Bob before an update (or was lost): he holds
+      // one without route tests.
+      bob.dropContactCapabilityForTesting(
+        aliceId,
+        ApplicationCapability.routeProbeV1,
+      );
+      expect(bob.canTestRoutes(bob.contacts.single), isFalse);
+      // Any route update from Alice carries her capability digest.
+      await alice.checkContactRoutes(alice.contacts.single);
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(bob.pollNow());
+        return bob.canTestRoutes(bob.contacts.single);
+      }, reason: 'Bob never learned Alice can take route tests');
+    });
+
+    test(
+      'each route is timed both ways, and a silent one is flagged',
+      () async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          transportRegistryFactory: network.registry,
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final contact = alice.contacts.single;
+        expect(alice.canTestRoutes(contact), isTrue);
+        // Both keep reading their queues, as running apps do.
+        var polling = true;
+        addTearDown(() => polling = false);
+        unawaited(() async {
+          while (polling) {
+            await Future.wait([
+              alice.pollNow(),
+              bob.pollNow(),
+            ]).catchError((_) => const <void>[]);
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+          }
+        }());
+
+        final healthy = await alice.testContactRoutes(contact);
+        final iroh = healthy.results.firstWhere(
+          (result) => result.route?.family == MessageRoute.irohDirect,
+        );
+        expect(iroh.answered, isTrue);
+        expect(healthy.results.length, greaterThanOrEqualTo(2));
+        expect(
+          alice.routeTestReportFor(contact.deviceId)?.results,
+          same(healthy.results),
+        );
+
+        // Bob's side now drops what Alice sends straight to him.
+        network.droppedPairs.add((
+          alice.identity!.irohEndpointId!,
+          bob.identity!.irohEndpointId!,
+        ));
+        final broken = await alice.testContactRoutes(
+          contact,
+          replyTimeout: const Duration(seconds: 3),
+        );
+        final silent = broken.results.firstWhere(
+          (result) => result.route?.family == MessageRoute.irohDirect,
+        );
+        expect(silent.answered, isFalse);
+        expect(silent.stored, isFalse);
+        expect(
+          broken.results.where((result) => result.answered),
+          isNotEmpty,
+          reason: 'another route still answers',
+        );
+      },
+    );
+  });
+
+  group('Energy policy', () {
+    test(
+      'the Connectivity setting sets the budget the controller uses',
+      () async {
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Eco',
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.limited),
+        );
+        addTearDown(controller.dispose);
+        expect(controller.energyBudgetForTesting.pollFactor, 2);
+        await controller.setEnergyBudget(EnergyBudgetSetting.eco);
+        expect(controller.energyBudgetForTesting.maxExtraCopies, 0);
+        expect(controller.energyBudgetForTesting.hedgedBlocks, isFalse);
+        expect(controller.energyBudgetForTesting.pollFactor, greaterThan(2));
+        await controller.setEnergyBudget(EnergyBudgetSetting.fast);
+        expect(controller.energyBudgetForTesting.pollFactor, 1);
+        expect(
+          controller.identity!.connectivity.energyBudget,
+          EnergyBudgetSetting.fast,
+        );
+      },
+    );
+
+    test('mains power and unmetered networks send on every route', () {
+      const plugged = PowerState(hasBattery: true, charging: true);
+      const desktop = PowerState(hasBattery: false);
+      const onBattery = PowerState(
+        hasBattery: true,
+        charging: false,
+        batteryPercent: 80,
+      );
+      const low = PowerState(
+        hasBattery: true,
+        charging: false,
+        batteryPercent: 12,
+      );
+      const saver = PowerState(charging: true, batterySaver: true);
+      expect(
+        EnergyPolicy.modeOf(desktop, NetworkCostClass.unmetered),
+        EnergyMode.unconstrained,
+      );
+      expect(
+        EnergyPolicy.modeOf(plugged, NetworkCostClass.unmetered),
+        EnergyMode.unconstrained,
+      );
+      expect(
+        EnergyPolicy.modeOf(plugged, NetworkCostClass.metered),
+        EnergyMode.limited,
+      );
+      expect(
+        EnergyPolicy.modeOf(onBattery, NetworkCostClass.unmetered),
+        EnergyMode.limited,
+      );
+      expect(
+        EnergyPolicy.modeOf(low, NetworkCostClass.unmetered),
+        EnergyMode.saver,
+      );
+      expect(
+        EnergyPolicy.modeOf(saver, NetworkCostClass.unmetered),
+        EnergyMode.saver,
+      );
+      expect(
+        EnergyPolicy.modeOf(PowerState.unknown, NetworkCostClass.unmetered),
+        EnergyMode.limited,
+      );
+    });
+
+    test('contacts on older apps and large groups get fewer copies', () {
+      final policy = EnergyPolicy.fixed(EnergyMode.unconstrained);
+      expect(
+        policy.fanoutFor(NetworkCostClass.unmetered, copiesAllowed: false),
+        isA<SingleRouteFanout>(),
+      );
+      expect(
+        policy.fanoutFor(NetworkCostClass.unmetered, copiesAllowed: true),
+        isA<AllRoutesFanout>(),
+      );
+      expect(
+        policy.fanoutFor(
+          NetworkCostClass.unmetered,
+          copiesAllowed: true,
+          groupSize: 20,
+        ),
+        isA<EscalatingFanout>(),
+      );
+    });
+
+    test('Linux power supplies are read, device batteries ignored', () async {
+      final root = await Directory.systemTemp.createTemp('conest_power-');
+      addTearDown(() => root.delete(recursive: true));
+      Future<void> supply(String name, Map<String, String> values) async {
+        final dir = Directory('${root.path}/$name')..createSync();
+        for (final entry in values.entries) {
+          await File('${dir.path}/${entry.key}').writeAsString(entry.value);
+        }
+      }
+
+      await supply('AC', {'type': 'Mains\n', 'online': '0\n'});
+      await supply('BAT0', {
+        'type': 'Battery\n',
+        'status': 'Discharging\n',
+        'capacity': '55\n',
+      });
+      await supply('hid-mouse', {
+        'type': 'Battery\n',
+        'scope': 'Device\n',
+        'status': 'Charging\n',
+        'capacity': '5\n',
+      });
+      final power = await LinuxPowerStateSource(root: root.path).read();
+      expect(power.hasBattery, isTrue);
+      expect(power.charging, isFalse);
+      expect(power.batteryPercent, 55);
+      await File('${root.path}/AC/online').writeAsString('1\n');
+      expect(
+        (await LinuxPowerStateSource(root: root.path).read()).charging,
+        isTrue,
+      );
+    });
+
+    test('a slow first route gets longer before the next copy', () {
+      const base = Duration(milliseconds: 2500);
+      expect(escalationInterval(base, null), base);
+      expect(escalationInterval(base, 40), base);
+      expect(escalationInterval(base, 4000), const Duration(seconds: 6));
+      expect(escalationInterval(base, 90000), const Duration(seconds: 30));
+    });
+
+    test('Windows power status flags are read', () {
+      final desktop = windowsPowerState(
+        acLineStatus: 1,
+        batteryFlag: 128,
+        batteryLifePercent: 255,
+        systemStatusFlag: 0,
+      );
+      expect(desktop.hasBattery, isFalse);
+      expect(desktop.charging, isTrue);
+      final laptop = windowsPowerState(
+        acLineStatus: 0,
+        batteryFlag: 1,
+        batteryLifePercent: 70,
+        systemStatusFlag: 1,
+      );
+      expect(laptop.hasBattery, isTrue);
+      expect(laptop.charging, isFalse);
+      expect(laptop.batteryPercent, 70);
+      expect(laptop.batterySaver, isTrue);
+    });
+  });
+
+  group('File privacy', () {
+    /// A small JPEG carrying a GPS marker in an EXIF segment.
+    Uint8List photoWithLocation() {
+      final jpeg = img.encodeJpg(img.Image(width: 4, height: 4));
+      final exif = [
+        ...latin1.encode('Exif\u0000\u0000'),
+        ...latin1.encode('MM\u0000*\u0000\u0000\u0000\u0008\u0000\u0000'),
+        ...latin1.encode('GPSLatitude 52.52'),
+      ];
+      return Uint8List.fromList([
+        0xff,
+        0xd8,
+        0xff,
+        0xe1,
+        (exif.length + 2) >> 8,
+        (exif.length + 2) & 0xff,
+        ...exif,
+        ...jpeg.sublist(2),
+      ]);
+    }
+
+    bool hasLocation(List<int> data) =>
+        latin1.decode(data).contains('GPSLatitude');
+
+    Future<(MessengerController, MessengerController, Directory)> pair() async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final roots = [
+        await Directory.systemTemp.createTemp('conest_priv_a-'),
+        await Directory.systemTemp.createTemp('conest_priv_b-'),
+      ];
+      addTearDown(() async {
+        for (final root in roots) {
+          if (await root.exists()) await root.delete(recursive: true);
+        }
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => roots[0],
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => roots[1],
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      return (alice, bob, roots[0]);
+    }
+
+    Future<(String, List<int>)> received(
+      MessengerController alice,
+      MessengerController bob,
+      int count,
+    ) async {
+      ChatMessage? message;
+      await _waitForIroh(() {
+        final files = bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment != null)
+            .toList();
+        if (files.length < count) return false;
+        message = files[count - 1];
+        final id = message!.attachment!.id;
+        if (bob.attachmentAwaitingAcceptance(id)) {
+          unawaited(bob.acceptIncomingAttachment(id));
+        }
+        return bob.attachmentAvailableLocally(id);
+      }, reason: 'the photo arrives');
+      final path = await bob.attachmentCachePathFor(message!.attachment!.id);
+      return (message!.attachment!.fileName, await File(path!).readAsBytes());
+    }
+
+    registerFilePrivacyControllerTests(pair: pair, received: received);
+
+    test('a copy keeps its files in its own data folder, and copies the '
+        'ones it still needs from the shared one', () async {
+      final shared = await Directory.systemTemp.createTemp('conest_shared_');
+      final own = await Directory.systemTemp.createTemp('conest_own_');
+      addTearDown(() async {
+        for (final root in [shared, own]) {
+          if (await root.exists()) await root.delete(recursive: true);
+        }
+      });
+      final vault = _MemoryVaultStore();
+      final relay = _FakeRelayClient();
+      // Before: its files went to the folder every copy shared.
+      final before = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        attachmentRootProvider: () async => shared,
+      );
+      final me = before.identity!.deviceId;
+      await before.sendAttachment(
+        contact: before.savedMessagesContact!,
+        bytes: Uint8List.fromList(List<int>.generate(4000, (i) => i % 251)),
+        fileName: 'kept.pdf',
+        mimeType: 'application/pdf',
+      );
+      final file = before
+          .messagesFor(me)
+          .singleWhere((m) => m.hasAttachment)
+          .attachment!;
+      final sharedPath = (await before.attachmentCachePathFor(file.id))!;
+      before.dispose();
+
+      final after = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        vaultStore: vault,
+        dataRoot: () async => own,
+        legacyAttachmentRoot: () async => shared,
+      );
+      addTearDown(after.dispose);
+      expect(after.attachmentAvailableLocally(file.id), isTrue);
+      final ownPath = (await after.attachmentCachePathFor(file.id))!;
+      expect(p.isWithin(p.join(own.path, 'attachments'), ownPath), isTrue);
+      expect(
+        await File(ownPath).readAsBytes(),
+        await File(sharedPath).readAsBytes(),
+      );
+      expect(await File(sharedPath).exists(), isTrue, reason: 'copied, kept');
+    });
+
+    test('the startup sweep keeps a recent file no message names, for a '
+        'while', () async {
+      final root = await Directory.systemTemp.createTemp('conest_sweep_');
+      addTearDown(() => root.delete(recursive: true));
+      final vault = _MemoryVaultStore();
+      final relay = _FakeRelayClient();
+      final first = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        attachmentRootProvider: () async => root,
+      );
+      first.dispose();
+      final cache = Directory(p.join(root.path, 'cache'));
+      await cache.create(recursive: true);
+      final recent = File(p.join(cache.path, 'a' * 64))
+        ..writeAsBytesSync([1, 2, 3]);
+      final old = File(p.join(cache.path, 'b' * 64))
+        ..writeAsBytesSync([4, 5, 6])
+        ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 8)));
+      final unfinished = File(p.join(cache.path, '${'c' * 64}.tmp'))
+        ..writeAsBytesSync([7]);
+      final restarted = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        vaultStore: vault,
+        attachmentRootProvider: () async => root,
+      );
+      addTearDown(restarted.dispose);
+      expect(await recent.exists(), isTrue);
+      expect(await old.exists(), isFalse);
+      expect(await unfinished.exists(), isFalse);
+    });
+
+    test('received files are still there after a restart', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final roots = [
+        await Directory.systemTemp.createTemp('conest_keep_a-'),
+        await Directory.systemTemp.createTemp('conest_keep_b-'),
+      ];
+      addTearDown(() async {
+        for (final root in roots) {
+          if (await root.exists()) await root.delete(recursive: true);
+        }
+      });
+      final bobVault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => roots[0],
+      );
+      addTearDown(alice.dispose);
+      Future<MessengerController> startBob({bool create = true}) =>
+          _createController(
+            relayClient: relay,
+            displayName: 'Bob',
+            internetRelayHost: null,
+            createIdentity: create,
+            vaultStore: bobVault,
+            transportRegistryFactory: network.registry,
+            attachmentRootProvider: () async => roots[1],
+          );
+      final bob = await startBob();
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final contact = alice.contacts.single;
+      StagedAttachment staged(String name, String mime, int size) {
+        final file = File('${roots[0].path}/$name')
+          ..writeAsBytesSync(List<int>.generate(size, (i) => (i * 7) % 251));
+        return StagedAttachment(
+          id: 'keep-$name',
+          fileName: name,
+          mimeType: mime,
+          sizeBytes: size,
+          filePath: file.path,
+        );
+      }
+
+      await alice.sendAttachmentSource(
+        contact: contact,
+        source: staged('single.bin', 'application/octet-stream', 40 * 1024),
+      );
+      await alice.sendAttachmentSource(
+        contact: contact,
+        source: staged('large.bin', 'application/octet-stream', 3 << 20),
+      );
+      alice.stageAttachments(
+        contact: contact,
+        items: [
+          staged('a1.png', 'image/png', 20 * 1024),
+          staged('a2.png', 'image/png', 30 * 1024),
+        ],
+      );
+      await alice.sendStagedBundle(contact: contact);
+      List<ChatMessage> files(MessengerController controller) => controller
+          .messagesFor(alice.identity!.deviceId)
+          .where((m) => m.attachment != null)
+          .toList();
+      await _waitForIroh(() {
+        final got = files(bob);
+        for (final message in got) {
+          final id = message.attachment!.id;
+          if (bob.attachmentAwaitingAcceptance(id)) {
+            unawaited(bob.acceptIncomingAttachment(id));
+          }
+        }
+        return got.length == 4 &&
+            got.every((m) => bob.attachmentAvailableLocally(m.attachment!.id));
+      }, reason: 'all four files arrive');
+      final before = {
+        for (final message in files(bob))
+          message.attachment!.fileName: await File(
+            (await bob.attachmentCachePathFor(message.attachment!.id))!,
+          ).readAsBytes(),
+      };
+
+      bob.dispose();
+      final restarted = await startBob(create: false);
+      addTearDown(restarted.dispose);
+      final after = files(restarted);
+      expect(after, hasLength(4));
+      for (final message in after) {
+        final id = message.attachment!.id;
+        final name = message.attachment!.fileName;
+        expect(
+          restarted.attachmentAvailableLocally(id),
+          isTrue,
+          reason: '$name is still available',
+        );
+        final path = await restarted.attachmentCachePathFor(id);
+        expect(path, isNotNull, reason: '$name has a file');
+        expect(await File(path!).readAsBytes(), before[name], reason: name);
+      }
+    });
+
+    test('a file records how much of it each route carried, on both '
+        'sides', () async {
+      final (alice, bob, root) = await pair();
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
+      final data = Uint8List.fromList(
+        List<int>.generate(300 * 1024, (i) => i % 251),
+      );
+      final source = await File('${root.path}/data.bin').writeAsBytes(data);
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'routes-${DateTime.now().microsecondsSinceEpoch}',
+          fileName: 'data.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: data.length,
+          filePath: source.path,
+        ),
+      );
+      await received(alice, bob, 1);
+      final aliceId = alice.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final inbound = bob
+          .messagesFor(aliceId)
+          .singleWhere((m) => m.attachment != null);
+      expect(bob.debugFileCompletionMs(inbound.id), isNotNull);
+      final inboundBytes = inbound.routeTrace
+          .where((trace) => trace.bytes != null)
+          .fold<int>(0, (sum, trace) => sum + trace.bytes!);
+      expect(inboundBytes, data.length);
+      expect(
+        inbound.routeTrace.map((trace) => trace.route.family),
+        contains(MessageRoute.irohDirect),
+      );
+      await _waitForIroh(() {
+        final outbound = alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.attachment != null);
+        return outbound.routeTrace.any(
+              (trace) =>
+                  trace.bytes != null &&
+                  trace.bytes! > 0 &&
+                  trace.mark == MessageRouteMark.confirmed,
+            ) &&
+            alice.debugFileConfirmationMs(outbound.id).length == 1;
+      }, reason: 'the sender did not record the file\'s routes');
+      final outbound = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.attachment != null);
+      expect(alice.debugFileConfirmationMs(outbound.id), hasLength(1));
+    });
+
+    test('photos go without their location unless the user keeps it, '
+        'under random names when asked', () async {
+      final (alice, bob, root) = await pair();
+      expect(alice.removesFileMetadata, isTrue);
+      final photo = photoWithLocation();
+      final source = await File('${root.path}/holiday.jpg').writeAsBytes(photo);
+      Future<void> send() => alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'photo-${DateTime.now().microsecondsSinceEpoch}',
+          fileName: 'holiday.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: photo.length,
+          filePath: source.path,
+        ),
+      );
+
+      await send();
+      final (name, cleaned) = await received(alice, bob, 1);
+      expect(name, 'holiday.jpg');
+      expect(hasLocation(cleaned), isFalse);
+      expect(
+        hasLocation(await source.readAsBytes()),
+        isTrue,
+        reason: 'the user\'s own file is not changed',
+      );
+
+      await alice.setRandomizesFileNames(true);
+      await send();
+      final (randomName, _) = await received(alice, bob, 2);
+      expect(randomName, matches(RegExp(r'^[a-z2-7]{16}\.jpg$')));
+
+      await alice.setRemovesFileMetadata(false);
+      await alice.setRandomizesFileNames(false);
+      await send();
+      final (_, kept) = await received(alice, bob, 3);
+      expect(hasLocation(kept), isTrue);
+    });
+
+    test('agreeing to send a partly cleaned file sends what was cleaned, '
+        'not the original', () async {
+      final (alice, bob, root) = await pair();
+      // An Info dictionary that can be blanked, and an author inside a
+      // compressed object stream that cannot.
+      final hidden = zlib.encode(latin1.encode('3 0 << /Author (Hidden) >>'));
+      final pdf = <int>[
+        ...latin1.encode(
+          '%PDF-1.5\n1 0 obj\n<< /Author (Jane Private) >>\nendobj\n'
+          '2 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode '
+          '/Length ${hidden.length} >>\nstream\n',
+        ),
+        ...hidden,
+        ...latin1.encode(
+          '\nendstream\nendobj\ntrailer\n<< /Info 1 0 R >>\n%%EOF\n',
+        ),
+      ];
+      final source = await File('${root.path}/plan.pdf').writeAsBytes(pdf);
+      StagedAttachment staged() => StagedAttachment(
+        id: 'pdf-${DateTime.now().microsecondsSinceEpoch}',
+        fileName: 'plan.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: pdf.length,
+        filePath: source.path,
+      );
+      Object? error;
+      try {
+        await alice.sendAttachmentSource(
+          contact: alice.contacts.single,
+          source: staged(),
+        );
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, isA<AttachmentSpoolException>());
+      expect((error! as AttachmentSpoolException).partialMetadata, isTrue);
+
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: staged(),
+        allowOriginalFallback: true,
+      );
+      final (_, sent) = await received(alice, bob, 1);
+      expect(latin1.decode(sent), isNot(contains('Jane Private')));
+
+      final group = await alice.createGroup(
+        title: 'Partly cleaned',
+        members: [alice.contacts.single],
+      );
+      await expectLater(
+        alice.publishGroupFile(
+          groupId: group.groupId,
+          path: source.path,
+          fileName: 'plan.pdf',
+          mimeType: 'application/pdf',
+        ),
+        throwsA(isA<FileMetadataException>()),
+      );
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'plan.pdf',
+        mimeType: 'application/pdf',
+        acceptPartialMetadata: true,
+      );
+      final original = await hashGroupFile(
+        path: source.path,
+        fileName: 'plan.pdf',
+        mimeType: 'application/pdf',
+      );
+      final shared = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .groupFile!;
+      expect(shared.fileHash, isNot(original.fileHash));
+      expect(shared.sizeBytes, pdf.length);
+    });
+
+    test(
+      'a file whose details cannot be removed is not sent without asking',
+      () async {
+        final (alice, _, root) = await pair();
+        // A JPEG damaged after its start: it cannot be cleaned.
+        final broken = await File('${root.path}/broken.jpg').writeAsBytes([
+          0xff,
+          0xd8,
+          0xff,
+          0xe1,
+          0x00,
+          0x40,
+          ...latin1.encode('GPSLatitude'),
+        ]);
+        Object? error;
+        try {
+          await alice.sendAttachmentSource(
+            contact: alice.contacts.single,
+            source: StagedAttachment(
+              id: 'broken',
+              fileName: 'broken.jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: await broken.length(),
+              filePath: broken.path,
+            ),
+          );
+        } catch (caught) {
+          error = caught;
+        }
+        expect(error, isA<AttachmentSpoolException>());
+        expect((error! as AttachmentSpoolException).keepsMetadata, isTrue);
+
+        final group = await alice.createGroup(
+          title: 'Damaged',
+          members: [alice.contacts.single],
+        );
+        await expectLater(
+          alice.publishGroupFile(
+            groupId: group.groupId,
+            path: broken.path,
+            fileName: 'broken.jpg',
+            mimeType: 'image/jpeg',
+          ),
+          throwsA(isA<FileMetadataException>()),
+        );
+        // With the user's consent it goes as it is.
+        await alice.publishGroupFile(
+          groupId: group.groupId,
+          path: broken.path,
+          fileName: 'broken.jpg',
+          mimeType: 'image/jpeg',
+          keepMetadata: true,
+        );
+        expect(
+          alice
+              .messagesForGroup(group.groupId)
+              .where((message) => message.groupFile != null),
+          hasLength(1),
+        );
+      },
+    );
+
+    test('Saved messages keep a photo as it is', () async {
+      final (alice, _, root) = await pair();
+      final photo = photoWithLocation();
+      final source = await File('${root.path}/mine.jpg').writeAsBytes(photo);
+      final saved = alice.savedMessagesContact!;
+      await alice.sendAttachmentSource(
+        contact: saved,
+        source: StagedAttachment(
+          id: 'mine',
+          fileName: 'mine.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: photo.length,
+          filePath: source.path,
+        ),
+      );
+      final message = alice
+          .messagesFor(saved.deviceId)
+          .singleWhere((m) => m.attachment != null);
+      final path = await alice.attachmentCachePathFor(message.attachment!.id);
+      expect(hasLocation(await File(path!).readAsBytes()), isTrue);
+    });
+
+    test('group photos go without their location too', () async {
+      final (alice, bob, root) = await pair();
+      final group = await alice.createGroup(
+        title: 'Trip',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty);
+      final source = await File(
+        '${root.path}/group.jpg',
+      ).writeAsBytes(photoWithLocation());
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'group.jpg',
+        mimeType: 'image/jpeg',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      await _waitForIroh(
+        () => bob.groupFileSession(eventId)?.download.completedFile != null,
+        reason: 'the group photo arrives',
+      );
+      final file = bob.groupFileSession(eventId)!.download.completedFile!;
+      expect(hasLocation(await file.readAsBytes()), isFalse);
+      expect(hasLocation(await source.readAsBytes()), isTrue);
+    });
+  });
+}

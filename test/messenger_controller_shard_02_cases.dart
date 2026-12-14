@@ -1,0 +1,3326 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard02() {
+  group('contact recovery', () {
+    late _FakeRelayClient relay;
+    late MessengerController alice;
+    late MessengerController bob;
+    // Envelopes from Bob to Alice vanish while this says so.
+    var dropBobToAlice = (RelayEnvelope envelope) => false;
+    var dropAliceToBob = (RelayEnvelope envelope) => false;
+
+    setUp(() async {
+      dropBobToAlice = (_) => false;
+      dropAliceToBob = (_) => false;
+      relay = _FakeRelayClient(
+        shouldBlackholeStore: (_, _, _, recipient, envelope) {
+          if (envelope.senderDeviceId == bob.identity?.deviceId &&
+              recipient == alice.identity?.deviceId) {
+            return dropBobToAlice(envelope);
+          }
+          if (envelope.senderDeviceId == alice.identity?.deviceId &&
+              recipient == bob.identity?.deviceId) {
+            return dropAliceToBob(envelope);
+          }
+          return false;
+        },
+      );
+      alice = await _createController(relayClient: relay, displayName: 'Alice');
+      bob = await _createController(relayClient: relay, displayName: 'Bob');
+    });
+    tearDown(() {
+      alice.dispose();
+      bob.dispose();
+    });
+
+    String id(MessengerController controller) => controller.identity!.deviceId;
+    ContactRecord? contactOf(
+      MessengerController owner,
+      MessengerController peer,
+    ) => owner.contacts.where((c) => c.deviceId == id(peer)).firstOrNull;
+
+    Future<void> until(bool Function() done, {int rounds = 60}) async {
+      for (var round = 0; round < rounds && !done(); round++) {
+        await alice.pollNow();
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+
+    Future<PendingContactRequest> requestAt(
+      MessengerController owner,
+      MessengerController from,
+    ) async {
+      await until(
+        () => owner.pendingContactRequests.any(
+          (r) => r.senderDeviceId == id(from),
+        ),
+      );
+      return owner.pendingContactRequests.singleWhere(
+        (r) => r.senderDeviceId == id(from),
+      );
+    }
+
+    Future<void> add(MessengerController from, MessengerController to) async {
+      await from.addContactFromInvite(
+        alias: to.identity!.displayName,
+        payload: (await to.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+    }
+
+    test('a lost acceptance is given again when the request repeats', () async {
+      dropBobToAlice = (_) => true;
+      await add(alice, bob);
+      await bob.approvePendingContactRequest((await requestAt(bob, alice)).id);
+      await until(() => false, rounds: 5);
+      expect(
+        contactOf(alice, bob)!.pairingState,
+        isNot(ContactPairingState.accepted),
+      );
+
+      dropBobToAlice = (_) => false;
+      await alice.retryContactPairingNow(id(bob));
+      await until(
+        () =>
+            contactOf(alice, bob)!.pairingState == ContactPairingState.accepted,
+      );
+      expect(contactOf(alice, bob)!.pairingState, ContactPairingState.accepted);
+    });
+
+    test('a message from the accepting side implies the acceptance', () async {
+      dropBobToAlice = (envelope) => envelope.kind == 'contact_exchange';
+      await add(alice, bob);
+      await bob.approvePendingContactRequest((await requestAt(bob, alice)).id);
+      await bob.sendMessage(contact: contactOf(bob, alice)!, body: 'hi Alice');
+      await until(
+        () => alice.messagesFor(id(bob)).any((m) => m.body == 'hi Alice'),
+      );
+      expect(contactOf(alice, bob)!.pairingState, ContactPairingState.accepted);
+    });
+
+    test('a lost decline is given again when the request repeats', () async {
+      dropBobToAlice = (_) => true;
+      await add(alice, bob);
+      await bob.rejectPendingContactRequest((await requestAt(bob, alice)).id);
+      await until(() => false, rounds: 5);
+      dropBobToAlice = (_) => false;
+      await alice.retryContactPairingNow(id(bob));
+      await until(
+        () =>
+            contactOf(alice, bob)!.pairingState == ContactPairingState.declined,
+      );
+      expect(contactOf(alice, bob)!.pairingState, ContactPairingState.declined);
+    });
+
+    test('both adding each other at once needs no approval', () async {
+      await add(alice, bob);
+      await add(bob, alice);
+      await until(
+        () =>
+            contactOf(alice, bob)?.pairingState ==
+                ContactPairingState.accepted &&
+            contactOf(bob, alice)?.pairingState == ContactPairingState.accepted,
+      );
+      expect(contactOf(alice, bob)!.pairingState, ContactPairingState.accepted);
+      expect(contactOf(bob, alice)!.pairingState, ContactPairingState.accepted);
+    });
+
+    test(
+      'a lost removal is repeated, and the contact can be added again',
+      () async {
+        await _pairControllers(alice, bob);
+        await bob.sendMessage(contact: contactOf(bob, alice)!, body: 'before');
+        await until(
+          () => alice.messagesFor(id(bob)).any((m) => m.body == 'before'),
+        );
+        // Only the first notice is lost.
+        var removals = 0;
+        dropAliceToBob = (envelope) =>
+            envelope.kind == 'contact_remove' && removals++ == 0;
+        await alice.removeContact(id(bob));
+        expect(contactOf(bob, alice)!.remoteRemovedAt, isNull);
+
+        // Bob, unaware, writes again: Alice repeats the notice.
+        await bob.sendMessage(contact: contactOf(bob, alice)!, body: 'hello?');
+        await until(() => contactOf(bob, alice)!.remoteRemovedAt != null);
+        expect(removals, greaterThanOrEqualTo(2));
+        expect(contactOf(bob, alice)!.remoteRemovedAt, isNotNull);
+
+        // Alice adds Bob again: he sees a request to reconnect.
+        await add(alice, bob);
+        await bob.approvePendingContactRequest(
+          (await requestAt(bob, alice)).id,
+        );
+        await until(
+          () =>
+              contactOf(alice, bob)?.pairingState ==
+              ContactPairingState.accepted,
+        );
+        expect(
+          contactOf(alice, bob)!.pairingState,
+          ContactPairingState.accepted,
+        );
+        expect(contactOf(bob, alice)!.remoteRemovedAt, isNull);
+        expect(
+          bob.messagesFor(id(alice)).map((m) => m.body),
+          contains('before'),
+        );
+        await alice.sendMessage(contact: contactOf(alice, bob)!, body: 'again');
+        await until(
+          () => bob.messagesFor(id(alice)).any((m) => m.body == 'again'),
+        );
+        expect(
+          bob.messagesFor(id(alice)).map((m) => m.body),
+          contains('again'),
+        );
+      },
+    );
+
+    test('a replayed invite does not accept a waiting request', () async {
+      await add(alice, bob);
+      await until(
+        () => bob.pendingContactRequests.any(
+          (r) => r.senderDeviceId == id(alice),
+        ),
+      );
+      // Anyone holding Bob's (public) invite can send this.
+      final forged = RelayEnvelope(
+        protocolVersion: 1,
+        kind: 'contact_exchange',
+        messageId: 'forged-request',
+        conversationId: 'pairing',
+        senderAccountId: bob.identity!.accountId,
+        senderDeviceId: id(bob),
+        recipientDeviceId: id(alice),
+        createdAt: DateTime.now().toUtc(),
+        payloadBase64: base64Encode(
+          utf8.encode(
+            jsonEncode({
+              'exchangeVersion': 2,
+              'invitePayload': (await bob.buildInvite()).encodePayload(),
+              'pairingRequestId': 'forged',
+            }),
+          ),
+        ),
+      );
+      dropAliceToBob = (_) => true;
+      await alice.processEnvelopesForTesting([forged]);
+      expect(
+        contactOf(alice, bob)!.pairingState,
+        isNot(ContactPairingState.accepted),
+      );
+    });
+
+    test('a contact added by both sides can still be removed', () async {
+      await add(alice, bob);
+      await add(bob, alice);
+      await until(
+        () =>
+            contactOf(alice, bob)?.pairingState ==
+                ContactPairingState.accepted &&
+            contactOf(bob, alice)?.pairingState == ContactPairingState.accepted,
+      );
+      expect(bob.pendingContactRequests, isEmpty);
+      expect(alice.pendingContactRequests, isEmpty);
+      await alice.removeContact(id(bob));
+      await until(() => contactOf(bob, alice)?.remoteRemovedAt != null);
+      expect(contactOf(bob, alice)!.remoteRemovedAt, isNotNull);
+    });
+
+    test('approving someone you asked too accepts on both sides', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      // Bob adds Alice himself before looking at her request.
+      dropBobToAlice = (_) => true;
+      await add(bob, alice);
+      dropBobToAlice = (_) => false;
+      await bob.approvePendingContactRequest(request.id);
+      await until(
+        () =>
+            contactOf(alice, bob)?.pairingState ==
+                ContactPairingState.accepted &&
+            contactOf(bob, alice)?.pairingState == ContactPairingState.accepted,
+      );
+      expect(contactOf(alice, bob)!.pairingState, ContactPairingState.accepted);
+      expect(contactOf(bob, alice)!.pairingState, ContactPairingState.accepted);
+      expect(bob.pendingContactRequests, isEmpty);
+    });
+
+    test(
+      'a removal still arrives after re-adding over a cancelled request',
+      () async {
+        dropBobToAlice = (_) => true;
+        await add(alice, bob);
+        await bob.approvePendingContactRequest(
+          (await requestAt(bob, alice)).id,
+        );
+        await until(() => false, rounds: 5);
+        await alice.cancelContactPairing(id(bob));
+        dropBobToAlice = (_) => false;
+        await add(alice, bob);
+        await until(
+          () =>
+              contactOf(alice, bob)!.pairingState ==
+              ContactPairingState.accepted,
+        );
+        expect(
+          contactOf(alice, bob)!.pairingState,
+          ContactPairingState.accepted,
+        );
+        await bob.removeContact(id(alice));
+        await until(() => contactOf(alice, bob)!.remoteRemovedAt != null);
+        expect(contactOf(alice, bob)!.remoteRemovedAt, isNotNull);
+      },
+    );
+
+    test('a lost removal notice is repeated to a group co-member', () async {
+      await _pairControllers(alice, bob);
+      await alice.createGroup(title: 'Team', members: [contactOf(alice, bob)!]);
+      await until(() => bob.groups.isNotEmpty);
+      dropBobToAlice = (e) => e.kind == 'contact_remove';
+      await bob.removeContact(id(alice));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      dropBobToAlice = (_) => false;
+      expect(contactOf(alice, bob)!.remoteRemovedAt, isNull);
+      // A direct message, unlike group traffic, gets the notice repeated.
+      await alice.sendMessage(contact: contactOf(alice, bob)!, body: 'hello?');
+      await until(() => contactOf(alice, bob)?.remoteRemovedAt != null);
+      expect(contactOf(alice, bob)!.remoteRemovedAt, isNotNull);
+    });
+
+    test('someone who removed you cannot pull you into a new group', () async {
+      await _pairControllers(alice, bob);
+      final oldBob = contactOf(alice, bob)!;
+      await alice.removeContact(id(bob));
+      await until(() => contactOf(bob, alice)?.remoteRemovedAt != null);
+      expect(contactOf(bob, alice)!.remoteRemovedAt, isNotNull);
+      await alice.createGroup(title: 'Surprise', members: [oldBob]);
+      await until(
+        () => relay.storedEnvelopes.any((e) => e.kind == 'group_membership'),
+      );
+      await bob.pollNow();
+      expect(bob.groups, isEmpty);
+    });
+
+    test(
+      'a contact who removes you stays reachable in a shared group',
+      () async {
+        await _pairControllers(alice, bob);
+        final group = await alice.createGroup(
+          title: 'Team',
+          members: [contactOf(alice, bob)!],
+        );
+        await until(() => bob.groups.isNotEmpty);
+        await bob.removeContact(id(alice));
+        await until(() => contactOf(alice, bob)?.remoteRemovedAt != null);
+        expect(contactOf(alice, bob)!.remoteRemovedAt, isNotNull);
+
+        await alice.sendGroupMessage(
+          groupId: group.groupId,
+          body: 'still here?',
+        );
+        await until(
+          () => bob
+              .messagesForGroup(group.groupId)
+              .any((m) => m.body == 'still here?'),
+        );
+        expect(
+          bob.messagesForGroup(group.groupId).map((m) => m.body),
+          contains('still here?'),
+        );
+        // Our own group message shows how it went, as in a direct chat.
+        expect(
+          alice
+              .messagesForGroup(group.groupId)
+              .singleWhere((m) => m.body == 'still here?')
+              .route,
+          isNotNull,
+        );
+        await bob.sendGroupMessage(groupId: group.groupId, body: 'yes');
+        await until(
+          () =>
+              alice.messagesForGroup(group.groupId).any((m) => m.body == 'yes'),
+        );
+        expect(
+          alice.messagesForGroup(group.groupId).map((m) => m.body),
+          contains('yes'),
+        );
+        // Their group traffic is no reason to repeat the removal notice.
+        final removals = relay.storedEnvelopes
+            .where((e) => e.kind == 'contact_remove')
+            .length;
+        expect(removals, 1);
+      },
+    );
+
+    test('the removed side can add the contact again', () async {
+      await _pairControllers(alice, bob);
+      await alice.removeContact(id(bob));
+      await until(() => contactOf(bob, alice)?.remoteRemovedAt != null);
+      expect(contactOf(bob, alice)!.remoteRemovedAt, isNotNull);
+
+      await add(bob, alice);
+      await alice.approvePendingContactRequest(
+        (await requestAt(alice, bob)).id,
+      );
+      await until(
+        () =>
+            contactOf(bob, alice)?.pairingState == ContactPairingState.accepted,
+      );
+      expect(contactOf(bob, alice)!.pairingState, ContactPairingState.accepted);
+      expect(contactOf(bob, alice)!.remoteRemovedAt, isNull);
+    });
+  });
+
+  test('a removed contact is added again over Iroh alone', () async {
+    // The lab's contacts run: the side that added removes, then asks again
+    // with the same invite; the removed side keeps its record of them.
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    Future<MessengerController> device(String name) async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: name,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(controller.dispose);
+      await controller.updateGlobalConnectivity(_irohOnlyConnectivity);
+      return controller;
+    }
+
+    final alice = await device('Alice');
+    final bob = await device('Bob');
+    final invite = (await bob.buildInvite()).encodePayload();
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite,
+      codephrase: '',
+    );
+    await _waitForIroh(
+      () => bob.pendingContactRequests.isNotEmpty,
+      reason: 'the first request',
+    );
+    await bob.approvePendingContactRequest(
+      bob.pendingContactRequests.single.id,
+    );
+    final bobId = bob.identity!.deviceId;
+    final aliceId = alice.identity!.deviceId;
+    await _waitForIroh(
+      () => alice.contactByDeviceId(bobId)?.canSendOutbound == true,
+      reason: 'paired',
+    );
+    await alice.removeContact(bobId);
+    await _waitForIroh(
+      () => bob.contactByDeviceId(aliceId)?.remoteRemovedAt != null,
+      reason: 'the removal reached Bob',
+    );
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite,
+      codephrase: '',
+    );
+    await _waitForIroh(
+      () => bob.pendingContactRequests.isNotEmpty,
+      reason: 'the request to add Alice again reached Bob over Iroh',
+    );
+    await bob.approvePendingContactRequest(
+      bob.pendingContactRequests.single.id,
+    );
+    await _waitForIroh(
+      () => alice.contactByDeviceId(bobId)?.canSendOutbound == true,
+      reason: 'Alice has Bob back',
+    );
+    expect(bob.contactByDeviceId(aliceId)!.remoteRemovedAt, isNull);
+  });
+
+  test('cancelled pairing ignores a late acceptance response', () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(relayClient: relay, displayName: 'Bob');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: (await bob.buildInvite()).encodePayload(),
+      codephrase: '',
+    );
+    await bob.pollNow();
+    final request = bob.pendingContactRequests.single;
+    await bob.approvePendingContactRequest(request.id);
+    for (var attempt = 0; attempt < 50; attempt++) {
+      if (relay.storedEnvelopes.any(
+        (envelope) =>
+            envelope.kind == 'contact_exchange' &&
+            envelope.senderDeviceId == bob.identity!.deviceId &&
+            envelope.recipientDeviceId == alice.identity!.deviceId &&
+            envelope.protocolVersion == 2,
+      )) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(
+      relay.storedEnvelopes.any(
+        (envelope) =>
+            envelope.kind == 'contact_exchange' &&
+            envelope.senderDeviceId == bob.identity!.deviceId &&
+            envelope.recipientDeviceId == alice.identity!.deviceId &&
+            envelope.protocolVersion == 2,
+      ),
+      isTrue,
+      reason: 'the acceptance response was not queued on the relay',
+    );
+    await alice.cancelContactPairing(bob.identity!.deviceId);
+    await alice.pollNow();
+    expect(alice.contacts.single.pairingState, ContactPairingState.cancelled);
+    expect(alice.contacts.single.canSendOutbound, isFalse);
+  });
+
+  test(
+    'automatic online file test verifies direct Iroh with LAN disabled',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-direct-iroh',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-direct-iroh',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(irohRelayEnabled: false),
+      );
+      await bob.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(irohRelayEnabled: false),
+      );
+      await _pairControllers(alice, bob);
+      relay.storedEnvelopes.clear();
+      for (final sender in [alice, bob]) {
+        final result = await sender
+            .runDebugFileBattleTest(contact: sender.contacts.single, sizeMiB: 5)
+            .timeout(const Duration(seconds: 30));
+        expect(result.success, isTrue, reason: result.detail);
+        expect(result.bytesVerified, 5 * 1024 * 1024);
+      }
+      expect(
+        relay.storedEnvelopes.where((e) => e.kind != 'pairing_announcement'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'automatic online file test verifies direct Iroh with one peer off Wi-Fi while LAN remains enabled',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanDirectChannel: _InProcessLanDirectChannel(host: '192.168.1.20'),
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-direct-iroh',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const [],
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-direct-iroh',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(
+          irohRelayEnabled: false,
+          lanEnabled: true,
+        ),
+      );
+      await bob.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(
+          irohRelayEnabled: false,
+          lanEnabled: true,
+        ),
+      );
+      await _pairControllers(alice, bob);
+      relay.storedEnvelopes.clear();
+      for (final sender in [alice, bob]) {
+        final result = await sender
+            .runDebugFileBattleTest(contact: sender.contacts.single, sizeMiB: 5)
+            .timeout(const Duration(seconds: 30));
+        expect(result.success, isTrue, reason: result.detail);
+        expect(result.bytesVerified, 5 * 1024 * 1024);
+      }
+      expect(
+        relay.storedEnvelopes.where((e) => e.kind != 'pairing_announcement'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'a file to a peer on both LAN and Iroh goes over both at once',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final aliceLan = _InProcessLanDirectChannel(host: '192.168.61.10');
+      final bobLan = _InProcessLanDirectChannel(host: '192.168.61.11');
+      addTearDown(aliceLan.stop);
+      addTearDown(bobLan.stop);
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.61.10'],
+        lanDirectChannel: aliceLan,
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-striped',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['192.168.61.11'],
+        lanDirectChannel: bobLan,
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-striped',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final side in [alice, bob]) {
+        await side.updateGlobalConnectivity(
+          _irohOnlyConnectivity.copyWith(
+            irohRelayEnabled: false,
+            lanEnabled: true,
+          ),
+        );
+      }
+      await _pairControllers(alice, bob);
+      // The ordinary send path (the debug battle test pins LAN only).
+      final bytes = Uint8List(24 * 1024 * 1024);
+      for (var i = 0; i < bytes.length; i += 4099) {
+        bytes[i] = i & 0xff;
+      }
+      final sourceRoot = await Directory.systemTemp.createTemp(
+        'conest-striped-',
+      );
+      addTearDown(() => sourceRoot.delete(recursive: true));
+      final sourceFile = File('${sourceRoot.path}/striped.bin');
+      await sourceFile.writeAsBytes(bytes);
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'striped-source',
+          fileName: 'striped.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: bytes.length,
+          filePath: sourceFile.path,
+        ),
+      );
+      ChatMessage? received;
+      for (var step = 0; step < 3000; step++) {
+        received = bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment?.fileName == 'striped.bin')
+            .firstOrNull;
+        if (received != null) {
+          if (bob.attachmentAwaitingAcceptance(received.attachment!.id)) {
+            await bob.acceptIncomingAttachment(received.attachment!.id);
+          }
+          if (bob.attachmentAvailableLocally(received.attachment!.id)) break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(received, isNotNull);
+      final cache = await bob.attachmentCachePathFor(received!.attachment!.id);
+      expect(cache, isNotNull);
+      expect(await File(cache!).readAsBytes(), bytes);
+      expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
+      expect(
+        network.attachmentRanges,
+        greaterThan(0),
+        reason: 'Iroh carried some',
+      );
+    },
+  );
+
+  test(
+    'group file pieces to a member on both LAN and Iroh go over both',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final aliceLan = _InProcessLanDirectChannel(host: '192.168.63.10');
+      final bobLan = _InProcessLanDirectChannel(host: '192.168.63.11');
+      addTearDown(aliceLan.stop);
+      addTearDown(bobLan.stop);
+      final aliceRoot = await Directory.systemTemp.createTemp('conest_gfs_a-');
+      final bobRoot = await Directory.systemTemp.createTemp('conest_gfs_b-');
+      addTearDown(() async {
+        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.63.10'],
+        lanDirectChannel: aliceLan,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['192.168.63.11'],
+        lanDirectChannel: bobLan,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final side in [alice, bob]) {
+        await side.updateGlobalConnectivity(
+          _irohOnlyConnectivity.copyWith(
+            irohRelayEnabled: false,
+            lanEnabled: true,
+          ),
+        );
+      }
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Striped',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty, reason: 'group');
+      final content = Uint8List(14 * 1024 * 1024);
+      for (var i = 0; i < content.length; i += 4099) {
+        content[i] = i & 0xff;
+      }
+      final source = await File(
+        '${aliceRoot.path}/big.bin',
+      ).writeAsBytes(content);
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'big.bin',
+        mimeType: 'application/octet-stream',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      await _waitForIroh(
+        () =>
+            bob.groupFileSession(eventId)?.download.state ==
+            GroupFileDownloadState.complete,
+        reason: 'group file download',
+        timeout: const Duration(seconds: 60),
+      );
+      expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
+      expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
+      expect(
+        network.groupFileHeaders.where((h) => h.eventId == eventId),
+        isNotEmpty,
+        reason: 'Iroh carried some',
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test('while LAN works, a file does not use an Iroh relay path', () async {
+    final network = _InProcessIrohNetwork(relayed: true);
+    final relay = _FakeRelayClient();
+    final aliceLan = _InProcessLanDirectChannel(host: '192.168.64.10');
+    final bobLan = _InProcessLanDirectChannel(host: '192.168.64.11');
+    addTearDown(aliceLan.stop);
+    addTearDown(bobLan.stop);
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      lanAddresses: const ['192.168.64.10'],
+      lanDirectChannel: aliceLan,
+      transportRegistryFactory: network.registry,
+      debugBuildId: 'debug-norelay',
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      lanAddresses: const ['192.168.64.11'],
+      lanDirectChannel: bobLan,
+      transportRegistryFactory: network.registry,
+      debugBuildId: 'debug-norelay',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    for (final side in [alice, bob]) {
+      await side.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(lanEnabled: true),
+      );
+    }
+    await _pairControllers(alice, bob);
+    // The ordinary send path (the debug battle test pins LAN only).
+    final bytes = Uint8List(24 * 1024 * 1024);
+    for (var i = 0; i < bytes.length; i += 4099) {
+      bytes[i] = i & 0xff;
+    }
+    final sourceRoot = await Directory.systemTemp.createTemp('conest-striped-');
+    addTearDown(() => sourceRoot.delete(recursive: true));
+    final sourceFile = File('${sourceRoot.path}/striped.bin');
+    await sourceFile.writeAsBytes(bytes);
+    await alice.sendAttachmentSource(
+      contact: alice.contacts.single,
+      source: StagedAttachment(
+        id: 'striped-source',
+        fileName: 'striped.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: bytes.length,
+        filePath: sourceFile.path,
+      ),
+    );
+    ChatMessage? received;
+    for (var step = 0; step < 3000; step++) {
+      received = bob
+          .messagesFor(alice.identity!.deviceId)
+          .where((m) => m.attachment?.fileName == 'striped.bin')
+          .firstOrNull;
+      if (received != null) {
+        if (bob.attachmentAwaitingAcceptance(received.attachment!.id)) {
+          await bob.acceptIncomingAttachment(received.attachment!.id);
+        }
+        if (bob.attachmentAvailableLocally(received.attachment!.id)) break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(received, isNotNull);
+    final cache = await bob.attachmentCachePathFor(received!.attachment!.id);
+    expect(cache, isNotNull);
+    expect(await File(cache!).readAsBytes(), bytes);
+    expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried it');
+    // One block may probe Iroh before LAN is measured; once LAN has proved
+    // itself no more go over the relay path.
+    expect(
+      network.attachmentRanges,
+      lessThanOrEqualTo(1),
+      reason: 'blocks took an Iroh relay path while LAN worked',
+    );
+  });
+
+  test(
+    'a file whose only route is refused waits for another instead of failing',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final side in [alice, bob]) {
+        await side.updateGlobalConnectivity(_irohOnlyConnectivity);
+      }
+      await _pairControllers(alice, bob);
+      await alice.updateGlobalConnectivity(
+        alice.identity!.connectivity.copyWith(
+          contentRefusals: const ContentRefusals().withRefused(
+            TransportKind.iroh,
+            ContentClass.fileMedium,
+            true,
+          ),
+        ),
+      );
+      final sourceRoot = await Directory.systemTemp.createTemp('conest-wait-');
+      addTearDown(() => sourceRoot.delete(recursive: true));
+      final bytes = Uint8List(12 * 1024 * 1024);
+      final file = await File('${sourceRoot.path}/w.bin').writeAsBytes(bytes);
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'w',
+          fileName: 'w.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: bytes.length,
+          filePath: file.path,
+        ),
+      );
+      final bobId = bob.identity!.deviceId;
+      for (var i = 0; i < 150; i++) {
+        await bob.pollNow();
+        await alice.pollNow();
+        final incoming = bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment != null)
+            .firstOrNull;
+        if (incoming != null &&
+            bob.attachmentAwaitingAcceptance(incoming.attachment!.id)) {
+          await bob.acceptIncomingAttachment(incoming.attachment!.id);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final sent = alice
+          .messagesFor(bobId)
+          .singleWhere((m) => m.attachment?.fileName == 'w.bin');
+      expect(sent.state, isNot(DeliveryState.failed));
+      final session = alice.transferSnapshots.where(
+        (t) => t.id == sent.attachment!.id,
+      );
+      expect(session, isNotEmpty);
+      expect(session.single.phase, isNot(TransferPhase.failed));
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
+
+  test('when LAN and Iroh both fail for a file, it keeps retrying instead of '
+      'failing as if the peer lacked binary blocks', () async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final aliceLan = _InProcessLanDirectChannel(host: '192.168.65.10');
+    final bobLan = _InProcessLanDirectChannel(host: '192.168.65.11');
+    addTearDown(aliceLan.stop);
+    addTearDown(bobLan.stop);
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      lanAddresses: const ['192.168.65.10'],
+      lanDirectChannel: aliceLan,
+      transportRegistryFactory: network.registry,
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      lanAddresses: const ['192.168.65.11'],
+      lanDirectChannel: bobLan,
+      transportRegistryFactory: network.registry,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    for (final side in [alice, bob]) {
+      await side.updateGlobalConnectivity(
+        _irohOnlyConnectivity.copyWith(lanEnabled: true),
+      );
+    }
+    await _pairControllers(alice, bob);
+    final root = await Directory.systemTemp.createTemp('conest-bothfail-');
+    addTearDown(() => root.delete(recursive: true));
+    final bytes = Uint8List(10 * 1024 * 1024);
+    final file = await File('${root.path}/b.bin').writeAsBytes(bytes);
+    // Peer moved networks: nothing reaches it any more.
+    aliceLan.blockPutOverride = () async => false;
+    network.blockedPairs
+      ..add((alice.identity!.irohEndpointId!, bob.identity!.irohEndpointId!))
+      ..add((bob.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+    await alice.sendAttachmentSource(
+      contact: alice.contacts.single,
+      source: StagedAttachment(
+        id: 'b',
+        fileName: 'b.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: bytes.length,
+        filePath: file.path,
+      ),
+    );
+    for (var i = 0; i < 100; i++) {
+      await bob.pollNow();
+      await alice.pollNow();
+      final incoming = bob
+          .messagesFor(alice.identity!.deviceId)
+          .where((m) => m.attachment != null)
+          .firstOrNull;
+      if (incoming != null &&
+          bob.attachmentAwaitingAcceptance(incoming.attachment!.id)) {
+        await bob.acceptIncomingAttachment(incoming.attachment!.id);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    final sent = alice
+        .messagesFor(bob.identity!.deviceId)
+        .singleWhere((m) => m.attachment?.fileName == 'b.bin');
+    final phase = alice.transferSnapshots
+        .where((t) => t.id == sent.attachment!.id)
+        .map((t) => t.phase)
+        .firstOrNull;
+    expect(phase, isNot(TransferPhase.failed));
+    expect(sent.state, isNot(DeliveryState.failed));
+  }, timeout: const Timeout(Duration(minutes: 1)));
+
+  test(
+    'a big group file (over the online limit) still reaches a member over LAN',
+    () async {
+      final relay = _FakeRelayClient();
+      final aliceLan = _InProcessLanDirectChannel(host: '192.168.63.10');
+      final bobLan = _InProcessLanDirectChannel(host: '192.168.63.11');
+      addTearDown(aliceLan.stop);
+      addTearDown(bobLan.stop);
+      final aliceRoot = await Directory.systemTemp.createTemp('conest_gfs_a-');
+      final bobRoot = await Directory.systemTemp.createTemp('conest_gfs_b-');
+      addTearDown(() async {
+        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.63.10'],
+        lanDirectChannel: aliceLan,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['192.168.63.11'],
+        lanDirectChannel: bobLan,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Striped',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.groups.isNotEmpty;
+      }, reason: 'group');
+      final content = Uint8List(50 * 1024 * 1024);
+      for (var i = 0; i < content.length; i += 4099) {
+        content[i] = i & 0xff;
+      }
+      final source = await File(
+        '${aliceRoot.path}/big.bin',
+      ).writeAsBytes(content);
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'big.bin',
+        mimeType: 'application/octet-stream',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      await _waitForIroh(
+        () {
+          unawaited(bob.pollNow());
+          unawaited(alice.pollNow());
+          return bob.groupFileSession(eventId)?.download.state ==
+              GroupFileDownloadState.complete;
+        },
+        reason: 'group file download',
+        timeout: const Duration(seconds: 90),
+      );
+      expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
+      expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'file blocks follow the content refusals: a refused LAN carries none',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final aliceLan = _InProcessLanDirectChannel(host: '192.168.62.10');
+      final bobLan = _InProcessLanDirectChannel(host: '192.168.62.11');
+      addTearDown(aliceLan.stop);
+      addTearDown(bobLan.stop);
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.62.10'],
+        lanDirectChannel: aliceLan,
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['192.168.62.11'],
+        lanDirectChannel: bobLan,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final side in [alice, bob]) {
+        await side.updateGlobalConnectivity(
+          _irohOnlyConnectivity.copyWith(
+            irohRelayEnabled: false,
+            lanEnabled: true,
+          ),
+        );
+      }
+      await alice.updateGlobalConnectivity(
+        alice.identity!.connectivity.copyWith(
+          contentRefusals: const ContentRefusals().withRefused(
+            TransportKind.lan,
+            ContentClass.fileMedium,
+            true,
+          ),
+        ),
+      );
+      await _pairControllers(alice, bob);
+      expect(
+        alice.fileBlocksAllowedForTesting(
+          bob.identity!.deviceId,
+          TransportKind.lan,
+          8 * 1024 * 1024,
+        ),
+        isFalse,
+      );
+      final bytes = Uint8List(12 * 1024 * 1024);
+      for (var i = 0; i < bytes.length; i += 4099) {
+        bytes[i] = i & 0xff;
+      }
+      final sourceRoot = await Directory.systemTemp.createTemp(
+        'conest-refuse-',
+      );
+      addTearDown(() => sourceRoot.delete(recursive: true));
+      final sourceFile = File('${sourceRoot.path}/refused.bin');
+      await sourceFile.writeAsBytes(bytes);
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'refused-source',
+          fileName: 'refused.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: bytes.length,
+          filePath: sourceFile.path,
+        ),
+      );
+      ChatMessage? received;
+      for (var step = 0; step < 3000; step++) {
+        received = bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment?.fileName == 'refused.bin')
+            .firstOrNull;
+        if (received != null) {
+          if (bob.attachmentAwaitingAcceptance(received.attachment!.id)) {
+            await bob.acceptIncomingAttachment(received.attachment!.id);
+          }
+          if (bob.attachmentAvailableLocally(received.attachment!.id)) break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(received, isNotNull);
+      final cache = await bob.attachmentCachePathFor(received!.attachment!.id);
+      expect(cache, isNotNull);
+      expect(await File(cache!).readAsBytes(), bytes);
+      expect(bobLan.acceptedBlocks, 0, reason: 'LAN is refused for files');
+      expect(network.attachmentRanges, greaterThan(0));
+    },
+  );
+
+  test(
+    'verification progress renews the stall timer and cannot regress',
+    () async {
+      final timers = <Timer>[];
+      await runZoned(
+        () async {
+          final relay = _FakeRelayClient();
+          final alice = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+          );
+          final bob = await _createController(
+            relayClient: relay,
+            displayName: 'Bob',
+          );
+          addTearDown(alice.dispose);
+          addTearDown(bob.dispose);
+          await _pairControllers(alice, bob);
+          await alice.sendAttachment(
+            contact: alice.contacts.single,
+            bytes: Uint8List(1024),
+            fileName: 'verify.bin',
+          );
+          final descriptor = alice
+              .messagesFor(bob.identity!.deviceId)
+              .singleWhere((m) => m.attachment != null)
+              .attachment!;
+          final crypto = CryptoService(identityProvider: () => bob.identity!);
+          var sequence = 0;
+          Future<void> progress(int received, int bytes) async {
+            final envelope = await crypto.encryptPayloadEnvelope(
+              kind: 'attachment_progress',
+              messageId: 'progress-${sequence++}',
+              conversationId: crypto.conversationIdFor(
+                alice.identity!.deviceId,
+              ),
+              senderAccountId: bob.identity!.accountId,
+              senderDeviceId: bob.identity!.deviceId,
+              recipientDeviceId: alice.identity!.deviceId,
+              contact: bob.contacts.single,
+              plaintext: jsonEncode({
+                'attachmentId': descriptor.id,
+                'received': received,
+                'receivedBytes': bytes,
+                'total': descriptor.effectiveChunkCount,
+                'totalBytes': descriptor.sizeBytes,
+                'verifying': true,
+              }),
+            );
+            await alice.processEnvelopesForTesting([envelope]);
+          }
+
+          expect(timers, isNotEmpty);
+          final initialTimer = timers.last;
+          await progress(descriptor.effectiveChunkCount, descriptor.sizeBytes);
+          expect(initialTimer.isActive, isFalse);
+          expect(timers.last.isActive, isTrue);
+          expect(
+            alice.transferSnapshotFor(descriptor.id)!.phase,
+            TransferPhase.verifying,
+          );
+          final verificationTimer = timers.last;
+          await progress(descriptor.effectiveChunkCount, descriptor.sizeBytes);
+          expect(
+            verificationTimer.isActive,
+            isFalse,
+            reason:
+                'verification heartbeats must renew the deadline even without new blocks',
+          );
+          final renewedTimer = timers.last;
+          await progress(0, 0);
+          expect(identical(timers.last, renewedTimer), isTrue);
+          expect(
+            alice.transferSnapshotFor(descriptor.id)!.phase,
+            TransferPhase.verifying,
+          );
+          expect(alice.outboundAttachmentProgress(descriptor.id), 1);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createTimer(zone, duration, callback);
+            if (duration == const Duration(seconds: 60)) timers.add(timer);
+            return timer;
+          },
+        ),
+      );
+    },
+  );
+
+  for (final relayed in [false, true]) {
+    test(
+      'different-network Iroh messaging and file tests use ${relayed ? "default relay fallback" : "direct connections"} without Conest relays',
+      () async {
+        final network = _InProcessIrohNetwork(relayed: relayed);
+        final relay = _FakeRelayClient();
+        final aliceChannel = _InProcessLanDirectChannel(host: '192.168.10.2');
+        final bobChannel = _InProcessLanDirectChannel(host: '192.168.20.2');
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          lanAddresses: ['192.168.10.2'],
+          lanDirectChannel: aliceChannel,
+          transportRegistryFactory: network.registry,
+          debugBuildId: 'debug-iroh-fallback',
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          lanAddresses: ['192.168.20.2'],
+          lanDirectChannel: bobChannel,
+          transportRegistryFactory: network.registry,
+          debugBuildId: 'debug-iroh-fallback',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        for (final controller in [alice, bob]) {
+          await controller.updateGlobalConnectivity(
+            _irohOnlyConnectivity.copyWith(lanEnabled: true),
+          );
+        }
+        await _pairControllers(alice, bob);
+        aliceChannel.transientFailureCount = 10000;
+        bobChannel.transientFailureCount = 10000;
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        relay.storedEnvelopes.clear();
+        for (final sender in [alice, bob]) {
+          await sender.sendMessage(
+            contact: sender.contacts.single,
+            body: 'Across networks',
+          );
+          final result = await sender
+              .runDebugFileBattleTest(
+                contact: sender.contacts.single,
+                sizeMiB: 5,
+              )
+              .timeout(const Duration(seconds: 30));
+          expect(result.success, isTrue, reason: result.detail);
+        }
+        expect(
+          alice
+              .messagesFor(bob.identity!.deviceId)
+              .where((m) => !m.outbound && m.body == 'Across networks'),
+          hasLength(1),
+        );
+        expect(
+          bob
+              .messagesFor(alice.identity!.deviceId)
+              .where((m) => !m.outbound && m.body == 'Across networks'),
+          hasLength(1),
+        );
+        // Exercise the ordinary picker/send path, including a failed binary
+        // LAN upload falling through to Iroh and the >30 MiB relay policy.
+        final manualBytes = Uint8List(31 * 1024 * 1024)..[0] = 17;
+        final sourceRoot = await Directory.systemTemp.createTemp(
+          'conest-manual-iroh-',
+        );
+        addTearDown(() => sourceRoot.delete(recursive: true));
+        final sourceFile = File('${sourceRoot.path}/manual-large.bin');
+        await sourceFile.writeAsBytes(manualBytes);
+        await alice.sendAttachmentSource(
+          contact: alice.contacts.single,
+          source: StagedAttachment(
+            id: 'manual-source',
+            fileName: 'manual-large.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: manualBytes.length,
+            filePath: sourceFile.path,
+          ),
+        );
+        ChatMessage? manual;
+        for (var step = 0; step < 2000; step++) {
+          manual = bob
+              .messagesFor(alice.identity!.deviceId)
+              .where((m) => m.attachment?.fileName == 'manual-large.bin')
+              .firstOrNull;
+          if (manual != null) {
+            if (bob.attachmentAwaitingAcceptance(manual.attachment!.id)) {
+              await bob.acceptIncomingAttachment(manual.attachment!.id);
+            }
+            if (bob.attachmentAvailableLocally(manual.attachment!.id)) break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(manual, isNotNull);
+        expect(manual!.attachment!.chunkSize, 4 * 1024 * 1024);
+        final cache = await bob.attachmentCachePathFor(manual.attachment!.id);
+        expect(cache, isNotNull);
+        expect(await File(cache!).length(), manualBytes.length);
+        expect((await File(cache).openRead(0, 1).first).single, 17);
+        expect(relay.storedEnvelopes, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'Iroh-only transfers use 1 MiB blocks with receivers that take them',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final controller in [alice, bob]) {
+        await controller.updateGlobalConnectivity(_irohOnlyConnectivity);
+      }
+      await _pairControllers(alice, bob);
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      expect(
+        alice.contacts.single.featureCapabilities,
+        contains(ApplicationCapability.irohBlock1MiBV1),
+      );
+      final bytes = Uint8List.fromList(
+        List.generate(2 * 1024 * 1024 + 3001, (index) => index * 7 % 251),
+      );
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: bytes,
+        fileName: 'iroh-1mib.bin',
+      );
+      ChatMessage? received;
+      await _waitForIroh(() {
+        received = bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment?.fileName == 'iroh-1mib.bin')
+            .firstOrNull;
+        final id = received?.attachment?.id;
+        if (id != null && bob.attachmentAwaitingAcceptance(id)) {
+          unawaited(bob.acceptIncomingAttachment(id));
+        }
+        return id != null && bob.attachmentAvailableLocally(id);
+      }, reason: 'the 1 MiB-block transfer did not finish');
+      expect(received!.attachment!.chunkSize, 1024 * 1024);
+      final cache = await bob.attachmentCachePathFor(received!.attachment!.id);
+      expect(await File(cache!).readAsBytes(), bytes);
+    },
+  );
+
+  test(
+    'transfer retries wait for the blocks in flight at the measured rate',
+    () {
+      // Nothing measured yet: assume a slow 1 Mbit/s path, so four 1 MiB
+      // blocks get a minute rather than the old fixed 30 seconds.
+      expect(
+        MessengerController.transferRetryDelay(
+          attempt: 0,
+          blockBytes: 1024 * 1024,
+          window: 4,
+          bytesPerSecond: null,
+        ),
+        greaterThanOrEqualTo(const Duration(seconds: 60)),
+      );
+      // A fast LAN keeps the base backoff.
+      expect(
+        MessengerController.transferRetryDelay(
+          attempt: 0,
+          blockBytes: 4 * 1024 * 1024,
+          window: 4,
+          bytesPerSecond: 50 * 1024 * 1024,
+        ),
+        const Duration(seconds: 30),
+      );
+      // A slow relay path (200 KiB/s) with 4 MiB in flight: well over a minute.
+      expect(
+        MessengerController.transferRetryDelay(
+          attempt: 0,
+          blockBytes: 1024 * 1024,
+          window: 4,
+          bytesPerSecond: 200 * 1024,
+        ),
+        greaterThan(const Duration(seconds: 40)),
+      );
+      // Bounded.
+      expect(
+        MessengerController.transferRetryDelay(
+          attempt: 9,
+          blockBytes: 4 * 1024 * 1024,
+          window: 4,
+          bytesPerSecond: 1,
+        ),
+        lessThanOrEqualTo(const Duration(minutes: 10)),
+      );
+    },
+  );
+
+  test(
+    'a file over the Iroh limit is refused while no LAN path works',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      // LAN stays enabled, so the send is staged; it just never works.
+      for (final controller in [alice, bob]) {
+        await controller.updateGlobalConnectivity(
+          _irohOnlyConnectivity.copyWith(lanEnabled: true),
+        );
+        controller.irohTransferLimitBytesForTesting = 1024 * 1024;
+      }
+      await _pairControllers(alice, bob);
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      // No LAN path has worked: the file is refused up front, not offered
+      // and left waiting.
+      await expectLater(
+        alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: Uint8List(3 * 1024 * 1024),
+          fileName: 'big.bin',
+        ),
+        throwsA(isA<IrohTransferLimitException>()),
+      );
+      expect(
+        bob
+            .messagesFor(alice.identity!.deviceId)
+            .where((m) => m.attachment != null),
+        isEmpty,
+      );
+      expect(
+        network.envelopes.where((e) => e.kind == 'attachment_chunk'),
+        isEmpty,
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
+
+  test(
+    'Iroh limit blocks oversized manual and debug sends before preparation and honors both peers',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final aliceVault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: aliceVault,
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-limit',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        debugBuildId: 'debug-limit',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final contact = alice.contacts.single;
+      expect(alice.effectiveMaxAttachmentSizeFor(contact), 100 * 1024 * 1024);
+      await expectLater(
+        alice.sendAttachmentSource(
+          contact: contact,
+          source: StagedAttachment(
+            id: 'oversized',
+            fileName: 'oversized.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: 100 * 1024 * 1024 + 1,
+            filePath: '/does-not-exist',
+          ),
+        ),
+        throwsA(isA<IrohTransferLimitException>()),
+      );
+      await expectLater(
+        alice.runDebugFileBattleTest(contact: contact, sizeMiB: 125),
+        throwsA(isA<IrohTransferLimitException>()),
+      );
+      await alice.updateIrohTransferLimitEnabled(false);
+      expect(
+        (await aliceVault.load())
+            .identity!
+            .connectivity
+            .irohTransferLimitEnabled,
+        isFalse,
+      );
+      expect(
+        alice.effectiveMaxAttachmentSizeFor(contact),
+        MessengerController.maxLanAttachmentSizeBytes,
+      );
+      await expectLater(
+        alice.runDebugFileBattleTest(contact: contact, sizeMiB: 125),
+        throwsA(isA<IrohTransferLimitException>()),
+        reason: 'receiver limit is still on',
+      );
+      expect(alice.messagesFor(contact.deviceId), isEmpty);
+      expect(bob.messagesFor(alice.identity!.deviceId), isEmpty);
+      final matrix = await alice.runDebugFileBattleTestMatrix(contact: contact);
+      expect(matrix.map((result) => result.sizeMiB), [5, 15, 30, 100]);
+      expect(matrix.every((result) => result.success), isTrue);
+      expect(alice.debugFileTestStatus, contains('100 MiB Iroh limit'));
+      await alice.updateIrohTransferLimitEnabled(true);
+      await alice.updateGlobalConnectivity(
+        alice.identity!.connectivity.copyWith(lanEnabled: true),
+      );
+      expect(
+        alice.effectiveMaxAttachmentSizeFor(contact),
+        MessengerController.maxLanAttachmentSizeBytes,
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  test(
+    'repeated LAN hints preserve the endpoint and prefer the shared subnet',
+    () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        lanAddresses: ['192.168.3.55'],
+      );
+      addTearDown(controller.dispose);
+      final hint = <String, dynamic>{
+        'senderLanDirectPort': 43210,
+        'senderLanAddresses': ['172.17.0.1', '192.168.3.11'],
+        'senderLanBinaryVersion': 1,
+      };
+      controller.cachePeerLanDirectHintForTesting('peer', hint);
+      final before = controller.peerLanDirectEndpointForTesting('peer')!;
+      expect(before.host, '192.168.3.11');
+      before.consecutiveFailures = 1;
+      controller.cachePeerLanDirectHintForTesting('peer', hint);
+      expect(
+        identical(before, controller.peerLanDirectEndpointForTesting('peer')),
+        isTrue,
+      );
+      expect(before.consecutiveFailures, 1);
+      expect(before.alternateHosts, ['172.17.0.1']);
+    },
+  );
+
+  testWidgets(
+    'storage reserve warning offers Download anyway and Settings exposes its switch',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      late MessengerController alice;
+      late MessengerController bob;
+      late String id;
+      await tester.runAsync(() async {
+        final relay = _FakeRelayClient();
+        alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          storageCapacityProvider: (_) async => const StorageCapacity(
+            freeBytes: 512 * 1024,
+            totalBytes: 10 * 1024 * 1024,
+          ),
+        );
+        await _pairControllers(alice, bob);
+        await bob.updateGlobalConnectivity(
+          bob.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.custom,
+          ),
+        );
+        await alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: Uint8List(64 * 1024),
+          fileName: 'reserve-ui.bin',
+        );
+        await bob.pollNow();
+        id = bob
+            .messagesFor(alice.identity!.deviceId)
+            .singleWhere((m) => m.attachment != null)
+            .attachment!
+            .id;
+        await bob.acceptIncomingAttachment(id);
+      });
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListenableBuilder(
+            listenable: bob,
+            builder: (context, _) => app.HomeScreen(
+              controller: bob,
+              updateService: updates,
+              buildInfo: _createBuildInfo(),
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Alice').first);
+      await tester.pump();
+      expect(find.text('Download anyway'), findsOneWidget);
+      expect(find.textContaining('10% free-space reserve'), findsOneWidget);
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Download anyway'));
+        await _waitForIroh(
+          () =>
+              !bob.attachmentAwaitingAcceptance(id) &&
+              !bob.attachmentAcceptanceInProgress(id),
+        );
+      });
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(bob.identity!.connectivity.storageReserveEnabled, isTrue);
+      expect(find.text('Download anyway'), findsNothing);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: app.SettingsDialog(
+              controller: bob,
+              updateService: updates,
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('settings-category-Storage')));
+      await tester.pump();
+      await tester.ensureVisible(find.text('Keep 10% of storage free'));
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Keep 10% of storage free'));
+        await _waitForIroh(
+          () => !bob.identity!.connectivity.storageReserveEnabled,
+        );
+      });
+      await tester.pump();
+      expect(bob.identity!.connectivity.storageReserveEnabled, isFalse);
+      expect(bob.identity!.connectivity.irohTransferLimitEnabled, isTrue);
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pump();
+      await tester.ensureVisible(
+        find.text('Limit Iroh files to 100 MiB (recommended)'),
+      );
+      await tester.runAsync(() async {
+        await tester.tap(
+          find.text('Limit Iroh files to 100 MiB (recommended)'),
+        );
+        await _waitForIroh(
+          () => !bob.identity!.connectivity.irohTransferLimitEnabled,
+        );
+      });
+      await tester.pump();
+      expect(bob.identity!.connectivity.irohTransferLimitEnabled, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await bob.cancelTransfer(id);
+      });
+    },
+  );
+
+  for (final disableGlobally in [false, true]) {
+    test(
+      'storage reserve can be bypassed with global setting=$disableGlobally',
+      () async {
+        final relay = _FakeRelayClient();
+        final vault = _MemoryVaultStore();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          vaultStore: vault,
+          storageCapacityProvider: (_) async => const StorageCapacity(
+            freeBytes: 512 * 1024,
+            totalBytes: 10 * 1024 * 1024,
+          ),
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        await bob.updateGlobalConnectivity(
+          bob.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.custom,
+          ),
+        );
+        final bytes = Uint8List.fromList(List<int>.filled(64 * 1024, 73));
+        await alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: bytes,
+          fileName: 'reserve.bin',
+        );
+        await bob.pollNow();
+        final id = bob
+            .messagesFor(alice.identity!.deviceId)
+            .singleWhere((m) => m.attachment != null)
+            .attachment!
+            .id;
+        await bob.acceptIncomingAttachment(id);
+        expect(bob.attachmentAwaitingAcceptance(id), isTrue);
+        expect(bob.canDownloadIgnoringStorageReserve(id), isTrue);
+        expect(
+          bob.transferSnapshotFor(id)?.error,
+          contains('10% free-space reserve'),
+        );
+        await bob.pollNow();
+        await _waitForIroh(
+          () => vault._snapshot.transferSessions.any(
+            (s) => s.storageReserveBlocked,
+          ),
+        );
+        expect(
+          TransferSession.fromJson(
+            vault._snapshot.transferSessions.single.toJson(),
+          ).storageReserveBlocked,
+          isTrue,
+        );
+        if (disableGlobally) {
+          await bob.updateStorageReserveEnabled(false);
+          expect(
+            (await vault.load()).identity!.connectivity.storageReserveEnabled,
+            isFalse,
+          );
+        }
+        await bob.acceptIncomingAttachment(
+          id,
+          ignoreStorageReserve: !disableGlobally,
+        );
+        expect(bob.attachmentAwaitingAcceptance(id), isFalse);
+        expect(
+          bob.identity!.connectivity.storageReserveEnabled,
+          !disableGlobally,
+        );
+        for (var i = 0; i < 10 && !bob.attachmentAvailableLocally(id); i++) {
+          await alice.pollNow();
+          await bob.pollNow();
+        }
+        expect(bob.attachmentBytesFor(id), bytes);
+        await alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: bytes,
+          fileName: 'second.bin',
+        );
+        await alice.pollNow();
+        await bob.pollNow();
+        final secondId = bob
+            .messagesFor(alice.identity!.deviceId)
+            .singleWhere((m) => m.attachment?.fileName == 'second.bin')
+            .attachment!
+            .id;
+        await bob.acceptIncomingAttachment(secondId);
+        expect(
+          bob.attachmentAwaitingAcceptance(secondId),
+          !disableGlobally,
+          reason:
+              'A one-time override must not disable the reserve for subsequent files',
+        );
+      },
+    );
+  }
+
+  test(
+    'Download anyway rechecks actual free space and refuses unknown capacity',
+    () async {
+      StorageCapacity? capacity = const StorageCapacity(
+        freeBytes: 512 * 1024,
+        totalBytes: 10 * 1024 * 1024,
+      );
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        storageCapacityProvider: (_) async => capacity,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: Uint8List(64 * 1024),
+        fileName: 'full.bin',
+      );
+      await bob.pollNow();
+      final id = bob
+          .messagesFor(alice.identity!.deviceId)
+          .singleWhere((m) => m.attachment != null)
+          .attachment!
+          .id;
+      await bob.acceptIncomingAttachment(id);
+      expect(bob.canDownloadIgnoringStorageReserve(id), isTrue);
+      capacity = const StorageCapacity(
+        freeBytes: 1024,
+        totalBytes: 10 * 1024 * 1024,
+      );
+      await bob.acceptIncomingAttachment(id, ignoreStorageReserve: true);
+      expect(bob.attachmentAwaitingAcceptance(id), isTrue);
+      expect(bob.canDownloadIgnoringStorageReserve(id), isFalse);
+      expect(
+        bob.transferSnapshotFor(id)?.error,
+        contains('Not enough free storage'),
+      );
+      await bob.updateStorageReserveEnabled(false);
+      await bob.acceptIncomingAttachment(id);
+      expect(bob.attachmentAwaitingAcceptance(id), isTrue);
+      capacity = null;
+      await bob.acceptIncomingAttachment(id, ignoreStorageReserve: true);
+      expect(bob.attachmentAwaitingAcceptance(id), isTrue);
+      expect(
+        bob.transferSnapshotFor(id)?.error,
+        contains('Could not check available storage'),
+      );
+    },
+  );
+
+  test(
+    'canceling an in-flight binary block prevents retries and fallback delivery',
+    () async {
+      final relay = _FakeRelayClient();
+      final aliceChannel = _InProcessLanDirectChannel(host: '192.168.70.10');
+      final bobChannel = _InProcessLanDirectChannel(host: '192.168.70.11');
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        lanAddresses: [aliceChannel.host],
+        lanDirectChannel: aliceChannel,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: [bobChannel.host],
+        lanDirectChannel: bobChannel,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(aliceChannel.stop);
+      addTearDown(bobChannel.stop);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      var attempts = 0;
+      aliceChannel.blockPutOverride = () async {
+        attempts++;
+        await release.future;
+        return false;
+      };
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: Uint8List.fromList([1, 2, 3]),
+        fileName: 'cancel.bin',
+      );
+      await bob.pollNow();
+      final id = bob
+          .messagesFor(alice.identity!.deviceId)
+          .singleWhere((m) => m.attachment != null)
+          .attachment!
+          .id;
+      await bob.acceptIncomingAttachment(id);
+      await _waitForIroh(() => attempts > 0);
+      await alice.cancelTransfer(id);
+      release.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(attempts, 1);
+      expect(
+        vault._snapshot.transferSessions.single.state,
+        TransferState.canceled,
+      );
+      expect(
+        relay.storedEnvelopes.where((e) => e.kind == 'attachment_chunk'),
+        isEmpty,
+      );
+      expect(
+        alice
+            .messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.attachment?.id == id)
+            .state,
+        DeliveryState.canceled,
+      );
+    },
+  );
+
+  for (final relayed in [false, true]) {
+    test(
+      'Iroh pairing and two-way messages work with relayed=$relayed and legacy routes disabled',
+      () async {
+        final network = _InProcessIrohNetwork(relayed: relayed);
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          transportRegistryFactory: network.registry,
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+        await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+        relay.storedEnvelopes.clear();
+        final result = await alice.addContactFromInvite(
+          alias: 'Bob',
+          payload: (await bob.buildInvite()).encodePayload(),
+          codephrase: '',
+        );
+        expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+        await _waitForIroh(() => bob.pendingContactRequests.isNotEmpty);
+        expect(
+          bob.contacts,
+          isEmpty,
+          reason: 'Bootstrap must still require approval',
+        );
+        await bob.approvePendingContactRequest(
+          bob.pendingContactRequests.single.id,
+        );
+        expect(bob.contacts.single.hasPinnedIrohIdentity, isTrue);
+        await _waitForIroh(
+          () => network.envelopes.any(
+            (e) => e.kind == 'contact_exchange' && e.protocolVersion == 2,
+          ),
+        );
+        await alice.sendMessage(
+          contact: alice.contacts.single,
+          body: 'Hello over Iroh',
+        );
+        await _waitForIroh(
+          () => bob
+              .messagesFor(alice.identity!.deviceId)
+              .any((m) => m.body == 'Hello over Iroh'),
+        );
+        await bob.sendMessage(
+          contact: bob.contacts.single,
+          body: 'Reply over Iroh',
+        );
+        await _waitForIroh(
+          () => alice
+              .messagesFor(bob.identity!.deviceId)
+              .any((m) => m.body == 'Reply over Iroh'),
+        );
+        await _waitForIroh(
+          () => alice
+              .messagesFor(bob.identity!.deviceId)
+              .where((m) => m.outbound)
+              .every((m) => m.state == DeliveryState.delivered),
+        );
+        final bytes = Uint8List.fromList(
+          List<int>.generate(256 * 1024 + 3, (i) => i % 251),
+        );
+        await alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: bytes,
+          fileName: 'iroh.bin',
+        );
+        await _waitForIroh(
+          () => bob
+              .messagesFor(alice.identity!.deviceId)
+              .any((m) => m.attachment != null),
+        );
+        final attachmentId = bob
+            .messagesFor(alice.identity!.deviceId)
+            .singleWhere((m) => m.attachment != null)
+            .attachment!
+            .id;
+        await bob.acceptIncomingAttachment(attachmentId);
+        await _waitForIroh(() => bob.attachmentAvailableLocally(attachmentId));
+        // Disk availability precedes the asynchronous in-memory cache load.
+        // Wait for that accessor before comparing bytes, as the UI does.
+        await _waitForIroh(() => bob.attachmentBytesFor(attachmentId) != null);
+        expect(bob.attachmentBytesFor(attachmentId), bytes);
+        await _waitForIroh(
+          () =>
+              alice.transferSnapshotFor(attachmentId)?.phase ==
+              TransferPhase.completed,
+        );
+        expect(
+          relay.storedEnvelopes.where((e) => e.kind != 'pairing_announcement'),
+          isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'native Iroh direct contact adding works without LAN or any relay',
+    () async {
+      final relay = _FakeRelayClient()
+        ..shouldFailStore = (_, _, _, _, _) => true;
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: _directNativeIrohRegistry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        transportRegistryFactory: _directNativeIrohRegistry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final peer in [alice, bob]) {
+        await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+        expect(peer.identity!.connectivity.lanEnabled, isFalse);
+      }
+
+      final result = await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      // The request is sent in the background; Bob must approve it.
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+      await _waitForIroh(() => bob.pendingContactRequests.isNotEmpty);
+      await bob.approvePendingContactRequest(
+        bob.pendingContactRequests.single.id,
+      );
+      expect(bob.contacts.single.hasPinnedIrohIdentity, isTrue);
+      await _waitForIroh(
+        () =>
+            alice.contacts.single.featureCapabilityVersion == 1 &&
+            alice.contacts.single.canSendOutbound,
+      );
+
+      await alice.sendMessage(
+        contact: alice.contacts.single,
+        body: 'Direct hello',
+      );
+      await _waitForIroh(
+        () => bob
+            .messagesFor(alice.identity!.deviceId)
+            .any((m) => m.body == 'Direct hello'),
+      );
+      await bob.sendMessage(contact: bob.contacts.single, body: 'Direct reply');
+      await _waitForIroh(
+        () => alice
+            .messagesFor(bob.identity!.deviceId)
+            .any((m) => m.body == 'Direct reply'),
+      );
+      expect(relay.storedEnvelopes, isEmpty);
+    },
+  );
+
+  // Live network qualification: build conest_native with
+  // `--features test-relay-only` and set CONEST_IROH_TEST_RELAY_ONLY=1 so
+  // endpoints have no IP transports and must use the public Iroh relays.
+  test(
+    'native Iroh contact adding works through the public Iroh relays only',
+    () async {
+      final adapters = <IrohTransportAdapter>[];
+      Future<TransportRegistry?> relayOnlyRegistry(
+        IdentityRecord identity,
+      ) async {
+        final bridge = FfiNativeIrohBridge.tryCreate();
+        if (bridge == null) {
+          throw StateError('The native Iroh bridge is unavailable.');
+        }
+        final adapter = IrohTransportAdapter(
+          bridge: bridge,
+          secretKeySeed: Uint8List.fromList(
+            base64Decode(identity.signingPrivateKeyBase64!),
+          ),
+          relayEnabled: true,
+          expectedEndpointId: identity.irohEndpointId,
+        );
+        adapters.add(adapter);
+        return TransportRegistry(<TransportAdapter>[adapter]);
+      }
+
+      Future<void> waitForRelay(bool Function() ready, String reason) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 60));
+        while (!ready() && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(ready(), isTrue, reason: reason);
+      }
+
+      final relay = _FakeRelayClient()
+        ..shouldFailStore = (_, _, _, _, _) => true;
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: relayOnlyRegistry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        transportRegistryFactory: relayOnlyRegistry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      for (final peer in [alice, bob]) {
+        await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+        expect(peer.identity!.connectivity.irohRelayEnabled, isTrue);
+      }
+
+      final result = await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      // The request is sent in the background; Bob must approve it.
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+      await waitForRelay(
+        () => bob.pendingContactRequests.isNotEmpty,
+        'contact request did not arrive over the Iroh relay',
+      );
+      await bob.approvePendingContactRequest(
+        bob.pendingContactRequests.single.id,
+      );
+      expect(bob.contacts.single.hasPinnedIrohIdentity, isTrue);
+      await waitForRelay(
+        () =>
+            alice.contacts.single.featureCapabilityVersion == 1 &&
+            alice.contacts.single.canSendOutbound,
+        'acceptance did not return over the Iroh relay',
+      );
+      await alice.sendMessage(
+        contact: alice.contacts.single,
+        body: 'Relayed hello',
+      );
+      await waitForRelay(
+        () => bob
+            .messagesFor(alice.identity!.deviceId)
+            .any((m) => m.body == 'Relayed hello'),
+        'message did not arrive over the Iroh relay',
+      );
+      await bob.sendMessage(
+        contact: bob.contacts.single,
+        body: 'Relayed reply',
+      );
+      await waitForRelay(
+        () => alice
+            .messagesFor(bob.identity!.deviceId)
+            .any((m) => m.body == 'Relayed reply'),
+        'reply did not arrive over the Iroh relay',
+      );
+      expect(relay.storedEnvelopes, isEmpty);
+      // Prove no direct path existed: relay-only endpoints bind no IP
+      // transports, so they have no direct address to advertise.
+      expect(adapters, hasLength(2));
+      for (final adapter in adapters) {
+        expect(adapter.status, isNotNull);
+        expect(adapter.status!.directAddresses, isEmpty);
+      }
+    },
+    skip: Platform.environment['CONEST_IROH_TEST_RELAY_ONLY'] == null
+        ? 'Requires the live Iroh relays and a test-relay-only native build'
+        : false,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'Iroh group history signed polls and scheduled file captions converge',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relayClient = _FakeRelayClient();
+      final attachmentRoot = await Directory.systemTemp.createTemp(
+        'conest-scheduled-group-caption-',
+      );
+      final aliceAttachmentRoot = Directory(
+        p.join(attachmentRoot.path, 'alice'),
+      );
+      final bobAttachmentRoot = Directory(p.join(attachmentRoot.path, 'bob'));
+      await aliceAttachmentRoot.create();
+      await bobAttachmentRoot.create();
+      addTearDown(() => attachmentRoot.delete(recursive: true));
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => aliceAttachmentRoot,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobAttachmentRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await alice.addContactFromInvite(
+        alias: bob.identity!.displayName,
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await _waitForIroh(() => bob.pendingContactRequests.isNotEmpty);
+      await bob.approvePendingContactRequest(
+        bob.pendingContactRequests.single.id,
+      );
+      await _waitForIroh(
+        () =>
+            alice.contacts.single.featureCapabilityVersion == 1 &&
+            bob.contacts.single.featureCapabilityVersion == 1,
+        reason: 'authenticated application capability exchange',
+      );
+      expect(
+        alice.contacts.single.featureCapabilities,
+        contains(ApplicationCapability.groupPollsV1),
+      );
+      expect(
+        bob.contacts.single.featureCapabilities,
+        contains(ApplicationCapability.groupFileCaptionsV2),
+      );
+      final restoredContact = ContactRecord.fromJson(
+        alice.contacts.single.toJson(),
+      );
+      expect(restoredContact.featureCapabilityVersion, 1);
+      expect(
+        restoredContact.featureCapabilities,
+        alice.contacts.single.featureCapabilities,
+      );
+      final bobContact = alice.contacts.single;
+      final group = await alice.createGroup(
+        title: 'Poll delivery',
+        members: <ContactRecord>[bobContact],
+      );
+      await _waitForIroh(
+        () =>
+            bob.groups.any((candidate) => candidate.groupId == group.groupId) &&
+            alice.pendingGroupMembershipDeliveries.isEmpty,
+        reason: 'group membership delivery',
+      );
+      final aliceGroup = alice.groups.singleWhere(
+        (candidate) => candidate.groupId == group.groupId,
+      );
+      final bobProfile = aliceGroup.memberProfileFor(bob.identity!.deviceId)!;
+      expect(bobProfile.featureCapabilityVersion, 1);
+      expect(
+        bobProfile.featureCapabilities,
+        contains(ApplicationCapability.groupPollsV1),
+      );
+      expect(
+        GroupMemberProfile.fromJson(bobProfile.toJson()).featureCapabilities,
+        bobProfile.featureCapabilities,
+      );
+
+      await alice.createGroupPoll(
+        groupId: group.groupId,
+        question: 'Choose one',
+        options: const <String>['First', 'Second'],
+      );
+      await _waitForIroh(
+        () => bob
+            .messagesForGroup(group.groupId)
+            .any((message) => message.poll?.question == 'Choose one'),
+        reason: 'poll delivery',
+      );
+      final poll = bob
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.poll?.question == 'Choose one')
+          .poll!;
+
+      await expectLater(
+        bob.sendGroupMessage(
+          groupId: group.groupId,
+          body: 'Conflicting poll ID',
+          poll: PollDefinition(
+            id: poll.id,
+            question: 'Different immutable question',
+            options: const <String>['Yes', 'No'],
+            mode: PollChoiceMode.single,
+            creatorDeviceId: bob.identity!.deviceId,
+            createdAt: DateTime.now().toUtc(),
+          ),
+        ),
+        throwsStateError,
+      );
+
+      await bob.voteInGroupPoll(
+        groupId: group.groupId,
+        pollId: poll.id,
+        optionIndexes: const <int>[1],
+      );
+      await _waitForIroh(
+        () =>
+            alice
+                .groupPollProjection(group.groupId, poll.id)
+                ?.votes[bob.identity!.deviceId]
+                ?.optionIndexes
+                .join(',') ==
+            '1',
+        reason: 'vote delivery',
+      );
+      await alice.closeGroupPoll(groupId: group.groupId, pollId: poll.id);
+      await _waitForIroh(
+        () =>
+            bob
+                .groupPollProjection(group.groupId, poll.id)
+                ?.definition
+                .isClosed ==
+            true,
+        reason: 'close checkpoint delivery',
+      );
+      await expectLater(
+        alice.closeGroupPoll(groupId: group.groupId, pollId: poll.id),
+        throwsStateError,
+      );
+
+      final closed = bob.groupPollProjection(group.groupId, poll.id)!;
+      expect(closed.definition.isClosed, isTrue);
+      expect(closed.counts(), <int>[0, 1]);
+      await bob.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'late signed vote',
+        pollVote: PollVote(
+          pollId: poll.id,
+          voterDeviceId: bob.identity!.deviceId,
+          optionIndexes: const <String>['0'],
+          changedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _waitForIroh(
+        () =>
+            alice
+                .groupPollProjection(group.groupId, poll.id)
+                ?.unconfirmedVotes[bob.identity!.deviceId]
+                ?.optionIndexes
+                .join(',') ==
+            '0',
+        reason: 'late vote remains visible as unconfirmed',
+      );
+      final afterLateVote = alice.groupPollProjection(group.groupId, poll.id)!;
+      expect(
+        afterLateVote.votes[bob.identity!.deviceId]?.optionIndexes,
+        <String>['1'],
+      );
+      expect(afterLateVote.counts(), <int>[0, 1]);
+
+      await alice.createGroupPoll(
+        groupId: group.groupId,
+        question: 'Empty close checkpoint',
+        options: const <String>['Yes', 'No'],
+      );
+      await _waitForIroh(
+        () => bob
+            .messagesForGroup(group.groupId)
+            .any(
+              (message) => message.poll?.question == 'Empty close checkpoint',
+            ),
+        reason: 'second poll delivery',
+      );
+      final emptyCheckpointPoll = bob
+          .messagesForGroup(group.groupId)
+          .singleWhere(
+            (message) => message.poll?.question == 'Empty close checkpoint',
+          )
+          .poll!;
+      await alice.closeGroupPoll(
+        groupId: group.groupId,
+        pollId: emptyCheckpointPoll.id,
+      );
+      await _waitForIroh(
+        () =>
+            bob
+                .groupPollProjection(group.groupId, emptyCheckpointPoll.id)
+                ?.definition
+                .isClosed ==
+            true,
+        reason: 'empty close checkpoint delivery',
+      );
+      await bob.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'late vote after empty checkpoint',
+        pollVote: PollVote(
+          pollId: emptyCheckpointPoll.id,
+          voterDeviceId: bob.identity!.deviceId,
+          optionIndexes: const <String>['0'],
+          changedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _waitForIroh(
+        () =>
+            alice
+                .groupPollProjection(group.groupId, emptyCheckpointPoll.id)
+                ?.unconfirmedVotes[bob.identity!.deviceId]
+                ?.optionIndexes
+                .join(',') ==
+            '0',
+        reason: 'vote outside empty checkpoint stays unconfirmed',
+      );
+      expect(
+        alice
+            .groupPollProjection(group.groupId, emptyCheckpointPoll.id)!
+            .counts(),
+        <int>[0, 0],
+      );
+
+      final source = await File(
+        p.join(aliceAttachmentRoot.path, 'scheduled-caption.txt'),
+      ).writeAsBytes(<int>[1, 2, 3]);
+      final scheduled = await alice.scheduleGroupAttachment(
+        groupId: group.groupId,
+        source: StagedAttachment(
+          id: 'scheduled-caption-source',
+          fileName: 'scheduled-caption.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 3,
+          filePath: source.path,
+        ),
+        scheduledAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      );
+      await alice.editScheduledMessage(scheduled.id, 'Group file caption');
+      await alice.sendScheduledMessageNow(scheduled.id);
+      final dispatchedSchedule = alice.scheduledMessages.singleWhere(
+        (entry) => entry.id == scheduled.id,
+      );
+      expect(
+        dispatchedSchedule.state,
+        ScheduledMessageState.sent,
+        reason:
+            dispatchedSchedule.failureReason ??
+            'The scheduled group attachment was not handed off.',
+      );
+      await _waitForIroh(
+        () => bob
+            .messagesForGroup(group.groupId)
+            .any(
+              (message) =>
+                  message.groupFile?.fileName == 'scheduled-caption.txt' &&
+                  message.body == 'Group file caption',
+            ),
+        reason: 'scheduled caption is signed with its group attachment',
+      );
+      final groupFileMessage = bob
+          .messagesForGroup(group.groupId)
+          .singleWhere(
+            (message) => message.groupFile?.fileName == 'scheduled-caption.txt',
+          );
+      final retryEventId = await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'scheduled-caption.txt',
+        mimeType: 'text/plain',
+        caption: 'Group file caption',
+        scheduledOperationId: scheduled.id,
+      );
+      expect(retryEventId, groupFileMessage.groupHistoryEventId);
+      await expectLater(
+        bob.voteInGroupPoll(
+          groupId: group.groupId,
+          pollId: poll.id,
+          optionIndexes: const <int>[0],
+        ),
+        throwsStateError,
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
+
+  test(
+    'Iroh group history crosses partitions through a group-only carrier',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final peers = <MessengerController>[];
+      final aliceVault = _MemoryVaultStore();
+      for (final name in ['Alice', 'Bob', 'Carol', 'Dave']) {
+        final peer = await _createController(
+          relayClient: relay,
+          displayName: name,
+          internetRelayHost: null,
+          transportRegistryFactory: network.registry,
+          vaultStore: name == 'Alice' ? aliceVault : null,
+        );
+        peers.add(peer);
+        addTearDown(peer.dispose);
+        await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+      }
+      final [alice, bob, carol, dave] = peers;
+      for (final peer in [bob, carol, dave]) {
+        await alice.addContactFromInvite(
+          alias: peer.identity!.displayName,
+          payload: (await peer.buildInvite()).encodePayload(),
+          codephrase: '',
+        );
+        await _waitForIroh(() => peer.pendingContactRequests.isNotEmpty);
+        await peer.approvePendingContactRequest(
+          peer.pendingContactRequests.single.id,
+        );
+      }
+      final group = await alice.createGroup(
+        title: 'Carried history',
+        members: alice.contacts,
+      );
+      expect(
+        await alice.groupHistoryIncludesEarlierMessages(group.groupId),
+        isTrue,
+      );
+      await expectLater(
+        bob.setGroupHistoryIncludesEarlierMessages(group.groupId, false),
+        throwsStateError,
+      );
+      await alice.setGroupHistoryIncludesEarlierMessages(group.groupId, false);
+      expect(
+        await alice.groupHistoryIncludesEarlierMessages(group.groupId),
+        isFalse,
+      );
+      await alice.setGroupHistoryIncludesEarlierMessages(group.groupId, true);
+      expect(
+        await alice.groupHistoryIncludesEarlierMessages(group.groupId),
+        isTrue,
+      );
+      await _waitForIroh(
+        () =>
+            [bob, carol, dave].every((peer) => peer.groups.isNotEmpty) &&
+            alice.pendingGroupMembershipDeliveries.isEmpty,
+      );
+      final carolBridge = network.bridges.remove(
+        carol.identity!.irohEndpointId,
+      )!;
+      final daveBridge = network.bridges.remove(dave.identity!.irohEndpointId)!;
+      await alice.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'Alice partition message',
+      );
+      await bob.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'Bob partition message',
+      );
+      await bob.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: alice.identity!.deviceId,
+      );
+      final aliceBridge = network.bridges.remove(
+        alice.identity!.irohEndpointId,
+      )!;
+      network.bridges[carol.identity!.irohEndpointId!] = carolBridge;
+      carol.onConnectivityChanged(interfaceLabel: 'mobile');
+      await _waitForIroh(
+        () => carol.messagesForGroup(group.groupId).length == 2,
+      );
+      final bobBridge = network.bridges.remove(bob.identity!.irohEndpointId)!;
+      network.bridges[dave.identity!.irohEndpointId!] = daveBridge;
+      dave.requestGroupHistoryCatchUp(group.groupId);
+      await _waitForIroh(
+        () => dave.messagesForGroup(group.groupId).length == 2,
+      );
+      expect(
+        dave
+            .messagesForGroup(group.groupId)
+            .map((message) => message.body)
+            .toSet(),
+        {'Alice partition message', 'Bob partition message'},
+      );
+      expect(dave.contactByDeviceId(carol.identity!.deviceId), isNull);
+      expect(
+        await dave.synchronizeGroupHistory(
+          groupId: group.groupId,
+          peerDeviceId: carol.identity!.deviceId,
+        ),
+        anyOf(0, 2),
+      );
+      expect(dave.messagesForGroup(group.groupId), hasLength(2));
+      final original = alice
+          .messagesForGroup(group.groupId)
+          .firstWhere((message) => message.body == 'Alice partition message');
+      await expectLater(
+        dave.changeGroupMessage(
+          groupId: group.groupId,
+          messageId: original.id,
+          body: 'Forged edit',
+        ),
+        throwsStateError,
+      );
+      await alice.changeGroupMessage(
+        groupId: group.groupId,
+        messageId: original.id,
+        body: 'Alice edited offline',
+      );
+      network.bridges[alice.identity!.irohEndpointId!] = aliceBridge;
+      await carol.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: alice.identity!.deviceId,
+      );
+      expect(
+        carol
+            .messagesForGroup(group.groupId)
+            .firstWhere((message) => message.id == original.id)
+            .body,
+        'Alice edited offline',
+      );
+      await alice.changeGroupMessage(
+        groupId: group.groupId,
+        messageId: original.id,
+        delete: true,
+      );
+      // More than a projection page arrives after the deletion. Catch-up must
+      // still update an older message already displayed by the receiving peer.
+      final journal = await aliceVault.openGroupHistory(group.groupId);
+      final identity = alice.identity!;
+      var head = (await journal.authorHead(identity.deviceId))!;
+      final signingKey = SimpleKeyPairData(
+        base64Decode(identity.signingPrivateKeyBase64!),
+        publicKey: SimplePublicKey(
+          base64Decode(identity.signingPublicKeyBase64!),
+          type: KeyPairType.ed25519,
+        ),
+        type: KeyPairType.ed25519,
+      );
+      for (var index = 0; index < 55; index++) {
+        head = await GroupHistoryEvent.sign(
+          groupId: group.groupId,
+          authorAccountId: identity.accountId,
+          authorDeviceId: identity.deviceId,
+          keyPair: signingKey,
+          sequence: head.sequence + 1,
+          previousEventId: head.eventId,
+          lamport: head.lamport + 1,
+          membershipId: head.membershipId,
+          kind: GroupEventKind.message,
+          payload: {
+            'messageId': 'later-$index',
+            'body': 'Later $index',
+            'createdAt': DateTime.utc(2026, 9, 15).toIso8601String(),
+          },
+        );
+        await journal.append(head);
+      }
+      await carol.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: alice.identity!.deviceId,
+      );
+      network.bridges.remove(alice.identity!.irohEndpointId);
+      await dave.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: carol.identity!.deviceId,
+      );
+      expect(
+        dave.messagesForGroup(group.groupId).map((message) => message.body),
+        contains('Bob partition message'),
+      );
+      expect(
+        dave
+            .messagesForGroup(group.groupId)
+            .any((message) => message.id == original.id),
+        isFalse,
+      );
+
+      // Close a poll in Alice's partition while Bob casts a vote in the
+      // connected partition. The signed checkpoint must remain stable when
+      // the carrier later brings Bob's vote to all four peers.
+      network.bridges[alice.identity!.irohEndpointId!] = aliceBridge;
+      network.bridges[bob.identity!.irohEndpointId!] = bobBridge;
+      await alice.createGroupPoll(
+        groupId: group.groupId,
+        question: 'Partitioned close',
+        options: const ['Alice side', 'Bob side'],
+      );
+      // Bob missed the synthetic journal page above. Rejoin through history
+      // sync before voting, rather than assuming a live poll envelope also
+      // supplies every predecessor in its signed author chain.
+      for (final peer in [bob, carol, dave]) {
+        await peer.synchronizeGroupHistory(
+          groupId: group.groupId,
+          peerDeviceId: alice.identity!.deviceId,
+        );
+      }
+      await _waitForIroh(
+        () => peers.every(
+          (peer) => peer
+              .messagesForGroup(group.groupId)
+              .any((message) => message.poll?.question == 'Partitioned close'),
+        ),
+        reason: 'poll definition reaches every member before partition',
+      );
+      final partitionPoll = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere(
+            (message) => message.poll?.question == 'Partitioned close',
+          )
+          .poll!;
+      final isolatedAlice = network.bridges.remove(
+        alice.identity!.irohEndpointId,
+      )!;
+      await alice.voteInGroupPoll(
+        groupId: group.groupId,
+        pollId: partitionPoll.id,
+        optionIndexes: const [0],
+      );
+      await alice.closeGroupPoll(
+        groupId: group.groupId,
+        pollId: partitionPoll.id,
+      );
+      await bob.voteInGroupPoll(
+        groupId: group.groupId,
+        pollId: partitionPoll.id,
+        optionIndexes: const [1],
+      );
+      await _waitForIroh(
+        () =>
+            carol
+                .groupPollProjection(group.groupId, partitionPoll.id)
+                ?.votes[bob.identity!.deviceId]
+                ?.optionIndexes
+                .single ==
+            '1',
+        reason: 'the connected partition received the authenticated vote',
+      );
+      network.bridges[alice.identity!.irohEndpointId!] = isolatedAlice;
+      for (final peer in peers) {
+        if (peer == alice) continue;
+        await peer.synchronizeGroupHistory(
+          groupId: group.groupId,
+          peerDeviceId: alice.identity!.deviceId,
+        );
+      }
+      await alice.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: bob.identity!.deviceId,
+      );
+      await _waitForIroh(
+        () => peers.every((peer) {
+          final projection = peer.groupPollProjection(
+            group.groupId,
+            partitionPoll.id,
+          );
+          return projection?.definition.isClosed == true &&
+              projection?.counts().join(',') == '1,0' &&
+              projection?.unconfirmedVotes.containsKey(
+                    bob.identity!.deviceId,
+                  ) ==
+                  true;
+        }),
+        reason:
+            'all peers converge on the close checkpoint and retain the late vote as unconfirmed',
+      );
+
+      await dave.loadOlderGroupHistory(group.groupId);
+      expect(
+        dave
+            .messagesForGroup(group.groupId)
+            .any((message) => message.id == original.id),
+        isFalse,
+      );
+      expect(
+        network.envelopes.where((envelope) => envelope.kind == 'group_history'),
+        isNotEmpty,
+      );
+      expect(
+        relay.storedEnvelopes.where(
+          (envelope) => envelope.kind != 'pairing_announcement',
+        ),
+        isEmpty,
+      );
+    },
+    // About 25 s of real work on a quiet machine (many history syncs in a
+    // row): the default 30 s fails on a slow runner without any hang.
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'Iroh group admission excludes earlier history and survives later policy changes',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final peers = <MessengerController>[];
+      for (final name in ['Alice', 'Bob', 'Carol']) {
+        final peer = await _createController(
+          relayClient: relay,
+          displayName: name,
+          internetRelayHost: null,
+          transportRegistryFactory: network.registry,
+        );
+        peers.add(peer);
+        addTearDown(peer.dispose);
+        await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+      }
+      final [alice, bob, carol] = peers;
+      Future<void> catchUp(String phase) async {
+        await carol
+            .synchronizeGroupHistory(
+              groupId: alice.groups.single.groupId,
+              peerDeviceId: alice.identity!.deviceId,
+            )
+            .timeout(
+              const Duration(seconds: 8),
+              onTimeout: () {
+                throw StateError(
+                  '$phase timed out. Alice: ${alice.recentDebugLog.join("\n")} Carol: ${carol.recentDebugLog.join("\n")}',
+                );
+              },
+            );
+      }
+
+      for (final peer in [bob, carol]) {
+        await alice.addContactFromInvite(
+          alias: peer.identity!.displayName,
+          payload: (await peer.buildInvite()).encodePayload(),
+          codephrase: '',
+        );
+        await _waitForIroh(() => peer.pendingContactRequests.isNotEmpty);
+        await peer.approvePendingContactRequest(
+          peer.pendingContactRequests.single.id,
+        );
+      }
+      final group = await alice.createGroup(
+        title: 'Admission policy',
+        members: [
+          alice.contacts.firstWhere(
+            (peer) => peer.deviceId == bob.identity!.deviceId,
+          ),
+        ],
+      );
+      await _waitForIroh(
+        () =>
+            bob.groups.isNotEmpty &&
+            alice.pendingGroupMembershipDeliveries.isEmpty,
+      );
+      await alice.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'before admission',
+      );
+      await alice.setGroupHistoryIncludesEarlierMessages(group.groupId, false);
+      await alice.addGroupMembers(
+        groupId: group.groupId,
+        members: [
+          alice.contacts.firstWhere(
+            (peer) => peer.deviceId == carol.identity!.deviceId,
+          ),
+        ],
+      );
+      await _waitForIroh(
+        () =>
+            carol.groups.isNotEmpty &&
+            alice.pendingGroupMembershipDeliveries.isEmpty,
+      );
+      await catchUp('admission catch-up');
+      expect(carol.messagesForGroup(group.groupId), isEmpty);
+      final bridge = network.bridges.remove(carol.identity!.irohEndpointId)!;
+      await alice.sendGroupMessage(
+        groupId: group.groupId,
+        body: 'after admission',
+      );
+      network.bridges[carol.identity!.irohEndpointId!] = bridge;
+      carol.onConnectivityChanged(interfaceLabel: 'mobile');
+      await catchUp('admission catch-up');
+      expect(
+        carol.messagesForGroup(group.groupId).map((message) => message.body),
+        ['after admission'],
+      );
+      String? cursor;
+      var pages = 0;
+      do {
+        cursor = await carol.loadOlderGroupHistory(
+          group.groupId,
+          beforeEventId: cursor,
+        );
+        expect(++pages, lessThan(10));
+      } while (cursor != null);
+      expect(
+        carol.messagesForGroup(group.groupId).map((message) => message.body),
+        ['after admission'],
+      );
+      await alice.setGroupHistoryIncludesEarlierMessages(group.groupId, true);
+      await _waitForIroh(() => alice.pendingGroupMembershipDeliveries.isEmpty);
+      await catchUp('admission catch-up');
+      expect(
+        carol.messagesForGroup(group.groupId).map((message) => message.body),
+        ['after admission'],
+      );
+    },
+  );
+
+  test(
+    'repeated group service replacements retain every pending hardware cleanup',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final media = _HeldGroupCloseMedia();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: media,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: FakeCallMedia(),
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final original = await alice.createGroup(
+        title: 'Original',
+        members: alice.contacts,
+      );
+      await alice.joinOrStartGroupCall(original.groupId);
+      final first = alice.groupCallService!;
+      media.closeGate = Completer<void>();
+      addTearDown(() {
+        if (!media.closeGate!.isCompleted) media.closeGate!.complete();
+      });
+      await alice.resetIdentity();
+      await alice.createIdentity(
+        displayName: 'Idle replacement',
+        internetRelayHost: null,
+        internetRelayPort: defaultRelayPort,
+        localRelayPort: defaultRelayPort,
+      );
+      final idle = alice.groupCallService!;
+      expect(identical(first, idle), false);
+      expect(first.mediaBusy, true);
+      await alice.resetIdentity();
+      await alice.createIdentity(
+        displayName: 'Newest',
+        internetRelayHost: null,
+        internetRelayPort: defaultRelayPort,
+        localRelayPort: defaultRelayPort,
+      );
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final newest = await alice.createGroup(
+        title: 'Newest',
+        members: alice.contacts,
+      );
+      await Future<void>.delayed(Duration.zero);
+      await expectLater(
+        alice.joinOrStartGroupCall(newest.groupId),
+        throwsStateError,
+      );
+      expect(media.opened, true, reason: 'Original close still owns hardware');
+      media.closeGate!.complete();
+      await _waitForIroh(() => !first.mediaBusy);
+      await alice.joinOrStartGroupCall(newest.groupId);
+      expect(media.opened, true);
+      await Future<void>.delayed(Duration.zero);
+      expect(alice.groupCallService!.active, isNotNull);
+      expect(
+        media.opened,
+        true,
+        reason: 'No previous cleanup can close the new call',
+      );
+    },
+  );
+
+  test('with no call, the app is not woken for calls', () async {
+    final bridge = _VoiceRecordingBridge();
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      platformBridge: bridge,
+      ratchetEngine: FakeRatchetEngine(),
+    );
+    addTearDown(alice.dispose);
+    expect(alice.groupCallService, isNotNull);
+    var notified = 0;
+    void count() => notified++;
+    alice.addListener(count);
+    addTearDown(() => alice.removeListener(count));
+    await Future<void>.delayed(const Duration(milliseconds: 1600));
+    expect(bridge.foreground, isEmpty);
+    expect(notified, lessThan(2));
+  });
+
+  test(
+    'a group-call signal that cannot go says why in the debug log',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: FakeCallMedia(),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: FakeCallMedia(),
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Called',
+        members: alice.contacts,
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty);
+      // Then Bob cannot be reached: the call's first signal to him fails.
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      network.blockedPairs
+        ..add((alice.identity!.irohEndpointId!, bob.identity!.irohEndpointId!))
+        ..add((bob.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+      await alice.joinOrStartGroupCall(group.groupId);
+      await _waitForIroh(() {
+        unawaited(alice.groupCallService?.tick());
+        return alice.recentDebugLog.any(
+          (line) => line.contains('Group call: ') && line.contains('not sent'),
+        );
+      }, reason: 'nothing said why the call signal did not go');
+    },
+  );
+
+  testWidgets('a call started in a group is announced in that group only', (
+    tester,
+  ) async {
+    late MessengerController alice;
+    late MessengerController bob;
+    late GroupRecord called;
+    late GroupRecord other;
+    await tester.runAsync(() async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: FakeCallMedia(),
+      );
+      bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: FakeCallMedia(),
+      );
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      called = await alice.createGroup(
+        title: 'Called',
+        members: alice.contacts,
+      );
+      other = await alice.createGroup(title: 'Other', members: alice.contacts);
+      await _waitForIroh(() => bob.groups.length == 2);
+      await alice.joinOrStartGroupCall(called.groupId);
+      await _waitForIroh(() {
+        unawaited(alice.groupCallService?.tick());
+        return bob.groupCallService?.rooms.isNotEmpty ?? false;
+      }, reason: 'Bob hears of the call');
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: Column(
+            children: [
+              GroupCallBanner(controller: bob),
+              GroupCallBanner(controller: bob, groupId: other.groupId),
+              GroupCallBanner(
+                key: const ValueKey('called-banner'),
+                controller: bob,
+                groupId: called.groupId,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    // Only in the group's own chat, not over the app or in other chats.
+    expect(find.textContaining('started a call'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('called-banner')),
+        matching: find.textContaining('started a call in Called'),
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      alice.dispose();
+      bob.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+  });
+
+  test('a group call tells Android only what changed', () async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final bridge = _VoiceRecordingBridge();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      platformBridge: bridge,
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+      groupCallMedia: FakeCallMedia(),
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+      groupCallMedia: FakeCallMedia(),
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+    await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Quiet upkeep',
+      members: alice.contacts,
+    );
+    await alice.joinOrStartGroupCall(group.groupId);
+    await Future<void>.delayed(Duration.zero);
+    final before = bridge.foreground.length;
+    for (var i = 0; i < 5; i++) {
+      await alice.groupCallService!.tick();
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(bridge.foreground.length, before);
+  });
+
+  test('call upkeep never falls back to relays', () async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+      groupCallMedia: FakeCallMedia(),
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+      groupCallMedia: FakeCallMedia(),
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Upkeep routes',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await alice.joinOrStartGroupCall(group.groupId);
+    // Bob drops off every live route; only the relay could still reach him.
+    final aliceIroh = alice.identity!.irohEndpointId!;
+    final bobIroh = bob.identity!.irohEndpointId!;
+    network.blockedPairs
+      ..add((aliceIroh, bobIroh))
+      ..add((bobIroh, aliceIroh));
+    final relayed = <String>[];
+    // (The fake also carries LAN delivery, which is a live route.)
+    relay.shouldFailStore = (host, _, _, _, envelope) {
+      if (envelope.kind == 'group_call_signal' && host == 'relay.example') {
+        relayed.add(envelope.messageId);
+      }
+      return false;
+    };
+    for (var i = 0; i < 12; i++) {
+      await alice.groupCallService!.tick();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(relayed, isEmpty);
+  });
+
+  test(
+    'empty group ticks preserve a live Android 1:1 foreground call',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final bridge = _VoiceRecordingBridge();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        platformBridge: bridge,
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        platformBridge: _VoiceRecordingBridge(),
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      await _waitForIroh(
+        () => alice.contacts.single.featureCapabilities.contains(
+          ApplicationCapability.voiceCallsV1,
+        ),
+      );
+      final call = await alice.voiceCallService!.startOutgoing(
+        bob.identity!.deviceId,
+      );
+      await alice.voiceCallService!.onAccepted(callId: call.callId);
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.foreground.last, 'connected');
+      final before = bridge.foreground.length;
+      await alice.groupCallService!.tick();
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.foreground.skip(before), isNot(contains('idle')));
+      expect(bridge.foreground.last, 'connected');
+      expect(alice.voiceCallService!.mediaBusy, true);
+    },
+  );
+
+  test('the strict fake relay keeps a lease until it is acknowledged or '
+      'runs out, and hands the same oldest rows out again', () async {
+    final relay = _FakeRelayClient()
+      ..strictLeases = true
+      ..leaseLength = const Duration(milliseconds: 150);
+    RelayEnvelope envelope(int i) => RelayEnvelope(
+      protocolVersion: 3,
+      kind: 'direct_message',
+      messageId: 'm$i',
+      conversationId: 'c',
+      senderAccountId: 'a',
+      senderDeviceId: 's',
+      recipientDeviceId: 'r',
+      createdAt: DateTime.now().toUtc(),
+    );
+    for (var i = 0; i < 3; i++) {
+      await relay.storeEnvelope(
+        host: 'h',
+        port: 1,
+        recipientDeviceId: 'r',
+        envelope: envelope(i),
+      );
+    }
+    Future<RelayFetchBatch> fetch({int limit = 64}) =>
+        relay.fetchLeasedEnvelopes(
+          host: 'h',
+          port: 1,
+          recipientDeviceId: 'r',
+          limit: limit,
+        );
+    final first = await fetch(limit: 2);
+    expect(first.envelopes.map((e) => e.messageId), ['m0', 'm1']);
+    // Under lease: the next fetch gets the rest only.
+    final second = await fetch();
+    expect(second.envelopes.map((e) => e.messageId), ['m2']);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    // Nothing acknowledged: the same oldest rows come back, oldest first.
+    final again = await fetch();
+    expect(again.envelopes.map((e) => e.messageId), ['m0', 'm1', 'm2']);
+    await relay.acknowledgeLease(
+      host: 'h',
+      port: 1,
+      recipientDeviceId: 'r',
+      leaseId: again.leaseId!,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect((await fetch()).envelopes, isEmpty);
+  });
+}

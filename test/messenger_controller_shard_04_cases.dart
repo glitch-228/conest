@@ -1,0 +1,5002 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard04() {
+  test('a call whose audio cannot open says why in the log', () async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final bridge = _VoiceRecordingBridge()..openFails = true;
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      platformBridge: bridge,
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+      keepErrorHistory: true,
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      platformBridge: _VoiceRecordingBridge(),
+      transportRegistryFactory: network.registry,
+      ratchetEngine: FakeRatchetEngine(),
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+    await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+    await _pairControllers(alice, bob);
+    await _waitForIroh(
+      () => alice.contacts.single.featureCapabilities.contains(
+        ApplicationCapability.voiceCallsV1,
+      ),
+    );
+    final call = await alice.voiceCallService!.startOutgoing(
+      bob.identity!.deviceId,
+    );
+    await alice.voiceCallService!.onAccepted(callId: call.callId);
+    await _waitForIroh(
+      () => alice.exportErrorHistory().contains(
+        'Unsupported microphone sample format',
+      ),
+      reason: 'the reason the call ended is not in the log',
+    );
+  });
+
+  Future<void> groupCallRevocation({bool foreignClaim = false}) async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    var now = DateTime.now().toUtc();
+    final media = <FakeCallMedia>[];
+    final peers = <MessengerController>[];
+    final vaults = <_GroupCallVaultStore>[];
+    for (final name in ['Alice', 'Bob', 'Phone', 'Carol']) {
+      final audio = FakeCallMedia();
+      final vault = _GroupCallVaultStore();
+      final peer = await _createController(
+        relayClient: relay,
+        displayName: name,
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: audio,
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      addTearDown(peer.dispose);
+      peers.add(peer);
+      media.add(audio);
+      vaults.add(vault);
+      await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+    }
+    final [alice, bob, phone, carol] = peers;
+    var stage = 0;
+    Future<void> waitRevocation(bool Function() ready) async {
+      stage++;
+      var nextStep = DateTime.now().add(const Duration(milliseconds: 500));
+      try {
+        await _waitForIroh(
+          () {
+            if (ready()) return true;
+            if (stage >= 5 && !DateTime.now().isBefore(nextStep)) {
+              // Advance the injected protocol clock while waiting for calls.
+              // A frozen clock otherwise suppresses the actual 2 s key retry.
+              now = now.add(const Duration(milliseconds: 125));
+              nextStep = DateTime.now().add(const Duration(milliseconds: 500));
+              for (final peer in peers) {
+                unawaited(peer.groupCallService?.tick());
+              }
+            }
+            return false;
+          },
+          reason: "revocation setup stage $stage, foreign=$foreignClaim",
+          timeout: const Duration(seconds: 45),
+        );
+      } catch (_) {
+        for (var index = 0; index < peers.length; index++) {
+          final peer = peers[index];
+          final room = peer.groupCallService?.active;
+          debugPrint(
+            '${peer.identity!.displayName}: term=${room?.term} '
+            'coordinator=${room?.coordinator} epoch=${room?.epoch}/${room?.cipher.epoch} '
+            'roster=${room?.participants.map((p) => p.deviceId).toList()} '
+            'ratchetWrites=${vaults[index].committedPeerWrites}',
+          );
+        }
+        rethrow;
+      }
+    }
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(bob, carol);
+    now = now.add(const Duration(hours: 25));
+    final qr = await phone.startLinkAsNewDevice();
+    await alice.startLinkFromQrCode(qr);
+    await waitRevocation(
+      () => phone.linkCode != null && alice.linkCode != null,
+    );
+    expect(phone.linkCode, alice.linkCode);
+    await phone.confirmLinkCode();
+    await alice.confirmLinkCode();
+    await waitRevocation(
+      () =>
+          phone.linkState == LinkState.linked &&
+          bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty,
+    );
+    final phoneId = phone.identity!.deviceId;
+    await waitRevocation(
+      () =>
+          bob
+              .contactByDeviceId(phoneId)
+              ?.featureCapabilities
+              .contains(ApplicationCapability.groupVoiceCallsV1) ==
+          true,
+    );
+    final group = await bob.createGroup(
+      title: 'Account call',
+      members: [
+        bob.contactByDeviceId(alice.identity!.deviceId)!,
+        bob.contactByDeviceId(phoneId)!,
+        bob.contactByDeviceId(carol.identity!.deviceId)!,
+      ],
+    );
+    await waitRevocation(
+      () => peers.every((p) => p.groups.any((g) => g.groupId == group.groupId)),
+    );
+    await bob.joinOrStartGroupCall(group.groupId);
+    await waitRevocation(
+      () => [
+        alice,
+        phone,
+        carol,
+      ].every((p) => p.groupCallService?.roomFor(group.groupId) != null),
+    );
+    for (final peer in [alice, phone, carol]) {
+      await peer.joinOrStartGroupCall(group.groupId);
+    }
+    await waitRevocation(
+      () => peers.every(
+        (p) =>
+            p.groupCallService?.active?.connected == true &&
+            p.groupCallService!.active!.participants.length == 4,
+      ),
+    );
+    final targetId = foreignClaim ? carol.identity!.deviceId : phoneId;
+    final epoch = bob.groupCallService!.active!.epoch;
+    await alice.revokeAccountDevice(targetId);
+    await waitRevocation(
+      () => bob
+          .contactByDeviceId(alice.identity!.deviceId)!
+          .accountRevokedDeviceIds
+          .contains(targetId),
+    );
+    for (final peer in [alice, bob]) {
+      // Revocation is authorization, not a destructive edit to group history.
+      expect(
+        peer.groups
+            .singleWhere((g) => g.groupId == group.groupId)
+            .hasActiveMember(targetId),
+        true,
+      );
+      expect(
+        peer.groups
+            .singleWhere((g) => g.groupId == group.groupId)
+            .memberProfileFor(targetId),
+        isNotNull,
+      );
+      expect(
+        peer
+            .groupCallMembersFor(group.groupId)
+            .singleWhere((m) => m.deviceId == targetId)
+            .canJoin,
+        foreignClaim,
+      );
+      await peer.groupCallService!.tick();
+    }
+    if (foreignClaim) {
+      expect(bob.groupCallService!.active!.epoch, epoch);
+      final before = media[0].played.length;
+      await waitRevocation(() {
+        if (media[0].played.length > before) return true;
+        unawaited(carol.groupCallService!.sendAudio(Uint8List.fromList([74])));
+        return false;
+      });
+      expect(media[0].played.last.$3, [74]);
+      return;
+    }
+    expect(bob.linkedDevicesOf(alice.identity!.deviceId), isEmpty);
+    await waitRevocation(
+      () => [alice, bob, carol].every(
+        (p) =>
+            p.groupCallService!.active!.connected &&
+            p.groupCallService!.active!.participants.length == 3,
+      ),
+    );
+    expect(bob.groupCallService!.active!.epoch, greaterThan(epoch));
+    // The former participant cannot install the survivors' rotated key.
+    final frame = await bob.groupCallService!.active!.cipher.encrypt(
+      Uint8List.fromList([0, 0, 0, 0, 1, 75]),
+    );
+    expect(
+      await phone.groupCallService!.active!.cipher.decrypt(frame!),
+      isNull,
+    );
+    await expectLater(
+      bob.groupCallService!.transport.sendSignal(
+        GroupCallSignal(
+          groupId: group.groupId,
+          callId: bob.groupCallService!.active!.callId,
+          senderDeviceId: bob.identity!.deviceId,
+          action: 'key',
+          issuedAt: now,
+          payload: {'key': base64Encode(GroupCallCipher.randomKey())},
+        ),
+        phoneId,
+      ),
+      throwsStateError,
+    );
+    final phoneCrypto = CryptoService(identityProvider: () => phone.identity!);
+    final probe = RatchetSessions(
+      engine: FakeRatchetEngine(random: Random(736)),
+      store: MemoryRatchetStore(),
+    );
+    final bundle = await probe.createBundle();
+    final written = vaults[1].watchIdentity(bundle.identityKey);
+    final packet = await phoneCrypto.encryptPayloadEnvelope(
+      kind: 'ratchet_bundle',
+      messageId: 'revoked-bootstrap',
+      conversationId: phoneCrypto.conversationIdFor(bob.identity!.deviceId),
+      senderAccountId: phone.identity!.accountId,
+      senderDeviceId: phoneId,
+      recipientDeviceId: bob.identity!.deviceId,
+      contact: phone.contactByDeviceId(bob.identity!.deviceId)!,
+      plaintext: jsonEncode({
+        'version': 1,
+        'reason': 'answer',
+        'bundle': bundle.toJson(),
+      }),
+    );
+    network.inject(bob.identity!, phone.identity!.irohEndpointId!, packet);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(written.isCompleted, false);
+    final played = [
+      for (final index in [0, 1, 3]) media[index].played.length,
+    ];
+    await phone.groupCallService!.sendAudio(Uint8List.fromList([76]));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect([
+      for (final index in [0, 1, 3]) media[index].played.length,
+    ], played);
+    final before = media[0].played.length;
+    await waitRevocation(() {
+      if (media[0].played.length > before) return true;
+      unawaited(bob.groupCallService!.sendAudio(Uint8List.fromList([77])));
+      return false;
+    });
+    expect(media[0].played.last.$3, [77]);
+  }
+
+  test(
+    'account revocation excludes a linked device from stale group call profiles',
+    () => groupCallRevocation(),
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+  test(
+    'account revocation cannot exclude a different account from group calls',
+    () => groupCallRevocation(foreignClaim: true),
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  Future<void> groupOnlyVoiceCall({
+    bool carrierControls = false,
+    bool probeBootstrap = false,
+    bool probeAuthorization = false,
+    bool relayed = false,
+  }) async {
+    final network = _InProcessIrohNetwork(relayed: relayed);
+    final carrierNetwork = _FakeCarrierNetwork();
+    final relay = _FakeRelayClient();
+    final media = <FakeCallMedia>[];
+    final peers = <MessengerController>[];
+    final vaults = <_GroupCallVaultStore>[];
+    var protocolNow = DateTime.now();
+    var driveCallClock = false;
+    DateTime? frozenNow;
+    for (final name in ['Alice', 'Bob', 'Carol']) {
+      final audio = FakeCallMedia();
+      final vault = _GroupCallVaultStore();
+      vaults.add(vault);
+      media.add(audio);
+      final peer = await _createController(
+        relayClient: relay,
+        displayName: name,
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        ratchetEngine: FakeRatchetEngine(),
+        groupCallMedia: audio,
+        vaultStore: vault,
+        nowProvider: () => frozenNow ?? protocolNow,
+      );
+      peers.add(peer);
+      addTearDown(peer.dispose);
+      await peer.updateGlobalConnectivity(
+        carrierControls
+            ? _irohOnlyConnectivity.copyWith(
+                transportPolicies: {
+                  TransportKind.iroh: TransportPolicy.automatic,
+                  TransportKind.nostr: TransportPolicy.automatic,
+                },
+              )
+            : _irohOnlyConnectivity,
+      );
+      if (carrierControls) {
+        await carrierNetwork.join(peer, 'npub-$name|wss://relay.one');
+      }
+    }
+    final [alice, bob, carol] = peers;
+    Future<void> waitForCall(
+      bool Function() ready,
+      String reason, {
+      Duration? timeout,
+    }) async {
+      try {
+        var nextStep = DateTime.now().add(const Duration(milliseconds: 500));
+        await _waitForIroh(
+          () {
+            if (ready()) return true;
+            if (driveCallClock &&
+                frozenNow == null &&
+                !DateTime.now().isBefore(nextStep)) {
+              // The fake media engine emits no capture heartbeat. Advance
+              // protocol time separately from real encrypted disk I/O; the
+              // deterministic call-network tests cover failure deadlines.
+              protocolNow = protocolNow.add(const Duration(milliseconds: 125));
+              nextStep = DateTime.now().add(const Duration(milliseconds: 500));
+              for (final peer in peers) {
+                unawaited(peer.groupCallService?.tick());
+              }
+            }
+            return false;
+          },
+          reason: reason,
+          timeout:
+              timeout ?? (driveCallClock ? const Duration(seconds: 15) : null),
+        );
+      } catch (_) {
+        for (final peer in peers) {
+          final room =
+              peer.groupCallService?.active ??
+              peer.groupCallService?.rooms.firstOrNull;
+          // State only: never print the key-bearing signal payloads.
+          debugPrint(
+            '${peer.identity!.displayName}: contacts=${peer.contacts.length} '
+            'requests=${peer.pendingContactRequests.length} '
+            'groups=${peer.groups.length} call=${room?.callId} '
+            'joined=${room?.joined} connected=${room?.connected} '
+            'term=${room?.term} epoch=${room?.epoch}/${room?.cipher.epoch} '
+            'participants=${room?.participants.map((p) => p.deviceId).toList()}',
+          );
+        }
+        rethrow;
+      }
+    }
+
+    for (final peer in [bob, carol]) {
+      await alice.addContactFromInvite(
+        alias: peer.identity!.displayName,
+        payload: (await peer.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await waitForCall(
+        () => peer.pendingContactRequests.isNotEmpty,
+        'group call pairing request for ${peer.identity!.displayName}',
+      );
+      await peer.approvePendingContactRequest(
+        peer.pendingContactRequests.single.id,
+      );
+    }
+    if (carrierControls) {
+      network.blockedEnvelopePairs.addAll([
+        (bob.identity!.irohEndpointId!, carol.identity!.irohEndpointId!),
+        (carol.identity!.irohEndpointId!, bob.identity!.irohEndpointId!),
+      ]);
+    }
+    if (probeBootstrap) {
+      network.heldHelloPairs.addAll([
+        (bob.identity!.irohEndpointId!, carol.identity!.irohEndpointId!),
+        (carol.identity!.irohEndpointId!, bob.identity!.irohEndpointId!),
+      ]);
+    }
+    final group = await alice.createGroup(
+      title: 'Voice group',
+      members: alice.contacts,
+    );
+    await waitForCall(
+      () => bob.groups.isNotEmpty && carol.groups.isNotEmpty,
+      'group call membership arrived',
+    );
+    await waitForCall(
+      () => peers.every(
+        (p) => p.groupCallMembersFor(group.groupId).every((m) => m.canJoin),
+      ),
+      'group call capabilities arrived',
+    );
+    expect(bob.contactByDeviceId(carol.identity!.deviceId), isNull);
+    expect(carol.contactByDeviceId(bob.identity!.deviceId), isNull);
+    if (probeBootstrap) {
+      await waitForCall(
+        () => network.heldHellos.isNotEmpty,
+        'group-only hello was captured',
+        timeout: const Duration(seconds: 15),
+      );
+      final (endpoint, hello) = network.heldHellos.first;
+      final recipientIndex = peers.indexWhere(
+        (p) => p.identity!.deviceId == hello.recipientDeviceId,
+      );
+      final recipient = peers[recipientIndex];
+      final vault = vaults[recipientIndex];
+      final store = await vault.openRatchetStore();
+      final sender = alice.contactByDeviceId(hello.senderDeviceId)!;
+      for (var attempt = 0; attempt < 100; attempt++) {
+        if ((await store.readPeer(ratchetPeerId(sender)))?.peerIdentityKey !=
+            null) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final writeStarted = Completer<void>();
+      final allowWrite = Completer<void>();
+      addTearDown(() {
+        if (!allowWrite.isCompleted) allowWrite.complete();
+      });
+      vault.beforePeerWrite = () async {
+        if (!writeStarted.isCompleted) writeStarted.complete();
+        await allowWrite.future;
+      };
+      int pairwiseBundles() => network.envelopes
+          .where(
+            (e) =>
+                e.kind == 'ratchet_bundle' &&
+                e.senderDeviceId != alice.identity!.deviceId &&
+                e.recipientDeviceId != alice.identity!.deviceId,
+          )
+          .length;
+      final beforeBundles = pairwiseBundles();
+      final beforeWrites = vault.committedPeerWrites;
+      network.inject(recipient.identity!, endpoint, hello);
+      await writeStarted.future.timeout(const Duration(seconds: 5));
+      network.inject(recipient.identity!, endpoint, hello);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      allowWrite.complete();
+      vault.beforePeerWrite = null;
+      await waitForCall(
+        () => vault.committedPeerWrites > beforeWrites,
+        'duplicate hello durable write completed',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(
+        pairwiseBundles(),
+        beforeBundles,
+        reason: 'duplicate hello must not reset the session',
+      );
+      network.heldHelloPairs.clear();
+      for (final (senderEndpoint, packet) in network.heldHellos.skip(1)) {
+        final target = peers.singleWhere(
+          (p) => p.identity!.deviceId == packet.recipientDeviceId,
+        );
+        network.inject(target.identity!, senderEndpoint, packet);
+      }
+
+      // Evict the hello from the 256-entry crypto plaintext cache using real
+      // ratcheted traffic, then replay it. Seen ids must be checked first.
+      var sent = 0;
+      int encryptedMessages() => network.envelopes
+          .where(
+            (e) =>
+                e.kind == 'direct_message' &&
+                e.protocolVersion == 3 &&
+                e.recipientDeviceId == recipient.identity!.deviceId,
+          )
+          .length;
+      while (encryptedMessages() < 257 && sent < 270) {
+        await alice.sendMessage(
+          contact: alice.contactByDeviceId(recipient.identity!.deviceId)!,
+          body: 'cache-fill-${sent++}',
+        );
+      }
+      expect(encryptedMessages(), greaterThanOrEqualTo(257));
+      await waitForCall(
+        () => recipient.messagesFor(alice.identity!.deviceId).length >= sent,
+        'ratchet cache eviction traffic arrived',
+      );
+      final beforeReplay = pairwiseBundles();
+      network.inject(recipient.identity!, endpoint, hello);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(
+        pairwiseBundles(),
+        beforeReplay,
+        reason: 'seen hello replay must not reset the session',
+      );
+    }
+    driveCallClock = true;
+    await alice.joinOrStartGroupCall(group.groupId);
+    await waitForCall(
+      () =>
+          bob.groupCallService?.roomFor(group.groupId) != null &&
+          carol.groupCallService?.roomFor(group.groupId) != null,
+      'group call start discovered',
+      // Allow one 5 s protocol beacon with the injected clock and real I/O.
+      timeout: const Duration(seconds: 25),
+    );
+    await bob.joinOrStartGroupCall(group.groupId);
+    await carol.joinOrStartGroupCall(group.groupId);
+    await waitForCall(
+      () => peers.every(
+        (p) =>
+            p.groupCallService?.active?.connected == true &&
+            p.groupCallService!.active!.participants.length == 3,
+      ),
+      'group-only call keys arrived',
+    );
+    await waitForCall(() {
+      if (media[1].played.isNotEmpty) return true;
+      // A capture stream emits fresh frames; Iroh datagrams are best-effort.
+      unawaited(
+        carol.groupCallService!.sendAudio(Uint8List.fromList([36, 42])),
+      );
+      return false;
+    }, 'group-only audio arrived');
+    final packet = media[1].played.last;
+    expect(packet.$3, [36, 42]);
+    expect(
+      bob.groupCallService!.active!.participants
+          .singleWhere((p) => p.index == packet.$1)
+          .deviceId,
+      carol.identity!.deviceId,
+    );
+    final keys = network.envelopes.where(
+      (e) => e.kind == 'group_call_signal' && e.protocolVersion == 3,
+    );
+    expect(keys, isNotEmpty);
+    await bob.setVoiceNoiseSuppression(false);
+    expect(media[1].noise.last, false);
+    final carrierBeforeHandoff = carrierNetwork.frames.length;
+    await alice.groupCallService!.leave();
+    final survivors = [bob, carol];
+    final leader =
+        (survivors.map((p) => p.identity!.deviceId).toList()..sort()).first;
+    await waitForCall(
+      () => survivors.every(
+        (p) =>
+            p.groupCallService?.active?.coordinator == leader &&
+            p.groupCallService!.active!.term == 1 &&
+            p.groupCallService!.active!.participants.length == 2,
+      ),
+      'group-only coordinator handoff',
+      timeout: const Duration(seconds: 15),
+    );
+    await waitForCall(
+      () =>
+          survivors.every((p) => p.groupCallService?.active?.connected == true),
+      'group-only handoff key arrived',
+      // A previously lost bootstrap offer backs off for 10 s. Media must
+      // recover once that bounded session retry succeeds.
+      timeout: const Duration(seconds: 45),
+    );
+    final beforeHandoffAudio = media[1].played.length;
+    await waitForCall(() {
+      if (media[1].played.length > beforeHandoffAudio) return true;
+      unawaited(
+        carol.groupCallService!.sendAudio(Uint8List.fromList([77, 88])),
+      );
+      return false;
+    }, 'group-only handoff audio arrived');
+    expect(media[1].played.last.$3, [77, 88]);
+    if (carrierControls) {
+      expect(carrierNetwork.frames.length, greaterThan(carrierBeforeHandoff));
+    }
+    expect(bob.contactByDeviceId(carol.identity!.deviceId), isNull);
+    expect(carol.contactByDeviceId(bob.identity!.deviceId), isNull);
+    await bob.groupCallService!.leave();
+    expect(bob.groupCallSummariesFor(group.groupId), hasLength(1));
+    if (probeAuthorization) {
+      final crypto = CryptoService(identityProvider: () => bob.identity!);
+      final target = alice.contactByDeviceId(carol.identity!.deviceId)!;
+      final vault = vaults[2];
+      Future<(RelayEnvelope, Completer<void>)> control(
+        int sequence, {
+        String? account,
+        String? conversation,
+        int padding = 0,
+      }) async {
+        final session = RatchetSessions(
+          engine: FakeRatchetEngine(random: Random(500 + sequence)),
+          store: MemoryRatchetStore(),
+        );
+        final bundle = await session.createBundle();
+        final written = vault.watchIdentity(bundle.identityKey);
+        final envelope = await crypto.encryptPayloadEnvelope(
+          kind: 'ratchet_bundle',
+          messageId: 'bootstrap-probe-$sequence',
+          conversationId:
+              conversation ?? crypto.conversationIdFor(target.deviceId),
+          senderAccountId: account ?? bob.identity!.accountId,
+          senderDeviceId: bob.identity!.deviceId,
+          recipientDeviceId: target.deviceId,
+          contact: target,
+          plaintext: jsonEncode({
+            'version': 1,
+            'reason': 'answer',
+            'bundle': bundle.toJson(),
+            if (padding > 0) 'padding': 'x' * padding,
+          }),
+        );
+        return (envelope, written);
+      }
+
+      final beforeInvalid = vault.watchedWrites;
+      for (final (index, account, conversation, endpoint, padding) in [
+        (1, 'wrong-account', null, bob.identity!.irohEndpointId!, 0),
+        (2, null, 'wrong-conversation', bob.identity!.irohEndpointId!, 0),
+        (3, null, null, 'ff' * 32, 0),
+        (4, null, null, bob.identity!.irohEndpointId!, 70 * 1024),
+      ]) {
+        final (packet, _) = await control(
+          index,
+          account: account,
+          conversation: conversation,
+          padding: padding,
+        );
+        network.inject(carol.identity!, endpoint, packet);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(
+          vault.watchedWrites,
+          beforeInvalid,
+          reason: 'invalid bootstrap identity/scope/pin/size $index',
+        );
+      }
+
+      const marker = 'm36-private-control-marker';
+      final malformed = await crypto.encryptPayloadEnvelope(
+        kind: 'ratchet_bundle',
+        messageId: 'bootstrap-malformed-probe',
+        conversationId: crypto.conversationIdFor(target.deviceId),
+        senderAccountId: bob.identity!.accountId,
+        senderDeviceId: bob.identity!.deviceId,
+        recipientDeviceId: target.deviceId,
+        contact: target,
+        plaintext: '{"secret":"$marker',
+      );
+      network.inject(carol.identity!, bob.identity!.irohEndpointId!, malformed);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(carol.recentDebugLog.any((line) => line.contains(marker)), false);
+
+      // A blocked durable write cannot create an unlimited bootstrap queue.
+      // Freeze the policy clock only after the audible handoff has passed.
+      frozenNow = DateTime.now().add(const Duration(seconds: 1));
+      final writeStarted = Completer<void>();
+      final allowWrite = Completer<void>();
+      addTearDown(() {
+        if (!allowWrite.isCompleted) allowWrite.complete();
+      });
+      vault.beforePeerWrite = () async {
+        if (!writeStarted.isCompleted) writeStarted.complete();
+        await allowWrite.future;
+      };
+      final beforeBurst = vault.watchedWrites;
+      Completer<void>? last;
+      for (var index = 10; index < 30; index++) {
+        final (packet, written) = await control(index);
+        last = written;
+        network.inject(carol.identity!, bob.identity!.irohEndpointId!, packet);
+      }
+      await writeStarted.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      allowWrite.complete();
+      vault.beforePeerWrite = null;
+      await Future.any<void>([
+        last!.future,
+        Future<void>.delayed(const Duration(seconds: 2)),
+      ]);
+      expect(vault.watchedWrites - beforeBurst, inInclusiveRange(1, 16));
+      await carol.flushPendingChanges();
+      await Future<void>.delayed(Duration.zero);
+
+      // Completed jobs still obey the per-second admission budget.
+      frozenNow = frozenNow.add(const Duration(seconds: 1));
+      final beforeRate = vault.watchedWrites;
+      for (var index = 40; index < 80; index++) {
+        final (packet, written) = await control(index);
+        network.inject(carol.identity!, bob.identity!.irohEndpointId!, packet);
+        await Future.any<void>([
+          written.future,
+          Future<void>.delayed(const Duration(milliseconds: 100)),
+        ]);
+        await Future<void>.delayed(Duration.zero);
+        await carol.flushPendingChanges();
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(vault.watchedWrites - beforeRate, inInclusiveRange(1, 32));
+    }
+  }
+
+  test(
+    'group-only members join encrypted voice calls over Iroh',
+    () => groupOnlyVoiceCall(),
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+  test(
+    'group-only members hear each other through the Iroh relay',
+    () => groupOnlyVoiceCall(relayed: true),
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+  test(
+    'group-only call keys survive handoff over a carrier',
+    () => groupOnlyVoiceCall(carrierControls: true),
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+  test(
+    'group-only hello duplicates and cache-evicted replays preserve call keys',
+    () => groupOnlyVoiceCall(probeBootstrap: true),
+    // 257 real durable ratchet writes exercise eviction under full-suite load.
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+  test(
+    'group-only ratchet controls enforce identity privacy and resource bounds',
+    () => groupOnlyVoiceCall(probeAuthorization: true),
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  for (final native in [false, true]) {
+    for (final relayed in native ? [false] : [false, true]) {
+      test(
+        'Iroh group-only members exchange messages and receipts relayed=$relayed native=$native',
+        () async {
+          final network = _InProcessIrohNetwork(relayed: relayed);
+          final relay = _FakeRelayClient();
+          final peers = <MessengerController>[];
+          for (final name in ['Alice', 'Bob', 'Carol']) {
+            final peer = await _createController(
+              relayClient: relay,
+              displayName: name,
+              internetRelayHost: null,
+              transportRegistryFactory: native
+                  ? _directNativeIrohRegistry
+                  : network.registry,
+            );
+            peers.add(peer);
+            addTearDown(peer.dispose);
+            await peer.updateGlobalConnectivity(_irohOnlyConnectivity);
+          }
+          final [alice, bob, carol] = peers;
+          for (final peer in [bob, carol]) {
+            await alice.addContactFromInvite(
+              alias: peer.identity!.displayName,
+              payload: (await peer.buildInvite()).encodePayload(),
+              codephrase: '',
+            );
+            await _waitForIroh(
+              () => peer.pendingContactRequests.isNotEmpty,
+              reason: 'contact request reached ${peer.identity!.displayName}',
+            );
+            await peer.approvePendingContactRequest(
+              peer.pendingContactRequests.single.id,
+            );
+          }
+          final group = await alice.createGroup(
+            title: 'Iroh only',
+            members: alice.contacts,
+          );
+          await _waitForIroh(
+            () => bob.groups.isNotEmpty && carol.groups.isNotEmpty,
+            reason: 'group invitation reached Bob and Carol',
+          );
+          expect(bob.contactByDeviceId(carol.identity!.deviceId), isNull);
+          expect(carol.contactByDeviceId(bob.identity!.deviceId), isNull);
+          final profile = GroupRecord.fromJson(
+            bob.groups.single.toJson(),
+          ).memberProfileFor(carol.identity!.deviceId)!;
+          expect(profile.irohEndpointId, carol.identity!.irohEndpointId);
+          expect(
+            profile.signingPublicKeyBase64,
+            carol.identity!.signingPublicKeyBase64,
+          );
+          expect(profile.capabilities, contains(TransportKind.iroh));
+          relay.storedEnvelopes.clear();
+          await bob.sendGroupMessage(
+            groupId: group.groupId,
+            body: 'group without contacts',
+          );
+          await _waitForIroh(
+            () => carol.messagesForGroup(group.groupId).length == 1,
+            reason: "Bob's first group message reached Carol",
+          );
+          await _waitForIroh(
+            () =>
+                bob
+                    .messagesForGroup(group.groupId)
+                    .single
+                    .recipientStates[carol.identity!.deviceId] ==
+                DeliveryState.delivered,
+            reason: "Carol's delivery receipt reached Bob",
+          );
+          await carol.markGroupReadThroughMessage(
+            group.groupId,
+            carol.messagesForGroup(group.groupId).single,
+          );
+          await _waitForIroh(
+            () =>
+                bob
+                    .messagesForGroup(group.groupId)
+                    .single
+                    .recipientStates[carol.identity!.deviceId] ==
+                DeliveryState.read,
+            reason: "Carol's read receipt reached Bob",
+          );
+          // A valid pairwise encrypted DM must not inherit the group's trust.
+          await carol.synchronizeGroupHistory(
+            groupId: group.groupId,
+            peerDeviceId: bob.identity!.deviceId,
+          );
+          final crypto = CryptoService(identityProvider: () => bob.identity!);
+          final carolContact = alice.contacts.singleWhere(
+            (c) => c.deviceId == carol.identity!.deviceId,
+          );
+          final forbidden = await crypto.encryptPayloadEnvelope(
+            kind: 'direct_message',
+            messageId: 'forbidden-group-dm',
+            conversationId: crypto.conversationIdFor(carolContact.deviceId),
+            senderAccountId: bob.identity!.accountId,
+            senderDeviceId: bob.identity!.deviceId,
+            recipientDeviceId: carolContact.deviceId,
+            contact: carolContact,
+            plaintext: 'private intrusion',
+          );
+          if (!native) {
+            network.inject(
+              carol.identity!,
+              bob.identity!.irohEndpointId!,
+              forbidden,
+            );
+          }
+          await carol.sendGroupMessage(groupId: group.groupId, body: 'reply');
+          await _waitForIroh(
+            () => bob.messagesForGroup(group.groupId).length == 2,
+            reason: "Carol's reply reached Bob",
+          );
+          expect(carol.messagesFor(bob.identity!.deviceId), isEmpty);
+          await alice.setGroupMemberRole(
+            groupId: group.groupId,
+            memberDeviceId: carol.identity!.deviceId,
+            role: GroupMemberRole.admin,
+          );
+          await _waitForIroh(
+            () =>
+                carol.groups.single.roleFor(carol.identity!.deviceId) ==
+                    GroupMemberRole.admin &&
+                bob.groups.single.roleFor(carol.identity!.deviceId) ==
+                    GroupMemberRole.admin,
+            reason: "Carol's promotion reached Carol and Bob",
+          );
+          await carol.removeGroupMember(
+            groupId: group.groupId,
+            memberDeviceId: bob.identity!.deviceId,
+          );
+          await _waitForIroh(
+            () => !bob.groups.single.hasActiveMember(bob.identity!.deviceId),
+            reason: "Bob's removal reached Bob",
+          );
+          await _waitForIroh(
+            () => carol.pendingGroupMembershipDeliveries.isEmpty,
+            reason: "Carol's membership deliveries finished",
+          );
+          await carol.addGroupMembers(
+            groupId: group.groupId,
+            members: [
+              alice.contacts.singleWhere(
+                (c) => c.deviceId == bob.identity!.deviceId,
+              ),
+            ],
+          );
+          await _waitForIroh(
+            () => bob.groups.single.hasActiveMember(bob.identity!.deviceId),
+            reason: "Bob's re-admission reached Bob",
+          );
+          await bob.sendGroupMessage(
+            groupId: group.groupId,
+            body: 'after rejoining',
+          );
+          await _waitForIroh(
+            () => carol.messagesForGroup(group.groupId).length == 3,
+            reason: "Bob's message after rejoining reached Carol",
+          );
+
+          expect(
+            network.envelopes.where(
+              (e) => e.acknowledgedMessageId == forbidden.messageId,
+            ),
+            isEmpty,
+          );
+          expect(
+            relay.storedEnvelopes.where(
+              (e) => e.kind != 'pairing_announcement',
+            ),
+            isEmpty,
+          );
+        },
+        skip:
+            native && Platform.environment['CONEST_RUN_IROH_GROUP_CERT'] != '1',
+      );
+    }
+  }
+
+  test('a group file finished after a timeout still gets its receipt', () {
+    bool finished(GroupFileDownloadState? previous) =>
+        MessengerController.groupFileJustFinished(
+          previous,
+          GroupFileDownloadState.complete,
+        );
+    // A late piece completes a download that had gone back to waiting.
+    expect(finished(GroupFileDownloadState.waiting), isTrue);
+    expect(finished(GroupFileDownloadState.failed), isTrue);
+    expect(finished(GroupFileDownloadState.paused), isTrue);
+    expect(finished(GroupFileDownloadState.downloading), isTrue);
+    // Read back whole after a restart: acknowledged before.
+    expect(finished(null), isFalse);
+    expect(finished(GroupFileDownloadState.checking), isFalse);
+    expect(finished(GroupFileDownloadState.complete), isFalse);
+    expect(
+      MessengerController.groupFileJustFinished(
+        GroupFileDownloadState.downloading,
+        GroupFileDownloadState.failed,
+      ),
+      isFalse,
+    );
+  });
+
+  testWidgets('group members who are not contacts have an Add contact button', (
+    tester,
+  ) async {
+    late MessengerController alice;
+    late MessengerController bob;
+    late MessengerController carol;
+    late GroupRecord bobsGroup;
+    await tester.runAsync(() async {
+      final relay = _FakeRelayClient();
+      alice = await _createController(relayClient: relay, displayName: 'Alice');
+      bob = await _createController(relayClient: relay, displayName: 'Bob');
+      carol = await _createController(relayClient: relay, displayName: 'Carol');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      final group = await alice.createGroup(
+        title: 'Friends',
+        members: alice.contacts.toList(),
+      );
+      for (var i = 0; i < 100; i++) {
+        await bob.pollNow();
+        final mine = bob.groups.where((g) => g.groupId == group.groupId);
+        if (mine.isNotEmpty &&
+            mine.single.memberProfileFor(carol.identity!.deviceId) != null) {
+          bobsGroup = mine.single;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    final carolId = carol.identity!.deviceId;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: app.GroupDetailsDialog(
+            controller: bob,
+            palette: app.ConestPalette(),
+            group: bobsGroup,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    // Alice is a contact already; Carol is not.
+    expect(
+      find.byKey(ValueKey('group-add-contact-${alice.identity!.deviceId}')),
+      findsNothing,
+    );
+    await tester.tap(find.byKey(ValueKey('group-add-contact-$carolId')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 200)),
+    );
+    await tester.pump();
+    expect(bob.contacts.any((c) => c.deviceId == carolId), isTrue);
+    expect(find.byKey(ValueKey('group-add-contact-$carolId')), findsNothing);
+  });
+
+  test(
+    'a group member who is not a contact can be added from the group',
+    () async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relay,
+        displayName: 'Carol',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      Future<void> until(bool Function() ready, String what) async {
+        for (var i = 0; i < 100 && !ready(); i++) {
+          await Future.wait([alice.pollNow(), bob.pollNow(), carol.pollNow()]);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(ready(), isTrue, reason: what);
+      }
+
+      final group = await alice.createGroup(
+        title: 'Friends',
+        members: alice.contacts.toList(),
+      );
+      final carolId = carol.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      await until(
+        () =>
+            bob.groups.any(
+              (g) =>
+                  g.groupId == group.groupId &&
+                  g.memberProfileFor(carolId) != null,
+            ) &&
+            carol.groups.any((g) => g.groupId == group.groupId),
+        'both are in the group',
+      );
+      expect(bob.contacts.any((c) => c.deviceId == carolId), isFalse);
+
+      // Not someone outside the group, nor themselves.
+      await expectLater(
+        bob.requestContactFromGroup(
+          groupId: group.groupId,
+          memberDeviceId: 'dev-nobody',
+        ),
+        throwsArgumentError,
+      );
+      final result = await bob.requestContactFromGroup(
+        groupId: group.groupId,
+        memberDeviceId: carolId,
+      );
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+      await until(
+        () =>
+            carol.pendingContactRequests.any((r) => r.senderDeviceId == bobId),
+        'Carol sees an ordinary contact request from Bob',
+      );
+      final request = carol.pendingContactRequests.firstWhere(
+        (r) => r.senderDeviceId == bobId,
+      );
+      await carol.approvePendingContactRequest(request.id);
+      await until(
+        () =>
+            bob.contacts.any((c) => c.deviceId == carolId && c.canSendOutbound),
+        'Bob hears Carol accepted',
+      );
+      await bob.sendMessage(
+        contact: bob.contacts.firstWhere((c) => c.deviceId == carolId),
+        body: 'hi from the group',
+      );
+      await until(
+        () =>
+            carol.messagesFor(bobId).any((m) => m.body == 'hi from the group'),
+        'a direct message reaches Carol',
+      );
+      // Already a contact now.
+      await expectLater(
+        bob.requestContactFromGroup(
+          groupId: group.groupId,
+          memberDeviceId: carolId,
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
+    'group files reach a member only relays reach',
+    () async {
+      // No LAN or Iroh between them: as files in direct chats, group file
+      // frames go by relay, in parts.
+      final relay = _FakeRelayClient();
+      final aliceRoot = await Directory.systemTemp.createTemp('conest_gfr_a-');
+      final bobRoot = await Directory.systemTemp.createTemp('conest_gfr_b-');
+      addTearDown(() async {
+        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'By relay',
+        members: [alice.contacts.single],
+      );
+      await bob.pollNow();
+      await alice.pollNow();
+      // Larger than one part.
+      final content = Uint8List.fromList(
+        List<int>.generate(300 * 1024, (i) => (i * 31) & 0xff),
+      );
+      final source = await File(
+        '${aliceRoot.path}/photo.bin',
+      ).writeAsBytes(content);
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'photo.bin',
+        mimeType: 'application/octet-stream',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      bool done() =>
+          bob.groupFileSession(eventId)?.download.state ==
+          GroupFileDownloadState.complete;
+      for (var round = 0; round < 120 && !done(); round++) {
+        await bob.pollNow();
+        await alice.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(done(), isTrue);
+      expect(
+        relay.storedEnvelopes.where((e) => e.kind == 'group_file_part'),
+        isNotEmpty,
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'group files get receipts and stay finished with nobody reachable',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final bobVault = _MemoryVaultStore();
+      final aliceRoot = await Directory.systemTemp.createTemp('conest_gf_a-');
+      final bobRoot = await Directory.systemTemp.createTemp('conest_gf_b-');
+      addTearDown(() async {
+        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        vaultStore: bobVault,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      var aliceDisposed = false;
+      var bobDisposed = false;
+      addTearDown(() {
+        if (!aliceDisposed) alice.dispose();
+        if (!bobDisposed) bob.dispose();
+      });
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Receipts',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty);
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
+      final source = await File(
+        '${aliceRoot.path}/photo.bin',
+      ).writeAsBytes([4, 8, 15, 16, 23, 42]);
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'photo.bin',
+        mimeType: 'application/octet-stream',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      await _waitForIroh(
+        () => bob.groupFileSession(eventId) != null,
+        reason: 'the receiver has the file offer before transfer completes',
+      );
+      expect(bob.debugFileCompletionMs(eventId), isNull);
+      final bobId = bob.identity!.deviceId;
+      ChatMessage aliceCopy() => alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.id == eventId);
+      // Sent, not "waiting for a reachable path".
+      expect(aliceCopy().state, isNot(DeliveryState.pending));
+      await _waitForIroh(
+        () =>
+            bob.groupFileSession(eventId)?.download.state ==
+            GroupFileDownloadState.complete,
+      );
+      expect(bob.debugFileCompletionMs(eventId), isNotNull);
+      await _waitForIroh(
+        () => aliceCopy().recipientStates[bobId] == DeliveryState.delivered,
+        reason: 'Bob tells Alice he has the file',
+      );
+      await _waitForIroh(
+        () => alice.debugFileConfirmationMs(eventId).length == 1,
+        reason: 'the sender records Bob\'s complete-file receipt once',
+      );
+      expect(alice.debugFileConfirmationMs(eventId), hasLength(1));
+      expect(aliceCopy().state, DeliveryState.delivered);
+
+      // Starting a later diagnostic run clears the old run's capture, while
+      // reports already built from it remain independent copies.
+      alice.beginDebugFileTimingCapture();
+      bob.beginDebugFileTimingCapture();
+      expect(alice.debugFileConfirmationMs(eventId), isEmpty);
+      expect(bob.debugFileCompletionMs(eventId), isNull);
+
+      // Nobody else is reachable when Bob starts again.
+      alice.dispose();
+      aliceDisposed = true;
+      bob.dispose();
+      bobDisposed = true;
+      final resumed = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        vaultStore: bobVault,
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(resumed.dispose);
+      await _waitForIroh(
+        () =>
+            resumed.groupFileSession(eventId)?.download.state ==
+            GroupFileDownloadState.complete,
+        reason: 'a file held whole needs no provider',
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 45)),
+  );
+
+  test(
+    'retained group file sessions restore providers after a vault restart',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final bobVault = _MemoryVaultStore();
+      final aliceRoot = await Directory.systemTemp.createTemp(
+        'conest_group_file_restart_alice-',
+      );
+      final bobRoot = await Directory.systemTemp.createTemp(
+        'conest_group_file_restart_bob-',
+      );
+      addTearDown(() async {
+        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+      });
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        vaultStore: bobVault,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(alice.dispose);
+      var bobDisposed = false;
+      addTearDown(() {
+        if (!bobDisposed) bob.dispose();
+      });
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Restartable files',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty);
+
+      final source = await File(
+        '${aliceRoot.path}/source.bin',
+      ).writeAsBytes([1, 3, 3, 7, 9]);
+      await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: source.path,
+        fileName: 'restartable.bin',
+        mimeType: 'application/octet-stream',
+      );
+      final eventId = alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.groupFile != null)
+          .id;
+      await _waitForIroh(
+        () => bob
+            .messagesForGroup(group.groupId)
+            .any((message) => message.id == eventId),
+      );
+      await _waitForIroh(
+        () =>
+            bob.groupFileSession(eventId)?.download.state ==
+            GroupFileDownloadState.complete,
+      );
+
+      bob.dispose();
+      bobDisposed = true;
+      final resumed = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        vaultStore: bobVault,
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(resumed.dispose);
+      await _waitForIroh(
+        () =>
+            resumed.groupFileSession(eventId)?.download.state ==
+            GroupFileDownloadState.complete,
+      );
+      expect(await File(resumed.groupFilePathFor(eventId)!).readAsBytes(), [
+        1,
+        3,
+        3,
+        7,
+        9,
+      ]);
+    },
+    timeout: const Timeout(Duration(seconds: 45)),
+  );
+
+  for (final lan in [true, false]) {
+    test(
+      'real socket group-only messaging uses ${lan ? "LAN" : "custom relay"}',
+      () async {
+        Future<LocalRelayNode> startNode() async {
+          final reservation = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            0,
+          );
+          final port = reservation.port;
+          await reservation.close();
+          final node = LocalRelayNode(maxRequestsPerMinute: 10000);
+          await node.start(port);
+          addTearDown(node.stop);
+          return node;
+        }
+
+        int? relayPort;
+        if (!lan) {
+          final reservation = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            0,
+          );
+          relayPort = reservation.port;
+          await reservation.close();
+          final directory = await Directory.systemTemp.createTemp(
+            'conest_group_relay_',
+          );
+          final process = await Process.start(
+            Platform.environment['CONEST_RELAY_TEST_BINARY']!,
+            [
+              '127.0.0.1:$relayPort',
+              '--identity-seed-path',
+              '${directory.path}/identity.seed',
+              '--database-path',
+              '${directory.path}/relay.sqlite3',
+              '--max-requests-per-minute',
+              '10000',
+            ],
+          );
+          process.stdout.listen((_) {});
+          process.stderr.listen((_) {});
+          addTearDown(() async {
+            process.kill();
+            await process.exitCode;
+            await directory.delete(recursive: true);
+          });
+          var ready = false;
+          for (var attempt = 0; attempt < 50 && !ready; attempt++) {
+            try {
+              final socket = await Socket.connect(
+                '127.0.0.1',
+                relayPort,
+                timeout: const Duration(milliseconds: 100),
+              );
+              socket.destroy();
+              ready = true;
+            } catch (_) {
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          }
+          expect(ready, isTrue);
+        }
+        final traffic = <RelayEnvelope>[];
+        final peers = <MessengerController>[];
+        for (final name in ['Alice', 'Bob', 'Carol']) {
+          final node = lan ? await startNode() : _FakeLocalRelayNode();
+          final peer = await _createController(
+            relayClient: RelayClient(),
+            displayName: name,
+            createIdentity: false,
+            localRelayNode: node,
+            lanAddresses: lan ? ['127.0.0.1'] : [],
+            transportRegistryFactory: (_) async => null,
+          );
+          addTearDown(peer.dispose);
+          await peer.createIdentity(
+            displayName: name,
+            internetRelayHost: lan ? null : 'tcp://127.0.0.1',
+            internetRelayPort: relayPort ?? 7667,
+            localRelayPort: node.port ?? 7667,
+          );
+          await peer.updateGlobalConnectivity(
+            GlobalConnectivityPreferences(
+              lanEnabled: lan,
+              onlineEnabled: !lan,
+              transportPolicies: {
+                TransportKind.lan: lan
+                    ? TransportPolicy.automatic
+                    : TransportPolicy.disabled,
+                TransportKind.iroh: TransportPolicy.disabled,
+                TransportKind.conestRelay: lan
+                    ? TransportPolicy.disabled
+                    : TransportPolicy.automatic,
+              },
+            ),
+          );
+          if (lan) {
+            final onStored = node.onEnvelopeStored;
+            node.onEnvelopeStored = (id, envelope) {
+              traffic.add(envelope);
+              onStored?.call(id, envelope);
+            };
+          }
+          peers.add(peer);
+        }
+        final [alice, bob, carol] = peers;
+        await _pairControllers(alice, bob);
+        await _pairControllers(alice, carol);
+        final group = await alice.createGroup(
+          title: 'Socket group',
+          members: alice.contacts,
+        );
+        await bob.pollNow();
+        await carol.pollNow();
+        expect(bob.contactByDeviceId(carol.identity!.deviceId), isNull);
+        await bob.sendGroupMessage(
+          groupId: group.groupId,
+          body: 'real sockets',
+        );
+        await carol.pollNow();
+        await bob.pollNow();
+        await _waitForIroh(
+          () => carol.messagesForGroup(group.groupId).isNotEmpty,
+        );
+        await _waitForIroh(
+          () =>
+              bob
+                  .messagesForGroup(group.groupId)
+                  .single
+                  .recipientStates[carol.identity!.deviceId] ==
+              DeliveryState.delivered,
+        );
+        if (lan) {
+          expect(
+            traffic.where(
+              (e) =>
+                  e.kind == 'group_message' &&
+                  e.senderDeviceId == bob.identity!.deviceId,
+            ),
+            isNotEmpty,
+          );
+        } else {
+          expect(
+            peers.every((peer) => peer.pinnedRelayIdentityKeys.isNotEmpty),
+            isTrue,
+          );
+        }
+        await carol.sendGroupMessage(
+          groupId: group.groupId,
+          body: 'socket reply',
+        );
+        await bob.pollNow();
+        await _waitForIroh(
+          () => bob.messagesForGroup(group.groupId).length == 2,
+        );
+      },
+      skip: !lan && Platform.environment['CONEST_RELAY_TEST_BINARY'] == null,
+    );
+  }
+
+  test('a relay with v2 sessions pushes direct and group messages over '
+      'subscriptions, a member who is not a contact included', () async {
+    await RelayClient.resetSessionsForTesting();
+    addTearDown(RelayClient.resetSessionsForTesting);
+    final reservation = await ServerSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    final relayPort = reservation.port;
+    await reservation.close();
+    final relay = LocalRelayNode(
+      maxRequestsPerMinute: 10000,
+      identitySeed: List<int>.generate(32, (index) => 200 - index),
+    );
+    await relay.start(relayPort);
+    addTearDown(relay.stop);
+    final peers = <MessengerController>[];
+    for (final name in ['Alice', 'Bob', 'Carol']) {
+      final peer = await _createController(
+        relayClient: RelayClient(),
+        displayName: name,
+        createIdentity: false,
+        enableLongPoll: true,
+        localRelayNode: _FakeLocalRelayNode(),
+        lanAddresses: [],
+        transportRegistryFactory: (_) async => null,
+      );
+      addTearDown(peer.dispose);
+      await peer.createIdentity(
+        displayName: name,
+        internetRelayHost: 'tcp://127.0.0.1',
+        internetRelayPort: relayPort,
+      );
+      await peer.updateGlobalConnectivity(
+        GlobalConnectivityPreferences(
+          lanEnabled: false,
+          onlineEnabled: true,
+          transportPolicies: {
+            TransportKind.lan: TransportPolicy.disabled,
+            TransportKind.iroh: TransportPolicy.disabled,
+            TransportKind.conestRelay: TransportPolicy.automatic,
+          },
+        ),
+      );
+      peers.add(peer);
+    }
+    final [alice, bob, carol] = peers;
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    // Every device watches its mailbox with a subscription.
+    await _waitForIroh(
+      () => peers.every(
+        (peer) => relay.subscribedMailboxes.contains(peer.identity!.deviceId),
+      ),
+      timeout: const Duration(seconds: 40),
+    );
+    expect(relay.sessionsServed, greaterThan(0));
+    await alice.sendMessage(
+      contact: alice.contactByDeviceId(bob.identity!.deviceId)!,
+      body: 'pushed to Bob',
+    );
+    await _waitForIroh(
+      () => bob
+          .messagesFor(alice.identity!.deviceId)
+          .any((message) => message.body == 'pushed to Bob'),
+      timeout: const Duration(seconds: 20),
+    );
+    final group = await alice.createGroup(
+      title: 'Session group',
+      members: alice.contacts,
+    );
+    await _waitForIroh(
+      () =>
+          bob.groups.any((entry) => entry.groupId == group.groupId) &&
+          carol.groups.any((entry) => entry.groupId == group.groupId),
+      timeout: const Duration(seconds: 20),
+    );
+    expect(bob.contactByDeviceId(carol.identity!.deviceId), isNull);
+    await bob.sendGroupMessage(groupId: group.groupId, body: 'over sessions');
+    await _waitForIroh(
+      () => carol
+          .messagesForGroup(group.groupId)
+          .any((message) => message.body == 'over sessions'),
+      timeout: const Duration(seconds: 20),
+    );
+  }, timeout: const Timeout(Duration(seconds: 120)));
+
+  test(
+    'Iroh bootstrap rejects spoofed endpoint bindings, signatures and unknown messages',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      final invite = await alice.buildInvite();
+      RelayEnvelope request(
+        String id, {
+        ContactInvite? payload,
+        String kind = 'contact_exchange',
+        String? recipient,
+      }) => RelayEnvelope(
+        protocolVersion: 1,
+        kind: kind,
+        messageId: id,
+        conversationId: 'pairing',
+        senderAccountId: alice.identity!.accountId,
+        senderDeviceId: alice.identity!.deviceId,
+        recipientDeviceId: recipient ?? bob.identity!.deviceId,
+        createdAt: DateTime.now().toUtc(),
+        payloadBase64: base64Encode(
+          utf8.encode((payload ?? invite).encodePayload()),
+        ),
+      );
+      network.inject(bob.identity!, 'unrelated-endpoint', request('spoofed'));
+      network.inject(
+        bob.identity!,
+        alice.identity!.irohEndpointId!,
+        request(
+          'tampered',
+          payload: invite.copyWithSignature(
+            base64Encode(List<int>.filled(64, 0)),
+          ),
+        ),
+      );
+      network.inject(
+        bob.identity!,
+        alice.identity!.irohEndpointId!,
+        request('unknown-message', kind: 'message'),
+      );
+      network.inject(
+        bob.identity!,
+        alice.identity!.irohEndpointId!,
+        request('wrong-recipient', recipient: 'somebody-else'),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bob.pendingContactRequests, isEmpty);
+      expect(bob.contacts, isEmpty);
+      network.inject(
+        bob.identity!,
+        alice.identity!.irohEndpointId!,
+        request('valid'),
+      );
+      await _waitForIroh(() => bob.pendingContactRequests.isNotEmpty);
+      expect(bob.pendingContactRequests.single.id, 'valid');
+    },
+  );
+
+  test(
+    'unrelated contacts cannot control or collide with another peer attachment and cancellation survives restart',
+    () async {
+      final relay = _FakeRelayClient();
+      final aliceVault = _MemoryVaultStore();
+      final aliceRoot = Directory.systemTemp.createTempSync(
+        'conest_cancel_restart_',
+      );
+      addTearDown(() => aliceRoot.deleteSync(recursive: true));
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: aliceVault,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relay,
+        displayName: 'Carol',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      await alice.sendAttachment(
+        contact: alice.contactByDeviceId(bob.identity!.deviceId)!,
+        bytes: Uint8List.fromList([1, 2, 3]),
+        fileName: 'private.bin',
+      );
+      final message = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.attachment != null);
+      final descriptor = message.attachment!;
+      final crypto = CryptoService(identityProvider: () => carol.identity!);
+      for (final kind in [
+        'attachment_pause_control',
+        'attachment_complete',
+        'attachment_cancel',
+        'attachment_offer',
+      ]) {
+        final forged = await crypto.encryptPayloadEnvelope(
+          kind: kind,
+          messageId: 'forged-$kind',
+          conversationId: crypto.conversationIdFor(alice.identity!.deviceId),
+          senderAccountId: carol.identity!.accountId,
+          senderDeviceId: carol.identity!.deviceId,
+          recipientDeviceId: alice.identity!.deviceId,
+          contact: carol.contacts.single,
+          plaintext: jsonEncode({
+            'attachmentId': descriptor.id,
+            'paused': true,
+            'descriptor': descriptor.toJson(),
+          }),
+        );
+        await relay.storeEnvelope(
+          host: 'relay.example',
+          port: defaultRelayPort,
+          recipientDeviceId: alice.identity!.deviceId,
+          envelope: forged,
+        );
+        await alice.pollNow();
+        expect(alice.pauseStateFor(descriptor.id), (
+          pausedByMe: false,
+          pausedByPeer: false,
+        ), reason: kind);
+        expect(
+          aliceVault._snapshot.transferSessions
+              .singleWhere((s) => s.attachment.id == descriptor.id)
+              .pausedByPeer,
+          isFalse,
+          reason: kind,
+        );
+        expect(
+          alice
+              .messagesFor(carol.identity!.deviceId)
+              .where((m) => m.attachment != null),
+          isEmpty,
+          reason: kind,
+        );
+      }
+      await alice.cancelTransfer(descriptor.id);
+      await _waitForIroh(
+        () =>
+            aliceVault._snapshot.transferSessions
+                .singleWhere((s) => s.attachment.id == descriptor.id)
+                .state ==
+            TransferState.canceled,
+      );
+      expect(
+        alice
+            .messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.id == message.id)
+            .state,
+        DeliveryState.canceled,
+      );
+      final restarted = await _createController(
+        relayClient: relay,
+        displayName: 'unused',
+        createIdentity: false,
+        vaultStore: aliceVault,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      addTearDown(restarted.dispose);
+      expect(restarted.pauseStateFor(descriptor.id), isNull);
+      expect(
+        restarted
+            .messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.id == message.id)
+            .state,
+        DeliveryState.canceled,
+      );
+      expect(aliceRoot.listSync(recursive: true).whereType<File>(), isEmpty);
+    },
+  );
+
+  test('payload alone adds a contact without a codephrase', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = _bobInvite();
+    final result = await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+
+    expect(controller.contacts.single.alias, 'Bob');
+    expect(controller.contacts.single.deviceId, invite.deviceId);
+    expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+  });
+
+  test(
+    'codephrase alone resolves a contact through the shared relay',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final sender = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final receiver = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiver.dispose);
+
+      final payload = (await sender.buildInvite()).encodePayload();
+      final codephrase = currentPairingCodeSnapshotForPayload(
+        payload,
+      ).codephrase;
+      final spacedCodephrase = codephrase.replaceAll('-', ' ');
+
+      final result = await receiver.addContactFromInvite(
+        alias: 'Alice',
+        payload: '',
+        codephrase: spacedCodephrase,
+      );
+
+      expect(receiver.contacts.single.deviceId, sender.identity!.deviceId);
+      expect(receiver.contacts.single.alias, 'Alice');
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+    },
+  );
+
+  test(
+    'codephrase resolution tolerates rotation while the other device pairs',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final sender = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final receiver = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiver.dispose);
+
+      final payload = (await sender.buildInvite()).encodePayload();
+      final nextCodephrase = pairingCodephrasesForPayload(
+        payload,
+        slotOffsets: const <int>[1],
+      ).single;
+
+      final result = await receiver.addContactFromInvite(
+        alias: 'Alice',
+        payload: '',
+        codephrase: nextCodephrase,
+      );
+
+      expect(receiver.contacts.single.deviceId, sender.identity!.deviceId);
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+    },
+  );
+
+  test(
+    'relay-disabled peers still advertise direct routes for codephrase add',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final sender = await _createController(
+        relayClient: relayClient,
+        displayName: 'Android',
+      );
+      final receiver = await _createController(
+        relayClient: relayClient,
+        displayName: 'Windows',
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiver.dispose);
+
+      await sender.updateRelayModeEnabled(false);
+      final invite = await sender.buildInvite();
+      final payload = invite.encodePayload();
+      final codephrase = currentPairingCodeSnapshotForPayload(
+        payload,
+      ).codephrase;
+
+      expect(invite.relayCapable, isFalse);
+      expect(
+        invite.routeHints.any((route) => route.kind == PeerRouteKind.lan),
+        isTrue,
+      );
+
+      final result = await receiver.addContactFromInvite(
+        alias: '',
+        payload: '',
+        codephrase: codephrase,
+      );
+
+      expect(result.contact.deviceId, sender.identity!.deviceId);
+      expect(result.contact.relayCapable, isFalse);
+      expect(result.contact.routeHints, isNotEmpty);
+    },
+  );
+
+  test('invite route hints stay compact across several networks', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      lanAddresses: const <String>['10.0.0.20', '172.16.0.20', '192.168.1.20'],
+    );
+    addTearDown(controller.dispose);
+
+    final invite = await controller.buildInvite();
+    final payload = invite.encodePayload();
+
+    expect(invite.routeHints.length, lessThanOrEqualTo(8));
+    // Every LAN address goes out, best first (TCP and UDP); the others are
+    // TCP only: the best-ranked one can be an interface the peer cannot
+    // reach.
+    final lan = invite.routeHints
+        .where((route) => route.kind == PeerRouteKind.lan)
+        .toList();
+    expect(lan, hasLength(4));
+    expect(lan.first.host, '192.168.1.20');
+    expect(lan.map((route) => route.host).toSet(), {
+      '192.168.1.20',
+      '10.0.0.20',
+      '172.16.0.20',
+    });
+    // A way in from another network always makes it.
+    expect(
+      invite.routeHints.where((route) => route.kind == PeerRouteKind.relay),
+      hasLength(inInclusiveRange(1, 2)),
+    );
+    expect(controller.invitesReachOverInternet, isTrue);
+    expect(payload.length, lessThan(900));
+    expect(payload, startsWith('ci6|'));
+    expect(invite.usesSignedFormat, isTrue);
+    expect(invite.irohEndpointId, isNotEmpty);
+  });
+
+  test('an invite with no internet route says so', () async {
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+    expect(controller.invitesReachOverInternet, isFalse);
+  });
+
+  test('hotspot gateway addresses are treated as LAN discovery addresses', () {
+    expect(isLanDiscoveryAddress('172.20.10.1'), isTrue);
+    expect(isLanDiscoveryAddress('192.168.43.1'), isTrue);
+    expect(isIgnoredLanInterfaceName('wlan0'), isFalse);
+    expect(isIgnoredLanInterfaceName('docker0'), isTrue);
+  });
+
+  test('virtual, VPN and mobile-data interfaces are never LAN', () {
+    for (final name in [
+      'virbr0',
+      'lxcbr0',
+      'incusbr0',
+      'podman0',
+      'cni0',
+      'waydroid0',
+      'wg0',
+      'throne-tun',
+      'rmnet_data0',
+      'ccmni1',
+      'v4-rmnet_data0',
+    ]) {
+      expect(isIgnoredLanInterfaceName(name), isTrue, reason: name);
+    }
+    for (final name in ['wlan0', 'wlp3s0', 'enp0s31f6', 'eth0', 'ap0']) {
+      expect(isIgnoredLanInterfaceName(name), isFalse, reason: name);
+    }
+  });
+
+  test(
+    'pairing announcements can be fetched by more than one device',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final sender = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final receiverOne = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+      final receiverTwo = await _createController(
+        relayClient: relayClient,
+        displayName: 'Dave',
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiverOne.dispose);
+      addTearDown(receiverTwo.dispose);
+
+      final payload = (await sender.buildInvite()).encodePayload();
+      final codephrase = currentPairingCodeSnapshotForPayload(
+        payload,
+      ).codephrase;
+
+      final first = await receiverOne.addContactFromInvite(
+        alias: 'Alice',
+        payload: '',
+        codephrase: codephrase,
+      );
+      final second = await receiverTwo.addContactFromInvite(
+        alias: 'Alice',
+        payload: '',
+        codephrase: codephrase,
+      );
+
+      expect(first.contact.deviceId, sender.identity!.deviceId);
+      expect(second.contact.deviceId, sender.identity!.deviceId);
+    },
+  );
+
+  test(
+    'codephrase LAN discovery uses cached beacon routes when subnet scan misses',
+    () async {
+      final relayClient = _HostScopedFakeRelayClient();
+      final sender = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        lanAddresses: const <String>['192.168.50.22'],
+        internetRelayHost: null,
+      );
+      final receiver = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+        lanAddresses: const <String>['10.10.10.7'],
+        internetRelayHost: null,
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiver.dispose);
+
+      receiver.rememberPairingBeaconRouteForTesting(
+        const PeerEndpoint(
+          kind: PeerRouteKind.lan,
+          host: '192.168.50.22',
+          port: defaultRelayPort,
+        ),
+      );
+
+      final payload = (await sender.buildInvite()).encodePayload();
+      final codephrase = currentPairingCodeSnapshotForPayload(
+        payload,
+      ).codephrase;
+
+      final result = await receiver.addContactFromInvite(
+        alias: 'Alice',
+        payload: '',
+        codephrase: codephrase,
+      );
+
+      expect(result.contact.deviceId, sender.identity!.deviceId);
+      expect(
+        receiver.recentPairingBeaconRoutes.map((route) => route.host),
+        contains('192.168.50.22'),
+      );
+    },
+  );
+
+  test(
+    'a sealed LAN beacon is accepted as the cleartext one was, and junk is not',
+    () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+      final beacon = {
+        'app': 'conest',
+        'kind': 'pairing_route',
+        'version': 2,
+        'deviceId': 'dev-neighbour',
+        'relayPort': 7667,
+      };
+      // Sealed: no cleartext tell, and the route still gets noted.
+      final sealed = await LanBeaconCodec.seal(beacon);
+      expect(
+        utf8.decode(sealed, allowMalformed: true),
+        isNot(contains('conest')),
+      );
+      controller.receivePairingBeaconForTesting(
+        Datagram(sealed, InternetAddress('192.168.50.77'), 7668),
+      );
+      for (var i = 0; i < 60; i++) {
+        if (controller.recentPairingBeaconRoutes.any(
+          (route) => route.host == '192.168.50.77',
+        )) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(
+        controller.recentPairingBeaconRoutes.map((route) => route.host),
+        contains('192.168.50.77'),
+      );
+      // The old cleartext form still works.
+      controller.receivePairingBeaconForTesting(
+        Datagram(
+          utf8.encode(jsonEncode({...beacon, 'relayPort': 7700})),
+          InternetAddress('192.168.50.78'),
+          7668,
+        ),
+      );
+      expect(
+        controller.recentPairingBeaconRoutes.map((route) => route.host),
+        contains('192.168.50.78'),
+      );
+      // Damaged or random datagrams note nothing.
+      final damaged = Uint8List.fromList(
+        await LanBeaconCodec.seal({...beacon, 'relayPort': 7701}),
+      )..[20] ^= 1;
+      controller.receivePairingBeaconForTesting(
+        Datagram(damaged, InternetAddress('192.168.50.79'), 7668),
+      );
+      controller.receivePairingBeaconForTesting(
+        Datagram(
+          Uint8List.fromList(List<int>.generate(90, (i) => i * 3 + 1)),
+          InternetAddress('192.168.50.80'),
+          7668,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      final hosts = controller.recentPairingBeaconRoutes
+          .map((route) => route.host)
+          .toSet();
+      expect(hosts, isNot(contains('192.168.50.79')));
+      expect(hosts, isNot(contains('192.168.50.80')));
+    },
+  );
+
+  test(
+    'a flood of sealed LAN beacons is opened only up to a cap a second',
+    () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+      final sealed = await LanBeaconCodec.seal({
+        'app': 'conest',
+        'kind': 'pairing_route',
+        'deviceId': 'dev-flood',
+        'relayPort': 7667,
+      });
+      for (var i = 1; i <= 120; i++) {
+        controller.receivePairingBeaconForTesting(
+          Datagram(sealed, InternetAddress('192.168.61.$i'), 7668),
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+      final hosts = controller.recentPairingBeaconRoutes
+          .map((route) => route.host)
+          .toSet();
+      expect(hosts, isNotEmpty);
+      expect(hosts.length, lessThan(120));
+    },
+  );
+
+  test('rotatePairingCodeNow changes the codephrase immediately', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final firstPayload = (await controller.buildInvite()).encodePayload();
+    final firstCode = currentPairingCodeSnapshotForPayload(
+      firstPayload,
+    ).codephrase;
+    final secondPayload = (await controller.rotatePairingCodeNow())
+        .encodePayload();
+    final secondCode = currentPairingCodeSnapshotForPayload(
+      secondPayload,
+    ).codephrase;
+
+    expect(secondPayload, isNot(firstPayload));
+    expect(secondCode, isNot(firstCode));
+  });
+
+  test(
+    'adding a contact creates a pending request on the other side',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      final result = await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+      await bob.pollNow();
+      expect(bob.contacts, isEmpty);
+      expect(bob.pendingContactRequests, hasLength(1));
+      await bob.approvePendingContactRequest(
+        bob.pendingContactRequests.single.id,
+      );
+      expect(
+        bob.contacts.any(
+          (contact) => contact.deviceId == alice.identity!.deviceId,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('group records round-trip and v0.1 vaults load without groups', () {
+    final createdAt = DateTime.utc(2026, 4, 25, 10);
+    final group = GroupRecord(
+      groupId: 'grp-test',
+      title: 'Core team',
+      ownerDeviceId: 'dev-alice',
+      adminDeviceIds: const <String>['dev-alice', 'dev-bob', 'dev-bob'],
+      moderatorDeviceIds: const <String>[
+        'dev-bob',
+        'dev-carol',
+        'dev-dana',
+        'dev-erin',
+      ],
+      memberDeviceIds: const <String>['dev-bob', 'dev-carol', 'dev-dana'],
+      removedDeviceIds: const <String>['dev-dana', 'dev-alice'],
+      memberProfiles: <GroupMemberProfile>[
+        GroupMemberProfile(
+          accountId: 'acc-bob',
+          deviceId: 'dev-bob',
+          displayName: 'Bob',
+          bio: 'group profile',
+          relayCapable: true,
+          publicKeyBase64: 'bob-key',
+          routeHints: const <PeerEndpoint>[
+            PeerEndpoint(
+              kind: PeerRouteKind.relay,
+              host: 'relay.example',
+              port: defaultRelayPort,
+            ),
+          ],
+        ),
+      ],
+      membershipVersion: 3,
+      createdAt: createdAt,
+      updatedAt: createdAt.add(const Duration(minutes: 2)),
+    );
+
+    final decoded = GroupRecord.fromJson(group.toJson());
+    expect(decoded.groupId, group.groupId);
+    expect(decoded.adminDeviceIds, ['dev-bob']);
+    expect(decoded.moderatorDeviceIds, ['dev-carol']);
+    expect(decoded.memberDeviceIds, [
+      'dev-alice',
+      'dev-bob',
+      'dev-carol',
+      'dev-dana',
+    ]);
+    expect(decoded.removedDeviceIds, ['dev-dana']);
+    expect(decoded.roleFor('dev-alice'), GroupMemberRole.owner);
+    expect(decoded.roleFor('dev-bob'), GroupMemberRole.admin);
+    expect(decoded.roleFor('dev-carol'), GroupMemberRole.moderator);
+    expect(decoded.roleFor('dev-dana'), isNull);
+    expect(decoded.memberProfileFor('dev-bob')?.displayName, 'Bob');
+    expect(
+      decoded.memberProfileFor('dev-bob')?.routeHints.single.host,
+      'relay.example',
+    );
+    expect(decoded.membershipVersion, 3);
+
+    final legacyJson = Map<String, dynamic>.from(group.toJson())
+      ..remove('moderatorDeviceIds');
+    final legacy = GroupRecord.fromJson(legacyJson);
+    expect(legacy.moderatorDeviceIds, isEmpty);
+    expect(legacy.roleFor('dev-bob'), GroupMemberRole.admin);
+    expect(legacy.roleFor('dev-carol'), GroupMemberRole.member);
+
+    final migrated = VaultSnapshot.fromJson(const <String, dynamic>{
+      'identity': null,
+      'contacts': <dynamic>[],
+      'reachabilityRecords': <dynamic>[],
+      'conversations': <dynamic>[],
+      'seenEnvelopeIds': <dynamic>[],
+    });
+    expect(migrated.groups, isEmpty);
+  });
+
+  test(
+    'group create and send fans out encrypted messages to members',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+
+      final group = await alice.createGroup(
+        title: 'Launch',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+      await carol.pollNow();
+
+      expect(bob.groups.single.groupId, group.groupId);
+      expect(carol.groups.single.groupId, group.groupId);
+
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'hello team');
+      await bob.pollNow();
+      await carol.pollNow();
+
+      expect(bob.messagesForGroup(group.groupId).single.body, 'hello team');
+      expect(carol.messagesForGroup(group.groupId).single.body, 'hello team');
+      final groupEnvelopes = relayClient.storedEnvelopes.where(
+        (envelope) => envelope.kind == 'group_message',
+      );
+      expect(groupEnvelopes, hasLength(2));
+      expect(
+        groupEnvelopes.every((envelope) => envelope.payloadBase64 == null),
+        isTrue,
+      );
+      expect(
+        groupEnvelopes.every((envelope) => envelope.ciphertextBase64 != null),
+        isTrue,
+      );
+    },
+  );
+
+  test('group offline member stays pending and retries later', () async {
+    late String carolDeviceId;
+    var failCarolGroupMessages = true;
+    var now = DateTime.utc(2026, 7, 13, 12);
+    final relayClient = _FakeRelayClient(
+      shouldFailStore: (_, _, _, recipientDeviceId, envelope) =>
+          failCarolGroupMessages &&
+          envelope.kind == 'group_message' &&
+          recipientDeviceId == carolDeviceId,
+    );
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      nowProvider: () => now,
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+      nowProvider: () => now,
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+      nowProvider: () => now,
+    );
+    carolDeviceId = carol.identity!.deviceId;
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final group = await alice.createGroup(
+      title: 'Launch',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'retry me');
+    final queued = alice.messagesForGroup(group.groupId).single;
+    expect(queued.recipientStates[carolDeviceId], DeliveryState.pending);
+    expect(
+      queued.recipientStates[bob.identity!.deviceId],
+      isNot(DeliveryState.pending),
+    );
+
+    failCarolGroupMessages = false;
+    now = now.add(const Duration(seconds: 16));
+    await alice.retryUnacknowledgedMessagesNow();
+    await carol.pollNow();
+    // LAN-first preferred routes can leave a microtask of group-message
+    // snapshot work pending right after pollNow returns under specific
+    // test orderings; an empty delay drains it. In production every
+    // notifyListeners triggers a fresh UI read on the next frame anyway.
+    await Future<void>.delayed(Duration.zero);
+
+    expect(carol.messagesForGroup(group.groupId).single.body, 'retry me');
+    final retried = alice.messagesForGroup(group.groupId).single;
+    expect(
+      retried.recipientStates[carolDeviceId],
+      isNot(DeliveryState.pending),
+    );
+  });
+
+  test('group read receipts update per-member recipient state', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Read receipts',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'seen?');
+    await bob.pollNow();
+    final inbound = bob.messagesForGroup(group.groupId).single;
+    await bob.markGroupReadThroughMessage(group.groupId, inbound);
+    await alice.pollNow();
+
+    final outbound = alice.messagesForGroup(group.groupId).single;
+    expect(
+      outbound.recipientStates[bob.identity!.deviceId],
+      DeliveryState.read,
+    );
+  });
+
+  test('group replies preserve quoted metadata', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Replies',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'first');
+    await bob.pollNow();
+    final first = bob.messagesForGroup(group.groupId).single;
+    await bob.sendGroupMessage(
+      groupId: group.groupId,
+      body: 'second',
+      replyTo: first,
+    );
+    await alice.pollNow();
+
+    final reply = alice.messagesForGroup(group.groupId).last;
+    expect(reply.body, 'second');
+    expect(reply.replyToMessageId, first.id);
+    expect(reply.replySnippet, 'first');
+    expect(reply.replySenderDeviceId, alice.identity!.deviceId);
+  });
+
+  test('group members can reach each other without being contacts', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+
+    final group = await alice.createGroup(
+      title: 'Non-contact members',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(
+      bob.contacts.any(
+        (contact) => contact.deviceId == carol.identity!.deviceId,
+      ),
+      isFalse,
+    );
+    expect(
+      carol.contacts.any(
+        (contact) => contact.deviceId == bob.identity!.deviceId,
+      ),
+      isFalse,
+    );
+    expect(
+      bob.groups.single.memberProfileFor(carol.identity!.deviceId),
+      isNotNull,
+    );
+    expect(
+      carol.groups.single.memberProfileFor(bob.identity!.deviceId),
+      isNotNull,
+    );
+
+    await bob.sendGroupMessage(groupId: group.groupId, body: 'from bob');
+    await alice.pollNow();
+    await carol.pollNow();
+    await bob.pollNow();
+
+    expect(alice.messagesForGroup(group.groupId).single.body, 'from bob');
+    expect(carol.messagesForGroup(group.groupId).single.body, 'from bob');
+    final bobOutbound = bob.messagesForGroup(group.groupId).single;
+    expect(
+      bobOutbound.recipientStates[carol.identity!.deviceId],
+      isNot(DeliveryState.pending),
+    );
+
+    await carol.sendGroupMessage(groupId: group.groupId, body: 'from carol');
+    await alice.pollNow();
+    await bob.pollNow();
+
+    expect(bob.messagesForGroup(group.groupId).last.body, 'from carol');
+    expect(alice.messagesForGroup(group.groupId).last.body, 'from carol');
+
+    await alice.removeContact(carol.identity!.deviceId, notifyPeer: false);
+    expect(
+      alice.contacts.any(
+        (contact) => contact.deviceId == carol.identity!.deviceId,
+      ),
+      isFalse,
+    );
+
+    await alice.sendGroupMessage(
+      groupId: group.groupId,
+      body: 'from creator after contact removal',
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(
+      carol.messagesForGroup(group.groupId).last.body,
+      'from creator after contact removal',
+    );
+    expect(
+      bob.messagesForGroup(group.groupId).last.body,
+      'from creator after contact removal',
+    );
+  });
+
+  test(
+    'owner can remove a group member and removed member cannot send',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Removal',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+
+      await alice.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: bob.identity!.deviceId,
+      );
+      await bob.pollNow();
+
+      // Bob keeps the group visible (he can still see history and the
+      // "you left" badge will render in the sidebar) until he explicitly
+      // calls removeGroupFromList.
+      expect(bob.visibleGroups, hasLength(1));
+      expect(
+        bob.visibleGroups.single.hasActiveMember(bob.identity!.deviceId),
+        isFalse,
+      );
+      expect(bob.visibleGroups.single.localRemovedAt, isNull);
+      expect(
+        bob.sendGroupMessage(groupId: group.groupId, body: 'nope'),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test('removing a member stops messages waiting for them', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final group = await alice.createGroup(
+      title: 'Waiting',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await alice.pollNow();
+    // Carol is away: only Bob receives it.
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'hello');
+    await bob.pollNow();
+    await alice.pollNow();
+    final carolId = carol.identity!.deviceId;
+    final bobId = bob.identity!.deviceId;
+    var sent = alice.messagesForGroup(group.groupId).last;
+    expect(sent.recipientStates[bobId], DeliveryState.delivered);
+    expect(sent.recipientStates[carolId]!.awaitsRecipientAck, isTrue);
+    expect(sent.state.awaitsRecipientAck, isTrue);
+
+    await alice.removeGroupMember(
+      groupId: group.groupId,
+      memberDeviceId: carolId,
+    );
+    sent = alice.messagesForGroup(group.groupId).last;
+    expect(sent.recipientStates[carolId], DeliveryState.canceled);
+    expect(sent.state, DeliveryState.delivered);
+    expect(alice.groupDeliverySummary(sent), 'Delivered to all 1');
+
+    // Added again: the message waits for her again.
+    await alice.addGroupMembers(
+      groupId: group.groupId,
+      members: [alice.contacts.firstWhere((c) => c.deviceId == carolId)],
+    );
+    sent = alice.messagesForGroup(group.groupId).last;
+    expect(sent.recipientStates[carolId], DeliveryState.pending);
+    expect(sent.state.awaitsRecipientAck, isTrue);
+  });
+
+  test('a retry after the receipt came sends nothing', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    final bobId = bob.identity!.deviceId;
+    final group = await alice.createGroup(
+      title: 'Copies',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await alice.pollNow();
+
+    await alice.sendMessage(contact: alice.contacts.single, body: 'direct');
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'grouped');
+    // Copies taken by a retry pass before the receipts came.
+    final direct = alice.messagesFor(bobId).last;
+    final grouped = alice.messagesForGroup(group.groupId).last;
+    expect(direct.state.awaitsRecipientAck, isTrue);
+    await bob.pollNow();
+    await alice.pollNow();
+    expect(alice.messagesFor(bobId).last.state, DeliveryState.delivered);
+    expect(
+      alice.messagesForGroup(group.groupId).last.recipientStates[bobId],
+      DeliveryState.delivered,
+    );
+
+    int storedCopies(String id) => relayClient.storedEnvelopes
+        .where((envelope) => envelope.messageId == id)
+        .length;
+    final before = (storedCopies(direct.id), storedCopies(grouped.id));
+    expect(await alice.retryMessageForTesting(bobId, direct), isTrue);
+    expect(
+      await alice.retryMessageForTesting(
+        bobId,
+        grouped,
+        groupId: group.groupId,
+      ),
+      isTrue,
+    );
+    expect((storedCopies(direct.id), storedCopies(grouped.id)), before);
+  });
+
+  test('owner can add a member after group creation', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final bobContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == bob.identity!.deviceId,
+    );
+    final carolContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == carol.identity!.deviceId,
+    );
+    final group = await alice.createGroup(
+      title: 'Add later',
+      members: [bobContact],
+    );
+    await bob.pollNow();
+
+    await alice.addGroupMembers(
+      groupId: group.groupId,
+      members: [carolContact],
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(
+      bob.groups.single.activeMemberDeviceIds,
+      contains(carol.identity!.deviceId),
+    );
+    expect(carol.groups.single.groupId, group.groupId);
+    expect(carol.groups.single.membershipVersion, 2);
+  });
+
+  test('owner can assign and demote group roles', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final bobContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == bob.identity!.deviceId,
+    );
+    final carolContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == carol.identity!.deviceId,
+    );
+
+    final group = await alice.createGroup(
+      title: 'Roles',
+      members: [bobContact, carolContact],
+      adminDeviceIds: [bob.identity!.deviceId],
+      moderatorDeviceIds: [carol.identity!.deviceId],
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(group.roleFor(alice.identity!.deviceId), GroupMemberRole.owner);
+    expect(
+      bob.groups.single.roleFor(bob.identity!.deviceId),
+      GroupMemberRole.admin,
+    );
+    expect(
+      carol.groups.single.roleFor(carol.identity!.deviceId),
+      GroupMemberRole.moderator,
+    );
+
+    await alice.setGroupMemberRole(
+      groupId: group.groupId,
+      memberDeviceId: carol.identity!.deviceId,
+      role: GroupMemberRole.admin,
+    );
+    await alice.setGroupMemberRole(
+      groupId: group.groupId,
+      memberDeviceId: bob.identity!.deviceId,
+      role: GroupMemberRole.member,
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(
+      alice.groups.single.roleFor(carol.identity!.deviceId),
+      GroupMemberRole.admin,
+    );
+    expect(
+      bob.groups.single.roleFor(bob.identity!.deviceId),
+      GroupMemberRole.member,
+    );
+    expect(
+      carol.groups.single.roleFor(bob.identity!.deviceId),
+      GroupMemberRole.member,
+    );
+    expect(carol.groups.single.membershipVersion, 3);
+  });
+
+  test(
+    'admin can add and remove ordinary members but cannot manage roles',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+      final dave = await _createController(
+        relayClient: relayClient,
+        displayName: 'Dave',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      addTearDown(dave.dispose);
+
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      await _pairControllers(bob, dave);
+      final bobContact = alice.contacts.firstWhere(
+        (contact) => contact.deviceId == bob.identity!.deviceId,
+      );
+      final carolContact = alice.contacts.firstWhere(
+        (contact) => contact.deviceId == carol.identity!.deviceId,
+      );
+      final daveContact = bob.contacts.firstWhere(
+        (contact) => contact.deviceId == dave.identity!.deviceId,
+      );
+
+      final group = await alice.createGroup(
+        title: 'Admin managed',
+        members: [bobContact, carolContact],
+        adminDeviceIds: [bob.identity!.deviceId, carol.identity!.deviceId],
+      );
+      await bob.pollNow();
+      await carol.pollNow();
+
+      expect(
+        bob.setGroupMemberRole(
+          groupId: group.groupId,
+          memberDeviceId: carol.identity!.deviceId,
+          role: GroupMemberRole.member,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        bob.removeGroupMember(
+          groupId: group.groupId,
+          memberDeviceId: alice.identity!.deviceId,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        bob.removeGroupMember(
+          groupId: group.groupId,
+          memberDeviceId: carol.identity!.deviceId,
+        ),
+        throwsArgumentError,
+      );
+
+      await alice.setGroupMemberRole(
+        groupId: group.groupId,
+        memberDeviceId: carol.identity!.deviceId,
+        role: GroupMemberRole.moderator,
+      );
+      await bob.pollNow();
+      await carol.pollNow();
+
+      expect(
+        carol.contacts.any(
+          (contact) => contact.deviceId == bob.identity!.deviceId,
+        ),
+        isFalse,
+      );
+      await bob.addGroupMembers(groupId: group.groupId, members: [daveContact]);
+      await alice.pollNow();
+      await carol.pollNow();
+      await dave.pollNow();
+
+      expect(
+        carol.groups.single.activeMemberDeviceIds,
+        contains(dave.identity!.deviceId),
+      );
+      expect(
+        dave.groups.single.roleFor(dave.identity!.deviceId),
+        GroupMemberRole.member,
+      );
+
+      await bob.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: carol.identity!.deviceId,
+      );
+      await alice.pollNow();
+      await carol.pollNow();
+      await dave.pollNow();
+
+      expect(
+        alice.groups.single.activeMemberDeviceIds,
+        isNot(contains(carol.identity!.deviceId)),
+      );
+      expect(carol.canAddGroupMembers(group.groupId), isFalse);
+      expect(
+        carol.sendGroupMessage(groupId: group.groupId, body: 'nope'),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test('moderator cannot add or remove group members', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    final dave = await _createController(
+      relayClient: relayClient,
+      displayName: 'Dave',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    addTearDown(dave.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    await _pairControllers(bob, dave);
+    final bobContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == bob.identity!.deviceId,
+    );
+    final carolContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == carol.identity!.deviceId,
+    );
+    final daveContact = bob.contacts.firstWhere(
+      (contact) => contact.deviceId == dave.identity!.deviceId,
+    );
+
+    final group = await alice.createGroup(
+      title: 'Moderated',
+      members: [bobContact, carolContact],
+      moderatorDeviceIds: [bob.identity!.deviceId],
+    );
+    await bob.pollNow();
+
+    expect(bob.canAddGroupMembers(group.groupId), isFalse);
+    expect(
+      bob.addGroupMembers(groupId: group.groupId, members: [daveContact]),
+      throwsArgumentError,
+    );
+    expect(
+      bob.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: carol.identity!.deviceId,
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('non-owner member can leave a group', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Leave',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    await bob.leaveGroup(group.groupId);
+    await alice.pollNow();
+
+    // After leaving Bob still sees the group in his list (so he can decide
+    // when to remove it himself). The active membership has dropped.
+    expect(bob.visibleGroups, hasLength(1));
+    expect(
+      bob.visibleGroups.single.hasActiveMember(bob.identity!.deviceId),
+      isFalse,
+    );
+    expect(bob.visibleGroups.single.localRemovedAt, isNull);
+    expect(
+      alice.groups.single.activeMemberDeviceIds,
+      isNot(contains(bob.identity!.deviceId)),
+    );
+  });
+
+  test(
+    'a member removed by the owner keeps the group visible until they remove it',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Boot',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+      expect(bob.visibleGroups, hasLength(1));
+
+      await alice.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: bob.identity!.deviceId,
+      );
+      await bob.pollNow();
+
+      // Bob still sees the group in his sidebar with hasActiveMember false.
+      expect(bob.visibleGroups, hasLength(1));
+      expect(
+        bob.visibleGroups.single.hasActiveMember(bob.identity!.deviceId),
+        isFalse,
+      );
+      expect(
+        alice.groups.single.activeMemberDeviceIds,
+        isNot(contains(bob.identity!.deviceId)),
+      );
+    },
+  );
+
+  test(
+    'removeGroupFromList hides the group from visibleGroups and deletes its messages',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Goodbye',
+        members: alice.contacts,
+      );
+      await alice.sendGroupMessage(groupId: group.groupId, body: 'hello');
+      await bob.pollNow();
+      expect(bob.messagesForGroup(group.groupId), hasLength(1));
+
+      await bob.leaveGroup(group.groupId);
+      await bob.removeGroupFromList(group.groupId);
+
+      expect(bob.visibleGroups, isEmpty);
+      expect(bob.groups, hasLength(1));
+      expect(bob.groups.single.localRemovedAt, isNotNull);
+      expect(bob.messagesForGroup(group.groupId), isEmpty);
+    },
+  );
+
+  test(
+    'removeGroupFromList throws while the user is still an active member',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Cannot remove while active',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+
+      expect(bob.removeGroupFromList(group.groupId), throwsArgumentError);
+    },
+  );
+
+  test('owner can transfer group ownership and is demoted to admin', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final group = await alice.createGroup(
+      title: 'Transfer',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    await alice.transferGroupOwnership(
+      groupId: group.groupId,
+      newOwnerDeviceId: bob.identity!.deviceId,
+    );
+    await bob.pollNow();
+    await carol.pollNow();
+
+    expect(alice.groups.single.ownerDeviceId, bob.identity!.deviceId);
+    expect(
+      alice.groups.single.roleFor(alice.identity!.deviceId),
+      GroupMemberRole.admin,
+    );
+    expect(bob.groups.single.ownerDeviceId, bob.identity!.deviceId);
+    expect(
+      bob.groups.single.roleFor(bob.identity!.deviceId),
+      GroupMemberRole.owner,
+    );
+    expect(carol.groups.single.ownerDeviceId, bob.identity!.deviceId);
+    expect(
+      carol.groups.single.roleFor(alice.identity!.deviceId),
+      GroupMemberRole.admin,
+    );
+  });
+
+  test('transferGroupOwnership rejects non-owner caller', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Not yours',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    expect(
+      bob.transferGroupOwnership(
+        groupId: group.groupId,
+        newOwnerDeviceId: alice.identity!.deviceId,
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('transferGroupOwnership rejects an inactive target', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: _bobInvite().encodePayload(),
+      codephrase: '',
+    );
+    final group = await alice.createGroup(
+      title: 'Inactive transfer',
+      members: alice.contacts,
+    );
+    await alice.removeGroupMember(
+      groupId: group.groupId,
+      memberDeviceId: 'dev-bob',
+    );
+
+    expect(
+      alice.transferGroupOwnership(
+        groupId: group.groupId,
+        newOwnerDeviceId: 'dev-bob',
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('owner can dissolve a group for everyone', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Dissolve me',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    await alice.dissolveGroup(group.groupId);
+    await bob.pollNow();
+
+    expect(
+      alice.groups.single.hasActiveMember(alice.identity!.deviceId),
+      isFalse,
+    );
+    expect(alice.groups.single.activeMemberDeviceIds, isEmpty);
+    expect(bob.groups.single.hasActiveMember(bob.identity!.deviceId), isFalse);
+    expect(bob.groups.single.activeMemberDeviceIds, isEmpty);
+  });
+
+  test('dissolveGroup rejects non-owner caller', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'You cannot dissolve',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    expect(bob.dissolveGroup(group.groupId), throwsArgumentError);
+  });
+
+  test(
+    'pending group membership delivery is cleared after the target acks',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Pending',
+        members: alice.contacts,
+      );
+      // After the synchronous send, Alice has at least one pending entry
+      // for Bob (the ack hasn't come back yet — Bob still has to poll).
+      expect(
+        alice.pendingGroupMembershipDeliveries.any(
+          (entry) =>
+              entry.groupId == group.groupId &&
+              entry.targetDeviceId == bob.identity!.deviceId,
+        ),
+        isTrue,
+      );
+
+      // Bob polls, applies the membership update, and acks. Alice polls
+      // to receive the ack.
+      await bob.pollNow();
+      await alice.pollNow();
+
+      expect(
+        alice.pendingGroupMembershipDeliveries.any(
+          (entry) => entry.targetDeviceId == bob.identity!.deviceId,
+        ),
+        isFalse,
+        reason:
+            'membership ack from Bob should clear the queued delivery on Alice',
+      );
+    },
+  );
+
+  test(
+    'pending membership delivery is upgraded when the version advances',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+
+      // Add Bob (and Carol-shaped contact) as offline contacts so the
+      // sends queue but never ack — letting us observe the version-upgrade
+      // behavior without depending on a live peer.
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final group = await alice.createGroup(
+        title: 'Upgrade',
+        members: alice.contacts,
+      );
+      final firstVersion = group.membershipVersion;
+      final firstEntry = alice.pendingGroupMembershipDeliveries.firstWhere(
+        (entry) => entry.targetDeviceId == 'dev-bob',
+      );
+      expect(firstEntry.membershipVersion, firstVersion);
+
+      await alice.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: 'dev-bob',
+      );
+      // After the remove, the queue should still hold a single entry for
+      // dev-bob (we re-queue the latest snapshot rather than accumulating).
+      final pendingForBob = alice.pendingGroupMembershipDeliveries
+          .where((entry) => entry.targetDeviceId == 'dev-bob')
+          .toList(growable: false);
+      expect(pendingForBob, hasLength(1));
+      expect(pendingForBob.single.membershipVersion, greaterThan(firstVersion));
+    },
+  );
+
+  test(
+    'a membership copy sent again carries the signed membership history',
+    () async {
+      // Nostr only in the lab: the first copy timed out on public relays,
+      // the copy sent again had no history proof, and the member could never
+      // send to the group ("Waiting for the owner's signed membership history").
+      final relayClient = _FakeRelayClient();
+      var clock = DateTime.utc(2026, 10, 29, 17);
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => clock,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        nowProvider: () => clock,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      var hold = true;
+      relayClient.shouldFailStore = (_, _, _, _, envelope) =>
+          hold && envelope.kind == 'group_membership';
+      final group = await alice.createGroup(
+        title: 'Slow relays',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+      expect(bob.groups, isEmpty);
+      hold = false;
+      clock = clock.add(const Duration(minutes: 10));
+      await alice.retryUnacknowledgedMessagesNow();
+      await bob.pollNow();
+      expect(bob.groups.map((g) => g.groupId), contains(group.groupId));
+      expect(
+        await bob.groupHasSignedMembershipForTesting(group.groupId),
+        isTrue,
+      );
+    },
+  );
+
+  test('pending membership deliveries survive a vault round-trip', () async {
+    final relayClient = _FakeRelayClient();
+    final vaultStore = _MemoryVaultStore();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      vaultStore: vaultStore,
+    );
+    addTearDown(alice.dispose);
+
+    // Adding an offline contact + creating a group leaves Alice with a
+    // pending membership delivery that hasn't been ack'd yet.
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: _bobInvite().encodePayload(),
+      codephrase: '',
+    );
+    await alice.createGroup(title: 'Persistent', members: alice.contacts);
+    expect(alice.pendingGroupMembershipDeliveries, isNotEmpty);
+
+    final persisted = await vaultStore.load();
+    expect(
+      persisted.pendingGroupMembershipDeliveries.any(
+        (entry) => entry.targetDeviceId == 'dev-bob',
+      ),
+      isTrue,
+      reason: 'pending entries must round-trip through the vault store',
+    );
+  });
+
+  test('stale group membership updates are ignored', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    final carol = await _createController(
+      relayClient: relayClient,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final bobContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == bob.identity!.deviceId,
+    );
+    final carolContact = alice.contacts.firstWhere(
+      (contact) => contact.deviceId == carol.identity!.deviceId,
+    );
+    final group = await alice.createGroup(
+      title: 'Stale',
+      members: [bobContact],
+    );
+    await alice.addGroupMembers(
+      groupId: group.groupId,
+      members: [carolContact],
+    );
+
+    final queue = relayClient._queues[bob.identity!.deviceId]!;
+    final memberships = queue
+        .where((envelope) => envelope.kind == 'group_membership')
+        .toList();
+    expect(memberships, hasLength(2));
+    queue
+      ..removeWhere((envelope) => envelope.kind == 'group_membership')
+      ..insertAll(0, memberships.reversed);
+
+    await bob.pollNow();
+
+    expect(bob.groups.single.membershipVersion, 2);
+    expect(
+      bob.groups.single.activeMemberDeviceIds,
+      contains(carol.identity!.deviceId),
+    );
+  });
+
+  test('unknown group sender is ignored', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'Known group',
+      members: alice.contacts,
+    );
+    await bob.pollNow();
+
+    await relayClient.storeEnvelope(
+      host: 'relay.example',
+      port: defaultRelayPort,
+      recipientDeviceId: bob.identity!.deviceId,
+      envelope: RelayEnvelope(
+        kind: 'group_message',
+        messageId: 'unknown-message',
+        conversationId: group.groupId,
+        senderAccountId: 'acc-missing',
+        senderDeviceId: 'dev-missing',
+        recipientDeviceId: bob.identity!.deviceId,
+        createdAt: DateTime.now().toUtc(),
+        payloadBase64: base64Encode(utf8.encode('plaintext')),
+      ),
+    );
+
+    await bob.pollNow();
+
+    expect(bob.messagesForGroup(group.groupId), isEmpty);
+  });
+
+  test(
+    'checking paths exchanges refreshed route information both ways',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await bob.addContactFromInvite(
+        alias: 'Alice',
+        payload: (await alice.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await alice.pollNow();
+      await alice.approvePendingContactRequest(
+        alice.pendingContactRequests.single.id,
+      );
+
+      await alice.updateLocalRelayPort(8777);
+      expect(
+        bob.contacts.single.routeHints.any((route) => route.port == 8777),
+        isFalse,
+      );
+
+      await bob.checkContactRoutes(bob.contacts.single);
+      await alice.pollNow();
+      await bob.pollNow();
+
+      expect(
+        bob.contacts.single.routeHints.any((route) => route.port == 8777),
+        isTrue,
+      );
+      expect(
+        alice.contacts.single.routeHints.any(
+          (route) => route.host == bob.identity!.lanAddresses.single,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'checking paths and sendMessage rediscover a hotspot-host LAN peer',
+    () async {
+      final relayClient = _FakeRelayClient(
+        allowedHosts: <String>{'172.20.10.1:7667'},
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Client',
+        lanAddresses: const <String>['172.20.10.2'],
+        internetRelayHost: null,
+      );
+      addTearDown(controller.dispose);
+
+      final staleInvite = ContactInvite(
+        version: 4,
+        accountId: 'acc-hotspot',
+        deviceId: 'dev-hotspot',
+        displayName: 'Hotspot host',
+        bio: 'mobile hotspot',
+        pairingNonce: 'hotspot-nonce',
+        pairingEpochMs: 1760000000000,
+        relayCapable: false,
+        publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+        routeHints: const <PeerEndpoint>[
+          PeerEndpoint(
+            kind: PeerRouteKind.lan,
+            host: '172.20.10.9',
+            port: defaultRelayPort,
+          ),
+        ],
+      );
+      await controller.addContactFromInvite(
+        alias: 'Hotspot host',
+        payload: staleInvite.encodePayload(),
+        codephrase: '',
+      );
+      await controller.acceptContactPairingForTesting(
+        controller.contacts.single.deviceId,
+      );
+
+      var contact = controller.contacts.single;
+      final checks = await controller.checkContactRoutes(
+        contact,
+        persist: false,
+        exchangeRouteUpdate: false,
+        fast: true,
+      );
+
+      expect(
+        checks.any(
+          (check) => check.available && check.route.host == '172.20.10.1',
+        ),
+        isTrue,
+      );
+      contact = controller.contacts.single;
+      expect(
+        contact.routeHints.any((route) => route.host == '172.20.10.1'),
+        isTrue,
+      );
+
+      relayClient.storeAttempts.clear();
+      await controller.sendMessage(
+        contact: contact,
+        body: 'hello hotspot host',
+      );
+
+      expect(relayClient.storeAttempts, contains('172.20.10.1:7667'));
+      expect(
+        controller.messagesFor(contact.deviceId).single.state,
+        DeliveryState.local,
+      );
+    },
+  );
+
+  test('path rediscovery keeps same-subnet route expansion bounded', () async {
+    final relayClient = _FakeRelayClient(
+      allowedHosts: <String>{'192.168.3.245:7667', 'relay.example:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      lanAddresses: const <String>['192.168.3.9'],
+    );
+    addTearDown(controller.dispose);
+
+    final invite = ContactInvite(
+      version: 4,
+      accountId: 'acc-bob',
+      deviceId: 'dev-bob',
+      displayName: 'Bob',
+      bio: 'same subnet peer',
+      pairingNonce: 'bob-nonce',
+      pairingEpochMs: 1760000000000,
+      relayCapable: true,
+      publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+      routeHints: const <PeerEndpoint>[
+        PeerEndpoint(
+          kind: PeerRouteKind.lan,
+          host: '192.168.3.245',
+          port: defaultRelayPort,
+        ),
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'relay.example',
+          port: defaultRelayPort,
+        ),
+      ],
+    );
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+
+    final checks = await controller.checkContactRoutes(
+      controller.contacts.single,
+      persist: false,
+      exchangeRouteUpdate: false,
+      fast: true,
+    );
+
+    expect(checks.length, lessThanOrEqualTo(13));
+    expect(checks.first.route.host, '192.168.3.245');
+    expect(controller.contacts.single.routeHints.length, lessThanOrEqualTo(10));
+  });
+
+  test('LAN lobby sends messages to nearby peers without contacts', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      lanAddresses: const <String>['192.168.1.20'],
+      internetRelayHost: null,
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+      lanAddresses: const <String>['192.168.1.30'],
+      internetRelayHost: null,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    alice.rememberPairingBeaconRouteForTesting(
+      const PeerEndpoint(
+        kind: PeerRouteKind.lan,
+        host: '192.168.1.30',
+        port: defaultRelayPort,
+      ),
+    );
+
+    final accepted = await alice.sendLanLobbyMessage('hello nearby');
+    await bob.pollNow();
+
+    expect(accepted, greaterThan(0));
+    expect(alice.contacts, isEmpty);
+    expect(bob.contacts, isEmpty);
+    expect(alice.lanLobbyMessages.single.outbound, isTrue);
+    expect(bob.lanLobbyMessages.single.outbound, isFalse);
+    expect(bob.lanLobbyMessages.single.body, 'hello nearby');
+    expect(bob.lanLobbyMessages.single.senderDisplayName, 'Alice');
+    expect(bob.lanLobbyMessages.single.untrusted, isTrue);
+  });
+
+  test(
+    'unknown exchange requires approval and remote removal archives history',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: (await bob.buildInvite()).encodePayload(),
+        codephrase: '',
+      );
+      await bob.pollNow();
+      expect(alice.contacts, hasLength(1));
+      expect(bob.contacts, isEmpty);
+      expect(bob.pendingContactRequests, hasLength(1));
+      await bob.approvePendingContactRequest(
+        bob.pendingContactRequests.single.id,
+      );
+      expect(bob.contacts, hasLength(1));
+      await alice.pollNow();
+      expect(alice.contacts.single.canSendOutbound, isTrue);
+
+      await alice.sendMessage(contact: alice.contacts.single, body: 'keep me');
+      await bob.pollNow();
+      expect(bob.messagesFor(bob.contacts.single.deviceId), hasLength(1));
+
+      await alice.removeContact(bob.identity!.deviceId);
+      await bob.pollNow();
+
+      expect(alice.contacts, isEmpty);
+      expect(bob.contacts, hasLength(1));
+      expect(bob.contacts.single.remoteRemovedAt, isNotNull);
+      expect(bob.contacts.single.canSendOutbound, isFalse);
+      expect(bob.messagesFor(bob.contacts.single.deviceId), hasLength(1));
+    },
+  );
+
+  test(
+    'contact profile bio can be stored and route checks are sorted',
+    () async {
+      final relayClient = _FakeRelayClient(
+        allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+        failingHosts: <String>{'192.168.1.25:7667'},
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+
+      await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final contact = controller.contacts.single;
+      expect(contact.bio, 'test peer');
+
+      await controller.updateContactProfile(
+        deviceId: contact.deviceId,
+        alias: 'Bobby',
+        bio: 'local profile note',
+      );
+      expect(controller.contacts.single.alias, 'Bobby');
+      expect(controller.contacts.single.bio, 'local profile note');
+
+      final checks = await controller.checkContactRoutes(
+        controller.contacts.single,
+      );
+      expect(checks.first.route.kind, PeerRouteKind.relay);
+      expect(checks.first.available, isTrue);
+      expect(checks.last.route.kind, PeerRouteKind.lan);
+      expect(checks.last.available, isFalse);
+    },
+  );
+
+  test(
+    'contact request stays queued when the pairing exchange cannot be sent',
+    () async {
+      final relayClient = _FakeRelayClient(
+        allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+        failingHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+
+      final result = await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+
+      expect(result.exchangeStatus, ContactExchangeStatus.pendingApproval);
+      await _waitForIroh(
+        () =>
+            controller.contacts.single.pairingState ==
+            ContactPairingState.queued,
+        reason: 'an unsent request stays queued for automatic retry',
+      );
+      expect(controller.contacts.single.canSendOutbound, isFalse);
+    },
+  );
+
+  test('sendMessage prefers LAN routes before relay routes', () async {
+    final relayClient = _FakeRelayClient(
+      allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = _bobInvite();
+    final payload = invite.encodePayload();
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: payload,
+      codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+    );
+    await controller.acceptContactPairingForTesting(
+      controller.contacts.single.deviceId,
+    );
+
+    final contact = controller.contacts.single;
+    relayClient.storeAttempts.clear();
+    await controller.sendMessage(contact: contact, body: 'hello over LAN');
+
+    expect(relayClient.storeAttempts, <String>['192.168.1.25:7667']);
+    expect(
+      controller.messagesFor(contact.deviceId).single.state,
+      DeliveryState.local,
+    );
+    expect(
+      controller.messagesFor(contact.deviceId).single.route,
+      MessageRoute.lanDirect,
+    );
+  });
+
+  test('sendMessage skips unavailable LAN and uses relay', () async {
+    final relayClient = _FakeRelayClient(
+      allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+      failingHosts: <String>{'192.168.1.25:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = _bobInvite();
+    final payload = invite.encodePayload();
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: payload,
+      codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+    );
+    await controller.acceptContactPairingForTesting(
+      controller.contacts.single.deviceId,
+    );
+
+    final contact = controller.contacts.single;
+    relayClient.storeAttempts.clear();
+    await controller.sendMessage(contact: contact, body: 'hello via relay');
+
+    expect(relayClient.storeAttempts, <String>['relay.example:7667']);
+    expect(
+      controller.messagesFor(contact.deviceId).single.state,
+      DeliveryState.relayed,
+    );
+    expect(
+      controller.messagesFor(contact.deviceId).single.route,
+      MessageRoute.conestRelay,
+    );
+  });
+
+  test(
+    'sendMessage keeps using relay while a failed LAN route is still backed off',
+    () async {
+      final relayClient = _FakeRelayClient(
+        allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+        storeFailingHosts: <String>{'192.168.1.25:7667'},
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+
+      final invite = _bobInvite();
+      final payload = invite.encodePayload();
+      await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: payload,
+        codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+      );
+      await controller.acceptContactPairingForTesting(
+        controller.contacts.single.deviceId,
+      );
+
+      final contact = controller.contacts.single;
+      relayClient.storeAttempts.clear();
+      await controller.sendMessage(contact: contact, body: 'direct then relay');
+
+      expect(relayClient.storeAttempts, <String>['relay.example:7667']);
+      expect(
+        controller.messagesFor(contact.deviceId).single.state,
+        DeliveryState.relayed,
+      );
+    },
+  );
+
+  test(
+    'sendMessage can use a faster configured alias for the same relay',
+    () async {
+      final relayClient = _FakeRelayClient(
+        storeFailingHosts: <String>{'public.example:21639'},
+        relayInstanceIds: const <String, String>{
+          'public.example:21639': 'relay-shared',
+          '192.168.3.9:7667': 'relay-shared',
+        },
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        internetRelayHost: null,
+      );
+      addTearDown(controller.dispose);
+      await controller.addRelay(host: '192.168.3.9', port: defaultRelayPort);
+
+      final invite = ContactInvite(
+        version: 4,
+        accountId: 'acc-bob',
+        deviceId: 'dev-bob',
+        displayName: 'Bob',
+        bio: '',
+        pairingNonce: 'bob-nonce',
+        pairingEpochMs: 1760000000000,
+        relayCapable: true,
+        publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+        routeHints: const <PeerEndpoint>[
+          PeerEndpoint(
+            kind: PeerRouteKind.relay,
+            host: 'public.example',
+            port: 21639,
+            protocol: PeerRouteProtocol.udp,
+          ),
+        ],
+      );
+      await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: invite.encodePayload(),
+        codephrase: '',
+      );
+      await controller.acceptContactPairingForTesting(
+        controller.contacts.single.deviceId,
+      );
+
+      final contact = controller.contacts.single;
+      relayClient.storeAttempts.clear();
+      await controller.sendMessage(contact: contact, body: 'same relay alias');
+
+      expect(
+        relayClient.storeAttempts,
+        contains('192.168.3.9:7667'),
+        reason:
+            'status=${controller.statusMessage}; '
+            'debug=${controller.recentDebugLog.join(" || ")}; '
+            'snapshot=${controller.buildDebugSnapshotText()}',
+      );
+      expect(
+        controller.messagesFor(contact.deviceId).single.state,
+        DeliveryState.relayed,
+      );
+    },
+  );
+
+  test('sendMessage stays pending when every route is unavailable', () async {
+    final relayClient = _FakeRelayClient(
+      allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+      failingHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = _bobInvite();
+    final payload = invite.encodePayload();
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: payload,
+      codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+    );
+
+    final contact = controller.contacts.single;
+    relayClient.storeAttempts.clear();
+    await controller.sendMessage(contact: contact, body: 'queue this');
+
+    expect(relayClient.storeAttempts, isEmpty);
+    expect(
+      controller.messagesFor(contact.deviceId).single.state,
+      DeliveryState.pending,
+    );
+  });
+
+  test(
+    'failed route backoff expires and delivery retries the LAN path',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 9);
+      final relayClient = _FakeRelayClient(
+        allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+        storeFailingHosts: <String>{'192.168.1.25:7667'},
+      );
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      addTearDown(controller.dispose);
+
+      final invite = _bobInvite();
+      final payload = invite.encodePayload();
+      await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: payload,
+        codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+      );
+      await controller.acceptContactPairingForTesting(
+        controller.contacts.single.deviceId,
+      );
+
+      final contact = controller.contacts.single;
+      relayClient.storeAttempts.clear();
+      await controller.sendMessage(contact: contact, body: 'after-backoff');
+      expect(relayClient.storeAttempts, <String>['relay.example:7667']);
+
+      now = now.add(const Duration(seconds: 6));
+      relayClient.storeAttempts.clear();
+      await controller.sendMessage(contact: contact, body: 'lan-again');
+
+      expect(relayClient.storeAttempts.first, '192.168.1.25:7667');
+    },
+  );
+
+  test('pending messages can be canceled before retry', () async {
+    final relayClient = _FakeRelayClient(
+      allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+      failingHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = _bobInvite();
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+    final contact = controller.contacts.single;
+    await controller.sendMessage(contact: contact, body: 'cancel this');
+    final pending = controller.messagesFor(contact.deviceId).single;
+
+    await controller.cancelPendingMessage(
+      contact: contact,
+      messageId: pending.id,
+    );
+
+    expect(controller.messagesFor(contact.deviceId), isEmpty);
+    expect(controller.pendingOutboundCount, 0);
+  });
+
+  test('message edits update the remote copy', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+
+    await _pairControllers(alice, bob);
+    final bobContactForAlice = bob.contacts.single;
+    final aliceContactForBob = alice.contacts.single;
+
+    await alice.sendMessage(contact: aliceContactForBob, body: 'original');
+    await bob.pollNow();
+    final sent = alice.messagesFor(aliceContactForBob.deviceId).single;
+
+    await alice.editMessage(
+      contact: aliceContactForBob,
+      messageId: sent.id,
+      body: 'edited',
+    );
+    await bob.pollNow();
+
+    final received = bob.messagesFor(bobContactForAlice.deviceId).single;
+    expect(received.body, 'edited');
+    expect(received.isEdited, isTrue);
+  });
+
+  test('direct reactions update both copies and can be toggled off', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final bobContactForAlice = bob.contacts.single;
+    final aliceContactForBob = alice.contacts.single;
+    await alice.sendMessage(contact: aliceContactForBob, body: 'react here');
+    await bob.pollNow();
+    final received = bob.messagesFor(bobContactForAlice.deviceId).single;
+
+    await bob.toggleMessageReaction(
+      contact: bobContactForAlice,
+      messageId: received.id,
+      emoji: '👍',
+    );
+    await alice.pollNow();
+    final reacted = alice.messagesFor(aliceContactForBob.deviceId).single;
+    expect(reacted.reactions['👍'], contains(bob.identity!.deviceId));
+
+    await bob.toggleMessageReaction(
+      contact: bobContactForAlice,
+      messageId: received.id,
+      emoji: '👍',
+    );
+    await alice.pollNow();
+    expect(
+      alice.messagesFor(aliceContactForBob.deviceId).single.reactions,
+      isEmpty,
+    );
+  });
+
+  test('message delete removes local and remote sent copies', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final bobContactForAlice = bob.contacts.single;
+    final aliceContactForBob = alice.contacts.single;
+
+    await alice.sendMessage(contact: aliceContactForBob, body: 'remove me');
+    await bob.pollNow();
+    final sent = alice.messagesFor(aliceContactForBob.deviceId).single;
+    expect(bob.messagesFor(bobContactForAlice.deviceId), hasLength(1));
+
+    await alice.deleteMessage(contact: aliceContactForBob, messageId: sent.id);
+    await bob.pollNow();
+
+    expect(alice.messagesFor(aliceContactForBob.deviceId), isEmpty);
+    expect(bob.messagesFor(bobContactForAlice.deviceId), isEmpty);
+  });
+
+  test(
+    'unacknowledged messages retry and duplicate receives replay the ack',
+    () async {
+      var blackholedAckCount = 0;
+      final relayClient = _FakeRelayClient(
+        shouldBlackholeStore:
+            (host, port, protocol, recipientDeviceId, envelope) {
+              final routeKey =
+                  '$host:$port:${protocol.name}:$recipientDeviceId';
+              if (routeKey.isEmpty) {
+                return false;
+              }
+              if (envelope.kind == 'ack' && blackholedAckCount == 0) {
+                blackholedAckCount++;
+                return true;
+              }
+              return false;
+            },
+      );
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'hello');
+      await bob.pollNow();
+
+      expect(bob.messagesFor(bobContactForAlice.deviceId), hasLength(1));
+      expect(
+        alice.messagesFor(aliceContactForBob.deviceId).single.state,
+        DeliveryState.local,
+      );
+
+      await alice.retryUnacknowledgedMessagesNow();
+      await bob.pollNow();
+      await alice.pollNow();
+
+      expect(
+        alice.messagesFor(aliceContactForBob.deviceId).single.state,
+        DeliveryState.delivered,
+      );
+      expect(blackholedAckCount, 1);
+    },
+  );
+
+  test(
+    'receiving an inbound message without a returned ack only marks seen recently',
+    () async {
+      var blackholedAckCount = 0;
+      final relayClient = _FakeRelayClient(
+        shouldBlackholeStore:
+            (host, port, protocol, recipientDeviceId, envelope) {
+              if (envelope.kind == 'ack' && blackholedAckCount == 0) {
+                blackholedAckCount++;
+                return true;
+              }
+              return false;
+            },
+      );
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+
+      await alice.sendMessage(contact: alice.contacts.single, body: 'hello');
+      await bob.pollNow();
+
+      expect(
+        bob.reachabilityStateFor(bobContactForAlice.deviceId),
+        ContactReachabilityState.seenRecently,
+      );
+      expect(
+        bob
+            .reachabilityRecordFor(bobContactForAlice.deviceId)
+            ?.lastTwoWaySuccessAt,
+        isNull,
+      );
+      expect(
+        bob.reachabilityRecordFor(bobContactForAlice.deviceId)?.lastAnySignalAt,
+        isNotNull,
+      );
+      expect(blackholedAckCount, 1);
+    },
+  );
+
+  test('heartbeat round-trip marks a contact online', () async {
+    var now = DateTime.utc(2026, 7, 13, 12);
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      nowProvider: () => now,
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+      nowProvider: () => now,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final aliceContactForBob = alice.contacts.single;
+
+    await alice.runHeartbeatPassNow();
+    await bob.pollNow();
+    await alice.pollNow();
+
+    expect(
+      alice.reachabilityStateFor(aliceContactForBob.deviceId),
+      ContactReachabilityState.online,
+    );
+    final record = alice.reachabilityRecordFor(aliceContactForBob.deviceId);
+    expect(record?.lastHeartbeatAttemptAt, isNotNull);
+    expect(record?.lastHeartbeatReplyAt, isNotNull);
+  });
+
+  test('outbound ack marks a contact online', () async {
+    var now = DateTime.utc(2026, 7, 13, 13);
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      nowProvider: () => now,
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+      nowProvider: () => now,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final aliceContactForBob = alice.contacts.single;
+
+    await alice.sendMessage(contact: aliceContactForBob, body: 'ping');
+    await bob.pollNow();
+    await alice.pollNow();
+
+    expect(
+      alice.reachabilityStateFor(aliceContactForBob.deviceId),
+      ContactReachabilityState.online,
+    );
+  });
+
+  test(
+    'reachability decays from online to seen recently to known to unknown',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 14);
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'fresh');
+      await bob.pollNow();
+      await alice.pollNow();
+
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.online,
+      );
+
+      now = now.add(const Duration(minutes: 3));
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.seenRecently,
+      );
+
+      now = now.add(const Duration(minutes: 8));
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.known,
+      );
+
+      now = now.add(const Duration(hours: 24, minutes: 1));
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.unknown,
+      );
+    },
+  );
+
+  test(
+    'checking paths alone does not upgrade an unknown contact to seen recently',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 15);
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'hello');
+      await bob.pollNow();
+      await alice.pollNow();
+      now = now.add(const Duration(hours: 24, minutes: 1));
+
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.unknown,
+      );
+
+      await alice.checkContactRoutes(
+        aliceContactForBob,
+        persist: false,
+        exchangeRouteUpdate: false,
+        fast: true,
+      );
+
+      // A successful route probe must NOT promote the chip to "seen recently"
+      // without a corresponding real-exchange signal.
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.unknown,
+      );
+    },
+  );
+
+  test(
+    'heartbeat failure does not falsely mark a known contact online',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 16);
+      final failingRoutes = <String>{};
+      final relayClient = _FakeRelayClient(
+        failingHosts: failingRoutes,
+        storeFailingHosts: failingRoutes,
+      );
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'known');
+      await bob.pollNow();
+      await alice.pollNow();
+      now = now.add(const Duration(hours: 1));
+
+      failingRoutes.addAll(<String>{'192.168.1.25:7667', 'relay.example:7667'});
+      await alice.runHeartbeatPassNow();
+
+      // The test name says "does not falsely mark online" — the load-bearing
+      // assertion is that the state did not get promoted to "online". Since
+      // the last real exchange was an hour ago (outside the 10 min seen-recently
+      // window) and the heartbeat failed (no fresh signal), the correct state
+      // is "known", not "seen recently" or "online".
+      expect(
+        alice.reachabilityStateFor(aliceContactForBob.deviceId),
+        ContactReachabilityState.known,
+      );
+      expect(
+        alice
+            .reachabilityRecordFor(aliceContactForBob.deviceId)
+            ?.lastHeartbeatAttemptAt,
+        isNotNull,
+      );
+      // Pairing may already have recorded a probe reply; the failed
+      // heartbeat must not add a newer one.
+      final lastReply = alice
+          .reachabilityRecordFor(aliceContactForBob.deviceId)
+          ?.lastHeartbeatReplyAt;
+      expect(lastReply == null || lastReply.isBefore(now), isTrue);
+    },
+  );
+
+  test(
+    'heartbeat pass skips contacts with very recent two-way traffic',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 17);
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'fresh');
+      await bob.pollNow();
+      await alice.pollNow();
+
+      relayClient.storedEnvelopes.clear();
+      await alice.pollNow();
+
+      expect(
+        relayClient.storedEnvelopes.where((envelope) {
+          if (envelope.kind != 'route_update' ||
+              envelope.recipientDeviceId != aliceContactForBob.deviceId ||
+              envelope.payloadBase64 == null) {
+            return false;
+          }
+          final payload = String.fromCharCodes(
+            base64Decode(envelope.payloadBase64!),
+          );
+          return payload.contains('"reason":"heartbeat"');
+        }),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'legacy direct-message payload still decodes as a normal message',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+      final aliceContactForBob = alice.contacts.single;
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'legacy body');
+      await bob.pollNow();
+
+      final received = bob.messagesFor(bobContactForAlice.deviceId).single;
+      expect(received.body, 'legacy body');
+      expect(received.replyToMessageId, isNull);
+      expect(received.replySnippet, isNull);
+    },
+  );
+
+  testWidgets('group details show role labels and scoped controls', (
+    tester,
+  ) async {
+    late MessengerController alice;
+    late MessengerController bob;
+    late MessengerController carol;
+    late GroupRecord group;
+
+    await tester.runAsync(() async {
+      final relayClient = _FakeRelayClient();
+      alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      carol = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+      );
+
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      final bobContact = alice.contacts.firstWhere(
+        (contact) => contact.deviceId == bob.identity!.deviceId,
+      );
+      final carolContact = alice.contacts.firstWhere(
+        (contact) => contact.deviceId == carol.identity!.deviceId,
+      );
+      group = await alice.createGroup(
+        title: 'Role UI',
+        members: [bobContact, carolContact],
+        adminDeviceIds: [bob.identity!.deviceId],
+        moderatorDeviceIds: [carol.identity!.deviceId],
+      );
+      await bob.pollNow();
+    });
+
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: app.GroupDetailsDialog(
+            controller: alice,
+            palette: app.ConestPalette(),
+            group: group,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Owner'), findsOneWidget);
+    expect(find.text('Admin'), findsOneWidget);
+    expect(find.text('Moderator'), findsOneWidget);
+    expect(find.byTooltip('Change role'), findsNWidgets(2));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: app.GroupDetailsDialog(
+            controller: bob,
+            palette: app.ConestPalette(),
+            group: bob.groups.single,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byTooltip('Change role'), findsNothing);
+    expect(find.byTooltip('Remove member'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('reply-capable direct messages preserve quoted metadata', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+
+    await _pairControllers(alice, bob);
+    final bobContactForAlice = bob.contacts.single;
+    final aliceContactForBob = alice.contacts.single;
+
+    await bob.sendMessage(contact: bobContactForAlice, body: 'original line');
+    await alice.pollNow();
+    final inboundOriginal = alice
+        .messagesFor(aliceContactForBob.deviceId)
+        .single;
+
+    await alice.sendMessage(
+      contact: aliceContactForBob,
+      body: 'reply line',
+      replyTo: inboundOriginal,
+    );
+    await bob.pollNow();
+
+    final receivedReply = bob.messagesFor(bobContactForAlice.deviceId).last;
+    expect(receivedReply.body, 'reply line');
+    expect(receivedReply.replyToMessageId, inboundOriginal.id);
+    expect(receivedReply.replySenderDeviceId, bob.identity!.deviceId);
+    expect(receivedReply.replySnippet, 'original line');
+    expect(receivedReply.hasReplyPreview, isTrue);
+  });
+
+  test(
+    'incoming messages stay unread until the conversation is marked read',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+      final aliceContactForBob = alice.contacts.single;
+
+      await bob.sendMessage(contact: bobContactForAlice, body: 'unread text');
+      await alice.pollNow();
+
+      expect(alice.unreadCountFor(aliceContactForBob.deviceId), 1);
+      expect(
+        alice.isUnreadMessage(
+          aliceContactForBob.deviceId,
+          alice.messagesFor(aliceContactForBob.deviceId).single,
+        ),
+        isTrue,
+      );
+
+      await alice.markConversationRead(aliceContactForBob.deviceId);
+
+      expect(alice.unreadCountFor(aliceContactForBob.deviceId), 0);
+      expect(
+        alice.isUnreadMessage(
+          aliceContactForBob.deviceId,
+          alice.messagesFor(aliceContactForBob.deviceId).single,
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'markConversationReadThroughMessage only clears unread messages through the visible cutoff',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+      final aliceContactForBob = alice.contacts.single;
+
+      await bob.sendMessage(contact: bobContactForAlice, body: 'one');
+      await bob.sendMessage(contact: bobContactForAlice, body: 'two');
+      await bob.sendMessage(contact: bobContactForAlice, body: 'three');
+      await alice.pollNow();
+      await bob.pollNow();
+
+      final aliceMessages = alice.messagesFor(aliceContactForBob.deviceId);
+      expect(alice.unreadCountFor(aliceContactForBob.deviceId), 3);
+
+      await alice.markConversationReadThroughMessage(
+        aliceContactForBob.deviceId,
+        aliceMessages[1],
+      );
+
+      expect(alice.unreadCountFor(aliceContactForBob.deviceId), 1);
+      expect(
+        alice.isUnreadMessage(aliceContactForBob.deviceId, aliceMessages[0]),
+        isFalse,
+      );
+      expect(
+        alice.isUnreadMessage(aliceContactForBob.deviceId, aliceMessages[1]),
+        isFalse,
+      );
+      expect(
+        alice.isUnreadMessage(aliceContactForBob.deviceId, aliceMessages[2]),
+        isTrue,
+      );
+    },
+  );
+
+  test('read receipts upgrade delivered outbound messages to read', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+
+    await _pairControllers(alice, bob);
+    final bobContactForAlice = bob.contacts.single;
+    final aliceContactForBob = alice.contacts.single;
+
+    await alice.sendMessage(contact: aliceContactForBob, body: 'first');
+    await alice.sendMessage(contact: aliceContactForBob, body: 'second');
+    await bob.pollNow();
+    await alice.pollNow();
+
+    var aliceMessages = alice.messagesFor(aliceContactForBob.deviceId);
+    expect(aliceMessages[0].state, DeliveryState.delivered);
+    expect(aliceMessages[1].state, DeliveryState.delivered);
+
+    final bobMessages = bob.messagesFor(bobContactForAlice.deviceId);
+    await bob.markConversationReadThroughMessage(
+      bobContactForAlice.deviceId,
+      bobMessages.last,
+    );
+    await alice.pollNow();
+
+    aliceMessages = alice.messagesFor(aliceContactForBob.deviceId);
+    expect(aliceMessages[0].state, DeliveryState.read);
+    expect(aliceMessages[1].state, DeliveryState.read);
+  });
+
+  test(
+    "debug suppress-read-receipts toggle keeps sending only delivery acknowledgements",
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+
+      await _pairControllers(alice, bob);
+      final bobContactForAlice = bob.contacts.single;
+      final aliceContactForBob = alice.contacts.single;
+
+      await bob.updateSuppressReadReceipts(true);
+
+      await alice.sendMessage(contact: aliceContactForBob, body: 'no read');
+      await bob.pollNow();
+      await alice.pollNow();
+
+      var aliceMessage = alice.messagesFor(aliceContactForBob.deviceId).single;
+      expect(aliceMessage.state, DeliveryState.delivered);
+
+      final bobMessage = bob.messagesFor(bobContactForAlice.deviceId).single;
+      await bob.markConversationReadThroughMessage(
+        bobContactForAlice.deviceId,
+        bobMessage,
+      );
+      await alice.pollNow();
+
+      aliceMessage = alice.messagesFor(aliceContactForBob.deviceId).single;
+      expect(aliceMessage.state, DeliveryState.delivered);
+    },
+  );
+}

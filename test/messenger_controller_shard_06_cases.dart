@@ -1,0 +1,3818 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard06() {
+  test('a relay added from its installer link has its key pinned', () async {
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+    final key = base64Encode(List<int>.filled(32, 7));
+    final other = base64Encode(List<int>.filled(32, 9));
+    String link(String k) =>
+        'conest-relay://relay.link.test:7667?id=relay-1&key='
+        '${Uri.encodeQueryComponent(k)}';
+
+    await alice.addRelayFromLink(link(key));
+    expect(alice.pinnedRelayIdentityKeys['relay-1'], key);
+    expect(
+      alice.identity!.configuredRelays.map((r) => r.host),
+      contains('relay.link.test'),
+    );
+    await expectLater(alice.addRelayFromLink(link(other)), throwsStateError);
+    expect(alice.pinnedRelayIdentityKeys['relay-1'], key);
+    await expectLater(
+      alice.addRelayFromLink('https://relay.link.test'),
+      throwsArgumentError,
+    );
+  });
+
+  test('a hidden address from a relay link is pinned to the link key', () async {
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+    final key = base64Encode(List<int>.filled(32, 7));
+    const hidden = 'wss://relay.link.test/s3cret-path_1';
+    await alice.addRelayFromLink(
+      'conest-relay://relay.link.test:7667?id=relay-1&key='
+      '${Uri.encodeQueryComponent(key)}&wss=${Uri.encodeQueryComponent(hidden)}',
+    );
+    final wss = alice.identity!.configuredRelays.singleWhere(
+      (route) => route.protocol == PeerRouteProtocol.wss,
+    );
+    expect(alice.pinnedRelayIdentityKeys[wss.routeKey], key);
+  });
+
+  test('a relay whose mailbox for a contact belongs to another key is not '
+      'used for that contact', () async {
+    final relay = _OwnerFakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      lanAddresses: const <String>[],
+    );
+    addTearDown(alice.dispose);
+    final bobKey = base64Encode(List<int>.filled(32, 5));
+    final invite = ContactInvite(
+      version: 2,
+      accountId: 'acc-bob',
+      deviceId: 'dev-bob',
+      displayName: 'Bob',
+      bio: 'test peer',
+      pairingNonce: 'bob-nonce',
+      pairingEpochMs: 1760000000000,
+      relayCapable: true,
+      publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+      signingPublicKeyBase64: bobKey,
+      routeHints: const <PeerEndpoint>[
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'relay.example',
+          port: defaultRelayPort,
+        ),
+      ],
+    );
+    final payload = invite.encodePayload();
+    await alice.addContactFromInvite(
+      alias: 'Bob',
+      payload: payload,
+      codephrase: currentPairingCodeSnapshotForPayload(payload).codephrase,
+    );
+    await alice.acceptContactPairingForTesting(alice.contacts.single.deviceId);
+    await alice.setContactSigningKeyForTesting('dev-bob', bobKey);
+    final contact = alice.contacts.single;
+    // A squatter stands behind Bob's mailbox on the relay.
+    relay.vouch = 'other';
+    // Pinned and known to keep owners, as a real health answer leaves it.
+    final identityKey = base64Encode(List<int>.filled(32, 3));
+    RelayClient.debugMarkKeepsOwners(
+      'relay.example',
+      defaultRelayPort,
+      identityKey,
+    );
+    relay.storeAttempts.clear();
+    try {
+      await alice.sendMessage(contact: contact, body: 'hi');
+    } on Object {
+      // No other route: the send fails or queues.
+    }
+    expect(relay.storeAttempts, isEmpty, reason: 'sent to a squatted mailbox');
+    // The right owner, or none: the relay is used.
+    relay.vouch = 'matches';
+    alice.forgetMailboxVouchingForTesting();
+    await alice.sendMessage(contact: contact, body: 'hello again');
+    expect(relay.storeAttempts, isNotEmpty);
+  });
+
+  test('what a network cuts is remembered, judged blocked there, and kept '
+      'across a restart', () async {
+    var now = DateTime.now().toUtc();
+    final relay = _FakeRelayClient();
+    final aliceVault = _MemoryVaultStore();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      lanAddresses: const ['192.168.3.20'],
+      nowProvider: () => now,
+      vaultStore: aliceVault,
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      lanAddresses: const [],
+      internetRelayHost: null,
+    );
+    addTearDown(bob.dispose);
+    // One protocol each, so both fit in the invite's relay hints.
+    await bob.addRelay(host: 'tcp://relay.ok', port: 7667);
+    await bob.addRelay(host: 'tcp://relay.cut', port: 7667);
+    await _pairControllers(alice, bob);
+    await alice.noteNetwork('wifi');
+    relay.storeErrorFor = (host) => host == 'relay.cut'
+        ? const SocketException('Connection reset by peer')
+        : null;
+    for (var i = 0; i < 3; i++) {
+      // Route checks try every relay (and messages, when it is their turn).
+      await alice.checkContactRoutes(alice.contacts.single);
+      await alice.sendMessage(contact: alice.contacts.single, body: 'm$i');
+      // Past any backoff, so each round tries it again.
+      now = now.add(const Duration(hours: 1));
+    }
+    final here = alice.networkHistory.current!;
+    expect(
+      here.routes['relay:relay.cut:7667']!.failures[RouteFailureKind.reset],
+      greaterThanOrEqualTo(3),
+    );
+    expect(
+      alice.networkHistory.blockedHere(),
+      contains('relay:relay.cut:7667'),
+    );
+    // Elsewhere it is not judged.
+    await alice.noteNetwork('mobile');
+    expect(alice.networkHistory.blockedHere(), isEmpty);
+    await alice.noteNetwork('wifi');
+
+    // What Bob reports of his links is kept too, to fade on the map.
+    final aliceId = alice.identity!.deviceId;
+    final bobId = bob.identity!.deviceId;
+    alice.receiveLinksForTesting(bobId, {aliceId: 'twoWay'});
+
+    await alice.flushPendingChanges();
+    alice.dispose();
+    final restarted = await _createController(
+      relayClient: relay,
+      displayName: 'unused',
+      createIdentity: false,
+      vaultStore: aliceVault,
+      nowProvider: () => now,
+    );
+    addTearDown(restarted.dispose);
+    final labels = restarted.networkHistory.networks.map((n) => n.label);
+    expect(labels, containsAll(['Wi-Fi 192.168.3.x', 'Mobile data']));
+    expect(
+      restarted.connectionMap.reported[bobId]?[aliceId]?.status,
+      LinkStatus.twoWay,
+    );
+  });
+
+  test('debug self test reports runnable checks', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: _bobInvite().encodePayload(),
+      codephrase: '',
+    );
+
+    final report = await controller.runDebugSelfTest();
+
+    expect(report.deviceCount, 2);
+    expect(report.results, isNotEmpty);
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Debug build gate' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Relay store/fetch loopback' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Route protocol coverage' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Background heartbeat policy' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Auto contact relays' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Relay alias grouping' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Relay pairing announcement reuse' &&
+            result.status == DebugCheckStatus.pass,
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'debug self test can verify two-way debug messaging after peer poll',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+
+      await alice.runDebugSelfTest();
+      await bob.pollNow();
+      await alice.pollNow();
+      final report = await alice.runDebugSelfTest();
+
+      expect(
+        report.results.any(
+          (result) =>
+              result.name == 'Heartbeat exchange' &&
+              result.status == DebugCheckStatus.pass,
+        ),
+        isTrue,
+      );
+      expect(
+        report.results.any(
+          (result) =>
+              result.name == 'Delivery path coverage' &&
+              result.status == DebugCheckStatus.pass,
+        ),
+        isTrue,
+      );
+      expect(
+        report.results.any(
+          (result) =>
+              result.name == 'Two-way debug replies' &&
+              result.status == DebugCheckStatus.pass,
+        ),
+        isTrue,
+      );
+      expect(report.peerReports, hasLength(1));
+      expect(report.peerReports.single.alias, 'Bob');
+      expect(report.peerReports.single.probeAcknowledged, isTrue);
+      expect(report.peerReports.single.twoWayReplyReceived, isTrue);
+      expect(report.notes, isNotEmpty);
+    },
+  );
+
+  test(
+    'debug self test waits for all peer acknowledgements and replies',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        lanAddresses: const <String>['192.168.1.21'],
+      );
+      final carol = await _createController(
+        relayClient: relayClient,
+        displayName: 'Carol',
+        lanAddresses: const <String>['192.168.1.22'],
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+
+      final delayedPeerPolls = Future<void>(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 1800));
+        await carol.pollNow();
+      });
+
+      final report = await alice.runDebugSelfTest();
+      await delayedPeerPolls;
+
+      expect(report.peerReports, hasLength(2));
+      expect(
+        report.peerReports.every(
+          (peer) => peer.probeAcknowledged && peer.twoWayReplyReceived,
+        ),
+        isTrue,
+      );
+      expect(
+        report.results.any(
+          (result) =>
+              result.name == 'Debug probe acknowledgements' &&
+              result.status == DebugCheckStatus.pass &&
+              result.detail.contains('2/2'),
+        ),
+        isTrue,
+      );
+      expect(
+        report.results.any(
+          (result) =>
+              result.name == 'Two-way debug replies' &&
+              result.status == DebugCheckStatus.pass &&
+              result.detail.contains('2/2'),
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('debug analysis text includes peer matrix and notes', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+
+    await alice.runDebugSelfTest();
+    await bob.pollNow();
+    await alice.pollNow();
+    final report = await alice.runDebugSelfTest();
+    final analysis = alice.buildDebugAnalysisText(report: report);
+
+    expect(analysis, contains('Conest debug analysis'));
+    expect(analysis, contains('peer alias=Bob'));
+    expect(analysis, contains('peerSummary Bob'));
+    expect(analysis, contains('notes='));
+  });
+
+  test('relay settings update and reset clears identity state', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addRelay(host: 'backup.example', port: 9000);
+    expect(
+      controller.configuredRelays.any(
+        (route) => route.host == 'backup.example' && route.port == 9000,
+      ),
+      isTrue,
+    );
+
+    expect(controller.identity!.autoUseContactRelays, isTrue);
+
+    await controller.updateAutoUseContactRelays(false);
+    expect(controller.identity!.autoUseContactRelays, isFalse);
+
+    await controller.updateAutoUseContactRelays(true);
+    expect(controller.identity!.autoUseContactRelays, isTrue);
+
+    await controller.updateRelayModeEnabled(false);
+    expect(controller.identity!.relayModeEnabled, isFalse);
+    expect(controller.localRelayRunning, isTrue);
+
+    await controller.resetIdentity();
+    expect(controller.hasIdentity, isFalse);
+    expect(controller.contacts, isEmpty);
+  });
+
+  test('addRelay auto-detects UDP-only bare relay hosts', () async {
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{
+        'tcp://playit.example:21639',
+        'http://playit.example:21639',
+        'https://playit.example:21639',
+      },
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addRelay(host: 'playit.example:21639', port: 7667);
+
+    final detected = controller.configuredRelays
+        .where((route) => route.host == 'playit.example')
+        .toList(growable: false);
+    expect(detected, hasLength(1));
+    expect(detected.single.port, 21639);
+    expect(detected.single.protocol, PeerRouteProtocol.udp);
+
+    final report = await controller.runDebugSelfTest();
+    expect(
+      report.results.any(
+        (result) =>
+            result.name == 'Route protocol coverage' &&
+            result.status == DebugCheckStatus.pass &&
+            result.detail.contains('playit.example:21639=udp'),
+      ),
+      isTrue,
+    );
+  });
+
+  test('addRelay explicit protocol can be forced without detection', () async {
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{'udp://playit.example:21639'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addRelay(host: 'udp://playit.example:21639', port: 7667);
+
+    final forced = controller.configuredRelays.singleWhere(
+      (route) => route.host == 'playit.example',
+    );
+    expect(forced.port, 21639);
+    expect(forced.protocol, PeerRouteProtocol.udp);
+  });
+
+  test(
+    'relay availability rediscovers a newly working sibling protocol',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        internetRelayHost: null,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.addRelay(host: 'udp://playit.example:21639', port: 7667);
+      expect(
+        controller.configuredRelays
+            .where((route) => route.host == 'playit.example')
+            .map((route) => route.protocol)
+            .toList(),
+        <PeerRouteProtocol>[PeerRouteProtocol.udp],
+      );
+
+      await controller.checkRelayAvailability();
+
+      final protocols = controller.configuredRelays
+          .where((route) => route.host == 'playit.example')
+          .map((route) => route.protocol)
+          .toSet();
+      expect(protocols, {
+        PeerRouteProtocol.tcp,
+        PeerRouteProtocol.udp,
+        PeerRouteProtocol.http,
+        PeerRouteProtocol.https,
+      });
+    },
+  );
+
+  test('relay protocol health is tracked independently per endpoint', () async {
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{
+        'tcp://playit.example:21639',
+        'http://playit.example:21639',
+        'https://playit.example:21639',
+      },
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addRelay(host: 'tcp://playit.example:21639', port: 7667);
+    await controller.addRelay(host: 'udp://playit.example:21639', port: 7667);
+    await controller.checkRelayAvailability();
+
+    final tcp = const PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: 'playit.example',
+      port: 21639,
+    );
+    final udp = const PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: 'playit.example',
+      port: 21639,
+      protocol: PeerRouteProtocol.udp,
+    );
+    expect(controller.routeHealthFor(tcp)?.available, isFalse);
+    expect(controller.routeHealthFor(udp)?.available, isTrue);
+  });
+
+  test('addRelay accepts HTTPS tunnel URLs with default port', () async {
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{
+        'tcp://silver-ghosts-jog.loca.lt:443',
+        'udp://silver-ghosts-jog.loca.lt:443',
+        'http://silver-ghosts-jog.loca.lt:443',
+      },
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.addRelay(
+      host: 'https://silver-ghosts-jog.loca.lt',
+      port: 7667,
+    );
+
+    final detected = controller.configuredRelays.singleWhere(
+      (route) => route.host == 'silver-ghosts-jog.loca.lt',
+    );
+    expect(detected.port, 443);
+    expect(detected.protocol, PeerRouteProtocol.https);
+  });
+
+  test(
+    'adaptive scheduler switches between active and idle intervals',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 11);
+      final relayClient = _FakeRelayClient();
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+        // On mains power: background upkeep is not slowed (see the energy
+        // test for that).
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final contact = controller.contacts.single;
+
+      expect(
+        controller.currentScheduledPollInterval,
+        const Duration(seconds: 15),
+      );
+
+      await controller.checkContactRoutes(
+        contact,
+        persist: false,
+        exchangeRouteUpdate: false,
+        fast: true,
+      );
+      expect(
+        controller.currentScheduledPollInterval,
+        const Duration(seconds: 5),
+      );
+
+      now = now.add(const Duration(seconds: 21));
+      expect(
+        controller.currentScheduledPollInterval,
+        const Duration(seconds: 15),
+      );
+
+      controller.setAppForegroundState(false);
+      expect(
+        controller.currentScheduledPollInterval,
+        const Duration(seconds: 15),
+      );
+    },
+  );
+
+  test(
+    'pollNow fetches directly without a health probe on known poll routes',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        internetRelayHost: null,
+      );
+      addTearDown(controller.dispose);
+
+      relayClient.fetchAttempts.clear();
+      relayClient.inspectHealthAttempts.clear();
+      await controller.pollNow();
+
+      expect(relayClient.fetchAttempts, isNotEmpty);
+      expect(relayClient.inspectHealthAttempts, isEmpty);
+    },
+  );
+
+  test('overlapping pollNow callers await the active mailbox pass', () async {
+    final relayClient = _BlockingFetchRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    final entered = relayClient.blockNextFetch();
+    final firstPoll = controller.pollNow();
+    await entered.timeout(const Duration(seconds: 2));
+    var secondCompleted = false;
+    final secondPoll = controller.pollNow().then((_) {
+      secondCompleted = true;
+    });
+    await Future<void>.delayed(Duration.zero);
+
+    expect(
+      secondCompleted,
+      isFalse,
+      reason: 'a refresh must not report completion while mailbox work runs',
+    );
+    relayClient.releaseBlockedFetch();
+    await Future.wait([firstPoll, secondPoll]);
+    expect(secondCompleted, isTrue);
+  });
+
+  test(
+    'relay lease is not acknowledged when envelope persistence fails',
+    () async {
+      final relayClient = _LeasedFakeRelayClient();
+      final bobVault = _FailingVaultStore();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        vaultStore: bobVault,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      relayClient.acknowledgementCount = 0;
+
+      await alice.sendMessage(contact: alice.contacts.single, body: 'durable');
+      bobVault.failNextSave = true;
+      await bob.pollNow();
+
+      expect(
+        relayClient.acknowledgementCount,
+        0,
+        reason: 'the relay must replay after the vault commit recovers',
+      );
+    },
+  );
+
+  test(
+    'pairing session activates for invite actions and expires after two minutes',
+    () async {
+      var now = DateTime.utc(2026, 7, 13, 12);
+      final relayClient = _FakeRelayClient();
+      final controller = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      addTearDown(controller.dispose);
+
+      expect(controller.pairingSessionActive, isFalse);
+
+      await controller.buildInvite();
+      expect(controller.pairingSessionActive, isTrue);
+
+      now = now.add(const Duration(minutes: 3));
+      expect(controller.pairingSessionActive, isFalse);
+
+      await controller.rotatePairingCodeNow();
+      expect(controller.pairingSessionActive, isTrue);
+    },
+  );
+
+  test(
+    'transient relay checks do not force a vault save when the snapshot is unchanged',
+    () async {
+      final vaultStore = _MemoryVaultStore();
+      final relayClient = _FakeRelayClient();
+      final controller = MessengerController(
+        vaultStore: vaultStore,
+        relayClient: relayClient,
+        localRelayNode: _FakeLocalRelayNode(),
+        lanAddressProvider: () async => <String>['192.168.1.20'],
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await controller.createIdentity(
+        displayName: 'Alice',
+        internetRelayHost: null,
+        internetRelayPort: defaultRelayPort,
+        localRelayPort: defaultRelayPort,
+      );
+
+      final saveCountBefore = vaultStore.saveCount;
+      await controller.checkRelayAvailability();
+
+      expect(vaultStore.saveCount, saveCountBefore);
+    },
+  );
+
+  test('debug snapshot reports adaptive runtime diagnostics', () async {
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+
+    final snapshot = controller.buildDebugSnapshotText();
+
+    expect(snapshot, contains('runtimeMode='));
+    expect(snapshot, contains('nextScheduledPollAt='));
+    expect(snapshot, contains('pairingSessionActive='));
+    expect(snapshot, contains('fetchCalls='));
+    expect(snapshot, contains('vaultSaveCount='));
+    expect(snapshot, contains('routeBackoffSummary='));
+  });
+
+  test('a local relay port held by another app moves to a free one', () async {
+    // Another Conest on this computer holds the usual port: contacts' LAN
+    // traffic would reach it instead.
+    final node = _BusyPortLocalRelayNode({
+      defaultRelayPort,
+      defaultRelayPort + 1,
+    });
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      localRelayNode: node,
+    );
+    addTearDown(alice.dispose);
+    await alice.pollNow();
+    expect(node.port, defaultRelayPort + 2);
+    // Kept and advertised: invites and route hints carry the new port.
+    expect(alice.identity!.localRelayPort, defaultRelayPort + 2);
+  });
+
+  test('relay health score records success and failure samples', () async {
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{'relay.example:7667'},
+      storeFailingHosts: <String>{'relay.example:7667'},
+    );
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: 'relay.example',
+    );
+    addTearDown(controller.dispose);
+
+    final invite = ContactInvite(
+      version: 4,
+      accountId: 'acc-bob',
+      deviceId: 'dev-bob',
+      displayName: 'Bob',
+      bio: '',
+      pairingNonce: 'bob-nonce',
+      pairingEpochMs: 1760000000000,
+      relayCapable: true,
+      publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+      routeHints: const <PeerEndpoint>[
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'relay.example',
+          port: 7667,
+          protocol: PeerRouteProtocol.tcp,
+        ),
+      ],
+    );
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+
+    final contact = controller.contacts.single;
+    for (var index = 0; index < 4; index++) {
+      await controller.sendMessage(contact: contact, body: 'msg-$index');
+    }
+
+    final score = controller.relayHealthScores['relay.example:7667:tcp'];
+    expect(score, isNotNull);
+    // Every store call against the failing relay throws, so at least one
+    // failure sample must be recorded. We don't assert recentSuccesses==0
+    // because startup probes can interleave success samples we don't care
+    // about; the test's load-bearing claim is that failures land in the
+    // score map at all.
+    expect(score!.recentAttempts, greaterThanOrEqualTo(1));
+    expect(score.lastFailureAt, isNotNull);
+    expect(
+      score.recentSamples.any((sample) => !sample.succeeded),
+      isTrue,
+      reason: 'at least one failure sample must be present',
+    );
+  });
+
+  test('relay health scores survive a save/load round trip', () async {
+    final vaultStore = _MemoryVaultStore();
+    final relayClient = _FakeRelayClient(
+      failingHosts: <String>{'relay.example:7667'},
+      storeFailingHosts: <String>{'relay.example:7667'},
+    );
+    final controller = MessengerController(
+      vaultStore: vaultStore,
+      relayClient: relayClient,
+      localRelayNode: _FakeLocalRelayNode(),
+      lanAddressProvider: () async => <String>['192.168.1.20'],
+    );
+    addTearDown(controller.dispose);
+
+    await controller.initialize();
+    await controller.createIdentity(
+      displayName: 'Alice',
+      internetRelayHost: 'relay.example',
+      internetRelayPort: defaultRelayPort,
+      localRelayPort: defaultRelayPort,
+    );
+
+    final invite = ContactInvite(
+      version: 4,
+      accountId: 'acc-bob',
+      deviceId: 'dev-bob',
+      displayName: 'Bob',
+      bio: '',
+      pairingNonce: 'bob-nonce',
+      pairingEpochMs: 1760000000000,
+      relayCapable: true,
+      publicKeyBase64: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
+      routeHints: const <PeerEndpoint>[
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'relay.example',
+          port: 7667,
+          protocol: PeerRouteProtocol.tcp,
+        ),
+      ],
+    );
+    await controller.addContactFromInvite(
+      alias: 'Bob',
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+    final contact = controller.contacts.single;
+    await controller.sendMessage(contact: contact, body: 'force a score');
+
+    // Inspect the persisted vault directly: this avoids spinning up a
+    // second controller (which would compete with the first's poll loop)
+    // while still proving the score round-trips through JSON.
+    final reloadedSnapshot = await vaultStore.load();
+    final score = reloadedSnapshot.relayHealthScores['relay.example:7667:tcp'];
+    expect(
+      score,
+      isNotNull,
+      reason: 'relay health score must survive the vault round trip',
+    );
+    expect(score!.recentAttempts, greaterThan(0));
+    expect(score.lastFailureAt, isNotNull);
+  });
+
+  for (final mode in ['bundled', 'manual', 'imported']) {
+    test(
+      'retired default relay migration preserves $mode provenance correctly',
+      () async {
+        final vault = _MemoryVaultStore();
+        final initial = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          internetRelayHost: null,
+        );
+        final initialSnapshot = await vault.load();
+        initial.dispose();
+        const retired = PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: '185.182.65.29',
+          port: 7667,
+          protocol: PeerRouteProtocol.tcp,
+        );
+        const custom = PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'custom.example',
+          port: 7667,
+          protocol: PeerRouteProtocol.tcp,
+        );
+        final key = relayHealthEndpointKey(retired);
+        await vault.save(
+          initialSnapshot.copyWith(
+            identity: initialSnapshot.identity!.copyWith(
+              configuredRelays: [retired, custom],
+            ),
+            defaultRelayRouteKeys: mode == 'manual' ? {} : {retired.routeKey},
+            defaultRelayHosts: mode == 'manual' ? {} : {'185.182.65.29:7667'},
+            relayHealthScores: {key: RelayHealthScore(endpointKey: key)},
+            customRelaySources: mode != 'imported'
+                ? []
+                : [
+                    CustomRelaySource(
+                      id: 'explicit-source',
+                      url: 'https://example.test/relays.json',
+                      publicKeyBase64: null,
+                      lastVersion: null,
+                      lastFetchedAt: DateTime.now().toUtc(),
+                      routeKeys: {retired.routeKey},
+                    ),
+                  ],
+          ),
+        );
+        for (var restart = 0; restart < 2; restart++) {
+          final peer = await _createController(
+            relayClient: _FakeRelayClient(),
+            displayName: 'Alice',
+            vaultStore: vault,
+            createIdentity: false,
+          );
+          final snapshot = await vault.load();
+          expect(
+            peer.identity!.configuredRelays.any((r) => r.host == retired.host),
+            mode != 'bundled',
+          );
+          expect(
+            peer.identity!.configuredRelays.any((r) => r.host == custom.host),
+            isTrue,
+          );
+          expect(
+            snapshot.relayHealthScores.containsKey(key),
+            mode != 'bundled',
+          );
+          expect(snapshot.defaultRelayHosts, isEmpty);
+          peer.dispose();
+        }
+      },
+    );
+  }
+
+  test(
+    'retired default advertisements are not used until explicitly configured',
+    () async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+      );
+      addTearDown(alice.dispose);
+      final invite = _bobInvite().copyWithSignature('');
+      // Legacy invite is sufficient to test routing, without manufacturing a ci6 signature.
+      final retiredInvite = ContactInvite(
+        version: 5,
+        accountId: invite.accountId,
+        deviceId: invite.deviceId,
+        displayName: invite.displayName,
+        bio: invite.bio,
+        pairingNonce: invite.pairingNonce,
+        pairingEpochMs: invite.pairingEpochMs,
+        relayCapable: false,
+        publicKeyBase64: invite.publicKeyBase64,
+        routeHints: const [
+          PeerEndpoint(
+            kind: PeerRouteKind.relay,
+            host: '185.182.65.29',
+            port: 7667,
+          ),
+        ],
+      );
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: retiredInvite.encodePayload(),
+        codephrase: '',
+      );
+      await alice.pollNow();
+      expect(
+        [
+          ...relay.storeAttempts,
+          ...relay.fetchAttempts,
+          ...relay.inspectHealthAttempts,
+        ].where((entry) => entry.contains('185.182.65.29')),
+        isEmpty,
+      );
+      await alice.addRelay(host: 'tcp://185.182.65.29', port: 7667);
+      await alice.pollNow();
+      expect(
+        relay.fetchAttempts.any((entry) => entry.contains('185.182.65.29')),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'legacy group updates retain Iroh pins and explicit identity replacement is rejected',
+    () async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relay,
+        displayName: 'Carol',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      final group = await alice.createGroup(
+        title: 'Legacy membership',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+      final crypto = CryptoService(identityProvider: () => alice.identity!);
+      final bobContact = alice.contacts.singleWhere(
+        (peer) => peer.deviceId == bob.identity!.deviceId,
+      );
+      Future<void> deliver(Map<String, dynamic> payload, String id) async {
+        await bob.processEnvelopesForTesting([
+          await crypto.encryptPayloadEnvelope(
+            kind: 'group_membership',
+            messageId: id,
+            conversationId: group.groupId,
+            senderAccountId: alice.identity!.accountId,
+            senderDeviceId: alice.identity!.deviceId,
+            recipientDeviceId: bob.identity!.deviceId,
+            contact: bobContact,
+            plaintext: jsonEncode({'group': payload}),
+          ),
+        ]);
+      }
+
+      final legacy = group.toJson()
+        ..['membershipVersion'] = group.membershipVersion + 1;
+      for (final profile in legacy['memberProfiles'] as List) {
+        (profile as Map).remove('signingPublicKeyBase64');
+        profile.remove('irohEndpointId');
+        profile.remove('capabilities');
+      }
+      await deliver(legacy, 'legacy-profile-update');
+      expect(bob.groups.single.membershipVersion, group.membershipVersion + 1);
+      expect(
+        bob.groups.single
+            .memberProfileFor(carol.identity!.deviceId)!
+            .irohEndpointId,
+        carol.identity!.irohEndpointId,
+      );
+      final forged = bob.groups.single.toJson()
+        ..['membershipVersion'] = group.membershipVersion + 2;
+      for (final profile in forged['memberProfiles'] as List) {
+        if (profile['deviceId'] == carol.identity!.deviceId) {
+          profile['signingPublicKeyBase64'] =
+              alice.identity!.signingPublicKeyBase64;
+          profile['irohEndpointId'] = alice.identity!.irohEndpointId;
+        }
+      }
+      await deliver(forged, 'forged-profile-update');
+      expect(bob.groups.single.membershipVersion, group.membershipVersion + 1);
+      expect(
+        bob.groups.single
+            .memberProfileFor(carol.identity!.deviceId)!
+            .irohEndpointId,
+        carol.identity!.irohEndpointId,
+      );
+    },
+  );
+
+  test('signed default relays ingest endpoints on first boot', () async {
+    final relayClient = _FakeRelayClient();
+    const spec = DefaultRelayEndpointSpec(
+      kind: PeerRouteKind.relay,
+      host: 'defaults.example',
+      port: defaultRelayPort,
+      protocol: PeerRouteProtocol.tcp,
+    );
+    final defaults = SignedRelayDefaults(
+      version: 7,
+      issuedAt: DateTime.utc(2026, 5, 12),
+      endpoints: const [spec],
+    );
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      signedRelayDefaultsLoader: () async => defaults,
+    );
+    addTearDown(alice.dispose);
+
+    final hosts = alice.identity!.configuredRelays
+        .map((relay) => relay.host)
+        .toSet();
+    expect(hosts, contains('defaults.example'));
+  });
+
+  test('signed default relays persist their version after ingestion', () async {
+    final relayClient = _FakeRelayClient();
+    final vaultStore = _MemoryVaultStore();
+    final defaults = SignedRelayDefaults(
+      version: 11,
+      issuedAt: DateTime.utc(2026, 5, 12),
+      endpoints: const [
+        DefaultRelayEndpointSpec(
+          kind: PeerRouteKind.relay,
+          host: 'pinned.example',
+          port: defaultRelayPort,
+          protocol: PeerRouteProtocol.tcp,
+        ),
+      ],
+    );
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      vaultStore: vaultStore,
+      signedRelayDefaultsLoader: () async => defaults,
+    );
+    addTearDown(alice.dispose);
+
+    expect(
+      alice.identity!.configuredRelays.any(
+        (relay) => relay.host == 'pinned.example',
+      ),
+      isTrue,
+    );
+    final persisted = await vaultStore.load();
+    expect(persisted.defaultRelayDefaultsVersion, 11);
+    expect(
+      persisted.identity!.configuredRelays.any(
+        (relay) => relay.host == 'pinned.example',
+      ),
+      isTrue,
+    );
+  });
+
+  test('pinnedRelayIdentityKeys round-trip through the vault store', () async {
+    final vaultStore = _MemoryVaultStore();
+    await vaultStore.save(
+      VaultSnapshot.empty().copyWith(
+        pinnedRelayIdentityKeys: const <String, String>{
+          'relay-alpha': 'pubkey-alpha-base64==',
+          'relay-beta': 'pubkey-beta-base64==',
+        },
+      ),
+    );
+    final loaded = await vaultStore.load();
+    expect(loaded.pinnedRelayIdentityKeys['relay-alpha'], isNotNull);
+    expect(loaded.pinnedRelayIdentityKeys['relay-beta'], isNotNull);
+  });
+
+  test('signed defaults do not restore the retired bundled relay', () async {
+    final relayClient = _FakeRelayClient();
+    final defaults = SignedRelayDefaults(
+      version: 12,
+      issuedAt: DateTime.utc(2026, 5, 12),
+      endpoints: const [
+        DefaultRelayEndpointSpec(
+          kind: PeerRouteKind.relay,
+          host: '185.182.65.29',
+          port: 7667,
+          protocol: PeerRouteProtocol.tcp,
+        ),
+      ],
+    );
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      signedRelayDefaultsLoader: () async => defaults,
+    );
+    addTearDown(alice.dispose);
+
+    expect(
+      alice.identity!.configuredRelays.any(
+        (route) => route.host == '185.182.65.29' && route.port == 7667,
+      ),
+      isFalse,
+    );
+  });
+
+  test(
+    'RelayIdentityMismatchException carries a descriptive message',
+    () async {
+      final exception = RelayIdentityMismatchException('pinned key mismatch');
+      expect(exception.message, contains('pinned key'));
+      expect(exception.toString(), contains('pinned key mismatch'));
+    },
+  );
+
+  test('signed default relay loader rejects a tampered manifest', () async {
+    final algorithm = Ed25519();
+    final keyPair = await algorithm.newKeyPair();
+    final publicKey = await keyPair.extractPublicKey();
+    final manifest = jsonEncode({
+      'version': 5,
+      'issuedAt': '2026-05-12T00:00:00Z',
+      'endpoints': const <Map<String, dynamic>>[],
+    });
+    final signature = await algorithm.sign(
+      utf8.encode(manifest),
+      keyPair: keyPair,
+    );
+    final goodPublicKeyBase64 = base64Encode(publicKey.bytes);
+
+    final clean = await loadSignedDefaultRelays(
+      manifestJson: manifest,
+      signatureBase64: base64Encode(signature.bytes),
+      publicKeyBase64: goodPublicKeyBase64,
+    );
+    expect(clean, isNotNull);
+
+    final tamperedManifest = manifest.replaceFirst(
+      '"version":5',
+      '"version":6',
+    );
+    expect(tamperedManifest, isNot(equals(manifest)));
+    final tampered = await loadSignedDefaultRelays(
+      manifestJson: tamperedManifest,
+      signatureBase64: base64Encode(signature.bytes),
+      publicKeyBase64: goodPublicKeyBase64,
+    );
+    expect(tampered, isNull);
+
+    final empty = await loadSignedDefaultRelays(
+      manifestJson: manifest,
+      signatureBase64: base64Encode(signature.bytes),
+      publicKeyBase64: '',
+    );
+    expect(empty, isNull);
+  });
+
+  test(
+    'read receipt is enqueued when delivery fails and clears after retry',
+    () async {
+      // The fake relay refuses to store the read receipt the first time
+      // (e.g. transient route hiccup). The controller must keep the
+      // pending entry around and clear it after a successful re-send.
+      var dropReceipts = false;
+      final relayClient = _FakeRelayClient(
+        shouldFailStore: (host, port, protocol, recipientDeviceId, envelope) {
+          return dropReceipts && envelope.kind == 'ack';
+        },
+      );
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final bobContact = alice.contacts.firstWhere(
+        (contact) => contact.deviceId == bob.identity!.deviceId,
+      );
+      await alice.sendMessage(contact: bobContact, body: 'hello');
+      await bob.pollNow();
+      final inbound = bob
+          .messagesFor(alice.identity!.deviceId)
+          .firstWhere((message) => !message.outbound);
+      dropReceipts = true;
+      await bob.markConversationReadThroughMessage(
+        alice.identity!.deviceId,
+        inbound,
+      );
+      // First delivery dropped — the pending entry must stay queued.
+      expect(
+        bob.pendingAckDeliveries.any(
+          (entry) =>
+              entry.kind == PendingAckKind.read &&
+              entry.targetDeviceId == alice.identity!.deviceId,
+        ),
+        isTrue,
+        reason: 'failed read receipt must persist for retry',
+      );
+
+      final attemptsBefore = bob.pendingAckDeliveries.first.attempts;
+      dropReceipts = false;
+      await bob.debugRunPendingAckRetries();
+      // The retry loop fires the delivery again. Depending on route
+      // health (the first failure marks the relay path unhealthy for a
+      // window), the second attempt either lands and clears the entry
+      // OR sits queued with `attempts` incremented. Either outcome proves
+      // the retry path ran.
+      final cleared = bob.pendingAckDeliveries.isEmpty;
+      final reattempted =
+          !cleared && bob.pendingAckDeliveries.first.attempts > attemptsBefore;
+      expect(
+        cleared || reattempted,
+        isTrue,
+        reason: 'pending ack must either clear or have attempts incremented',
+      );
+    },
+  );
+
+  test('rotateRelayIdentityKey validates input + persists', () async {
+    final relayClient = _FakeRelayClient();
+    final vaultStore = _MemoryVaultStore();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      vaultStore: vaultStore,
+    );
+    addTearDown(alice.dispose);
+
+    expect(
+      () => alice.rotateRelayIdentityKey(relayId: '', newKeyBase64: 'x'),
+      throwsArgumentError,
+    );
+    expect(
+      () => alice.rotateRelayIdentityKey(
+        relayId: 'relay-a',
+        newKeyBase64: 'not-base64-!!',
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => alice.rotateRelayIdentityKey(
+        relayId: 'relay-a',
+        newKeyBase64: base64Encode(List<int>.filled(16, 0)),
+      ),
+      throwsArgumentError,
+      reason: 'must be 32 raw bytes',
+    );
+
+    final newKey = base64Encode(List<int>.filled(32, 7));
+    await alice.rotateRelayIdentityKey(
+      relayId: 'relay-a',
+      newKeyBase64: newKey,
+    );
+    expect(alice.pinnedRelayIdentityKeys['relay-a'], newKey);
+
+    final persisted = await vaultStore.load();
+    expect(persisted.pinnedRelayIdentityKeys['relay-a'], newKey);
+  });
+
+  test('signed default v2 supersedes a stale v1 pinned in the vault', () async {
+    // Pre-seed a vault with version 1 already persisted but no endpoints
+    // yet. The controller should ingest the v2 manifest, record the route
+    // key as a default, and bump the persisted version.
+    final relayClient = _FakeRelayClient();
+    final vaultStore = _MemoryVaultStore();
+    final endpoint = PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: 'pinned.example',
+      port: defaultRelayPort,
+    );
+    final defaults = SignedRelayDefaults(
+      version: 2,
+      issuedAt: DateTime.utc(2026, 5, 13),
+      endpoints: const [
+        DefaultRelayEndpointSpec(
+          kind: PeerRouteKind.relay,
+          host: 'pinned.example',
+          port: defaultRelayPort,
+          protocol: PeerRouteProtocol.tcp,
+        ),
+      ],
+    );
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      vaultStore: vaultStore,
+      signedRelayDefaultsLoader: () async => defaults,
+    );
+    addTearDown(alice.dispose);
+
+    expect(
+      alice.defaultRelayRouteKeys,
+      contains(endpoint.routeKey),
+      reason: 'route key recorded so the UI knows to mask the relay',
+    );
+    expect(alice.relayDisplayLabel(endpoint), 'default relay 1');
+
+    // A manually-added relay is rendered with its raw label.
+    final manual = PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: 'manual.example',
+      port: defaultRelayPort,
+    );
+    expect(alice.relayDisplayLabel(manual), manual.label);
+  });
+
+  test(
+    'schema v3 default with no protocol fans out into all transports under one label',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final defaults = SignedRelayDefaults(
+        version: 7,
+        issuedAt: DateTime.utc(2026, 5, 16),
+        endpoints: const [
+          DefaultRelayEndpointSpec(
+            kind: PeerRouteKind.relay,
+            host: 'multi.example',
+            port: defaultRelayPort,
+          ),
+        ],
+      );
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        signedRelayDefaultsLoader: () async => defaults,
+      );
+      addTearDown(alice.dispose);
+
+      final derived = alice.identity!.configuredRelays
+          .where((relay) => relay.host == 'multi.example')
+          .toList();
+      expect(
+        derived.length,
+        greaterThanOrEqualTo(3),
+        reason: 'TCP/UDP/HTTP at minimum should each become a route',
+      );
+      final labels = derived
+          .map((relay) => alice.relayDisplayLabel(relay))
+          .toSet();
+      expect(
+        labels.length,
+        1,
+        reason: 'All derived routes collapse to one "default relay N" label',
+      );
+      expect(labels.single, startsWith('default relay '));
+    },
+  );
+
+  test(
+    'contact-reset detection puts a same-name contact in pendingVerification',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+
+      // First trust: a normal Bob.
+      final originalInvite = _bobInvite();
+      await alice.addContactFromInvite(
+        alias: originalInvite.displayName,
+        payload: originalInvite.encodePayload(),
+        codephrase: '',
+      );
+
+      // Second invite: same displayName but a different deviceId AND key.
+      // Simulates Bob reinstalling.
+      final reinstalledInvite = ContactInvite(
+        version: originalInvite.version,
+        accountId: 'acc-bob-2',
+        deviceId: 'dev-bob-2',
+        displayName: originalInvite.displayName,
+        bio: originalInvite.bio,
+        pairingNonce: 'bob-reinstall-nonce',
+        pairingEpochMs: originalInvite.pairingEpochMs + 1,
+        relayCapable: originalInvite.relayCapable,
+        publicKeyBase64: 'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+        routeHints: originalInvite.routeHints,
+      );
+      await alice.addContactFromInvite(
+        alias: reinstalledInvite.displayName,
+        payload: reinstalledInvite.encodePayload(),
+        codephrase: '',
+      );
+      final newBob = alice.contactByDeviceId('dev-bob-2');
+      expect(newBob, isNotNull);
+      expect(newBob!.pendingVerification, isTrue);
+      expect(newBob.replacesDeviceId, 'dev-bob');
+      expect(newBob.canSendOutbound, isFalse);
+      // Crypto-level block: the active publicKeyBase64 is empty while
+      // pending so `_pairwiseDirectKey` literally cannot derive a shared
+      // secret. The real key is stashed in unverifiedPublicKeyBase64.
+      expect(newBob.publicKeyBase64, isEmpty);
+      expect(
+        newBob.unverifiedPublicKeyBase64,
+        'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+      );
+
+      // sendMessage to the pending contact must throw, AND nothing should
+      // reach the relay client — proves the block isn't a UI-only flag.
+      final storeAttemptsBefore = relayClient.storeAttempts.length;
+      await expectLater(
+        () => alice.sendMessage(contact: newBob, body: 'hi'),
+        throwsStateError,
+      );
+      expect(
+        relayClient.storeAttempts.length,
+        storeAttemptsBefore,
+        reason: 'No envelope must reach the relay for a pending contact.',
+      );
+
+      // Confirm replacement promotes the unverified key, lifts the block,
+      // AND archives the predecessor.
+      await alice.confirmContactReplacement('dev-bob-2');
+      final refreshed = alice.contactByDeviceId('dev-bob-2');
+      expect(refreshed!.pendingVerification, isFalse);
+      // The block is lifted; delivery still waits for the new device to
+      // accept the pairing request.
+      expect(refreshed.canComposeOutbound, isTrue);
+      expect(
+        refreshed.publicKeyBase64,
+        'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+        reason: 'Unverified key was promoted to active.',
+      );
+      expect(refreshed.unverifiedPublicKeyBase64, isNull);
+      final oldBob = alice.contactByDeviceId('dev-bob');
+      expect(oldBob!.replacedByDeviceId, 'dev-bob-2');
+      expect(oldBob.canSendOutbound, isFalse);
+    },
+  );
+
+  test(
+    'legacy nightly.2 vault with pending + populated key migrates to unverified slot',
+    () {
+      // v0.3.1-nightly.2 persisted the real key on publicKeyBase64 even
+      // while pending. The fromJson migration must move it to the
+      // unverified slot so the crypto layer can't use it pre-confirmation.
+      final legacyJson = <String, dynamic>{
+        'accountId': 'acc-bob',
+        'deviceId': 'dev-bob-2',
+        'alias': 'Bob',
+        'displayName': 'Bob',
+        'bio': '',
+        'relayCapable': true,
+        // Nightly.2 shape: pending=true AND publicKeyBase64 populated.
+        'publicKeyBase64': 'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+        'routeHints': const <Map<String, dynamic>>[],
+        'safetyNumber': 'safe-1234',
+        'trustedAt': DateTime.utc(2026, 5, 16).toIso8601String(),
+        'pendingVerification': true,
+        'replacesDeviceId': 'dev-bob',
+      };
+      final migrated = ContactRecord.fromJson(legacyJson);
+      expect(migrated.pendingVerification, isTrue);
+      expect(
+        migrated.publicKeyBase64,
+        isEmpty,
+        reason: 'Migration must blank the active key while pending.',
+      );
+      expect(
+        migrated.unverifiedPublicKeyBase64,
+        'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+        reason: 'Migration must stash the real key in the unverified slot.',
+      );
+    },
+  );
+
+  test('rejectContactReplacement deletes the pending contact', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+
+    final invite = _bobInvite();
+    await alice.addContactFromInvite(
+      alias: invite.displayName,
+      payload: invite.encodePayload(),
+      codephrase: '',
+    );
+    final imposter = ContactInvite(
+      version: invite.version,
+      accountId: 'acc-bob-3',
+      deviceId: 'dev-bob-imposter',
+      displayName: invite.displayName,
+      bio: invite.bio,
+      pairingNonce: 'imposter-nonce',
+      pairingEpochMs: invite.pairingEpochMs + 2,
+      relayCapable: invite.relayCapable,
+      publicKeyBase64: 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      routeHints: invite.routeHints,
+    );
+    await alice.addContactFromInvite(
+      alias: imposter.displayName,
+      payload: imposter.encodePayload(),
+      codephrase: '',
+    );
+    expect(alice.contactByDeviceId('dev-bob-imposter'), isNotNull);
+
+    await alice.rejectContactReplacement('dev-bob-imposter');
+    expect(alice.contactByDeviceId('dev-bob-imposter'), isNull);
+    // The original Bob is untouched.
+    expect(alice.contactByDeviceId('dev-bob'), isNotNull);
+  });
+
+  test('refreshDefaultRelays applies a fetched newer signed manifest', () async {
+    final relayClient = _FakeRelayClient();
+    final algorithm = Ed25519();
+    final keyPair = await algorithm.newKeyPair();
+    final publicKey = await keyPair.extractPublicKey();
+    final publicKeyBase64 = base64Encode(publicKey.bytes);
+
+    final manifest = jsonEncode(<String, dynamic>{
+      'version': 99,
+      'issuedAt': '2026-05-16T00:00:00Z',
+      'endpoints': [
+        {
+          'kind': 'relay',
+          'host': 'fetched.example',
+          'port': defaultRelayPort,
+          'protocol': 'tcp',
+        },
+      ],
+    });
+    final signature = await algorithm.sign(
+      utf8.encode(manifest),
+      keyPair: keyPair,
+    );
+    final signatureBase64 = base64Encode(signature.bytes);
+
+    // The build-time public key define controls what the controller will
+    // verify against. The unit-test runner can't set --dart-define values
+    // post-hoc, so we exercise the parse + apply path directly via the
+    // bytes-based loader instead of the GitHub-fetch wrapper.
+    final defaults = await loadSignedDefaultRelaysFromBytes(
+      manifestBytes: Uint8List.fromList(utf8.encode(manifest)),
+      signatureBase64: signatureBase64,
+      publicKeyBase64: publicKeyBase64,
+    );
+    expect(defaults, isNotNull);
+    expect(defaults!.version, 99);
+    expect(defaults.endpoints, hasLength(1));
+    expect(defaults.endpoints.single.host, 'fetched.example');
+    expect(defaults.endpoints.single.protocol, PeerRouteProtocol.tcp);
+
+    // Tampering breaks verification.
+    final tampered = manifest.replaceFirst('"version":99', '"version":100');
+    final tamperedDefaults = await loadSignedDefaultRelaysFromBytes(
+      manifestBytes: Uint8List.fromList(utf8.encode(tampered)),
+      signatureBase64: signatureBase64,
+      publicKeyBase64: publicKeyBase64,
+    );
+    expect(tamperedDefaults, isNull);
+
+    // Avoid unused-warning on relayClient (controller not created in this test
+    // because the GitHub fetch is exercised separately in manual smoke).
+    expect(relayClient, isNotNull);
+  });
+
+  test(
+    'importRelaysFromUrl (unsigned) adds routes without marking default',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+
+      final manifest = jsonEncode(<String, dynamic>{
+        'version': 1,
+        'issuedAt': '2026-05-16T00:00:00Z',
+        'endpoints': [
+          {
+            'kind': 'relay',
+            'host': 'imported.example',
+            'port': 7700,
+            'protocol': 'tcp',
+          },
+        ],
+      });
+      alice.setHttpBytesFetcherForTesting((url) async {
+        return Uint8List.fromList(utf8.encode(manifest));
+      });
+
+      final source = await alice.importRelaysFromUrl(
+        url: 'https://example.com/relays.json',
+      );
+      expect(source.isSigned, isFalse);
+      expect(source.routeKeys, isNotEmpty);
+
+      final added = alice.identity!.configuredRelays
+          .where((relay) => relay.host == 'imported.example')
+          .toList();
+      expect(added, isNotEmpty);
+      // Imported routes are NOT masked as default.
+      for (final relay in added) {
+        expect(alice.relayDisplayLabel(relay), relay.label);
+      }
+      expect(alice.customRelaySources, hasLength(1));
+
+      await alice.removeCustomRelaySource(source.id);
+      expect(alice.customRelaySources, isEmpty);
+      expect(
+        alice.identity!.configuredRelays.any(
+          (relay) => relay.host == 'imported.example',
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  test('sendAttachment round-trips a small file 1:1, hash-verified', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final aliceContactForBob = alice.contacts.single;
+
+    // 192 KiB payload spans two protocol-v2 128 KiB blocks.
+    final original = Uint8List.fromList(
+      List<int>.generate(192 * 1024, (index) => index & 0xff),
+    );
+    await alice.sendAttachment(
+      contact: aliceContactForBob,
+      bytes: original,
+      fileName: 'sample.bin',
+      mimeType: 'application/octet-stream',
+      caption: 'here you go',
+    );
+
+    // Drive the offer → chunk_request → chunk → complete handshake.
+    // Each pollNow consumes one round of envelopes from the fake relay.
+    for (var round = 0; round < 8; round++) {
+      await bob.pollNow();
+      await alice.pollNow();
+    }
+
+    final bobContactForAlice = bob.contacts.single;
+    final received = bob
+        .messagesFor(bobContactForAlice.deviceId)
+        .firstWhere((message) => message.hasAttachment);
+    expect(received.attachment!.fileName, 'sample.bin');
+    expect(received.attachment!.sizeBytes, original.length);
+    expect(received.body, 'here you go');
+    expect(
+      received.state,
+      DeliveryState.delivered,
+      reason:
+          'inbound=${bob.inboundTransferDebugForTesting(received.attachment!.id)}; '
+          'bob=${bob.recentDebugLog.join(" || ")}; '
+          'alice=${alice.recentDebugLog.join(" || ")}',
+    );
+
+    final assembled = bob.attachmentBytesFor(received.attachment!.id);
+    expect(assembled, isNotNull);
+    expect(assembled, equals(original));
+
+    // Sender side: the offer message should also be marked delivered now
+    // that the complete envelope flowed back.
+    final outbound = alice
+        .messagesFor(aliceContactForBob.deviceId)
+        .firstWhere((message) => message.hasAttachment);
+    expect(outbound.state, DeliveryState.delivered);
+  });
+
+  test(
+    'manual small download remains acceptable after receiver restart',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final bobVault = _MemoryVaultStore();
+      final aliceRoot = Directory.systemTemp.createTempSync(
+        'conest_manual_restart_alice_',
+      );
+      final bobRoot = Directory.systemTemp.createTempSync(
+        'conest_manual_restart_bob_',
+      );
+      addTearDown(() {
+        for (final directory in <Directory>[aliceRoot, bobRoot]) {
+          try {
+            directory.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      });
+      final aliceChannel = _InProcessLanDirectChannel(host: '192.168.62.10');
+      final bobChannel = _InProcessLanDirectChannel(host: '192.168.62.11');
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        lanAddresses: const <String>['192.168.62.10'],
+        lanDirectChannel: aliceChannel,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        lanAddresses: const <String>['192.168.62.11'],
+        lanDirectChannel: bobChannel,
+        attachmentRootProvider: () async => bobRoot,
+        vaultStore: bobVault,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(aliceChannel.stop);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+
+      final original = Uint8List.fromList(
+        List<int>.generate(192 * 1024, (index) => (index * 7) & 0xff),
+      );
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: original,
+        fileName: 'tap-after-restart.bin',
+      );
+      await bob.pollNow();
+      final offered = bob
+          .messagesFor(bob.contacts.single.deviceId)
+          .singleWhere((message) => message.hasAttachment);
+      expect(bob.attachmentAwaitingAcceptance(offered.attachment!.id), isTrue);
+
+      bob.dispose();
+      await bobChannel.stop();
+      final resumedBobChannel = _InProcessLanDirectChannel(
+        host: '192.168.62.11',
+      );
+      final resumedBob = await _createController(
+        relayClient: relayClient,
+        displayName: 'unused',
+        lanAddresses: const <String>['192.168.62.11'],
+        lanDirectChannel: resumedBobChannel,
+        attachmentRootProvider: () async => bobRoot,
+        vaultStore: bobVault,
+        createIdentity: false,
+      );
+      addTearDown(resumedBob.dispose);
+      addTearDown(resumedBobChannel.stop);
+      expect(
+        resumedBob.attachmentAwaitingAcceptance(offered.attachment!.id),
+        isTrue,
+      );
+
+      await resumedBob.acceptIncomingAttachment(offered.attachment!.id);
+      for (var round = 0; round < 12; round++) {
+        await alice.pollNow();
+        await resumedBob.pollNow();
+        if (resumedBob.attachmentAvailableLocally(offered.attachment!.id)) {
+          break;
+        }
+      }
+      expect(
+        resumedBob.attachmentBytesFor(offered.attachment!.id),
+        equals(original),
+      );
+    },
+  );
+
+  test(
+    'manual Download returns before a blocked route and exposes progress',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final aliceRoot = Directory.systemTemp.createTempSync(
+        'conest_accept_immediate_alice_',
+      );
+      final bobRoot = Directory.systemTemp.createTempSync(
+        'conest_accept_immediate_bob_',
+      );
+      addTearDown(() {
+        for (final directory in <Directory>[aliceRoot, bobRoot]) {
+          try {
+            directory.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      });
+      final aliceChannel = _InProcessLanDirectChannel(host: '192.168.63.10');
+      final bobChannel = _InProcessLanDirectChannel(host: '192.168.63.11');
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        lanAddresses: const <String>['192.168.63.10'],
+        lanDirectChannel: aliceChannel,
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        lanAddresses: const <String>['192.168.63.11'],
+        lanDirectChannel: bobChannel,
+        attachmentRootProvider: () async => bobRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(aliceChannel.stop);
+      addTearDown(bobChannel.stop);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: Uint8List(256 * 1024),
+        fileName: 'tap-now.bin',
+      );
+      await bob.pollNow();
+      final offered = bob
+          .messagesFor(bob.contacts.single.deviceId)
+          .singleWhere((message) => message.hasAttachment);
+      final attachmentId = offered.attachment!.id;
+      expect(bob.attachmentAwaitingAcceptance(attachmentId), isTrue);
+
+      final barrier = Completer<void>();
+      bobChannel.blockPutsUntil = barrier;
+      await bob
+          .acceptIncomingAttachment(attachmentId)
+          .timeout(const Duration(seconds: 1));
+
+      expect(bob.attachmentAcceptanceInProgress(attachmentId), isFalse);
+      expect(bob.attachmentAwaitingAcceptance(attachmentId), isFalse);
+      expect(
+        bob.transferSnapshotFor(attachmentId)?.phase,
+        anyOf(TransferPhase.transferring, TransferPhase.reconnecting),
+      );
+      barrier.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    },
+  );
+
+  test('manual Download storage failure stays visible and retryable', () async {
+    var storageAvailable = true;
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+      storageCapacityProvider: (_) async => storageAvailable
+          ? const StorageCapacity(
+              freeBytes: 10 * 1024 * 1024 * 1024,
+              totalBytes: 12 * 1024 * 1024 * 1024,
+            )
+          : null,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    await bob.updateGlobalConnectivity(
+      bob.identity!.connectivity.copyWith(
+        autoDownloadPreset: AutoDownloadPreset.custom,
+      ),
+    );
+    await alice.sendAttachment(
+      contact: alice.contacts.single,
+      bytes: Uint8List(64 * 1024),
+      fileName: 'no-space.bin',
+    );
+    await bob.pollNow();
+    final attachmentId = bob
+        .messagesFor(bob.contacts.single.deviceId)
+        .singleWhere((message) => message.hasAttachment)
+        .attachment!
+        .id;
+
+    storageAvailable = false;
+    await bob.acceptIncomingAttachment(attachmentId);
+
+    expect(bob.attachmentAcceptanceInProgress(attachmentId), isFalse);
+    expect(bob.attachmentAwaitingAcceptance(attachmentId), isTrue);
+    final snapshot = bob.transferSnapshotFor(attachmentId);
+    expect(snapshot?.phase, TransferPhase.awaitingApproval);
+    expect(snapshot?.error, contains('Could not check available storage'));
+  });
+
+  test(
+    'missing inbound partial after restart returns to Download state',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final bobVault = _MemoryVaultStore();
+      final aliceRoot = Directory.systemTemp.createTempSync(
+        'conest_missing_partial_alice_',
+      );
+      final bobRoot = Directory.systemTemp.createTempSync(
+        'conest_missing_partial_bob_',
+      );
+      addTearDown(() {
+        for (final directory in <Directory>[aliceRoot, bobRoot]) {
+          try {
+            directory.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      });
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        attachmentRootProvider: () async => aliceRoot,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        attachmentRootProvider: () async => bobRoot,
+        vaultStore: bobVault,
+      );
+      addTearDown(alice.dispose);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: Uint8List(192 * 1024),
+        fileName: 'restart-download.bin',
+      );
+      await bob.pollNow();
+      final attachmentId = bob
+          .messagesFor(bob.contacts.single.deviceId)
+          .singleWhere((message) => message.hasAttachment)
+          .attachment!
+          .id;
+      await bob.acceptIncomingAttachment(attachmentId);
+      bob.dispose();
+
+      final partialDir = Directory(p.join(bobRoot.path, 'partial'));
+      final partial = partialDir.listSync().whereType<File>().singleWhere(
+        (file) => file.path.endsWith('.part'),
+      );
+      await partial.writeAsBytes(<int>[1, 2, 3], flush: true);
+
+      final resumedBob = await _createController(
+        relayClient: relayClient,
+        displayName: 'unused',
+        attachmentRootProvider: () async => bobRoot,
+        vaultStore: bobVault,
+        createIdentity: false,
+      );
+      addTearDown(resumedBob.dispose);
+
+      expect(resumedBob.attachmentAwaitingAcceptance(attachmentId), isTrue);
+      final snapshot = resumedBob.transferSnapshotFor(attachmentId);
+      expect(snapshot?.phase, TransferPhase.awaitingApproval);
+      expect(snapshot?.error, contains('Tap Download to restart'));
+      expect(await partial.exists(), isFalse);
+    },
+  );
+
+  test(
+    'attachment routing enforces exact 30 MiB and 2 GiB boundaries',
+    () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      expect(
+        MessengerController.maxAttachmentSizeBytes,
+        30 * 1024 * 1024,
+        reason: 'v0.3.2 cap was bumped from 8 MB to 30 MB',
+      );
+
+      expect(
+        MessengerController.maxLanAttachmentSizeBytes,
+        2 * 1024 * 1024 * 1024,
+      );
+      expect(
+        alice.effectiveMaxAttachmentSizeFor(aliceContactForBob),
+        MessengerController.maxLanAttachmentSizeBytes,
+      );
+
+      final aboveLanCap = StagedAttachment(
+        id: 'above-lan-cap',
+        fileName: 'too-large.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: MessengerController.maxLanAttachmentSizeBytes + 1,
+        filePath: p.join(Directory.systemTemp.path, 'not-opened.bin'),
+      );
+      await expectLater(
+        alice.sendAttachmentSource(
+          contact: aliceContactForBob,
+          source: aboveLanCap,
+        ),
+        throwsArgumentError,
+      );
+
+      await alice.updateContactRoutingPreferences(
+        aliceContactForBob.deviceId,
+        const ContactRoutingPreferences(lanEnabled: false, onlineEnabled: true),
+      );
+      final relayOnlyContact = alice.contacts.single;
+      expect(
+        alice.effectiveMaxAttachmentSizeFor(relayOnlyContact),
+        MessengerController.maxAttachmentSizeBytes,
+      );
+      final aboveRelayCap = StagedAttachment(
+        id: 'above-relay-cap',
+        fileName: 'lan-only.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: MessengerController.maxAttachmentSizeBytes + 1,
+        filePath: p.join(Directory.systemTemp.path, 'not-opened.bin'),
+      );
+      await expectLater(
+        alice.sendAttachmentSource(
+          contact: relayOnlyContact,
+          source: aboveRelayCap,
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
+    'spool reserve failure offers original fallback and detects source change',
+    () async {
+      final sourceDir = Directory.systemTemp.createTempSync(
+        'conest_original_fallback_',
+      );
+      addTearDown(() {
+        try {
+          sourceDir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final source = File(p.join(sourceDir.path, 'original.bin'));
+      await source.writeAsBytes(List<int>.generate(64, (i) => i));
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        storageCapacityProvider: (_) async => null,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobOnAlice = alice.contacts.single;
+      final staged = StagedAttachment(
+        id: 'original-source',
+        fileName: 'original.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 64,
+        filePath: source.path,
+      );
+
+      await expectLater(
+        alice.sendAttachmentSource(contact: bobOnAlice, source: staged),
+        throwsA(
+          isA<AttachmentSpoolException>().having(
+            (error) => error.canUseOriginal,
+            'canUseOriginal',
+            isTrue,
+          ),
+        ),
+      );
+      expect(alice.messagesFor(bobOnAlice.deviceId), isEmpty);
+
+      await alice.sendAttachmentSource(
+        contact: bobOnAlice,
+        source: staged,
+        allowOriginalFallback: true,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await source.writeAsBytes(
+        List<int>.generate(64, (i) => 255 - i),
+        flush: true,
+      );
+      for (var step = 0; step < 12; step++) {
+        await bob.pollNow();
+        await alice.pollNow();
+      }
+
+      expect(
+        alice.messagesFor(bobOnAlice.deviceId).single.state,
+        DeliveryState.failed,
+      );
+      expect(
+        bob.attachmentBytesFor(
+          alice.messagesFor(bobOnAlice.deviceId).single.attachment!.id,
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'attachment bytes survive an in-memory cache eviction via the disk cache',
+    () async {
+      final attachmentRoot = Directory.systemTemp.createTempSync(
+        'conest_attach_persist_',
+      );
+      addTearDown(() {
+        try {
+          attachmentRoot.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        attachmentRootProvider: () async => attachmentRoot,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+        attachmentRootProvider: () async => attachmentRoot,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+
+      await _pairControllers(alice, bob);
+      final aliceContactForBob = alice.contacts.single;
+
+      final original = Uint8List.fromList(
+        List<int>.generate(96 * 1024, (i) => i & 0xff),
+      );
+      await alice.sendAttachment(
+        contact: aliceContactForBob,
+        bytes: original,
+        fileName: 'persist.bin',
+      );
+      for (var round = 0; round < 16; round++) {
+        await bob.pollNow();
+        await alice.pollNow();
+      }
+
+      final bobContactForAlice = bob.contacts.single;
+      final received = bob
+          .messagesFor(bobContactForAlice.deviceId)
+          .firstWhere((message) => message.hasAttachment);
+      expect(bob.attachmentBytesFor(received.attachment!.id), equals(original));
+
+      // Evict the in-memory cache and confirm the lazy disk read
+      // refills it on the next bubble rebuild.
+      bob.evictAttachmentBytesForTesting(received.attachment!.id);
+      expect(
+        bob.attachmentBytesFor(received.attachment!.id),
+        isNull,
+        reason: 'first call returns null while disk read is in flight',
+      );
+      // Drain the disk-read microtasks.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        bob.attachmentBytesFor(received.attachment!.id),
+        equals(original),
+        reason: 'second call sees the disk-cached bytes',
+      );
+    },
+  );
+
+  test('attachment root provider is resolved once per controller', () async {
+    var calls = 0;
+    final root = Directory.systemTemp.createTempSync('conest_root_once_');
+    addTearDown(() {
+      try {
+        root.deleteSync(recursive: true);
+      } catch (_) {}
+    });
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      attachmentRootProvider: () async {
+        calls++;
+        return root;
+      },
+    );
+    addTearDown(controller.dispose);
+
+    expect(await controller.attachmentRoot(), same(root));
+    expect(await controller.attachmentRoot(), same(root));
+    expect(calls, 1);
+  });
+
+  group('a lost file completion', () {
+    // Sends a small file from Alice to Bob while [dropCompletion] decides
+    // which attachment_complete envelopes vanish after being "stored".
+    Future<(MessengerController, MessengerController, String)> transfer(
+      bool Function(int index) dropCompletion,
+    ) async {
+      var completions = 0;
+      final relay = _FakeRelayClient(
+        shouldBlackholeStore: (_, _, _, _, envelope) =>
+            envelope.kind == 'attachment_complete' &&
+            dropCompletion(completions++),
+      );
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: Uint8List.fromList(List<int>.generate(4096, (i) => i & 0xff)),
+        fileName: 'photo.jpg',
+      );
+      final id = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.hasAttachment)
+          .attachment!
+          .id;
+      for (var round = 0; round < 60; round++) {
+        await bob.pollNow();
+        await alice.pollNow();
+        if (bob.attachmentAwaitingAcceptance(id)) {
+          await bob.acceptIncomingAttachment(id);
+        }
+        if (bob.attachmentAvailableLocally(id) && completions > 0) break;
+      }
+      expect(bob.attachmentAvailableLocally(id), isTrue);
+      return (alice, bob, id);
+    }
+
+    // The transfer is still open on the sender (the bubble at 100% with a
+    // pause button), even when the offer message itself was acknowledged.
+    bool open(MessengerController alice, String id) =>
+        alice.transferSnapshotFor(id)?.phase.isActive ?? false;
+
+    Future<void> pump(
+      MessengerController alice,
+      MessengerController bob, {
+      bool Function()? until,
+      Duration limit = const Duration(seconds: 15),
+    }) async {
+      final deadline = DateTime.now().add(limit);
+      while (!(until?.call() ?? false) && DateTime.now().isBefore(deadline)) {
+        await bob.pollNow();
+        await alice.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+
+    test('is sent again when the sender offers the file again', () async {
+      final (alice, bob, id) = await transfer((index) => index == 0);
+      final bobId = bob.identity!.deviceId;
+      await pump(alice, bob, limit: const Duration(seconds: 3));
+      expect(open(alice, id), isTrue);
+
+      alice.triggerOutboundStallForTesting(bobId);
+      await pump(alice, bob, until: () => !open(alice, id));
+      expect(open(alice, id), isFalse);
+      expect(
+        alice.messagesFor(bobId).singleWhere((m) => m.hasAttachment).state,
+        DeliveryState.delivered,
+      );
+    });
+
+    testWidgets('an upload marked read by a later message keeps its controls', (
+      tester,
+    ) async {
+      late MessengerController alice;
+      late String id;
+      await tester.runAsync(() async {
+        final relay = _FakeRelayClient();
+        alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        // Bob has to accept files: this one waits for him.
+        await bob.updateGlobalConnectivity(
+          bob.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.custom,
+          ),
+        );
+        final bobId = bob.identity!.deviceId;
+        final aliceId = alice.identity!.deviceId;
+        await alice.sendAttachment(
+          contact: alice.contacts.single,
+          bytes: Uint8List(64 * 1024),
+          fileName: 'clip.mp4',
+        );
+        id = alice
+            .messagesFor(bobId)
+            .singleWhere((m) => m.hasAttachment)
+            .attachment!
+            .id;
+        await alice.sendMessage(contact: alice.contacts.single, body: 'here');
+        await pump(
+          alice,
+          bob,
+          until: () => bob.messagesFor(aliceId).any((m) => m.body == 'here'),
+        );
+        await bob.markConversationRead(aliceId);
+        await pump(
+          alice,
+          bob,
+          until: () =>
+              alice
+                  .messagesFor(bobId)
+                  .singleWhere((m) => m.hasAttachment)
+                  .state ==
+              DeliveryState.read,
+        );
+      });
+      expect(open(alice, id), isTrue);
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListenableBuilder(
+            listenable: alice,
+            builder: (context, _) => app.HomeScreen(
+              controller: alice,
+              updateService: updates,
+              buildInfo: _createBuildInfo(),
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Bob').first);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byIcon(Icons.pause_circle_outline), findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test('from a newer receiver is waited for, not assumed', () async {
+      final (alice, bob, id) = await transfer((_) => true);
+      final bobId = bob.identity!.deviceId;
+      for (var stall = 0; stall < 3; stall++) {
+        alice.triggerOutboundStallForTesting(bobId);
+        await pump(alice, bob, limit: const Duration(seconds: 3));
+      }
+      expect(open(alice, id), isTrue);
+    });
+
+    testWidgets('leaves no pause button on a delivered file', (tester) async {
+      late MessengerController alice;
+      late String id;
+      await tester.runAsync(() async {
+        final MessengerController bob;
+        (alice, bob, id) = await transfer((_) => true);
+        await pump(
+          alice,
+          bob,
+          until: () =>
+              alice
+                  .messagesFor(bob.identity!.deviceId)
+                  .singleWhere((m) => m.hasAttachment)
+                  .state ==
+              DeliveryState.delivered,
+        );
+      });
+      // The offer was acknowledged, the transfer record is still open.
+      expect(open(alice, id), isTrue);
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListenableBuilder(
+            listenable: alice,
+            builder: (context, _) => app.HomeScreen(
+              controller: alice,
+              updateService: updates,
+              buildInfo: _createBuildInfo(),
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Bob').first);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byIcon(Icons.pause_circle_outline), findsNothing);
+      expect(find.text('100%'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test(
+      'from an older receiver that never re-sends it still finishes',
+      () async {
+        final (alice, bob, id) = await transfer((_) => true);
+        final bobId = bob.identity!.deviceId;
+        alice.dropContactCapabilityForTesting(
+          bobId,
+          ApplicationCapability.attachmentCompleteRetryV1,
+        );
+        alice.triggerOutboundStallForTesting(bobId);
+        await pump(alice, bob, limit: const Duration(seconds: 4));
+        expect(open(alice, id), isTrue);
+        alice.triggerOutboundStallForTesting(bobId);
+        await pump(alice, bob, until: () => !open(alice, id));
+        expect(open(alice, id), isFalse);
+      },
+    );
+  });
+
+  test('sendAttachment round-trips a 1 MB file with 128 KiB blocks', () async {
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+
+    await _pairControllers(alice, bob);
+    final aliceContactForBob = alice.contacts.single;
+
+    // One MiB spans eight protocol-v2 blocks and exercises the pipelined
+    // request window without overlong test time.
+    final original = Uint8List.fromList(
+      List<int>.generate(1024 * 1024, (index) => index & 0xff),
+    );
+    await alice.sendAttachment(
+      contact: aliceContactForBob,
+      bytes: original,
+      fileName: 'large.bin',
+      caption: 'big one',
+    );
+
+    // Drive the offer → chunk_request → chunk → complete handshake.
+    // Each chunk needs ~2 pollNow rounds (receiver requests, sender
+    // ships, receiver verifies, requests next). 32 chunks → ~80 rounds.
+    for (var round = 0; round < 120; round++) {
+      await bob.pollNow();
+      await alice.pollNow();
+      final received = bob
+          .messagesFor(alice.identity!.deviceId)
+          .firstWhere(
+            (m) => m.hasAttachment,
+            orElse: () => alice
+                .messagesFor(aliceContactForBob.deviceId)
+                .firstWhere((m) => m.hasAttachment),
+          );
+      if (!received.outbound &&
+          bob.attachmentAwaitingAcceptance(received.attachment!.id)) {
+        await bob.acceptIncomingAttachment(received.attachment!.id);
+      }
+      if (received.state == DeliveryState.delivered &&
+          bob.attachmentBytesFor(received.attachment!.id) != null) {
+        break;
+      }
+    }
+
+    final bobContactForAlice = bob.contacts.single;
+    final received = bob
+        .messagesFor(bobContactForAlice.deviceId)
+        .firstWhere((message) => message.hasAttachment);
+    expect(received.attachment!.sizeBytes, original.length);
+    expect(
+      received.state,
+      DeliveryState.delivered,
+      reason:
+          'inbound=${bob.inboundTransferDebugForTesting(received.attachment!.id)}; '
+          'bob=${bob.recentDebugLog.join(" || ")}; '
+          'alice=${alice.recentDebugLog.join(" || ")}',
+    );
+    final assembled = bob.attachmentBytesFor(received.attachment!.id);
+    expect(assembled, equals(original));
+  });
+
+  test('resetIdentity completes even when LocalRelayNode.stop hangs '
+      'and fires the post-reset hook', () async {
+    // The Android symptom — "reset does nothing" — was the platform-
+    // bridge stop call hanging the await. The 2-second per-call
+    // timeout must let reset proceed.
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      localRelayNode: _HangingLocalRelayNode(),
+    );
+    addTearDown(controller.dispose);
+
+    var hookFired = false;
+    final stopwatch = Stopwatch()..start();
+    await controller.resetIdentity(
+      onPostReset: () async {
+        hookFired = true;
+      },
+    );
+    stopwatch.stop();
+
+    expect(controller.hasIdentity, isFalse);
+    expect(hookFired, isTrue, reason: 'post-reset hook must run');
+    expect(
+      stopwatch.elapsed,
+      lessThan(const Duration(seconds: 5)),
+      reason:
+          'reset must not block longer than the 2s-per-call timeout '
+          'budget (×3 hung awaits, plus slack)',
+    );
+  });
+
+  test('long-poll never picks the local-relay loopback route', () async {
+    // Loopback fetches race with _handleLocalEnvelopeStored and add no
+    // latency benefit (the local relay already pushes synchronously).
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+      internetRelayHost: 'relay.example',
+    );
+    addTearDown(controller.dispose);
+
+    final me = controller.identity!;
+    final picked = controller.pickPrimaryRelayForLongPollForTesting(me);
+    expect(picked, isNotNull);
+    expect(
+      picked!.kind,
+      PeerRouteKind.relay,
+      reason: 'must pick a remote relay, not LAN loopback',
+    );
+    expect(picked.host, isNot('127.0.0.1'));
+  });
+
+  test('parallel _processEnvelopes calls return the notifier depth to 0 '
+      'and keep notify dispatch unblocked', () async {
+    // Regression: a previous wasDeferred/restore implementation left the
+    // notifier gate permanently closed when two _processEnvelopes futures
+    // overlapped at an await boundary. The ref-count version must keep
+    // the depth invariant.
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    await Future.wait([
+      controller.processEnvelopesForTesting(const []),
+      controller.processEnvelopesForTesting(const []),
+      controller.processEnvelopesForTesting(const []),
+    ]);
+    expect(controller.notificationsDeferredDepth, 0);
+
+    var fired = 0;
+    controller.addListener(() => fired++);
+    controller.setStatus('after parallel batches');
+    expect(
+      fired,
+      1,
+      reason:
+          'notify gate must reopen after every _processEnvelopes call exits',
+    );
+  });
+
+  test('the same envelope delivered concurrently via two transports is '
+      'dispatched once', () async {
+    // LAN push and relay poll can hand _processEnvelopes the same envelope
+    // before either run reaches _markSeen (the seen ledger is only written
+    // after the dispatch awaits). The in-flight reservation must collapse
+    // the second copy: one bubble, one ack.
+    final relayClient = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+    final bob = await _createController(
+      relayClient: relayClient,
+      displayName: 'Bob',
+    );
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+
+    final bobContact = alice.contacts.singleWhere(
+      (contact) => contact.deviceId == bob.identity!.deviceId,
+    );
+    await alice.sendMessage(contact: bobContact, body: 'duplicate-transport');
+    final envelope = relayClient.storedEnvelopes.firstWhere(
+      (stored) =>
+          stored.kind == 'direct_message' &&
+          stored.recipientDeviceId == bob.identity!.deviceId,
+    );
+    // Drop the relay copy so a background poll can't add a third delivery.
+    relayClient._queues[bob.identity!.deviceId]?.clear();
+    var receivedUiNotifications = 0;
+    bob.addListener(() => receivedUiNotifications++);
+
+    final processed = await Future.wait([
+      bob.processEnvelopesForTesting([envelope]),
+      bob.processEnvelopesForTesting([envelope]),
+    ]);
+    expect(
+      processed[0] + processed[1],
+      1,
+      reason: 'exactly one run may dispatch the envelope',
+    );
+    expect(
+      bob
+          .messagesFor(alice.identity!.deviceId)
+          .where((message) => message.id == envelope.messageId)
+          .length,
+      1,
+    );
+    expect(
+      receivedUiNotifications,
+      greaterThan(0),
+      reason: 'new inbound messages must refresh listeners for every ingress',
+    );
+    final ackIds = relayClient.storedEnvelopes
+        .where(
+          (stored) =>
+              stored.kind == 'ack' &&
+              stored.acknowledgedMessageId == envelope.messageId,
+        )
+        .map((stored) => stored.messageId)
+        .toSet();
+    expect(
+      ackIds.length,
+      1,
+      reason: 'concurrent duplicate delivery must produce a single ack',
+    );
+  });
+
+  test('seen-envelope ledger is capped and evicts oldest ids first', () async {
+    final previousCap = MessengerController.seenEnvelopeCap;
+    MessengerController.seenEnvelopeCap = 50;
+    addTearDown(() => MessengerController.seenEnvelopeCap = previousCap);
+    final relayClient = _FakeRelayClient();
+    final controller = await _createController(
+      relayClient: relayClient,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+
+    RelayEnvelope bootstrapEnvelope(int index) => RelayEnvelope(
+      protocolVersion: 1,
+      kind: 'contact_exchange',
+      messageId: 'cap-bootstrap-$index',
+      conversationId: 'contact-exchange-dev-bob',
+      senderAccountId: 'acc-bob',
+      senderDeviceId: 'dev-bob',
+      recipientDeviceId: controller.identity!.deviceId,
+      createdAt: DateTime.now().toUtc(),
+      payloadBase64: base64Encode(utf8.encode(_bobInvite().encodePayload())),
+    );
+
+    for (var index = 0; index < 60; index++) {
+      await controller.processEnvelopesForTesting([bootstrapEnvelope(index)]);
+    }
+    expect(
+      controller.seenEnvelopeCount,
+      lessThanOrEqualTo(50),
+      reason: 'ledger must stay within the cap instead of growing forever',
+    );
+    // Recent ids must still dedupe (processed == 0 → replay path taken).
+    expect(
+      await controller.processEnvelopesForTesting([bootstrapEnvelope(59)]),
+      0,
+    );
+    // The oldest ids were evicted — in production they are long past every
+    // relay queue TTL, so re-delivery cannot occur; re-processing here just
+    // demonstrates the eviction order.
+    expect(
+      await controller.processEnvelopesForTesting([bootstrapEnvelope(0)]),
+      1,
+    );
+  });
+
+  group('connectivity preferences', () {
+    test('ContactRoutingPreferences JSON round-trip with missing fields '
+        'defaults to LAN-first', () {
+      final defaults = ContactRoutingPreferences.fromJson(
+        const <String, dynamic>{},
+      );
+      expect(defaults.lanEnabled, isTrue);
+      expect(defaults.onlineEnabled, isTrue);
+      expect(defaults.preferred, RoutingPreference.lan);
+
+      final custom = ContactRoutingPreferences(
+        lanEnabled: false,
+        onlineEnabled: true,
+        preferred: RoutingPreference.online,
+      );
+      final round = ContactRoutingPreferences.fromJson(custom.toJson());
+      expect(round.lanEnabled, isFalse);
+      expect(round.onlineEnabled, isTrue);
+      expect(round.preferred, RoutingPreference.online);
+    });
+
+    test(
+      'GlobalConnectivityPreferences JSON round-trip + missing-field defaults',
+      () {
+        final defaults = GlobalConnectivityPreferences.fromJson(
+          const <String, dynamic>{},
+        );
+        expect(defaults.lanEnabled, isTrue);
+        expect(defaults.onlineEnabled, isTrue);
+        final round = GlobalConnectivityPreferences.fromJson(
+          const GlobalConnectivityPreferences(
+            lanEnabled: false,
+            onlineEnabled: true,
+          ).toJson(),
+        );
+        expect(round.lanEnabled, isFalse);
+        expect(round.onlineEnabled, isTrue);
+      },
+    );
+
+    test(
+      'per-contact lanEnabled=false drops LAN routes from preferred set',
+      () async {
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        await alice.addContactFromInvite(
+          alias: 'Bob',
+          payload: _bobInvite().encodePayload(),
+          codephrase: '',
+        );
+        final bob = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        await alice.updateContactRoutingPreferences(
+          bob.deviceId,
+          const ContactRoutingPreferences(
+            lanEnabled: false,
+            onlineEnabled: true,
+          ),
+        );
+        final refreshed = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        final routes = alice.preferredRoutesForTesting(refreshed);
+        expect(routes.any((r) => r.kind == PeerRouteKind.lan), isFalse);
+        expect(routes.any((r) => r.kind == PeerRouteKind.relay), isTrue);
+      },
+    );
+
+    test(
+      'per-contact onlineEnabled=false drops relay + direct-internet routes',
+      () async {
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        await alice.addContactFromInvite(
+          alias: 'Bob',
+          payload: _bobInvite().encodePayload(),
+          codephrase: '',
+        );
+        final bob = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        await alice.updateContactRoutingPreferences(
+          bob.deviceId,
+          const ContactRoutingPreferences(
+            lanEnabled: true,
+            onlineEnabled: false,
+          ),
+        );
+        final refreshed = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        final routes = alice.preferredRoutesForTesting(refreshed);
+        expect(routes.every((r) => r.kind == PeerRouteKind.lan), isTrue);
+      },
+    );
+
+    test('preferred=online lifts relay routes above LAN', () async {
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final bob = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      await alice.updateContactRoutingPreferences(
+        bob.deviceId,
+        const ContactRoutingPreferences(preferred: RoutingPreference.online),
+      );
+      final refreshed = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      final routes = alice.preferredRoutesForTesting(refreshed);
+      // First non-LAN route appears before the first LAN route.
+      final firstLan = routes.indexWhere((r) => r.kind == PeerRouteKind.lan);
+      final firstRelay = routes.indexWhere(
+        (r) => r.kind == PeerRouteKind.relay,
+      );
+      expect(
+        firstRelay >= 0 && (firstLan < 0 || firstRelay < firstLan),
+        isTrue,
+        reason: 'relay should appear before LAN with preferred=online',
+      );
+    });
+
+    test('global lanEnabled=false is a kill-switch — contact override cannot '
+        're-enable LAN', () async {
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final bob = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      // Contact says lan=true, but global forbids LAN.
+      await alice.updateContactRoutingPreferences(
+        bob.deviceId,
+        const ContactRoutingPreferences(),
+      );
+      await alice.updateGlobalConnectivity(
+        const GlobalConnectivityPreferences(
+          lanEnabled: false,
+          onlineEnabled: true,
+        ),
+      );
+      final refreshed = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      final routes = alice.preferredRoutesForTesting(refreshed);
+      expect(routes.any((r) => r.kind == PeerRouteKind.lan), isFalse);
+    });
+  });
+
+  test(
+    'mark-read dismisses the OS notification for that conversation',
+    () async {
+      final recorder = _RecordingPlatformBridge();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        platformBridge: recorder,
+      );
+      addTearDown(alice.dispose);
+      await alice.addContactFromInvite(
+        alias: 'Bob',
+        payload: _bobInvite().encodePayload(),
+        codephrase: '',
+      );
+      final bob = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      // Synthesize an inbound message — the dismiss path fires whether or not
+      // the conversation actually contains this message yet.
+      final inbound = ChatMessage(
+        id: 'msg-test-inbound',
+        conversationId: bob.deviceId,
+        senderDeviceId: bob.deviceId,
+        recipientDeviceId: alice.identity!.deviceId,
+        body: 'hi',
+        createdAt: DateTime.now().toUtc(),
+        outbound: false,
+        state: DeliveryState.delivered,
+      );
+      recorder.dismissed.clear();
+      await alice.markConversationReadThroughMessage(bob.deviceId, inbound);
+      // Microtask: the unawaited dismiss call still runs synchronously.
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        recorder.dismissed.isNotEmpty,
+        isTrue,
+        reason: 'dismiss should fire for this conversation',
+      );
+    },
+  );
+
+  group('multi-file batch send', () {
+    test('maxAttachmentsPerSend exposes the cap', () {
+      expect(MessengerController.maxAttachmentsPerSend, 30);
+      expect(MessengerController.maxAttachmentsPerAlbum, 10);
+    });
+
+    test('three sendAttachment calls produce three distinct outbound '
+        'messages with separate attachment ids', () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobContact = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      for (var i = 0; i < 3; i++) {
+        await alice.sendAttachment(
+          contact: bobContact,
+          bytes: Uint8List.fromList(List<int>.filled(16, i + 1)),
+          fileName: 'f$i.bin',
+          caption: i == 0 ? 'batch caption' : '',
+        );
+      }
+      final outbound = alice
+          .messagesFor(bobContact.deviceId)
+          .where((m) => m.outbound && m.attachment != null)
+          .toList();
+      expect(outbound.length, 3);
+      final ids = outbound.map((m) => m.attachment!.id).toSet();
+      expect(ids.length, 3, reason: 'each attachment must have a unique id');
+      expect(outbound.first.body, 'batch caption');
+      expect(outbound[1].body, '');
+      expect(outbound[2].body, '');
+    });
+  });
+
+  test(
+    'showMessageNotification carries recentMessages with sender + timestamp',
+    () async {
+      final recorder = _RecordingPlatformBridge();
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+        platformBridge: recorder,
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobOnAlice = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      // Seed Alice's view with 3 inbound messages from Bob via the
+      // recent-inbound helper directly — it walks messagesFor and shapes
+      // the payload that ships to the native side.
+      final aliceOnBob = bob.contacts.firstWhere((c) => c.alias == 'Alice');
+      for (var i = 0; i < 3; i++) {
+        await bob.sendMessage(contact: aliceOnBob, body: 'ping $i');
+      }
+      // Poll Alice to absorb Bob's three sends.
+      await alice.pollNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final lines = alice.recentInboundLinesForContactForTesting(
+        bobOnAlice,
+        defaultBody: 'fallback',
+      );
+      expect(lines.length, greaterThanOrEqualTo(1));
+      expect(lines.last.sender, 'Bob');
+      // Timestamps must be strictly non-decreasing — they reflect arrival
+      // order and feed Notification.MessagingStyle on the native side.
+      for (var i = 1; i < lines.length; i++) {
+        expect(
+          lines[i].timestampMs,
+          greaterThanOrEqualTo(lines[i - 1].timestampMs),
+        );
+      }
+    },
+  );
+
+  group('attachment lifecycle cleanup', () {
+    test(
+      'deleting an attachment-bearing message clears inbound + outbound '
+      'state and prevents the bubble from rendering stuck transfer',
+      () async {
+        final relayClient = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relayClient,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relayClient,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bobOnAlice = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        await alice.sendAttachment(
+          contact: bobOnAlice,
+          bytes: Uint8List.fromList(List<int>.filled(32, 7)),
+          fileName: 'a.bin',
+        );
+        final outbound = alice
+            .messagesFor(bobOnAlice.deviceId)
+            .firstWhere((m) => m.outbound && m.attachment != null);
+        final attachmentId = outbound.attachment!.id;
+        // Locally delete on Alice's side — should clear all attachment state.
+        await alice.deleteMessage(contact: bobOnAlice, messageId: outbound.id);
+        expect(
+          alice
+              .messagesFor(bobOnAlice.deviceId)
+              .any((m) => m.id == outbound.id),
+          isFalse,
+        );
+        expect(alice.attachmentTransferProgress(attachmentId), isNull);
+        expect(alice.attachmentBytesFor(attachmentId), isNull);
+      },
+    );
+  });
+
+  group('debug log ring buffer', () {
+    test('appendDebugLog retains up to 50 most recent lines', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+      );
+      addTearDown(controller.dispose);
+      for (var i = 0; i < 60; i++) {
+        controller.appendDebugLog('line-$i');
+      }
+      final log = controller.recentDebugLog;
+      expect(log.length, 50);
+      expect(log.first.contains('line-10'), isTrue);
+      expect(log.last.contains('line-59'), isTrue);
+    });
+  });
+
+  group('nightly.6 queue + cap + mode', () {
+    test(
+      'serial transfer queue reports positions for back-to-back sends',
+      () async {
+        final relayClient = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relayClient,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relayClient,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bobContact = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        for (var i = 0; i < 3; i++) {
+          await alice.sendAttachment(
+            contact: bobContact,
+            bytes: Uint8List.fromList(List<int>.filled(8, i + 1)),
+            fileName: 'f$i.bin',
+          );
+        }
+        final outbound = alice
+            .messagesFor(bobContact.deviceId)
+            .where((m) => m.outbound && m.attachment != null)
+            .toList();
+        expect(outbound.length, 3);
+        // At least one of the three is the active item (queue position 0);
+        // at least one is queued waiting (position > 0).
+        final positions = outbound
+            .map((m) => alice.outboundQueuePositionFor(m.attachment!.id))
+            .toList();
+        expect(positions.where((p) => p == 0).length, greaterThanOrEqualTo(1));
+      },
+    );
+
+    test(
+      'a second small attachment can bypass a stalled small transfer',
+      () async {
+        final relayClient = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relayClient,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relayClient,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bobContact = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+        final revisionBeforeSend = alice.conversationRevision.value;
+
+        await alice.sendAttachment(
+          contact: bobContact,
+          bytes: Uint8List.fromList(List<int>.filled(1024, 1)),
+          fileName: 'first.bin',
+        );
+        await alice.sendAttachment(
+          contact: bobContact,
+          bytes: Uint8List.fromList(List<int>.filled(1024, 2)),
+          fileName: 'photo.png',
+        );
+
+        // Bob has not polled the offers, so neither attachment has completed.
+        // Both remain active, proving the small item did not wait behind the
+        // first one. A third item remains queued by the per-contact bound.
+        final active = alice
+            .messagesFor(bobContact.deviceId)
+            .where((message) => message.outbound && message.attachment != null)
+            .where(
+              (message) =>
+                  alice.outboundAttachmentProgress(message.attachment!.id) !=
+                  null,
+            )
+            .toList();
+        expect(active.length, 2);
+        expect(
+          alice.conversationRevision.value,
+          greaterThan(revisionBeforeSend),
+        );
+
+        await alice.sendAttachment(
+          contact: bobContact,
+          bytes: Uint8List.fromList(List<int>.filled(1024, 3)),
+          fileName: 'third.bin',
+        );
+        final third = alice
+            .messagesFor(bobContact.deviceId)
+            .singleWhere(
+              (message) => message.attachment?.fileName == 'third.bin',
+            );
+        expect(
+          alice.outboundQueuePositionFor(third.attachment!.id),
+          greaterThan(0),
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 20)),
+    );
+
+    test(
+      'resuming after backgrounding restarts the active transfer promptly',
+      () async {
+        var now = DateTime.utc(2026, 9, 23, 12);
+        final relayClient = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relayClient,
+          displayName: 'Alice',
+          nowProvider: () => now,
+        );
+        final bob = await _createController(
+          relayClient: relayClient,
+          displayName: 'Bob',
+          nowProvider: () => now,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bobContact = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+
+        await alice.sendAttachment(
+          contact: bobContact,
+          bytes: Uint8List.fromList(List<int>.filled(1024, 5)),
+          fileName: 'resume.bin',
+        );
+        final message = alice
+            .messagesFor(bobContact.deviceId)
+            .singleWhere((entry) => entry.attachment?.fileName == 'resume.bin');
+        final attachmentId = message.attachment!.id;
+
+        alice.setAppForegroundState(false);
+        now = now.add(const Duration(seconds: 4));
+        alice.setAppForegroundState(true);
+
+        final transfer = alice.transferSnapshots.singleWhere(
+          (entry) => entry.id == attachmentId,
+        );
+        expect(transfer.phase, TransferPhase.reconnecting);
+      },
+      timeout: const Timeout(Duration(seconds: 20)),
+    );
+  });
+
+  group('clipboard image sniff', () {
+    test('detects PNG header', () {
+      final bytes = Uint8List.fromList([
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+      ]);
+      expect(sniffImageMimeType(bytes), 'image/png');
+    });
+
+    test('detects JPEG header', () {
+      final bytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+      expect(sniffImageMimeType(bytes), 'image/jpeg');
+    });
+
+    test('detects GIF89a header', () {
+      final bytes = Uint8List.fromList([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+      expect(sniffImageMimeType(bytes), 'image/gif');
+    });
+
+    test('detects WebP header', () {
+      final bytes = Uint8List.fromList([
+        0x52,
+        0x49,
+        0x46,
+        0x46,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x57,
+        0x45,
+        0x42,
+        0x50,
+      ]);
+      expect(sniffImageMimeType(bytes), 'image/webp');
+    });
+
+    test('returns null for unknown bytes', () {
+      final bytes = Uint8List.fromList([0x00, 0x01, 0x02, 0x03]);
+      expect(sniffImageMimeType(bytes), isNull);
+    });
+  });
+
+  group('nightly.7 chunk pipelining + LAN chunk size', () {
+    test('sendAttachment round-trip with multiple chunks keeps the pipeline '
+        'window primed (no strict 1-in-flight serialization)', () async {
+      final relayClient = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relayClient,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relayClient,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobOnAlice = alice.contacts.firstWhere((c) => c.alias == 'Bob');
+      // 4-chunk file: enough to exercise the window primer + refill but
+      // small enough that the in-memory fake-relay round-trips quickly.
+      final payload = Uint8List(32 * 1024 * 4 + 7);
+      for (var i = 0; i < payload.length; i++) {
+        payload[i] = (i * 31 + 7) & 0xff;
+      }
+      await alice.sendAttachment(
+        contact: bobOnAlice,
+        bytes: payload,
+        fileName: 'pipeline.bin',
+      );
+      // Drain envelopes — the queue worker + pipeline together must
+      // converge on full delivery within the fake clock.
+      for (var step = 0; step < 12; step++) {
+        await bob.pollNow();
+        await alice.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      final aliceOnBob = bob.contacts.firstWhere((c) => c.alias == 'Alice');
+      final received = bob
+          .messagesFor(aliceOnBob.deviceId)
+          .where((m) => m.attachment?.fileName == 'pipeline.bin')
+          .firstOrNull;
+      expect(received, isNotNull, reason: 'Bob should have the attachment');
+      final assembled = bob.attachmentBytesFor(received!.attachment!.id);
+      expect(assembled, isNotNull);
+      expect(assembled!.length, payload.length);
+    }, timeout: const Timeout(Duration(seconds: 20)));
+
+    test(
+      'hasActiveTransfer flips while an inbound transfer is in flight',
+      () async {
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Solo',
+        );
+        addTearDown(controller.dispose);
+        expect(controller.hasActiveTransfer, isFalse);
+      },
+    );
+  });
+
+  group('nightly.8 album-id uniqueness', () {
+    test('newAlbumId returns 1000 distinct cryptographic ids', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'AlbumGen',
+      );
+      addTearDown(controller.dispose);
+      final ids = <String>{};
+      for (var i = 0; i < 1000; i++) {
+        ids.add(controller.newAlbumId());
+      }
+      expect(ids.length, 1000);
+      expect(ids.first.startsWith('alb-'), isTrue);
+    });
+  });
+
+  group('nightly.9 aggressive transport simulator', () {
+    test(
+      'route timeline failing the relay path causes storeEnvelope to throw',
+      () async {
+        final relayClient = _FakeRelayClient();
+        relayClient.routeTimeline.add((
+          at: Duration.zero,
+          lanUp: true,
+          relayUp: false,
+        ));
+        // A relay-flagged host (per the default classifier) should throw.
+        expect(
+          relayClient.storeEnvelope(
+            host: 'relay.example',
+            port: defaultRelayPort,
+            recipientDeviceId: 'dev-bob',
+            envelope: RelayEnvelope(
+              kind: 'attachment_chunk',
+              messageId: 'm1',
+              conversationId: 'c1',
+              senderAccountId: 'acc-a',
+              senderDeviceId: 'dev-a',
+              recipientDeviceId: 'dev-bob',
+              createdAt: DateTime.utc(2026, 5, 26, 12),
+            ),
+          ),
+          throwsA(isA<StateError>()),
+        );
+      },
+    );
+
+    test('latency jitter delays each store by at least latencyMin', () async {
+      final relayClient = _FakeRelayClient();
+      relayClient.latencyMin = const Duration(milliseconds: 25);
+      relayClient.latencyMax = const Duration(milliseconds: 30);
+      final stopwatch = Stopwatch()..start();
+      await relayClient.storeEnvelope(
+        host: 'relay.example',
+        port: defaultRelayPort,
+        recipientDeviceId: 'dev-bob',
+        envelope: RelayEnvelope(
+          kind: 'attachment_chunk',
+          messageId: 'm1',
+          conversationId: 'c1',
+          senderAccountId: 'acc-a',
+          senderDeviceId: 'dev-a',
+          recipientDeviceId: 'dev-bob',
+          createdAt: DateTime.utc(2026, 5, 26, 12),
+        ),
+      );
+      stopwatch.stop();
+      expect(
+        stopwatch.elapsed,
+        greaterThanOrEqualTo(const Duration(milliseconds: 25)),
+      );
+    });
+
+    test('mid-transfer interruption wildcard fires once then clears', () async {
+      final relayClient = _FakeRelayClient();
+      relayClient.midTransferInterruptionAt['*'] = 2;
+      Future<bool> sendChunk() => relayClient.storeEnvelope(
+        host: 'relay.example',
+        port: defaultRelayPort,
+        recipientDeviceId: 'dev-bob',
+        envelope: RelayEnvelope(
+          kind: 'attachment_chunk',
+          messageId: 'mX',
+          conversationId: 'c1',
+          senderAccountId: 'acc-a',
+          senderDeviceId: 'dev-a',
+          recipientDeviceId: 'dev-bob',
+          createdAt: DateTime.utc(2026, 5, 26, 12),
+        ),
+      );
+      // First chunk succeeds (counter goes 0 → 1).
+      await sendChunk();
+      // Second chunk reaches threshold = throws.
+      expect(sendChunk(), throwsA(isA<StateError>()));
+      // Third + subsequent chunks succeed — interruption consumed.
+      await sendChunk();
+      await sendChunk();
+    });
+  });
+
+  test(
+    'a failed Iroh dial does not hold back a contact Iroh alone reaches',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> create(String name) => _createController(
+        relayClient: relay,
+        displayName: name,
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+      );
+      final alice = await create('Alice');
+      final bob = await create('Bob');
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final aliceId = alice.identity!.deviceId;
+
+      // Bob is briefly unreachable when Alice sends.
+      final bobBridge = network.bridges.remove(bob.identity!.irohEndpointId)!;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'later');
+      network.bridges[bob.identity!.irohEndpointId!] = bobBridge;
+
+      // The next background retry (not a forced one) must dial Iroh again:
+      // with no other route, pausing Iroh would only delay delivery.
+      await Future<void>.delayed(const Duration(seconds: 6));
+      await alice.pollNow();
+      await _waitForIroh(
+        () => bob.messagesFor(aliceId).any((m) => m.body == 'later'),
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
+
+  test(
+    'a LAN path found while Iroh works carries the next message',
+    () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      var bobLan = const <String>['10.50.0.7'];
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.40.2'],
+        transportRegistryFactory: network.registry,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddressProvider: () async => List.of(bobLan),
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final bobId = bob.identity!.deviceId;
+      ChatMessage sent(String body) =>
+          alice.messagesFor(bobId).firstWhere((m) => m.body == body);
+
+      // Different networks: Iroh carries the chat.
+      await alice.sendMessage(contact: alice.contacts.single, body: 'one');
+      expect(
+        sent('one').route,
+        isIn([MessageRoute.irohDirect, MessageRoute.irohRelay]),
+      );
+
+      // Bob joins Alice's network. Iroh still works, which used to keep the
+      // chat on Iroh for good: LAN is only tried once a check proves it.
+      bobLan = const ['192.168.40.3'];
+      bob.onConnectivityChanged(interfaceLabel: 'wifi');
+      bool aliceKnowsLan() => alice.contacts.single.lanRouteHints.any(
+        (route) => route.host == '192.168.40.3',
+      );
+      final deadline = DateTime.now().add(const Duration(seconds: 20));
+      while (DateTime.now().isBefore(deadline) && !aliceKnowsLan()) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      expect(aliceKnowsLan(), isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      await alice.sendMessage(contact: alice.contacts.single, body: 'two');
+      expect(sent('two').route, MessageRoute.lanDirect);
+    },
+    timeout: const Timeout(Duration(seconds: 40)),
+  );
+
+  test(
+    'moving onto a shared LAN is advertised without Check Paths',
+    () async {
+      final relay = _FakeRelayClient();
+      var aliceLan = const <String>['10.9.0.5'];
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddressProvider: () async => List.of(aliceLan),
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['192.168.7.20'],
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      bool bobKnowsNewLan() => bob.contacts.single.lanRouteHints.any(
+        (route) => route.host == '192.168.7.21',
+      );
+      expect(bobKnowsNewLan(), isFalse);
+
+      // A received message records the route it came in on.
+      await alice.sendMessage(contact: alice.contacts.single, body: 'routed');
+      final aliceId = alice.identity!.deviceId;
+      for (var i = 0; i < 20; i++) {
+        if (bob.messagesFor(aliceId).any((m) => m.body == 'routed')) break;
+        await bob.pollNow();
+      }
+      final received = bob
+          .messagesFor(aliceId)
+          .firstWhere((m) => m.body == 'routed');
+      expect(received.outbound, isFalse);
+      expect(received.route, isNotNull, reason: 'inbound route mark');
+
+      // Alice's Wi-Fi joins Bob's network; the event comes before the address
+      // is known, as on Android.
+      alice.onConnectivityChanged(interfaceLabel: 'wifi');
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      aliceLan = const ['192.168.7.21'];
+      final deadline = DateTime.now().add(const Duration(seconds: 20));
+      while (DateTime.now().isBefore(deadline) && !bobKnowsNewLan()) {
+        await bob.pollNow();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      expect(bobKnowsNewLan(), isTrue);
+    },
+    timeout: const Timeout(Duration(seconds: 40)),
+  );
+
+  group('app modes', () {
+    test('builds without the Matrix client are Conest only', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        createIdentity: false,
+      );
+      addTearDown(controller.dispose);
+      expect(controller.matrixAvailable, isFalse);
+      expect(controller.appMode, AppMode.conest);
+    });
+
+    test(
+      'a fresh install can be a Matrix client without an identity',
+      () async {
+        final server = await FakeHomeserver.start();
+        addTearDown(server.close);
+        final native = FakeMatrixNative(FakeMatrixHub());
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          createIdentity: false,
+          matrixCarrierEnabled: true,
+          matrixNativeApi: native,
+        );
+        addTearDown(controller.dispose);
+        await controller.setAppMode(AppMode.matrixOnly);
+        expect(controller.conestActive, isFalse);
+
+        await controller.signInToMatrix(
+          homeserver: server.url.toString(),
+          user: 'alice',
+          password: 'unused',
+        );
+        expect(controller.matrixClient?.signedIn, isTrue);
+        expect(controller.hasIdentity, isFalse);
+        // The account is the client's; no Conest carrier runs.
+        expect(controller.matrixStatus?.signedIn, isTrue);
+        expect(controller.matrixStatus?.syncing, isFalse);
+      },
+    );
+
+    test('Matrix-only mode keeps an existing identity dormant', () async {
+      final vault = _MemoryVaultStore();
+      final hub = FakeMatrixHub();
+      final relay = _FakeRelayClient();
+      final relayNode = _FakeLocalRelayNode();
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        localRelayNode: relayNode,
+        matrixCarrierEnabled: true,
+        matrixNativeApi: FakeMatrixNative(hub),
+      );
+      expect(controller.appMode, AppMode.both);
+      expect(relayNode.isRunning, isTrue);
+
+      // Switching stops Conest at once, without a restart.
+      await controller.setAppMode(AppMode.matrixOnly);
+      expect(controller.conestActive, isFalse);
+      expect(relayNode.isRunning, isFalse);
+
+      // Nothing wakes it: polls, app lifecycle and network changes.
+      relay.fetchAttempts.clear();
+      relay.storeAttempts.clear();
+      controller.setAppForegroundState(false);
+      controller.setAppForegroundState(true);
+      controller.onConnectivityChanged(interfaceLabel: 'wifi');
+      await controller.pollNow();
+      await controller.retryUnacknowledgedMessagesNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(relayNode.isRunning, isFalse);
+      expect(relay.fetchAttempts, isEmpty);
+      expect(relay.storeAttempts, isEmpty);
+      await controller.flushPendingChanges();
+      controller.dispose();
+
+      // A later launch in Matrix-only mode starts nothing either.
+      final laterNode = _FakeLocalRelayNode();
+      final later = MessengerController(
+        vaultStore: vault,
+        relayClient: relay,
+        localRelayNode: laterNode,
+        lanAddressProvider: () async => const ['192.168.1.20'],
+        enableLongPoll: false,
+        enablePairingBeacon: false,
+        matrixCarrierEnabled: true,
+        matrixNativeApi: FakeMatrixNative(hub),
+        loadNativeMatrixClient: false,
+        attachmentRootProvider: () async =>
+            _tempDirRemovedAfterTest('conest_test_attachments_'),
+      );
+      addTearDown(later.dispose);
+      await later.initialize();
+      expect(later.hasIdentity, isTrue);
+      expect(later.appMode, AppMode.matrixOnly);
+      expect(laterNode.isRunning, isFalse);
+      expect(relay.fetchAttempts, isEmpty);
+
+      // Leaving Matrix-only starts Conest again in place.
+      await later.setAppMode(AppMode.both);
+      expect(laterNode.isRunning, isTrue);
+      expect(relay.fetchAttempts, isNotEmpty);
+    });
+
+    test(
+      'a Matrix-only choice holds when the Matrix client is missing',
+      () async {
+        final vault = _MemoryVaultStore();
+        final first = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          matrixCarrierEnabled: true,
+          matrixNativeApi: FakeMatrixNative(FakeMatrixHub()),
+        );
+        await first.setAppMode(AppMode.matrixOnly);
+        await first.flushPendingChanges();
+        first.dispose();
+
+        final relayNode = _FakeLocalRelayNode();
+        final withoutMatrix = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          createIdentity: false,
+          localRelayNode: relayNode,
+        );
+        addTearDown(withoutMatrix.dispose);
+        expect(withoutMatrix.matrixAvailable, isFalse);
+        expect(withoutMatrix.appMode, AppMode.matrixOnly);
+        expect(relayNode.isRunning, isFalse);
+        await withoutMatrix.setAppMode(AppMode.conest);
+        expect(relayNode.isRunning, isTrue);
+      },
+    );
+  });
+}

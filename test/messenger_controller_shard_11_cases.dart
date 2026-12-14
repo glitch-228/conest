@@ -1,0 +1,633 @@
+part of 'messenger_controller_test.dart';
+
+void registerMessengerControllerShard11() {
+  group('User modes', () {
+    test('a new identity chooses a mode; older vaults stay advanced', () async {
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      addTearDown(alice.dispose);
+      expect(alice.needsUserModeChoice, isTrue);
+      await alice.setUserMode(UserMode.minimal);
+      expect(alice.needsUserModeChoice, isFalse);
+      expect(alice.userMode, UserMode.minimal);
+      expect((await vault.load()).userMode, UserMode.minimal);
+
+      // A vault from before modes: advanced, nothing to choose.
+      final old = VaultSnapshot.fromJson(
+        (await vault.load()).toJson()
+          ..remove('userMode')
+          ..remove('userModeChosen'),
+      );
+      expect(old.userMode, isNull);
+      expect(old.userModeChosen, isTrue);
+    });
+
+    test('the language is kept, and can follow the device again', () async {
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      addTearDown(alice.dispose);
+      expect(alice.localeCode, isNull);
+      await alice.setLocaleCode('fa');
+      expect((await vault.load()).localeCode, 'fa');
+      await alice.setLocaleCode(null);
+      expect(alice.localeCode, isNull);
+      expect((await vault.load()).localeCode, isNull);
+    });
+
+    Widget localized(Widget child) => MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: child,
+    );
+
+    testWidgets('after the mode, the ways that work here are offered', (
+      tester,
+    ) async {
+      // On this network: one Nostr relay answers, no chatmail server does.
+      final nostr = FakeNostrRelays()..relay(nostrRelayCandidates[2]);
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          internetRelayHost: null,
+          nostrConnector: nostr.connect,
+          mailConnector: (host, port, {required bool tls}) async =>
+              throw const SocketException('Connection timed out'),
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.pumpWidget(localized(UserModeScreen(controller: alice)));
+      await tester.tap(find.byKey(const ValueKey('user-mode-advanced')));
+      await tester.pump();
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('user-mode-continue')),
+        200,
+      );
+      await tester.tap(find.byKey(const ValueKey('user-mode-continue')));
+      await tester.runAsync(() async {
+        for (var i = 0; i < 100; i++) {
+          await tester.pump();
+          if (find
+              .byKey(const ValueKey('transports-count'))
+              .evaluate()
+              .isNotEmpty) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      // Nostr answers: offered ticked. Email is blocked here: not offered.
+      final nostrRow = tester.widget<CheckboxListTile>(
+        find.byKey(const ValueKey('transport-nostr')),
+      );
+      expect(nostrRow.value, isTrue);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('transport-deltaChat')),
+          matching: find.text('Blocked here'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('1 set up: 3 recommended'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('transports-start')),
+      );
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const ValueKey('transports-start')));
+        await _waitForIroh(() => alice.nostrCarrierConfig != null);
+      });
+      await tester.pump();
+      expect(alice.userMode, UserMode.advanced);
+      expect(alice.nostrCarrierConfig?.relays, [nostrRelayCandidates[2]]);
+    });
+
+    testWidgets('finishing with no way over the internet asks first', (
+      tester,
+    ) async {
+      final nostr = FakeNostrRelays(); // every relay refuses
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          internetRelayHost: null,
+          nostrConnector: nostr.connect,
+          mailConnector: (host, port, {required bool tls}) async =>
+              throw const SocketException('Connection timed out'),
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.pumpWidget(
+        localized(
+          Scaffold(
+            body: SingleChildScrollView(
+              child: TransportsStep(
+                controller: alice,
+                onBack: () {},
+                onDone: () => alice.setUserMode(UserMode.normal),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() async {
+        for (var i = 0; i < 100; i++) {
+          await tester.pump();
+          if (find
+              .byKey(const ValueKey('transports-count'))
+              .evaluate()
+              .isNotEmpty) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      expect(
+        find.text('None set up yet: 1 needed, 3 recommended'),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('transports-start')),
+      );
+      await tester.tap(find.byKey(const ValueKey('transports-start')));
+      await tester.pumpAndSettle();
+      expect(find.text('Only nearby devices could reach you'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('transports-skip-confirm')));
+      await tester.pump();
+      await tester.runAsync(
+        () => _waitForIroh(() => alice.userMode == UserMode.normal),
+      );
+      expect(alice.userMode, UserMode.normal);
+    });
+
+    testWidgets('the transports step links to the guide on routes', (
+      tester,
+    ) async {
+      final bridge = _RecordingPlatformBridge();
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          internetRelayHost: null,
+          platformBridge: bridge,
+          nostrConnector: FakeNostrRelays().connect,
+          mailConnector: (host, port, {required bool tls}) async =>
+              throw const SocketException('Connection timed out'),
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.pumpWidget(
+        localized(
+          Scaffold(
+            body: SingleChildScrollView(
+              child: TransportsStep(
+                controller: alice,
+                onBack: () {},
+                onDone: () async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('transports-guide')));
+      await tester.pump();
+      expect(bridge.opened, [
+        Uri.parse(
+          'https://github.com/glitch-228/conest/blob/main/docs/reaching-people.md',
+        ),
+      ]);
+      // Let the network check finish before the controller goes.
+      await tester.runAsync(() async {
+        for (var i = 0; i < 100; i++) {
+          await tester.pump();
+          if (find
+              .byKey(const ValueKey('transports-count'))
+              .evaluate()
+              .isNotEmpty) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+    });
+
+    testWidgets('the chat list says when only this network can reach us', (
+      tester,
+    ) async {
+      final nostr = FakeNostrRelays()..relay('wss://r.test');
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          internetRelayHost: null,
+          nostrConnector: nostr.connect,
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      expect(alice.internetTransportsWorking, 0);
+      var setUp = 0;
+      await tester.pumpWidget(
+        localized(
+          Scaffold(
+            body: InternetReachBanner(
+              controller: alice,
+              onSetUp: () => setUp++,
+              grace: const Duration(milliseconds: 10),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(
+        find.byKey(const ValueKey('internet-reach-banner')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('internet-reach-set-up')));
+      expect(setUp, 1);
+      // A way over the internet works: the banner goes.
+      await tester.runAsync(() async {
+        await alice.enableNostrCarrier(relays: ['wss://r.test']);
+        await _waitForIroh(() => alice.internetTransportsWorking > 0);
+      });
+      await tester.pump();
+      expect(find.byKey(const ValueKey('internet-reach-banner')), findsNothing);
+    });
+
+    testWidgets('standard mode on a phone has chats and calls tabs', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      Future<void> show() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ListenableBuilder(
+              listenable: alice,
+              builder: (context, _) => app.HomeScreen(
+                controller: alice,
+                updateService: updates,
+                buildInfo: _createBuildInfo(),
+                themeController: theme,
+                palette: app.ConestPalette(),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await tester.runAsync(() => alice.setUserMode(UserMode.advanced));
+      await show();
+      expect(find.byKey(const ValueKey('phone-tabs')), findsNothing);
+
+      await tester.runAsync(() => alice.setUserMode(UserMode.normal));
+      await show();
+      expect(find.byKey(const ValueKey('phone-tabs')), findsOneWidget);
+      await tester.tap(find.text('Calls'));
+      await tester.pump();
+      expect(find.textContaining('No calls yet'), findsOneWidget);
+    });
+
+    testWidgets('simple mode shows only personal settings until asked', (
+      tester,
+    ) async {
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.runAsync(() => alice.setUserMode(UserMode.minimal));
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: app.SettingsDialog(
+              controller: alice,
+              updateService: updates,
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('// CONNECTIVITY'), findsNothing);
+      expect(find.text('// PERSONAL'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('show-all-settings')),
+      );
+      await tester.tap(find.byKey(const ValueKey('show-all-settings')));
+      await tester.pump();
+      // Every category is there now, each its own page.
+      expect(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pump();
+      expect(find.text('// CONNECTIVITY'), findsOneWidget);
+    });
+
+    Future<MessengerController> settingsFor(
+      WidgetTester tester,
+      UserMode mode, {
+      required Size size,
+      PlatformBridge? platformBridge,
+    }) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          platformBridge: platformBridge,
+        ),
+      ))!;
+      addTearDown(alice.dispose);
+      await tester.runAsync(() => alice.setUserMode(mode));
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: app.SettingsDialog(
+              fullscreenOnMobile: true,
+              controller: alice,
+              updateService: updates,
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return alice;
+    }
+
+    testWidgets('wide settings show one page beside the categories', (
+      tester,
+    ) async {
+      await settingsFor(tester, UserMode.normal, size: const Size(1200, 900));
+      expect(find.text('// PERSONAL'), findsOneWidget);
+      expect(find.text('// CONNECTIVITY'), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pump();
+      expect(find.text('// CONNECTIVITY'), findsOneWidget);
+      expect(find.text('// PERSONAL'), findsNothing);
+      // Network detail is for Advanced mode.
+      expect(find.text('Transport policy'), findsNothing);
+    });
+
+    testWidgets('settings open the user guide', (tester) async {
+      final bridge = _RecordingPlatformBridge();
+      await settingsFor(
+        tester,
+        UserMode.normal,
+        size: const Size(1200, 900),
+        platformBridge: bridge,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('settings-user-guide')),
+      );
+      await tester.tap(find.byKey(const ValueKey('settings-user-guide')));
+      await tester.pump();
+      expect(bridge.opened, [
+        Uri.parse(
+          'https://github.com/glitch-228/conest/blob/main/docs/README.md',
+        ),
+      ]);
+    });
+
+    testWidgets('the phone list of settings pages scrolls on a short screen', (
+      tester,
+    ) async {
+      await settingsFor(tester, UserMode.normal, size: const Size(360, 300));
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('settings-category-Danger')),
+        100,
+        scrollable: find.byType(Scrollable).last,
+      );
+      expect(
+        find.byKey(const ValueKey('settings-category-Danger')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('advanced settings show the transport policies', (
+      tester,
+    ) async {
+      await settingsFor(tester, UserMode.advanced, size: const Size(1200, 900));
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pump();
+      await tester.ensureVisible(find.text('Transport policy'));
+      expect(find.text('Transport policy'), findsOneWidget);
+    });
+
+    testWidgets('a carrier switched off is paused, not forgotten', (
+      tester,
+    ) async {
+      final relays = FakeNostrRelays()..relay('wss://r.test');
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          nostrConnector: relays.connect,
+        ),
+      ))!;
+      await tester.runAsync(alice.enableNostrCarrier);
+      final key = alice.nostrCarrierConfig!.toJson().toString();
+      await tester.pumpWidget(
+        localized(
+          Scaffold(
+            body: SingleChildScrollView(
+              child: NostrCarrierPanel(controller: alice),
+            ),
+          ),
+        ),
+      );
+      Future<void> settle() async {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+
+      // Off: paused, its key kept.
+      await tester.tap(find.byKey(const ValueKey('nostr-carrier-switch')));
+      await settle();
+      expect(alice.isCarrierPaused(TransportKind.nostr), isTrue);
+      expect(alice.nostrCarrierConfig!.toJson().toString(), key);
+      expect(
+        find.text('Paused: kept, not used. Turn on to use it again.'),
+        findsOneWidget,
+      );
+      // On again: the same key.
+      await tester.tap(find.byKey(const ValueKey('nostr-carrier-switch')));
+      await settle();
+      expect(alice.isCarrierPaused(TransportKind.nostr), isFalse);
+      expect(alice.nostrCarrierConfig!.toJson().toString(), key);
+      // Remove asks first, then forgets it.
+      await tester.tap(
+        find.byKey(const ValueKey("[<'nostr-carrier-switch'>]-remove")),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Remove Nostr relays?'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey("[<'nostr-carrier-switch'>]-remove-confirm")),
+      );
+      await settle();
+      expect(alice.nostrCarrierConfig, isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      alice.dispose();
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('the email account in use can be changed', (tester) async {
+      final server = (await tester.runAsync(FakeMailServer.start))!;
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          mailConnector: server.connect,
+        ),
+      ))!;
+      await tester.runAsync(
+        () => alice.enableOwnEmailCarrier(
+          mail: 'alice@mail.test',
+          password: 'secret',
+          imapHost: 'mail.test',
+          imapPort: 993,
+          smtpHost: 'mail.test',
+          smtpPort: 465,
+        ),
+      );
+      await tester.pumpWidget(
+        localized(
+          Scaffold(
+            body: SingleChildScrollView(
+              child: EmailCarrierPanel(controller: alice),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('alice@mail.test'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('email-change-account')));
+      await tester.pump();
+      // The form, filled in with the account in use.
+      expect(find.widgetWithText(TextField, 'alice@mail.test'), findsOneWidget);
+      expect(find.byKey(const ValueKey('email-save-account')), findsOneWidget);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('email-save-account')), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      alice.dispose();
+      await tester.runAsync(server.close);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('the back button leaves a settings page for the list', (
+      tester,
+    ) async {
+      await settingsFor(tester, UserMode.normal, size: const Size(400, 800));
+      await tester.tap(find.byKey(const ValueKey('settings-category-Devices')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('settings-back')), findsOneWidget);
+      // Android's back button.
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('settings-back')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('settings-category-Storage')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('phone settings list the pages, open one, and go back', (
+      tester,
+    ) async {
+      await settingsFor(tester, UserMode.normal, size: const Size(400, 800));
+      expect(find.text('// PERSONAL'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('settings-category-Devices')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('settings-back')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('settings-category-Storage')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('settings-back')));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('settings-category-Storage')),
+        findsOneWidget,
+      );
+    });
+  });
+
+  group('Watching relays', () {
+    Future<Set<String>> watchedHosts(EnergyMode mode) async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        enableLongPoll: true,
+        energyPolicy: EnergyPolicy.fixed(mode),
+      );
+      addTearDown(alice.dispose);
+      await alice.addRelay(host: 'relay-two.example', port: 7667);
+      relay.waitingFetchHosts.clear();
+      // The watchers look for relays every 5 s.
+      await Future<void>.delayed(const Duration(seconds: 7));
+      return relay.waitingFetchHosts.toSet();
+    }
+
+    test('on mains power a second relay is watched too', () async {
+      expect(
+        await watchedHosts(EnergyMode.unconstrained),
+        containsAll(['relay.example', 'relay-two.example']),
+      );
+    });
+
+    test('in battery saver one relay is watched', () async {
+      expect((await watchedHosts(EnergyMode.saver)).length, 1);
+    });
+  });
+}
