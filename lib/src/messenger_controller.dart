@@ -12,6 +12,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart' as path_provider;
 
 import 'crypto_service.dart';
+import 'nostr/route_diagnostics.dart';
 import 'group_call/group_call_service.dart';
 import 'group_call/group_call_models.dart';
 import 'group_call/group_call_crypto.dart';
@@ -5549,6 +5550,28 @@ class MessengerController extends ChangeNotifier {
   /// The running Nostr connection, for relay status in settings.
   NostrCarrierChannel? get nostrChannel => _nostrChannel;
   NostrCarrierChannel? _nostrChannel;
+  NostrRouteDiagnostics? _nostrRouteDiagnostics;
+
+  @visibleForTesting
+  NostrRouteDiagnostics? get activeNostrRouteDiagnosticsForTesting =>
+      _nostrRouteDiagnostics;
+
+  /// Explicitly scoped to an opted-in debug device-lab request.
+  NostrRouteDiagnostics? beginNostrRouteDiagnostics() {
+    if (!kDebugMode || _disposed) return null;
+    _nostrRouteDiagnostics?.close();
+    final trace = _nostrRouteDiagnostics = NostrRouteDiagnostics();
+    trace.record(NostrRouteStage.run);
+    _nostrChannel?.setRouteDiagnostics(trace);
+    return trace;
+  }
+
+  void endNostrRouteDiagnostics(NostrRouteDiagnostics trace) {
+    trace.close();
+    if (!identical(_nostrRouteDiagnostics, trace)) return;
+    _nostrRouteDiagnostics = null;
+    _nostrChannel?.setRouteDiagnostics(null);
+  }
 
   /// Sets up the Nostr carrier with a fresh key of its own (not linked to
   /// the Conest identity), or changes its relays. Contacts learn the new
@@ -9097,6 +9120,7 @@ class MessengerController extends ChangeNotifier {
       onStatusChanged: notifyListeners,
     );
     await adapter.detach();
+    channel.setRouteDiagnostics(_nostrRouteDiagnostics);
     adapter.attach(channel);
     _nostrChannel = channel;
     await registerCarrierTransport(adapter, advertise: advertise);
@@ -13239,6 +13263,15 @@ class MessengerController extends ChangeNotifier {
     bool approvalGranted = false,
     String? pairingRequestId,
   }) async {
+    final trace = _nostrRouteDiagnostics;
+    if (trace != null && !trace.closed) {
+      final address = contact.carrierAddress(TransportKind.nostr);
+      final key = address == null
+          ? null
+          : NostrAddress.tryParse(address)?.publicKey;
+      // Zero names contact storage; positive invite ordinals come from the lab.
+      if (key != null) trace.pairing(key, invite: 0);
+    }
     final conversations = List<ConversationRecord>.from(_snapshot.conversations)
       ..add(
         ConversationRecord(
@@ -43574,6 +43607,8 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    final trace = _nostrRouteDiagnostics;
+    if (trace != null) endNostrRouteDiagnostics(trace);
     envelopeStageTimings.close();
     _debugFileTimings.clear();
     _cold.dispose();
