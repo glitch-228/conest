@@ -7,6 +7,7 @@ import 'package:conest/src/bitchat/mesh.dart';
 /// only the nodes it is [connect]ed to.
 class FakeBleNeighbourhood {
   final Map<String, FakeBleLinks> _nodes = {};
+  final Set<Future<void>> _deliveries = {};
 
   /// Packets that crossed any link, in order.
   final List<Uint8List> airtime = [];
@@ -22,6 +23,27 @@ class FakeBleNeighbourhood {
   /// Makes the link from [a] to [b] carry at most [bytes] per write, like
   /// an iPhone's smaller Bluetooth packets.
   void limit(String a, String b, int bytes) => node(a)._limits[b] = bytes;
+
+  void _deliver(FakeBleLinks target, String from, Uint8List packet) {
+    final delivered = Completer<void>();
+    _deliveries.add(delivered.future);
+    scheduleMicrotask(() {
+      try {
+        target._received.add((from, Uint8List.fromList(packet)));
+      } finally {
+        _deliveries.remove(delivered.future);
+        delivered.complete();
+      }
+    });
+  }
+
+  /// Waits until every already queued frame and any relay frames it creates
+  /// have reached their links. Exceptions from a closed link remain visible.
+  Future<void> drain() async {
+    while (_deliveries.isNotEmpty) {
+      await Future.wait(_deliveries.toList());
+    }
+  }
 }
 
 class FakeBleLinks implements BitchatLinkLayer {
@@ -54,9 +76,7 @@ class FakeBleLinks implements BitchatLinkLayer {
       }
       _area.airtime.add(packet);
       final target = _area._nodes[neighbour]!;
-      scheduleMicrotask(
-        () => target._received.add((name, Uint8List.fromList(packet))),
-      );
+      _area._deliver(target, name, packet);
     }
   }
 
@@ -74,9 +94,7 @@ class FakeBleLinks implements BitchatLinkLayer {
     }
     _area.airtime.add(packet);
     final target = _area._nodes[link]!;
-    scheduleMicrotask(
-      () => target._received.add((name, Uint8List.fromList(packet))),
-    );
+    _area._deliver(target, name, packet);
   }
 
   @override

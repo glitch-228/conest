@@ -243,7 +243,7 @@ void registerMessengerControllerShard15() {
         ..connect('alice', 'relay')
         ..connect('relay', 'bob');
       // A bitchat phone between them that only relays.
-      BitchatNode(
+      final relayNode = BitchatNode(
         links: area.node('relay'),
         onPrivate: (_, _) => BitchatPrivate.notMine,
       );
@@ -260,6 +260,37 @@ void registerMessengerControllerShard15() {
       );
       addTearDown(alice.dispose);
       addTearDown(bob.dispose);
+      addTearDown(() async {
+        // Stop forwarding before the endpoint links close. Queue one final
+        // frame so this ordering is exercised without a timer or sleep.
+        final markerPayload = Uint8List.fromList(
+          utf8.encode('queued final frame'),
+        );
+        final finalFrame = BitchatPacket(
+          type: BitchatType.message,
+          senderId: Uint8List.fromList(List.filled(8, 1)),
+          timestamp: DateTime.now().toUtc().millisecondsSinceEpoch,
+          payload: markerPayload,
+        ).encode();
+        unawaited(area.node('alice').broadcast(finalFrame));
+        await relayNode.stop();
+        await area.drain();
+        final matchingFrames = area.airtime
+            .map(BitchatPacket.decode)
+            .where(
+              (packet) =>
+                  packet != null &&
+                  packet.type == BitchatType.message &&
+                  packet.payload.toString() == markerPayload.toString(),
+            )
+            .toList();
+        expect(matchingFrames, hasLength(1));
+        expect(matchingFrames.single!.ttl, bitchatDefaultTtl);
+        await bob.disableBitchatCarrier();
+        await alice.disableBitchatCarrier();
+        await area.drain();
+        await area.node('relay').close();
+      });
       await _pairControllers(alice, bob);
       await alice.enableBitchatCarrier();
       await bob.enableBitchatCarrier();
