@@ -155,23 +155,61 @@ if [ "$SCREEN" = off ]; then
   [ "${ANDROID:-1}" = 1 ] && screen_timeout=$(adb shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
   [ -n "$ANDROID2" ] && screen_timeout2=$(adb -s "$ANDROID2" shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
 fi
-restore_phone() {
-  [ -n "$screen_timeout" ] && adb shell settings put system screen_off_timeout "$screen_timeout" >/dev/null 2>&1
-  [ -n "$screen_timeout2" ] && adb -s "$ANDROID2" shell settings put system screen_off_timeout "$screen_timeout2" >/dev/null 2>&1
-  [ -n "$stay_on" ] && adb shell settings put global stay_on_while_plugged_in "$stay_on" >/dev/null 2>&1
-  if [ -n "$ANDROID2" ]; then
-    [ -n "$stay_on2" ] && adb -s "$ANDROID2" shell settings put global stay_on_while_plugged_in "$stay_on2" >/dev/null 2>&1
-    [ "$bluetooth2" = 0 ] && adb -s "$ANDROID2" shell svc bluetooth disable >/dev/null 2>&1
+# Cleanup steps run in their own errexit shell: a failing command inside a
+# function cannot be hidden by that function's later successful command.
+# Only fixed stage names and statuses are logged; never command arguments.
+cleanup_step() {
+  local stage=$1 status
+  shift
+  (set -e; "$@") >/dev/null 2>&1
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'LAB_CLEANUP_FAILURE stage=%s status=%s\n' "$stage" "$status" >&2
+    [ "$cleanup_status" -ne 0 ] || cleanup_status=$status
   fi
-  true
+  return 0
 }
-# On any exit, also stop the energy samplers this run started (a run that
-# failed early used to leave them polling the phone and Windows).
-stop_energy() {
-  [ "${ENERGY:-0}" = 1 ] && [ -f "$out/.energy-on" ] && "$(dirname "$0")/energy.sh" stop "$out" >/dev/null 2>&1
-  true
+
+cleanup_lab() {
+  local workload_status=$?
+  local cleanup_status=0 port
+  trap - EXIT
+  # Capture each isolated step's status without stopping the remaining ones.
+  set +e
+  if [ -n "${tunnel_pid:-}" ]; then
+    cleanup_step tunnel_stop kill "$tunnel_pid"
+  fi
+  for port in ${tunnel_ports:-}; do
+    cleanup_step android_reverse adb reverse --remove "tcp:$port"
+    if [ -n "${ANDROID2:-}" ]; then
+      cleanup_step android2_reverse adb -s "$ANDROID2" reverse --remove "tcp:$port"
+    fi
+  done
+  if [ -n "$screen_timeout" ]; then
+    cleanup_step android_screen_timeout adb shell settings put system screen_off_timeout "$screen_timeout"
+  fi
+  if [ -n "$screen_timeout2" ]; then
+    cleanup_step android2_screen_timeout adb -s "$ANDROID2" shell settings put system screen_off_timeout "$screen_timeout2"
+  fi
+  if [ -n "$stay_on" ]; then
+    cleanup_step android_stay_on adb shell settings put global stay_on_while_plugged_in "$stay_on"
+  fi
+  if [ -n "${ANDROID2:-}" ]; then
+    if [ -n "$stay_on2" ]; then
+      cleanup_step android2_stay_on adb -s "$ANDROID2" shell settings put global stay_on_while_plugged_in "$stay_on2"
+    fi
+    if [ "$bluetooth2" = 0 ]; then
+      cleanup_step android2_bluetooth adb -s "$ANDROID2" shell svc bluetooth disable
+    fi
+  fi
+  if [ "${ENERGY:-0}" = 1 ] && [ -f "$out/.energy-on" ]; then
+    cleanup_step energy_stop "$(dirname "$0")/energy.sh" stop "$out"
+  fi
+  # A workload failure wins; cleanup failures still make a clean workload red.
+  [ "$workload_status" -eq 0 ] || exit "$workload_status"
+  exit "$cleanup_status"
 }
-trap 'restore_phone; stop_energy' EXIT
+trap cleanup_lab EXIT
 
 tunnel_pid=""
 tunnel_ports=$(echo $MATRIX_TUNNEL $TUNNELS)
@@ -187,7 +225,7 @@ if [ -n "$tunnel_ports" ]; then
       -N "${forwards[@]}" "$WINDOWS" 2>/dev/null &
     tunnel_pid=$!
   fi
-  trap '[ -n "$tunnel_pid" ] && kill "$tunnel_pid" 2>/dev/null; for port in $tunnel_ports; do adb reverse --remove "tcp:$port" 2>/dev/null; [ -n "$ANDROID2" ] && adb -s "$ANDROID2" reverse --remove "tcp:$port" 2>/dev/null; done; restore_phone; stop_energy' EXIT
+  # The existing EXIT handler also owns these tunnels.
 fi
 
 wait_for() { # description, command that succeeds when ready, tries
