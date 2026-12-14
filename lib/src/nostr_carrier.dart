@@ -240,6 +240,11 @@ class NostrCarrierChannel
   final String _publicKey;
   final List<Uri> _relayUrls;
   final NostrSocketConnector? _connector;
+
+  /// A test can move this channel's real relay limiters on its own clock.
+  @visibleForTesting
+  NetworkLimiter Function(Uri)? relayLimiterForTesting;
+
   final DateTime Function() _now;
 
   /// A frame from the contact whose carrier key is [senderPublicKey].
@@ -556,6 +561,7 @@ class NostrCarrierChannel
         url: url,
         authKey: () => throwaway,
         connector: _connector,
+        limiter: relayLimiterForTesting?.call(url),
       )..start();
     });
   }

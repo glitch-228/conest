@@ -58,6 +58,7 @@ import 'package:conest/src/ui/error_history_screen.dart';
 import 'package:conest/src/ui/user_mode_screen.dart';
 import 'package:conest/src/ui/link_cleaning.dart';
 import 'package:conest/src/limits/network_limiter.dart';
+import 'package:conest/src/limits/network_budgets.dart';
 import 'package:conest/src/links/link_cleaner.dart';
 import 'package:conest/src/links/link_preview.dart';
 import 'package:conest/src/group_file_crypto.dart';
@@ -158,6 +159,8 @@ import 'package:conest/src/ui/xmpp_carrier_panel.dart';
 import 'package:conest/src/ui/xmpp_chats_screen.dart';
 import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:conest/src/conest_theme.dart';
+
+part 'g9_nostr_receipt_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
@@ -1864,6 +1867,7 @@ const _irohOnlyConnectivity = GlobalConnectivityPreferences(
 );
 
 void main() {
+  _g9NostrReceiptTests();
   deltaContentControllerTests();
   _localizationControllerTests();
   _xmppControllerTests();

@@ -27999,6 +27999,7 @@ class MessengerController extends ChangeNotifier {
     required String messageId,
     required String conversationId,
     bool send = true,
+    int attempts = 1,
   }) {
     _enqueuePendingAckDelivery(
       PendingAckDelivery(
@@ -28007,7 +28008,7 @@ class MessengerController extends ChangeNotifier {
         conversationId: conversationId,
         kind: PendingAckKind.delivered,
         lastAttemptedAt: _now(),
-        attempts: 1,
+        attempts: attempts,
       ),
     );
     if (send) _scheduleReceiptSend(contactDeviceId, conversationId);
