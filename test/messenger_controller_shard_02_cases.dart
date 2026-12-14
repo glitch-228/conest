@@ -3333,7 +3333,7 @@ void registerMessengerControllerShard02() {
   });
 }
 
-enum _LanStartupCase { healthy, failed, stalled, direct }
+enum _LanStartupCase { healthy, failed, stalled, direct, unavailable, relayOff }
 
 Future<void> _testLanStartup(_LanStartupCase mode) async {
   final network = _InProcessIrohNetwork(
@@ -3351,6 +3351,9 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
     lanDirectChannel: aliceLan,
     transportRegistryFactory: network.registry,
     debugBuildId: 'debug-lan-budget',
+    energyPolicy: mode == _LanStartupCase.stalled
+        ? EnergyPolicy.fixed(EnergyMode.unconstrained)
+        : null,
   );
   final bob = await _createController(
     relayClient: relay,
@@ -3359,6 +3362,9 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
     lanDirectChannel: bobLan,
     transportRegistryFactory: network.registry,
     debugBuildId: 'debug-lan-budget',
+    energyPolicy: mode == _LanStartupCase.stalled
+        ? EnergyPolicy.fixed(EnergyMode.unconstrained)
+        : null,
   );
   addTearDown(alice.dispose);
   addTearDown(bob.dispose);
@@ -3368,6 +3374,16 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
     );
   }
   await _pairControllers(alice, bob);
+  for (final side in [alice, bob]) {
+    if (mode == _LanStartupCase.stalled) {
+      await side.setEnergyBudget(EnergyBudgetSetting.balanced);
+      expect(side.energyBudgetForTesting.hedgedBlocks, isTrue);
+    } else if (mode == _LanStartupCase.unavailable) {
+      await side.updateGlobalConnectivity(
+        side.identity!.connectivity.copyWith(lanEnabled: false),
+      );
+    }
+  }
   const chunkSize = 4 * 1024 * 1024;
   final started = <int>{};
   final initialWindow = Completer<void>();
@@ -3375,29 +3391,33 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
   final releaseLan = Completer<void>();
   void note(int index) {
     started.add(index);
-    if (started.length >= 4 && !initialWindow.isCompleted)
+    if (started.length >= 4 && !initialWindow.isCompleted) {
       initialWindow.complete();
+    }
   }
 
   var allowedAttempts = 0;
   network.onAttachmentRangeAttempt = (range, allowRelay) {
     note(range.offset ~/ chunkSize);
     if (allowRelay) allowedAttempts++;
-    if (allowedAttempts >= 2 && !relayFallback.isCompleted)
+    if (allowedAttempts >= 2 && !relayFallback.isCompleted) {
       relayFallback.complete();
+    }
   };
   aliceLan.beforeBlockPut = (block) async {
     note(block.index);
     await releaseLan.future;
   };
-  if (mode == _LanStartupCase.failed)
+  if (mode == _LanStartupCase.failed) {
     aliceLan.blockPutOverride = () async => false;
+  }
   addTearDown(() {
     if (!releaseLan.isCompleted) releaseLan.complete();
   });
   final bytes = Uint8List(24 * 1024 * 1024);
-  for (var index = 0; index < bytes.length; index += 4099)
+  for (var index = 0; index < bytes.length; index += 4099) {
     bytes[index] = index & 0xff;
+  }
   final root = await Directory.systemTemp.createTemp('conest-lan-budget-');
   addTearDown(() => root.delete(recursive: true));
   final source = File('${root.path}/budget.bin');
@@ -3420,6 +3440,13 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
         .firstOrNull;
     return received != null;
   });
+  if (mode == _LanStartupCase.relayOff) {
+    for (final side in [alice, bob]) {
+      await side.updateGlobalConnectivity(
+        side.identity!.connectivity.copyWith(irohRelayEnabled: false),
+      );
+    }
+  }
   if (bob.attachmentAwaitingAcceptance(received!.attachment!.id)) {
     await bob.acceptIncomingAttachment(received!.attachment!.id);
   }
@@ -3430,12 +3457,19 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
       0,
       reason: 'LAN completion remains explicitly gated',
     );
-    if (mode == _LanStartupCase.direct) {
+    if (mode == _LanStartupCase.direct || mode == _LanStartupCase.unavailable) {
       expect(
         network.attachmentRanges,
         greaterThan(1),
         reason:
             'direct Iroh still shares the initial window without waiting for LAN',
+      );
+    } else if (mode == _LanStartupCase.relayOff) {
+      expect(network.attachmentRanges, 0);
+      expect(
+        allowedAttempts,
+        0,
+        reason: 'file policy cannot override relay-off',
       );
     } else {
       expect(
@@ -3458,12 +3492,13 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
   }
   await _waitForIroh(
     () => bob.attachmentAvailableLocally(received!.attachment!.id),
-    timeout: const Duration(seconds: 45),
+    // Complete before the receiver's 30-second durable-range retry.
+    timeout: const Duration(seconds: 20),
     reason: 'bounded LAN budget file integrity',
   );
   final cache = await bob.attachmentCachePathFor(received!.attachment!.id);
   expect(await File(cache!).readAsBytes(), bytes);
-  if (mode == _LanStartupCase.failed) {
+  if (mode == _LanStartupCase.failed || mode == _LanStartupCase.unavailable) {
     expect(
       network.attachmentRanges,
       greaterThan(1),
@@ -3477,7 +3512,7 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
       reason: 'LAN carries blocks after release',
     );
   }
-  if (mode == _LanStartupCase.healthy) {
+  if (mode == _LanStartupCase.healthy || mode == _LanStartupCase.relayOff) {
     expect(network.attachmentRanges, lessThanOrEqualTo(1));
   }
 }
