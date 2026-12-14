@@ -23463,6 +23463,13 @@ class MessengerController extends ChangeNotifier {
       _notifyTransferProgress();
     }
 
+    final striper = _blockStriperFor(requester.deviceId);
+    bool lanNeedsFallback() =>
+        !lanUsable ||
+        striper.isResting(_BlockRoute.lanBinary) ||
+        striper.isLate(_BlockRoute.lanBinary);
+    var relayWithheld = false;
+
     Future<bool> sendOnLan() async {
       final block = LanAttachmentBlock(
         attachmentId: attachmentId,
@@ -23511,6 +23518,19 @@ class MessengerController extends ChangeNotifier {
     }
 
     Future<bool> sendOnIroh() async {
+      // A quick relay sample must not fill the initial window while the
+      // first LAN block is still pending. Direct Iroh remains unrestricted;
+      // failure or the existing late-LAN hedge releases relay fallback.
+      final relayPermitted = allowIrohRelay && _irohRelayEnabledFor(requester);
+      var relayAllowed = relayPermitted && lanNeedsFallback();
+      if (relayPermitted &&
+          !relayAllowed &&
+          !_lanProvenFor(requester.deviceId) &&
+          !state.speculativeRelayUsed) {
+        state.speculativeRelayUsed = true;
+        relayAllowed = true;
+      }
+      relayWithheld |= relayPermitted && !relayAllowed;
       try {
         final receipt = await _deliverIrohAttachmentRange(
           contact: requester,
@@ -23522,9 +23542,7 @@ class MessengerController extends ChangeNotifier {
           ),
           // While LAN works, Iroh shares the file only on a direct path;
           // the relay stays the fallback when nothing else carries a block.
-          allowRelay:
-              allowIrohRelay &&
-              !(lanUsable && _lanProvenFor(requester.deviceId)),
+          allowRelay: relayAllowed,
         );
         if (receipt != null) {
           appendDebugLog(
@@ -23558,7 +23576,7 @@ class MessengerController extends ChangeNotifier {
     ];
     if (routes.isNotEmpty) {
       final sent = await _sendBlockStriped(
-        _blockStriperFor(requester.deviceId),
+        striper,
         routes,
         bytes: packedChunk.length,
         send: (route) =>
@@ -23566,6 +23584,22 @@ class MessengerController extends ChangeNotifier {
         stillActive: stillActive,
       );
       if (sent || !stillActive()) return;
+      // Iroh may have been tried direct-only before LAN failed. Give this
+      // immutable block its normal relay fallback once that failure is
+      // known, without waiting for the receiver's durable-range retry.
+      if (relayWithheld &&
+          irohUsable &&
+          _irohRelayEnabledFor(requester) &&
+          lanNeedsFallback()) {
+        final recovered = await _sendBlockStriped(
+          striper,
+          const [_BlockRoute.iroh],
+          bytes: packedChunk.length,
+          send: (_) => sendOnIroh(),
+          stillActive: stillActive,
+        );
+        if (recovered || !stillActive()) return;
+      }
       if (lanUsable &&
           !irohUsable &&
           state.lanOnly &&
@@ -43836,6 +43870,10 @@ class _OutboundAttachmentState {
   final AttachmentDescriptor descriptor;
   final bool requiresLan;
   final bool lanOnly;
+
+  // One speculative relay-capable send per transfer/peer while LAN has
+  // no block outcome. The existing LAN failure/late state permits fallback.
+  bool speculativeRelayUsed = false;
 
   RandomAccessFile? _sourceHandle;
   Future<void> _sourceIo = Future<void>.value();
