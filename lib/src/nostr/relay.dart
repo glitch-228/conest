@@ -293,11 +293,14 @@ class NostrRelay {
     _socket!.send(jsonEncode(['EVENT', event.toJson()]));
     try {
       return await completer.future.timeout(_remaining(deadline));
-    } on TimeoutException {
+    } on TimeoutException catch (error) {
       // Sent, and no answer in time: the relay is slow or dropping events.
       _limiter.pushedBack();
       _rest();
-      rethrow;
+      throw TimeoutException(
+        'Nostr publish: waiting for relay OK',
+        error.duration,
+      );
     } finally {
       _pendingOk.remove(event.id);
     }
@@ -309,6 +312,11 @@ class NostrRelay {
     _connectionWaiters.add(waiter);
     try {
       await waiter.future.timeout(_remaining(deadline));
+    } on TimeoutException catch (error) {
+      throw TimeoutException(
+        'Nostr publish: waiting for connection',
+        error.duration,
+      );
     } finally {
       _connectionWaiters.remove(waiter);
     }

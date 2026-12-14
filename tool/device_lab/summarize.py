@@ -24,6 +24,21 @@ WORTH = re.compile(
 )
 
 
+# These fixed labels carry no event, peer or relay identifiers.
+NOSTR_PUBLISH_STAGES = (
+    "Nostr publish: waiting for connection",
+    "Nostr publish: waiting for relay OK",
+)
+
+
+def error_fragment(line: str) -> str:
+    fragment = line[28:200]
+    for stage in NOSTR_PUBLISH_STAGES:
+        if stage in line[28:] and stage not in fragment:
+            fragment += " [" + stage + "]"
+    return re.sub(r"[0-9a-f]{8,}|\d+", "#", fragment)
+
+
 def main(folder: str) -> None:
     reports = {}
     for path in sorted(pathlib.Path(folder).glob("*.json")):
@@ -97,7 +112,7 @@ def main(folder: str) -> None:
         for line in (report.get("errorHistory") or "").splitlines():
             if line[28:].strip() and WORTH.search(line) and not NOISE.search(line):
                 # Same message, different ids and numbers: counted once.
-                seen[re.sub(r"[0-9a-f]{8,}|\d+", "#", line[28:200])] += 1
+                seen[error_fragment(line)] += 1
         for line, count in seen.most_common(12):
             print(f"    {count:4d} x {line}")
     print("===== how long things took (tool/device_lab/deadlines.py)")
