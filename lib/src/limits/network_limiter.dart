@@ -46,9 +46,17 @@ enum LimiterRefusal {
 
 /// A send was not let through. The caller tries another route, or later.
 class LimiterRefused implements Exception {
-  const LimiterRefused(this.reason, {this.retryIn});
+  const LimiterRefused(
+    this.reason, {
+    this.retryIn,
+    this.sendAttempted = false,
+  });
 
   final LimiterRefusal reason;
+
+  /// False only when every contributing path proves local admission failed
+  /// before any send. Server slow-downs and uncertain outcomes set this true.
+  final bool sendAttempted;
 
   /// When a send would have its turn, if known.
   final Duration? retryIn;
