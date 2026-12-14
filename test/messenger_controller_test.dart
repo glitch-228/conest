@@ -258,6 +258,7 @@ class _InProcessLanDirectChannel
   /// a slow LAN request. Complete it to release queued PUTs.
   Completer<void>? blockPutsUntil;
   Future<bool> Function()? blockPutOverride;
+  Future<void> Function(LanAttachmentBlock block)? beforeBlockPut;
 
   @override
   int? get localPort => _port;
@@ -345,6 +346,8 @@ class _InProcessLanDirectChannel
     required LanAttachmentBlock block,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    final before = beforeBlockPut;
+    if (before != null) await before(block);
     final override = blockPutOverride;
     if (override != null) return override();
     final target = _registry['$host:$port'];
@@ -1617,6 +1620,8 @@ class _InProcessIrohNetwork {
 
   /// 1:1 file blocks carried (binary Iroh ranges).
   int attachmentRanges = 0;
+  void Function(IrohAttachmentRangeFrame range, bool allowRelay)?
+      onAttachmentRangeAttempt;
 
   /// (sender, recipient) endpoint pairs that cannot reach each other.
   final blockedPairs = <(String, String)>{};
@@ -1716,6 +1721,11 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     required bool allowRelay,
     List<String> directAddresses = const [],
   }) async {
+    final observe = network.onAttachmentRangeAttempt;
+    if (observe != null) {
+      final range = decodeIrohAttachmentRangeFrame(bytes);
+      if (range != null && !isGroupFileBinary(range.bytes)) observe(range, allowRelay);
+    }
     network.sendAttempts[endpointId] =
         (network.sendAttempts[endpointId] ?? 0) + 1;
     if (!network.bridges.containsKey(endpointId)) {
