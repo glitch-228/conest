@@ -3128,7 +3128,9 @@ void registerMessengerControllerShard10() {
 
     test('a tampered blob is refused, the relay dropped for the file, and '
         'the sender serves it once reachable', () async {
+      final allowBlobReads = Completer<void>();
       final relay = _FakeRelayClient()
+        ..blobReadGate = allowBlobReads.future
         ..tamperBlobs = (bytes) => bytes..[5] ^= 1;
       final saved = MessengerController.blobLeaveDelay;
       MessengerController.blobLeaveDelay = Duration.zero;
@@ -3145,6 +3147,9 @@ void registerMessengerControllerShard10() {
 
       final alice = await make('Alice');
       final bob = await make('Bob');
+      addTearDown(() {
+        if (!allowBlobReads.isCompleted) allowBlobReads.complete();
+      });
       await _pairControllers(alice, bob);
       for (final c in [alice, bob]) {
         await c.registerWithRelay(c.identity!.configuredRelays.first);
@@ -3195,6 +3200,9 @@ void registerMessengerControllerShard10() {
       );
       final blobSource = sources!.sources.last;
       expect(blobSource.route, SourceRoute.relayBlob);
+      // A fast rejection may remove the relay between source polls. Hold
+      // its response until registration is observed, then test rejection.
+      allowBlobReads.complete();
       await _waitForIroh(
         () {
           unawaited(alice.pollNow());
@@ -3203,6 +3211,7 @@ void registerMessengerControllerShard10() {
         reason: 'the tampered blob was not refused',
         timeout: const Duration(seconds: 30),
       );
+      expect(relay.blobGets, greaterThan(0));
       expect(alice.attachmentAvailableLocally(id!), isFalse);
       expect(sources!.deliveredBy(blobSource), 0);
       // The sender is reachable again: the file comes from it.

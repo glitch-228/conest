@@ -584,6 +584,9 @@ class _FakeRelayClient extends RelayClient {
   /// While true no blob can be read (the receiver is not there yet).
   bool holdBlobGets = false;
 
+  /// Holds blob responses until a test has observed the advertised source.
+  Future<void>? blobReadGate;
+
   @override
   Future<String> register({
     required String host,
@@ -653,6 +656,8 @@ class _FakeRelayClient extends RelayClient {
     String? expectedIdentityPublicKeyBase64,
   }) async {
     blobGets++;
+    final gate = blobReadGate;
+    if (gate != null) await gate;
     if (holdBlobGets) throw StateError('no blob');
     final bytes = blobs[hash];
     // A wrong secret looks like no blob, as on a real relay.
