@@ -495,27 +495,39 @@ void main() {
     );
   }
 
-  test(
-    'an unowned connector finishing after stop cannot enter a replacement trace',
-    () async {
-      final gate = Completer<NostrSocket>();
-      final channel = NostrCarrierChannel(
-        secretKey: Secp256k1.generateSecretKey(),
-        relays: [Uri.parse('wss://private.test')],
-        connector: (_) => gate.future,
-        onFrame: (_, _) {},
-      );
-      channel.start();
-      await channel.stop();
-      final replacement = NostrRouteDiagnostics();
-      channel.setRouteDiagnostics(replacement);
-      final socket = _ManualSocket();
-      gate.complete(socket);
-      await socket.closed.future.timeout(const Duration(seconds: 1));
-      expect(replacement.toJson()['events'], isEmpty);
-      await channel.stop();
-    },
-  );
+  for (final fail in [false, true]) {
+    test(
+      'an unowned connector ${fail ? 'failing' : 'finishing'} after stop cannot enter a replacement trace',
+      () async {
+        final gate = Completer<NostrSocket>();
+        final relay = NostrRelay(
+          url: Uri.parse('wss://private.test'),
+          authKey: Secp256k1.generateSecretKey,
+          connector: (_) => gate.future,
+        );
+        relay.start();
+        await relay.stop();
+        final replacement = NostrRouteDiagnostics();
+        relay.routeDiagnostics = replacement.relay(
+          'private-url',
+          configured: false,
+          defaultPool: false,
+        );
+        final snapshot = jsonEncode(replacement.toJson());
+        final socket = _ManualSocket();
+        if (fail) {
+          gate.completeError(StateError('private-error'));
+          // The connector's previously registered error handler runs first.
+          await gate.future.catchError((Object _) => socket);
+        } else {
+          gate.complete(socket);
+          await socket.closed.future.timeout(const Duration(seconds: 1));
+        }
+        expect(jsonEncode(replacement.toJson()), snapshot);
+        await relay.stop();
+      },
+    );
+  }
 
   test(
     'replacement after connection observes owned state and disabling stops observation',

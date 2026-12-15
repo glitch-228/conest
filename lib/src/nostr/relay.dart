@@ -527,7 +527,8 @@ class NostrRelay {
         if (!waiter.isCompleted) waiter.complete();
       }
     } catch (error) {
-      routeDiagnostics?.record(
+      final observation = _running ? routeDiagnostics : diagnostic;
+      observation?.record(
         NostrRouteStage.connectFailed,
         generation: generation,
         outcome: generation == _connectionGeneration
