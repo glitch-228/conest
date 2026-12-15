@@ -28034,7 +28034,7 @@ class MessengerController extends ChangeNotifier {
 
   /// When sending a receipt to a contact last failed: its fresh receipts
   /// wait for the retry loop instead of each holding the queue.
-  final Map<String, DateTime> _receiptFailedAt = {};
+  final Map<String, _ReceiptFailure> _receiptFailedAt = {};
 
   /// Most messages one receipt names; a test may raise it.
   @visibleForTesting
@@ -28157,9 +28157,10 @@ class MessengerController extends ChangeNotifier {
       }
       final me = _snapshot.identity;
       if (me == null) return;
-      final failedAt = _receiptFailedAt[targetDeviceId];
+      final failure = _receiptFailedAt[targetDeviceId];
       final resting =
-          failedAt != null && _now().difference(failedAt) < _receiptFailureRest;
+          failure != null &&
+          _now().difference(failure.restedAt) < _receiptFailureRest;
       // New obligations only: one that was tried (and failed) waits for the
       // retry loop, which marks it due.
       final fresh = _snapshot.pendingAckDeliveries
@@ -28172,7 +28173,9 @@ class MessengerController extends ChangeNotifier {
             final due = _receiptRetryDue.contains(key);
             return entry.targetDeviceId == targetDeviceId &&
                 entry.conversationId == conversationId &&
-                (due || (entry.attempts <= 1 && !resting)) &&
+                (due ||
+                    (entry.attempts <= 1 && !resting) ||
+                    (resting && failure.recoveryKey == key)) &&
                 !entry.requiresPeerUpdate &&
                 !_receiptsInFlight.contains(key) &&
                 !skipped.contains(key);
@@ -28250,6 +28253,27 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       final unitKeys = unit.map(_receiptKey).toList(growable: false);
+      final recovery = resting && unitKeys.contains(failure.recoveryKey)
+          ? failure
+          : null;
+      // Spend the one permit before awaiting: other successful sends cannot
+      // queue another probe, even while this one is still being encrypted.
+      if (recovery != null) {
+        final proof = recovery.recoveryProof;
+        recovery.recoveryKey = null;
+        recovery.recoveryProof = null;
+        // A queue wait may have outlived a policy/key/membership change.
+        if (proof == null ||
+            unit.any((entry) => entry.attempts >= 30) ||
+            !_receiptRecoveryRouteAllowed(
+              proof.contact,
+              proof.route,
+              unit.first,
+            )) {
+          skipped.addAll(unitKeys);
+          continue;
+        }
+      }
       _receiptRetryDue.removeAll(unitKeys);
       _receiptsInFlight.addAll(unitKeys);
       final bool sent;
@@ -28279,22 +28303,33 @@ class MessengerController extends ChangeNotifier {
         // limiter's "not yet" rests only until its turn (a minute at most).
         final rest = _lastReceiptRefusal;
         _lastReceiptRefusal = null;
-        _receiptFailedAt[targetDeviceId] = rest == null
-            ? _now()
-            : _now().subtract(
-                _receiptFailureRest -
-                    (rest < const Duration(seconds: 1)
-                        ? const Duration(seconds: 1)
-                        : rest > _receiptFailureRest
-                        ? _receiptFailureRest
-                        : rest),
-              );
+        // A failed recovery keeps its original deadline. A stale completion
+        // also cannot replace a newer failure from another conversation.
+        if (recovery == null &&
+            identical(_receiptFailedAt[targetDeviceId], failure)) {
+          final now = _now();
+          _receiptFailedAt[targetDeviceId] = _ReceiptFailure(
+            failedAt: now,
+            restedAt: rest == null
+                ? now
+                : now.subtract(
+                    _receiptFailureRest -
+                        (rest < const Duration(seconds: 1)
+                            ? const Duration(seconds: 1)
+                            : rest > _receiptFailureRest
+                            ? _receiptFailureRest
+                            : rest),
+                  ),
+          );
+        }
         while (_receiptFailedAt.length > 256) {
           _receiptFailedAt.remove(_receiptFailedAt.keys.first);
         }
         break;
       }
-      _receiptFailedAt.remove(targetDeviceId);
+      if (identical(_receiptFailedAt[targetDeviceId], failure)) {
+        _receiptFailedAt.remove(targetDeviceId);
+      }
     }
     if (_disposed) return;
     // Still more to send: back of the queue, so other contacts go first.
@@ -28312,6 +28347,76 @@ class MessengerController extends ChangeNotifier {
       // The queue is saved with the next change.
       recordError('vault', 'Receipt queue not saved: $error');
     }
+  }
+
+  /// One early receipt attempt after the same peer accepted a fresh direct
+  /// send. Stores, old completions and changed contact keys prove nothing
+  /// about whether this receipt can reach the current peer.
+  void _recoverReceiptsAfterDirectSend(
+    ContactRecord sentTo,
+    _DeliveryRoute route,
+    _ReceiptFailure failure,
+  ) {
+    if (_disposed ||
+        failure.recoveryTried ||
+        !identical(_receiptFailedAt[sentTo.deviceId], failure) ||
+        _now().difference(failure.restedAt) >= _receiptFailureRest ||
+        route.forwarded ||
+        (route.path != TransportPathKind.local &&
+            route.path != TransportPathKind.direct)) {
+      return;
+    }
+    final me = _snapshot.identity;
+    if (me == null || !conestActive) return;
+    for (final entry in _snapshot.pendingAckDeliveries) {
+      if (entry.targetDeviceId != sentTo.deviceId ||
+          entry.kind.carriesEnvelope ||
+          entry.attempts >= 30 ||
+          entry.requiresPeerUpdate ||
+          _receiptsInFlight.contains(_receiptKey(entry))) {
+        continue;
+      }
+      if (!_receiptRecoveryRouteAllowed(sentTo, route, entry)) continue;
+      failure.recoveryTried = true;
+      failure.recoveryKey = _receiptKey(entry);
+      failure.recoveryProof = (contact: sentTo, route: route);
+      _scheduleReceiptSend(entry.targetDeviceId, entry.conversationId);
+      return;
+    }
+  }
+
+  bool _receiptRecoveryRouteAllowed(
+    ContactRecord sentTo,
+    _DeliveryRoute route,
+    PendingAckDelivery entry,
+  ) {
+    final me = _snapshot.identity;
+    if (me == null || !conestActive) return false;
+    final group = _groupById(entry.conversationId);
+    final current = group == null
+        ? _contactByDeviceId(sentTo.deviceId)
+        : group.hasActiveMember(me.deviceId) &&
+              group.hasActiveMember(sentTo.deviceId)
+        ? _groupMemberContact(group, sentTo.deviceId)
+        : null;
+    if (current == null ||
+        !current.canSendOutbound ||
+        current.isArchived ||
+        current.publicKeyBase64 != sentTo.publicKeyBase64 ||
+        current.signingPublicKeyBase64 != sentTo.signingPublicKeyBase64) {
+      return false;
+    }
+    final policies = _contentPolicies(current, ContentClass.receipt);
+    final policy = policies[route.transportKind];
+    if (policy != TransportPolicy.automatic &&
+        policy != TransportPolicy.preferred) {
+      return false;
+    }
+    final endpoint = route.endpoint;
+    return endpoint != null
+        ? _legacyRouteAllowed(endpoint, _effectiveTransports(current), policies) &&
+              _routeHealthTracker.isEligibleNow(endpoint)
+        : _transportRegistry?.adapterFor(route.transportKind) != null;
   }
 
   /// Copies by a new route arrived while [sent] was on its way: a receipt
@@ -28818,9 +28923,9 @@ class MessengerController extends ChangeNotifier {
         // Receipts go through the receipt queue: batched where the contact
         // takes that, and not awaited here, where a send waiting for its
         // turn in a limiter would hold every message retry behind it.
-        final failedAt = _receiptFailedAt[entry.targetDeviceId];
-        if (failedAt != null &&
-            now.difference(failedAt) < _receiptFailureRest) {
+        final failure = _receiptFailedAt[entry.targetDeviceId];
+        if (failure != null &&
+            now.difference(failure.restedAt) < _receiptFailureRest) {
           // Its route just failed: not before it has rested.
           continue;
         }
@@ -31814,6 +31919,10 @@ class MessengerController extends ChangeNotifier {
     // other route to try is no error to report.
     bool quietWithoutOtherRoute = false,
   }) async {
+    // Nothing is allocated or timed on the normal path without a failure.
+    final receiptFailure = _receiptFailedAt[recipientDeviceId];
+    final freshReceiptRecovery =
+        receiptFailure != null && _now().isAfter(receiptFailure.failedAt);
     // Defense in depth: the crypto layer already can't derive a shared
     // secret for a pending or archived contact (publicKeyBase64 is empty
     // / superseded), so any encrypt would fail with a base64 decode
@@ -32184,6 +32293,9 @@ class MessengerController extends ChangeNotifier {
           (route) => _routeHealthTracker.healthFor(route) == null,
         )) {
       unawaited(_probeLanRoutesFor(contact));
+    }
+    if (freshReceiptRecovery) {
+      _recoverReceiptsAfterDirectSend(contact, result, receiptFailure);
     }
     return result;
   }
@@ -43800,6 +43912,16 @@ class _EnvelopeProcessingOutcome {
 
   /// Envelopes this batch parked (they are saved before its lease goes).
   final int parked;
+}
+
+class _ReceiptFailure {
+  _ReceiptFailure({required this.failedAt, required this.restedAt});
+
+  final DateTime failedAt;
+  final DateTime restedAt;
+  bool recoveryTried = false;
+  String? recoveryKey;
+  ({ContactRecord contact, _DeliveryRoute route})? recoveryProof;
 }
 
 class _DeliveryRoute {

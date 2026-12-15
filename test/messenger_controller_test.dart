@@ -161,6 +161,7 @@ import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:conest/src/conest_theme.dart';
 
 part 'g9_nostr_receipt_cases.dart';
+part 'g9_receipt_recovery_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
@@ -728,6 +729,7 @@ class _FakeRelayClient extends RelayClient {
   /// How long a store takes before it answers (a route that is slow to
   /// fail).
   Duration Function(RelayEnvelope envelope)? storeDelayFor;
+  Future<void>? Function(RelayEnvelope envelope)? storeGateFor;
   final List<String> storeAttempts = <String>[];
 
   /// An error to throw for stores to [host] (a network's own error).
@@ -1004,6 +1006,7 @@ class _FakeRelayClient extends RelayClient {
     // jitter + route-timeline gating before any of the static checks fire.
     if (!_simClock.isRunning) _simClock.start();
     await _maybeApplyLatency();
+    if (storeGateFor?.call(envelope) case final gate?) await gate;
     if (storeDelayFor?.call(envelope) case final delay?
         when delay > Duration.zero) {
       await Future<void>.delayed(delay);
