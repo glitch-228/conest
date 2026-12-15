@@ -482,6 +482,7 @@ void registerMessengerControllerShard12() {
         relayClient: _FakeRelayClient(),
         displayName: 'unused',
         createIdentity: false,
+        debugBuildId: 'debug-nostr-route-fixture',
       );
       var disposed = false;
       addTearDown(() {
@@ -549,6 +550,31 @@ void registerMessengerControllerShard12() {
       expect(controller.beginNostrRouteDiagnostics(), isNull);
     },
   );
+
+  test('a non-debug channel ignores an explicit Nostr trace request', () async {
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'unused',
+      createIdentity: false,
+    );
+    addTearDown(controller.dispose);
+    final root = _tempDirRemovedAfterTest('nostr_diagnostic_disabled_');
+    final path = '${root.path}/report.json';
+    await runDebugRequest(
+      controller,
+      const DebugRunRequest(
+        what: 'none',
+        wait: Duration.zero,
+        nostrRouteDiagnostics: true,
+      ),
+      defaultReportPath: () async => path,
+    );
+    expect(controller.beginNostrRouteDiagnostics(), isNull);
+    expect(
+      jsonDecode(File(path).readAsStringSync()),
+      isNot(contains('nostrRoutes')),
+    );
+  });
 
   test(
     'a debug build started for tests runs them and writes a report',

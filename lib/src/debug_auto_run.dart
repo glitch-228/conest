@@ -61,7 +61,6 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/scheduler.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
 
 import 'activity_counters.dart';
 import 'energy_budget_setting.dart';
@@ -390,7 +389,7 @@ Future<String> runDebugRequest(
   DebugRunRequest request, {
   required Future<String> Function() defaultReportPath,
 }) async {
-  final trace = kDebugMode && request.nostrRouteDiagnostics
+  final trace = request.nostrRouteDiagnostics
       ? controller.beginNostrRouteDiagnostics()
       : null;
   try {

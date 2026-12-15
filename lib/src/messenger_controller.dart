@@ -5558,7 +5558,14 @@ class MessengerController extends ChangeNotifier {
 
   /// Explicitly scoped to an opted-in debug device-lab request.
   NostrRouteDiagnostics? beginNostrRouteDiagnostics() {
-    if (!kDebugMode || _disposed) return null;
+    if (_disposed ||
+        !nostrRouteDiagnosticsAllowed(
+          requested: true,
+          debugChannel: _debugBuildId != null,
+          releaseMode: kReleaseMode,
+        )) {
+      return null;
+    }
     _nostrRouteDiagnostics?.close();
     final trace = _nostrRouteDiagnostics = NostrRouteDiagnostics();
     trace.record(NostrRouteStage.run);

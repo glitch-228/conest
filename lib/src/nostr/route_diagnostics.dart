@@ -1,5 +1,13 @@
 import 'dart:async';
 
+/// A debug-channel lab bundle may use the debug or profile VM mode. A
+/// mislabeled release bundle still must not collect route diagnostics.
+bool nostrRouteDiagnosticsAllowed({
+  required bool requested,
+  required bool debugChannel,
+  required bool releaseMode,
+}) => requested && debugChannel && !releaseMode;
+
 /// Only fixed labels and run-local numbers cross this diagnostic boundary.
 enum NostrRouteStage {
   run,

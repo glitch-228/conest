@@ -92,9 +92,9 @@ jobs:
           flutter test test/messenger_controller_test.dart --plain-name 'the time spent on incoming envelopes'
       - name: Verify G9 receipt deferrals and durable file diagnostics
         run: |
-          flutter test test/limiter_deferral_metadata_test.dart test/nostr_deferral_test.dart test/nostr_route_diagnostic_test.dart test/ratchet_storage_timing_test.dart
+          flutter test test/limiter_deferral_metadata_test.dart test/nostr_deferral_test.dart test/nostr_route_diagnostic_test.dart test/nostr_route_diagnostic_policy_test.dart test/ratchet_storage_timing_test.dart
           flutter test test/messenger_controller_test.dart --plain-name 'G9 Nostr receipt limiter'
-          flutter test test/messenger_controller_shard_12.dart --plain-name 'debug Nostr route tracing is explicit and closes on success or exception'
+          flutter test test/messenger_controller_shard_12.dart --plain-name 'Nostr'
       - name: Verify desktop Bluetooth links and hostile-input negative checks
         run: |
           flutter test test/desktop_bitchat_links_test.dart
