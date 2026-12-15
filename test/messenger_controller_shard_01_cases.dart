@@ -1861,6 +1861,11 @@ void registerMessengerControllerShard01() {
           pushToTalkKey: LogicalKeyboardKey.keyT.keyId,
         ),
       );
+    });
+    // Keep Flutter's hardware-key state valid while checking release from a
+    // held state before the controller receives the key-down callback.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyT);
+    await tester.runAsync(() async {
       await alice.setPushToTalkHeld(true);
     });
     addTearDown(alice.dispose);
