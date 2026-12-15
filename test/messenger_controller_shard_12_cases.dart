@@ -463,6 +463,94 @@ void registerMessengerControllerShard12() {
   );
 
   test(
+    'debug Nostr route tracing is explicit and closes on success or exception',
+    () async {
+      expect(
+        DebugRunRequest.fromArgs(const [
+          '--debug-run=none',
+        ])!.nostrRouteDiagnostics,
+        isFalse,
+      );
+      expect(
+        DebugRunRequest.fromArgs(const [
+          '--debug-run=none',
+          '--debug-nostr-route-diagnostics',
+        ])!.nostrRouteDiagnostics,
+        isTrue,
+      );
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'unused',
+        createIdentity: false,
+      );
+      var disposed = false;
+      addTearDown(() {
+        if (!disposed) controller.dispose();
+      });
+      final root = _tempDirRemovedAfterTest('nostr_diagnostic_run_');
+      final path = '${root.path}/report.json';
+      await runDebugRequest(
+        controller,
+        const DebugRunRequest(what: 'none', wait: Duration.zero),
+        defaultReportPath: () async {
+          expect(controller.activeNostrRouteDiagnosticsForTesting, isNull);
+          return path;
+        },
+      );
+      expect(
+        jsonDecode(File(path).readAsStringSync()),
+        isNot(contains('nostrRoutes')),
+      );
+      var closed = () => false;
+      await runDebugRequest(
+        controller,
+        const DebugRunRequest(
+          what: 'none',
+          wait: Duration.zero,
+          nostrRouteDiagnostics: true,
+        ),
+        defaultReportPath: () async {
+          final trace = controller.activeNostrRouteDiagnosticsForTesting!;
+          closed = () => trace.closed;
+          return path;
+        },
+      );
+      expect(
+        (jsonDecode(File(path).readAsStringSync()) as Map)['nostrRoutes'],
+        isA<Map>(),
+      );
+      expect(closed(), isTrue);
+      expect(controller.activeNostrRouteDiagnosticsForTesting, isNull);
+      await expectLater(
+        runDebugRequest(
+          controller,
+          const DebugRunRequest(what: 'none', nostrRouteDiagnostics: true),
+          defaultReportPath: () async {
+            final trace = controller.activeNostrRouteDiagnosticsForTesting!;
+            closed = () => trace.closed;
+            throw StateError('private path');
+          },
+        ),
+        throwsStateError,
+      );
+      expect(closed(), isTrue);
+      expect(controller.activeNostrRouteDiagnosticsForTesting, isNull);
+      final old = controller.beginNostrRouteDiagnostics()!;
+      final current = controller.beginNostrRouteDiagnostics()!;
+      expect(old.closed, isTrue);
+      controller.endNostrRouteDiagnostics(old);
+      expect(controller.activeNostrRouteDiagnosticsForTesting, same(current));
+      controller.endNostrRouteDiagnostics(current);
+      final duringDispose = controller.beginNostrRouteDiagnostics()!;
+      controller.dispose();
+      disposed = true;
+      expect(duringDispose.closed, isTrue);
+      expect(controller.activeNostrRouteDiagnosticsForTesting, isNull);
+      expect(controller.beginNostrRouteDiagnostics(), isNull);
+    },
+  );
+
+  test(
     'a debug build started for tests runs them and writes a report',
     () async {
       expect(DebugRunRequest.fromArgs(const ['--other']), isNull);

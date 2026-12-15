@@ -11,6 +11,7 @@ import '../limits/network_budgets.dart';
 import '../limits/network_limiter.dart';
 import '../network_errors.dart';
 import 'event.dart';
+import 'route_diagnostics.dart';
 
 /// A text WebSocket to a relay; tests substitute an in-memory one.
 abstract interface class NostrSocket {
@@ -120,6 +121,12 @@ class NostrRelay {
         : const Duration(seconds: 3);
   }
 
+  NostrRouteRelay? routeDiagnostics;
+  int _connectionGeneration = 0;
+  int _socketGeneration = 0;
+  int get connectionGeneration => _connectionGeneration;
+  int get socketGeneration => _socketGeneration;
+
   final Uri url;
   final Uint8List Function() _authKey;
   final NostrSocketConnector _connector;
@@ -152,12 +159,21 @@ class NostrRelay {
     return left.isNegative ? Duration.zero : left;
   }
 
-  void _rest() {
+  void _rest(NostrRouteRelay? diagnostic) {
     final now = clock();
     final last = _lastRefusalAt;
     if (last != null && now.difference(last) > _restForget) {
       _restStep = _restFirst;
     }
+    final observation = routeDiagnostics;
+    observation?.record(
+      NostrRouteStage.rest,
+      generation: _connectionGeneration,
+      value: _restStep.inMicroseconds,
+      outcome: identical(observation, diagnostic)
+          ? NostrRouteOutcome.done
+          : NostrRouteOutcome.observed,
+    );
     _restUntil = now.add(_restStep);
     _lastRefusalAt = now;
     final doubled = _restStep * 2;
@@ -185,6 +201,10 @@ class NostrRelay {
   String? _lastError;
   Duration _backoff = const Duration(seconds: 2);
   Timer? _retryTimer;
+  Duration? _scheduledRetryDelay;
+
+  Duration? get reconnectDelayForDiagnostics =>
+      _retryTimer?.isActive == true ? _scheduledRetryDelay : null;
   DateTime _lastUsed = DateTime.now();
 
   NostrRelayState get state => _state;
@@ -205,6 +225,11 @@ class NostrRelay {
   }
 
   Future<void> stop() async {
+    routeDiagnostics?.record(
+      NostrRouteStage.disconnected,
+      generation: _connectionGeneration,
+      outcome: NostrRouteOutcome.stopped,
+    );
     _running = false;
     _retryTimer?.cancel();
     _retryTimer = null;
@@ -226,34 +251,121 @@ class NostrRelay {
   /// Like [publish], for an event made at the last moment: [make] is called
   /// once the connection is up and this event's turn has come, so what it
   /// seals does not wait for either.
-  Future<void> publishLazy(Future<NostrEvent> Function() make) async {
-    if (!_running) throw StateError('Relay connection is stopped.');
-    if (restRemaining > Duration.zero) {
-      // Resting after a refusal: the caller uses another relay.
-      throw NostrRelayException(
-        url.host,
-        'rate-limited: resting ${restRemaining.inSeconds} s',
-      );
-    }
-    _lastUsed = DateTime.now();
-    final deadline = DateTime.now().add(_publishTimeout);
-    // Connected first: a turn is not spent while the connection opens.
-    await _waitConnected(deadline);
-    await _waitForSlot(deadline);
-    final event = await make();
-    var (accepted, message) = await _send(event, deadline);
-    if (!accepted && isAuthRequired(message)) {
-      await _waitForAuth(deadline);
-      (accepted, message) = await _send(event, deadline);
-    }
-    if (accepted) {
-      _limiter.succeeded();
-    } else {
-      if (_pushesBack(message)) {
-        _limiter.pushedBack();
-        _rest();
+  Future<void> publishLazy(
+    Future<NostrEvent> Function() make, {
+    NostrRouteAttempt? diagnosticAttempt,
+  }) async {
+    final diagnostic = routeDiagnostics;
+    var stage = NostrRouteStage.send;
+    var began = diagnostic?.trace.now;
+    try {
+      if (!_running) throw StateError('Relay connection is stopped.');
+      if (restRemaining > Duration.zero) {
+        // Resting after a refusal: the caller uses another relay.
+        throw NostrRelayException(
+          url.host,
+          'rate-limited: resting ${restRemaining.inSeconds} s',
+        );
       }
-      throw NostrRelayException(url.host, message);
+      _lastUsed = DateTime.now();
+      final deadline = DateTime.now().add(_publishTimeout);
+      // Connected first: a turn is not spent while the connection opens.
+      stage = NostrRouteStage.connectionWait;
+      diagnostic?.record(
+        stage,
+        attempt: diagnosticAttempt,
+        generation: _connectionGeneration,
+        outcome: NostrRouteOutcome.begin,
+      );
+      await _waitConnected(deadline);
+      diagnostic?.record(
+        stage,
+        attempt: diagnosticAttempt,
+        generation: _connectionGeneration,
+        elapsed: began == null ? null : diagnostic.trace.now - began,
+        outcome: NostrRouteOutcome.done,
+      );
+      stage = NostrRouteStage.limiterWait;
+      began = diagnostic?.trace.now;
+      diagnostic?.record(
+        stage,
+        attempt: diagnosticAttempt,
+        generation: _connectionGeneration,
+        outcome: NostrRouteOutcome.begin,
+      );
+      await _waitForSlot(deadline);
+      diagnostic?.record(
+        stage,
+        attempt: diagnosticAttempt,
+        generation: _connectionGeneration,
+        elapsed: began == null ? null : diagnostic.trace.now - began,
+        outcome: NostrRouteOutcome.done,
+      );
+      stage = NostrRouteStage.frame;
+      began = diagnostic?.trace.now;
+      final event = await make();
+      stage = NostrRouteStage.eventWrite;
+      began = diagnostic?.trace.now;
+      var (accepted, message) = await _send(
+        event,
+        deadline,
+        diagnostic,
+        diagnosticAttempt,
+      );
+      if (!accepted && isAuthRequired(message)) {
+        stage = NostrRouteStage.authWait;
+        began = diagnostic?.trace.now;
+        diagnostic?.record(
+          stage,
+          attempt: diagnosticAttempt,
+          generation: _connectionGeneration,
+          outcome: NostrRouteOutcome.begin,
+        );
+        await _waitForAuth(deadline);
+        diagnostic?.record(
+          stage,
+          attempt: diagnosticAttempt,
+          generation: _connectionGeneration,
+          outcome: NostrRouteOutcome.done,
+          elapsed: began == null ? null : diagnostic.trace.now - began,
+        );
+        stage = NostrRouteStage.eventWrite;
+        began = diagnostic?.trace.now;
+        (accepted, message) = await _send(
+          event,
+          deadline,
+          diagnostic,
+          diagnosticAttempt,
+        );
+      }
+      if (accepted) {
+        _limiter.succeeded();
+      } else {
+        if (_pushesBack(message)) {
+          _limiter.pushedBack();
+          _rest(diagnostic);
+        }
+        throw NostrRelayException(url.host, message);
+      }
+    } catch (error) {
+      diagnostic?.record(
+        NostrRouteStage.publishFailed,
+        attempt: diagnosticAttempt,
+        generation: _connectionGeneration,
+        value:
+            error is TimeoutException &&
+                error.message == 'Nostr publish: waiting for connection'
+            ? NostrRouteStage.connectionWait.index
+            : stage.index,
+        outcome: !_running
+            ? NostrRouteOutcome.stopped
+            : error is NostrRelayException && error.localRefusal != null
+            ? NostrRouteOutcome.refused
+            : error is NostrRelayException && error.rateLimited
+            ? NostrRouteOutcome.rateLimited
+            : nostrRouteFailure(error),
+      );
+      rethrow;
     }
   }
 
@@ -287,16 +399,49 @@ class NostrRelay {
       message.contains('too fast') ||
       message.contains('disconnected');
 
-  Future<(bool, String)> _send(NostrEvent event, DateTime deadline) async {
+  Future<(bool, String)> _send(
+    NostrEvent event,
+    DateTime deadline,
+    NostrRouteRelay? diagnostic,
+    NostrRouteAttempt? attempt,
+  ) async {
+    final began = diagnostic?.trace.now;
+    diagnostic?.record(
+      NostrRouteStage.connectionWait,
+      attempt: attempt,
+      generation: _connectionGeneration,
+      outcome: NostrRouteOutcome.begin,
+    );
     await _waitConnected(deadline);
+    diagnostic?.record(
+      NostrRouteStage.connectionWait,
+      attempt: attempt,
+      generation: _connectionGeneration,
+      outcome: NostrRouteOutcome.done,
+      elapsed: began == null ? null : diagnostic.trace.now - began,
+    );
     final completer = _pendingOk[event.id] = Completer<(bool, String)>();
+    if (diagnostic != null && attempt != null) {
+      diagnostic.trace.expectOk(
+        diagnostic.instance,
+        _socketGeneration,
+        event.id,
+        attempt,
+      );
+    }
+    diagnostic?.record(
+      NostrRouteStage.eventWrite,
+      attempt: attempt,
+      generation: _socketGeneration,
+      outcome: NostrRouteOutcome.begin,
+    );
     _socket!.send(jsonEncode(['EVENT', event.toJson()]));
     try {
       return await completer.future.timeout(_remaining(deadline));
     } on TimeoutException catch (error) {
       // Sent, and no answer in time: the relay is slow or dropping events.
       _limiter.pushedBack();
-      _rest();
+      _rest(diagnostic);
       throw TimeoutException(
         'Nostr publish: waiting for relay OK',
         error.duration,
@@ -338,34 +483,58 @@ class NostrRelay {
 
   Future<void> _connect() async {
     if (!_running || _state != NostrRelayState.disconnected) return;
+    final generation = ++_connectionGeneration;
+    final diagnostic = routeDiagnostics;
+    diagnostic?.record(NostrRouteStage.connect, generation: generation);
     _setState(NostrRelayState.connecting);
     try {
       final socket = await _connector(url);
       if (!_running) {
+        diagnostic?.record(
+          NostrRouteStage.connected,
+          generation: generation,
+          outcome: NostrRouteOutcome.stopped,
+        );
         await socket.close();
         return;
       }
       _socket = socket;
+      _socketGeneration = generation;
       _authenticated = false;
       _closedForAuth = false;
       _authResubscribes = 0;
       _subscription = socket.messages.listen(
-        _handle,
-        onDone: _lost,
+        (raw) => _handle(raw, generation),
+        onDone: () => _lost(generation),
         onError: (Object error) {
           _lastError = describeNetworkError(error);
-          _lost();
+          _lost(generation);
         },
         cancelOnError: true,
       );
       _lastError = null;
       _backoff = const Duration(seconds: 2);
+      routeDiagnostics?.record(
+        NostrRouteStage.connected,
+        generation: generation,
+        outcome: generation == _connectionGeneration
+            ? NostrRouteOutcome.done
+            : NostrRouteOutcome.stale,
+      );
       _setState(NostrRelayState.connected);
       _subscribe();
       for (final waiter in List.of(_connectionWaiters)) {
         if (!waiter.isCompleted) waiter.complete();
       }
     } catch (error) {
+      final observation = _running ? routeDiagnostics : diagnostic;
+      observation?.record(
+        NostrRouteStage.connectFailed,
+        generation: generation,
+        outcome: generation == _connectionGeneration
+            ? nostrRouteFailure(error)
+            : NostrRouteOutcome.stale,
+      );
       _lastError = describeNetworkError(error);
       _setState(NostrRelayState.disconnected);
       _scheduleRetry();
@@ -379,7 +548,15 @@ class NostrRelay {
     _socket?.send(jsonEncode(['REQ', _subscriptionId, current]));
   }
 
-  void _lost() {
+  void _lost(int generation) {
+    routeDiagnostics?.record(
+      NostrRouteStage.disconnected,
+      generation: generation,
+      socket: _socketGeneration,
+      outcome: generation == _socketGeneration
+          ? NostrRouteOutcome.done
+          : NostrRouteOutcome.stale,
+    );
     _reading = false;
     unawaited(_closeSocket());
     for (final pending in _pendingOk.values) {
@@ -394,6 +571,12 @@ class NostrRelay {
   void _scheduleRetry() {
     if (!_running) return;
     _retryTimer?.cancel();
+    routeDiagnostics?.record(
+      NostrRouteStage.backoff,
+      generation: _connectionGeneration,
+      value: _backoff.inMicroseconds,
+    );
+    _scheduledRetryDelay = _backoff;
     _retryTimer = Timer(_backoff, () => unawaited(_connect()));
     final doubled = _backoff * 2;
     _backoff = doubled > const Duration(minutes: 2)
@@ -406,11 +589,12 @@ class NostrRelay {
     final socket = _socket;
     _subscription = null;
     _socket = null;
+    _socketGeneration = 0;
     await subscription?.cancel();
     await socket?.close().catchError((Object _) {});
   }
 
-  void _handle(String raw) {
+  void _handle(String raw, int generation) {
     if (raw.length > maxMessageChars) return;
     final Object? message;
     try {
@@ -442,6 +626,21 @@ class NostrRelay {
           onStateChanged?.call();
         }
         final pending = _pendingOk[id];
+        final diagnostic = routeDiagnostics;
+        diagnostic?.trace.ok(
+          diagnostic.ordinal,
+          diagnostic.instance,
+          id,
+          generation,
+          accepted
+              ? NostrRouteOutcome.accepted
+              : isAuthRequired(text)
+              ? NostrRouteOutcome.authRequired
+              : text.startsWith('rate-limited')
+              ? NostrRouteOutcome.rateLimited
+              : NostrRouteOutcome.rejected,
+          late: pending == null || pending.isCompleted,
+        );
         if (pending != null && !pending.isCompleted) {
           pending.complete((accepted, text));
         }
@@ -502,6 +701,14 @@ class NostrRelay {
   void _setState(NostrRelayState state) {
     if (_state == state) return;
     _state = state;
+    // A snapshot observes current state, including a connection inherited
+    // when tracing began; it is distinct from a recorded connector result.
+    routeDiagnostics?.record(
+      NostrRouteStage.snapshot,
+      generation: _connectionGeneration,
+      value: state.index,
+      socket: _socketGeneration,
+    );
     onStateChanged?.call();
   }
 

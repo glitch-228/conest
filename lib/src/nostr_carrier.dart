@@ -10,6 +10,7 @@ import 'limits/network_limiter.dart';
 import 'nostr/event.dart';
 import 'nostr/nip44.dart';
 import 'nostr/relay.dart';
+import 'nostr/route_diagnostics.dart';
 import 'nostr/secp256k1.dart';
 import 'transport_models.dart';
 
@@ -254,6 +255,52 @@ class NostrCarrierChannel
   final void Function(int since)? onCursor;
   final void Function()? onStatusChanged;
 
+  NostrRouteDiagnostics? _routeDiagnostics;
+
+  /// Attached only by the explicitly opted-in debug lab request.
+  void setRouteDiagnostics(NostrRouteDiagnostics? trace) {
+    if (identical(_routeDiagnostics, trace)) return;
+    _routeDiagnostics = trace;
+    for (final relay in [..._own.values, ..._outbound.values]) {
+      _observeRelay(relay);
+    }
+  }
+
+  void _observeRelay(NostrRelay relay) {
+    relay.routeDiagnostics = _routeDiagnostics?.relay(
+      relay.url.toString(),
+      configured: _relayUrls.contains(relay.url),
+      defaultPool: defaultNostrRelays.contains(relay.url.toString()),
+    );
+    relay.routeDiagnostics?.record(
+      NostrRouteStage.snapshot,
+      generation: relay.connectionGeneration,
+      value: relay.state.index,
+      socket: relay.socketGeneration,
+    );
+    final diagnostic = relay.routeDiagnostics;
+    if (diagnostic != null) {
+      final retry = relay.reconnectDelayForDiagnostics;
+      if (retry != null) {
+        diagnostic.record(
+          NostrRouteStage.backoff,
+          generation: relay.connectionGeneration,
+          value: retry.inMicroseconds,
+          outcome: NostrRouteOutcome.observed,
+        );
+      }
+      final rest = relay.restRemaining;
+      if (rest > Duration.zero) {
+        diagnostic.record(
+          NostrRouteStage.rest,
+          generation: relay.connectionGeneration,
+          value: rest.inMicroseconds,
+          outcome: NostrRouteOutcome.observed,
+        );
+      }
+    }
+  }
+
   final Map<String, NostrRelay> _own = {};
   final Map<String, NostrRelay> _outbound = {};
   final LinkedHashSet<String> _seen = LinkedHashSet();
@@ -313,6 +360,7 @@ class NostrCarrierChannel
           onStateChanged: onStatusChanged,
         ),
       );
+      _observeRelay(relay);
       relay.start();
     }
     _idleTimer ??= Timer.periodic(
@@ -349,8 +397,15 @@ class NostrCarrierChannel
       allowLoopback: allowLoopbackRelays,
     );
     if (to == null) throw ArgumentError('Not a Nostr carrier address.');
+    final diagnostic = _routeDiagnostics?.send(to.publicKey);
     Future<NostrEvent>? made;
     Future<NostrEvent> makeEvent() => made ??= () async {
+      final began = diagnostic?.trace.now;
+      diagnostic?.trace.record(
+        NostrRouteStage.frame,
+        attempt: diagnostic,
+        outcome: NostrRouteOutcome.begin,
+      );
       final frame = await makeFrame();
       final ephemeral = Secp256k1.generateSecretKey();
       final plaintext = Uint8List.fromList([
@@ -363,7 +418,7 @@ class NostrCarrierChannel
         Nip44.conversationKey(ephemeral, hexDecode(to.publicKey)!),
       );
       final createdAt = _seconds(_now());
-      return NostrEvent.sign(
+      final event = NostrEvent.sign(
         secretKey: ephemeral,
         kind: NostrKind.giftWrap,
         tags: [
@@ -373,6 +428,13 @@ class NostrCarrierChannel
         content: content,
         createdAt: createdAt,
       );
+      diagnostic?.trace.record(
+        NostrRouteStage.frame,
+        attempt: diagnostic,
+        outcome: NostrRouteOutcome.done,
+        elapsed: began == null ? null : diagnostic.trace.now - began,
+      );
+      return event;
     }();
     final errors = <Object>[];
     var stored = 0;
@@ -387,10 +449,16 @@ class NostrCarrierChannel
     // hold every message for its whole publish timeout (15 s on a phone
     // that could not reach one of three). The others finish meanwhile.
     final firstStored = Completer<void>();
-    Future<void> publishTo(Uri url) async {
+    Future<void> publishTo(Uri url, {bool fallback = false}) async {
       used.add(url);
       try {
-        await _relayFor(url).publishLazy(makeEvent);
+        final relay = _relayFor(url);
+        relay.routeDiagnostics?.record(
+          fallback ? NostrRouteStage.fallback : NostrRouteStage.chosen,
+          attempt: diagnostic,
+          generation: relay.connectionGeneration,
+        );
+        await relay.publishLazy(makeEvent, diagnosticAttempt: diagnostic);
         stored++;
         if (!firstStored.isCompleted) firstStored.complete();
       } catch (error) {
@@ -411,7 +479,7 @@ class NostrCarrierChannel
         for (final url in to.relays)
           if (!used.contains(url) &&
               _relayFor(url).restRemaining <= Duration.zero)
-            publishTo(url),
+            publishTo(url, fallback: true),
       ];
       await Future.any([
         firstStored.future,
@@ -419,6 +487,10 @@ class NostrCarrierChannel
       ]);
     }
     if (stored == 0) {
+      diagnostic?.trace.record(
+        NostrRouteStage.publishFailed,
+        attempt: diagnostic,
+      );
       // Only all-local refusals prove that no relay publication was tried.
       // Mixed failures and server rejections retain normal retry accounting.
       if (errors.isNotEmpty &&
@@ -441,8 +513,11 @@ class NostrCarrierChannel
         (error) => error.rateLimited,
       );
       if (rateLimited) throw NostrCarrierRateLimited();
-      throw StateError('No Nostr relay stored the message: ${errors.join('; ')}');
+      throw StateError(
+        'No Nostr relay stored the message: ${errors.join('; ')}',
+      );
     }
+    diagnostic?.trace.record(NostrRouteStage.stored, attempt: diagnostic);
     final solo = used.length == 1;
     // Kept by the send the frame belongs to (all its frames together), so a
     // receipt credits the relays of the message it names, not the last one.
@@ -570,18 +645,24 @@ class NostrCarrierChannel
   NostrRelay _relayFor(Uri url) {
     // Publishing never reuses a reading connection, even to the same relay:
     // that one may be signed in with the carrier key.
-    return _outbound.putIfAbsent(url.toString(), () {
+    final relay = _outbound.putIfAbsent(url.toString(), () {
       // Relays that want a sign-in before storing get a one-time key, never
       // the carrier key: a contact's relay must not link this device to the
       // gift wraps it publishes there.
       final throwaway = Secp256k1.generateSecretKey();
-      return NostrRelay(
+      final relay = NostrRelay(
         url: url,
         authKey: () => throwaway,
         connector: _connector,
         limiter: relayLimiterForTesting?.call(url),
-      )..start();
+      );
+      _observeRelay(relay);
+      return relay..start();
     });
+    if (_routeDiagnostics != null && relay.routeDiagnostics == null) {
+      _observeRelay(relay);
+    }
+    return relay;
   }
 
   void _closeIdle() {

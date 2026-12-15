@@ -50,6 +50,7 @@ relay_arg=()
 [ -n "$RELAY" ] && relay_arg=("--debug-relay=$RELAY")
 # Every carrier the devices can run, switched on before pairing (empty:
 # none). Meshtastic and MeshCore need radios and are not in the lab.
+# NOSTR_ROUTE_DIAGNOSTICS=1 opts every device into bounded debug route evidence.
 CARRIERS=${CARRIERS-nostr,tor,email,bitchat,reticulum}
 RETICULUM=${RETICULUM:-}
 # The chatmail server for email (a network may block the default).
@@ -85,6 +86,8 @@ carrier_args() { # device name
   [ -s "$EMAIL_DIR/$1" ] && args+=("--debug-email=$(tr -d '\r\n' <"$EMAIL_DIR/$1")")
   [ -n "$MATRIX_URL" ] && args+=("--debug-matrix=$MATRIX_URL,$1,$MATRIX_PASSWORD")
   [ -n "$ONLY" ] && args+=("--debug-only-transport=$ONLY")
+  # Explicit, default-off route evidence for all three launch paths.
+  [ "${NOSTR_ROUTE_DIAGNOSTICS:-0}" = 1 ] && args+=(--debug-nostr-route-diagnostics)
   echo "${args[*]:-}"
 }
 

@@ -41,6 +41,8 @@
 ///                                         contacts and talks over KIND
 ///          [--debug-idle=SECONDS]         then stay online, idle, this long
 ///                                         (to measure battery and data)
+///          [--debug-nostr-route-diagnostics] bounded private route trace
+///                                         (off by default; debug builds only)
 ///          [--debug-report=PATH] [--debug-wait=20] [--debug-exit]
 ///   adb shell am start -n dev.conest.conest.debug/dev.conest.conest.MainActivity \
 ///       --es conestDebugArgs "--debug-run=all --debug-name=phone --debug-approve"
@@ -59,6 +61,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 
 import 'activity_counters.dart';
 import 'energy_budget_setting.dart';
@@ -67,6 +70,8 @@ import 'group_file_download.dart';
 import 'messenger_controller.dart';
 import 'models.dart';
 import 'performance_samples.dart';
+import 'nostr_carrier.dart';
+import 'nostr/route_diagnostics.dart';
 
 class DebugRunRequest {
   const DebugRunRequest({
@@ -101,6 +106,7 @@ class DebugRunRequest {
     this.power,
     this.linkFrom,
     this.deadline,
+    this.nostrRouteDiagnostics = false,
   });
 
   /// The most a run may take: when it has not finished by then, the report
@@ -108,6 +114,8 @@ class DebugRunRequest {
   /// never waits for a device that hangs. A run that finishes later still
   /// replaces it.
   final Duration? deadline;
+
+  final bool nostrRouteDiagnostics;
 
   /// `--debug-power=balanced|eco|fast|cold|automatic`: the power setting a
   /// lab run starts with, set as the user's own choice before the identity
@@ -252,6 +260,7 @@ class DebugRunRequest {
     final group = value('debug-group');
     return DebugRunRequest(
       what: what,
+      nostrRouteDiagnostics: args.contains('--debug-nostr-route-diagnostics'),
       reportPath: value('debug-report'),
       exitAfter: args.contains('--debug-exit'),
       wait: seconds('debug-wait', const Duration(seconds: 20), 600),
@@ -381,6 +390,27 @@ Future<String> runDebugRequest(
   DebugRunRequest request, {
   required Future<String> Function() defaultReportPath,
 }) async {
+  final trace = kDebugMode && request.nostrRouteDiagnostics
+      ? controller.beginNostrRouteDiagnostics()
+      : null;
+  try {
+    return await _runDebugRequest(
+      controller,
+      request,
+      defaultReportPath: defaultReportPath,
+      trace: trace,
+    );
+  } finally {
+    if (trace != null) controller.endNostrRouteDiagnostics(trace);
+  }
+}
+
+Future<String> _runDebugRequest(
+  MessengerController controller,
+  DebugRunRequest request, {
+  required Future<String> Function() defaultReportPath,
+  required NostrRouteDiagnostics? trace,
+}) async {
   final startedAt = DateTime.now().toUtc();
   final path = request.reportPath ?? await defaultReportPath();
   final steps = <Map<String, Object?>>[];
@@ -410,6 +440,7 @@ Future<String> runDebugRequest(
                   path,
                   const JsonEncoder.withIndent('  ').convert({
                     'kind': request.what,
+                    if (trace != null) 'nostrRoutes': trace.toJson(),
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
                     'deviceId': controller.identity?.deviceId,
@@ -441,10 +472,19 @@ Future<String> runDebugRequest(
   var known = <String, String>{};
   var memberOf = <String>{};
   void observe() {
+    final observedContacts = _contacts(controller);
+    if (trace != null && !trace.closed) {
+      for (final contact in observedContacts) {
+        final address = contact.carrierAddress(TransportKind.nostr);
+        final key = address == null
+            ? null
+            : NostrAddress.tryParse(address)?.publicKey;
+        if (key != null) trace.pairing(key);
+      }
+    }
     final now = DateTime.now().toUtc().toIso8601String();
     final contactsNow = {
-      for (final contact in _contacts(controller))
-        contact.deviceId: contact.alias,
+      for (final contact in observedContacts) contact.deviceId: contact.alias,
     };
     for (final MapEntry(:key, :value) in contactsNow.entries) {
       if (!known.containsKey(key)) {
@@ -726,6 +766,29 @@ Future<String> runDebugRequest(
   final invitedAt = <String, DateTime>{};
   for (final (index, code) in request.invites.indexed) {
     invitedAt['lab-${index + 1}'] = DateTime.now().toUtc();
+    if (trace != null) {
+      String? key;
+      try {
+        final address = ContactInvite.decodePayload(
+          code,
+        ).carrierHints[TransportKind.nostr];
+        key = address == null
+            ? null
+            : NostrAddress.tryParse(address)?.publicKey;
+      } catch (_) {
+        /* The ordinary lab step reports invalid invites. */
+      }
+      if (key != null) {
+        trace.pairing(key, invite: index + 1);
+      } else {
+        trace.record(
+          NostrRouteStage.invite,
+          peer: 0,
+          value: index + 1,
+          outcome: NostrRouteOutcome.refused,
+        );
+      }
+    }
     await step('accept-invite-$index', () async {
       final result = await controller.addContactFromInvite(
         alias: 'lab-${index + 1}',
@@ -912,9 +975,7 @@ Future<String> runDebugRequest(
           (group) => controller
               .messagesForGroup(group.groupId)
               .any(
-                (m) =>
-                    m.outbound &&
-                    m.recipientStates.values.any(unconfirmed),
+                (m) => m.outbound && m.recipientStates.values.any(unconfirmed),
               ),
         );
     while ((!allDone() || ownPending()) &&
@@ -952,6 +1013,7 @@ Future<String> runDebugRequest(
     bool deadlineReached = false,
   }) => {
     'kind': what,
+    if (trace != null) 'nostrRoutes': trace.toJson(),
     'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,
