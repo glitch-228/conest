@@ -94,6 +94,7 @@ jobs:
         run: |
           flutter test test/limiter_deferral_metadata_test.dart test/nostr_deferral_test.dart test/nostr_route_diagnostic_test.dart test/nostr_route_diagnostic_policy_test.dart test/ratchet_storage_timing_test.dart
           flutter test test/g9_receipt_recovery_test.dart
+          flutter test test/nostr_timeout_episode_test.dart test/g9_nostr_timeout_test.dart
           flutter test test/messenger_controller_test.dart --plain-name 'G9 Nostr receipt limiter'
           flutter test test/messenger_controller_shard_12.dart --plain-name 'Nostr'
       - name: Verify desktop Bluetooth links and hostile-input negative checks

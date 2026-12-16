@@ -162,6 +162,7 @@ import 'package:conest/src/conest_theme.dart';
 
 part 'g9_nostr_receipt_cases.dart';
 part 'g9_receipt_recovery_cases.dart';
+part 'g9_nostr_timeout_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';

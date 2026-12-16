@@ -149,6 +149,8 @@ class NostrRelay {
   DateTime? _restUntil;
   DateTime? _lastRefusalAt;
   Duration _restStep = _restFirst;
+  int _restRevision = 0;
+  int _acceptedPublicationProgress = 0;
   DateTime Function() clock = DateTime.now;
 
   /// How long this relay is to be left alone.
@@ -160,6 +162,7 @@ class NostrRelay {
   }
 
   void _rest(NostrRouteRelay? diagnostic) {
+    _restRevision++;
     final now = clock();
     final last = _lastRefusalAt;
     if (last != null && now.difference(last) > _restForget) {
@@ -267,6 +270,9 @@ class NostrRelay {
           'rate-limited: resting ${restRemaining.inSeconds} s',
         );
       }
+      // Work already waiting for a connection, turn or frame belongs to the
+      // same failure episode even if it writes after another send's timeout.
+      final admissionRestRevision = _restRevision;
       _lastUsed = DateTime.now();
       final deadline = DateTime.now().add(_publishTimeout);
       // Connected first: a turn is not spent while the connection opens.
@@ -311,6 +317,7 @@ class NostrRelay {
         deadline,
         diagnostic,
         diagnosticAttempt,
+        admissionRestRevision,
       );
       if (!accepted && isAuthRequired(message)) {
         stage = NostrRouteStage.authWait;
@@ -336,6 +343,7 @@ class NostrRelay {
           deadline,
           diagnostic,
           diagnosticAttempt,
+          admissionRestRevision,
         );
       }
       if (accepted) {
@@ -404,6 +412,7 @@ class NostrRelay {
     DateTime deadline,
     NostrRouteRelay? diagnostic,
     NostrRouteAttempt? attempt,
+    int admissionRestRevision,
   ) async {
     final began = diagnostic?.trace.now;
     diagnostic?.record(
@@ -435,13 +444,26 @@ class NostrRelay {
       generation: _socketGeneration,
       outcome: NostrRouteOutcome.begin,
     );
+    final writtenGeneration = _socketGeneration;
+    final progressAtWrite = _acceptedPublicationProgress;
     _socket!.send(jsonEncode(['EVENT', event.toJson()]));
     try {
-      return await completer.future.timeout(_remaining(deadline));
+      final result = await completer.future.timeout(_remaining(deadline));
+      if (result.$1 && _socketGeneration == writtenGeneration) {
+        _acceptedPublicationProgress++;
+      }
+      return result;
     } on TimeoutException catch (error) {
-      // Sent, and no answer in time: the relay is slow or dropping events.
-      _limiter.pushedBack();
-      _rest(diagnostic);
+      // One unresponsive episode gets one local penalty. Other in-flight
+      // timeouts, an explicit server refusal, or a newer accepted publication
+      // must not multiply it. A fresh admission after rest can escalate again.
+      if (_running &&
+          _socketGeneration == writtenGeneration &&
+          _restRevision == admissionRestRevision &&
+          _acceptedPublicationProgress == progressAtWrite) {
+        _limiter.pushedBack();
+        _rest(diagnostic);
+      }
       throw TimeoutException(
         'Nostr publish: waiting for relay OK',
         error.duration,
