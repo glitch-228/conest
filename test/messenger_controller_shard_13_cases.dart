@@ -252,6 +252,372 @@ void registerMessengerControllerShard13() {
   );
 
   test(
+    'Nostr-only contacts re-add stays approved while responder is serving',
+    () async {
+      final nostr = FakeNostrRelays()..relay(nostrRelayCandidates.first);
+      final relay = _FakeRelayClient()
+        ..shouldFailStore = (_, _, _, _, _) => true;
+      Future<MessengerController> device(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          createIdentity: false,
+          nostrConnector: nostr.connect,
+          debugBuildId: 'test@abc',
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final phone = await device('phone');
+      final laptop = await device('laptop');
+      var polling = true;
+      addTearDown(() => polling = false);
+      unawaited(() async {
+        while (polling) {
+          await Future.wait([
+            if (phone.hasIdentity) phone.pollNow(),
+            if (laptop.hasIdentity) laptop.pollNow(),
+          ]).catchError((_) => const <void>[]);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }());
+
+      final root = Directory.systemTemp.createTempSync(
+        'conest_nostr_contacts_',
+      );
+      addTearDown(() => root.deleteSync(recursive: true));
+      final phoneRun = runDebugRequest(
+        phone,
+        const DebugRunRequest(
+          what: 'none',
+          name: 'phone',
+          approve: true,
+          serve: Duration(seconds: 30),
+          expectContacts: 1,
+          expectGroup: 'lab-all',
+          wait: Duration(seconds: 3),
+          linger: Duration(seconds: 20),
+          carriers: ['nostr'],
+          onlyTransport: TransportKind.nostr,
+          nostrRouteDiagnostics: true,
+        ),
+        defaultReportPath: () async => '${root.path}/phone.json',
+      );
+      final inviteFile = File('${root.path}/phone.json.invite');
+      for (var i = 0; i < 400 && !inviteFile.existsSync(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(inviteFile.existsSync(), isTrue, reason: 'Nostr invite is ready');
+
+      final laptopPath = await runDebugRequest(
+        laptop,
+        DebugRunRequest(
+          what: 'contacts',
+          name: 'laptop',
+          invites: [inviteFile.readAsStringSync()],
+          serve: const Duration(seconds: 30),
+          expectContacts: 1,
+          group: 'lab-all',
+          wait: const Duration(seconds: 1),
+          carriers: const ['nostr'],
+          onlyTransport: TransportKind.nostr,
+          nostrRouteDiagnostics: true,
+        ),
+        defaultReportPath: () async => '${root.path}/laptop.json',
+      );
+      final phonePath = await phoneRun;
+      final phoneReport = jsonDecode(File(phonePath).readAsStringSync()) as Map;
+      final laptopReport =
+          jsonDecode(File(laptopPath).readAsStringSync()) as Map;
+
+      expect(phoneReport['onlyTransport'], 'nostr');
+      expect(laptopReport['onlyTransport'], 'nostr');
+      expect(
+        (laptopReport['pairedAfterInviteMs'] as Map).values.single,
+        isA<int>(),
+      );
+      final timings = {
+        for (final timing in laptopReport['timings'] as List)
+          timing['task']: timing,
+      };
+      expect(timings['add-back']['ms'], isA<int>());
+      expect(timings['message-after-add-back']['ms'], isA<int>());
+      final events = [
+        for (final event in phoneReport['events'] as List) event['event'],
+      ];
+      expect(
+        events,
+        containsAllInOrder(['contact', 'contact-gone', 'contact']),
+      );
+      final chats = laptopReport['chats'] as List;
+      final repaired = [
+        for (final chat in chats)
+          for (final message in (chat['messages'] as List))
+            if ('${message['body']}'.startsWith('lab back from ')) message,
+      ];
+      expect(repaired, hasLength(1));
+      expect(repaired.single['state'], anyOf('delivered', 'read'));
+      expect(repaired.single['route'], 'nostrCarrier');
+      for (final report in [phoneReport, laptopReport]) {
+        final diagnostic = report['nostrRoutes'] as Map;
+        expect(diagnostic['droppedEvents'], isNonNegative);
+        expect(diagnostic['droppedMarkers'], 0);
+        expect(diagnostic['relayOverflow'], 0);
+        expect(diagnostic['peerOverflow'], 0);
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  Future<void> nostrContactLinger({
+    bool afterLinger = false,
+    bool lateJoin = false,
+    String kind = 'contacts',
+  }) async {
+    final nostr = FakeNostrRelays()..relay(nostrRelayCandidates.first);
+    final relay = _FakeRelayClient()..shouldFailStore = (_, _, _, _, _) => true;
+    Future<MessengerController> device(String name) async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: name,
+        createIdentity: false,
+        nostrConnector: nostr.connect,
+        debugBuildId: 'test@abc',
+      );
+      addTearDown(controller.dispose);
+      return controller;
+    }
+
+    final phone = await device('phone');
+    final laptop = await device('laptop');
+    MessengerController? late;
+    Future<String>? lateRun;
+    final root = Directory.systemTemp.createTempSync('conest_nostr_cutoff_');
+    addTearDown(() => root.deleteSync(recursive: true));
+    var polling = true;
+    addTearDown(() => polling = false);
+    unawaited(() async {
+      while (polling) {
+        await Future.wait([
+          if (phone.hasIdentity) phone.pollNow(),
+          if (laptop.hasIdentity) laptop.pollNow(),
+          if (late?.hasIdentity ?? false) late!.pollNow(),
+        ]).catchError((_) => const <void>[]);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }());
+    Future<void> until(bool Function() ready) =>
+        _waitForIroh(ready, timeout: const Duration(seconds: 10));
+    var phoneFinished = false;
+    final phoneRun =
+        runDebugRequest(
+          phone,
+          DebugRunRequest(
+            what: kind,
+            name: 'phone',
+            approve: true,
+            serve: Duration(seconds: 10),
+            expectContacts: 1,
+            expectGroup: 'lab-all',
+            wait: Duration(milliseconds: 100),
+            linger: Duration(seconds: lateJoin ? 10 : 5),
+            carriers: ['nostr'],
+            onlyTransport: TransportKind.nostr,
+          ),
+          defaultReportPath: () async => '${root.path}/phone.json',
+        ).then((path) {
+          phoneFinished = true;
+          return path;
+        });
+    final invite = File('${root.path}/phone.json.invite');
+    await until(invite.existsSync);
+    // Serve mode performs real cold setup but withholds the peer's done
+    // handshake. The test controls when the normal re-invite is made.
+    final laptopRun = runDebugRequest(
+      laptop,
+      DebugRunRequest(
+        what: 'serve',
+        name: 'laptop',
+        invites: [invite.readAsStringSync()],
+        serve: const Duration(seconds: 10),
+        expectContacts: 1,
+        group: 'lab-all',
+        wait: Duration.zero,
+        carriers: const ['nostr'],
+        onlyTransport: TransportKind.nostr,
+      ),
+      defaultReportPath: () async => '${root.path}/laptop.json',
+    );
+    try {
+      await until(
+        () =>
+            laptop.hasIdentity &&
+            phone.hasIdentity &&
+            laptop
+                .messagesFor(phone.identity!.deviceId)
+                .any(
+                  (message) => !message.outbound && message.body == 'lab-done',
+                ),
+      );
+      final phoneId = phone.identity!.deviceId;
+      final laptopId = laptop.identity!.deviceId;
+      if (lateJoin) {
+        late = await device('late');
+        lateRun = runDebugRequest(
+          late,
+          DebugRunRequest(
+            what: 'serve',
+            name: 'late',
+            invites: [invite.readAsStringSync()],
+            serve: const Duration(seconds: 10),
+            expectContacts: 1,
+            wait: Duration.zero,
+            carriers: const ['nostr'],
+            onlyTransport: TransportKind.nostr,
+          ),
+          defaultReportPath: () async => '${root.path}/late.json',
+        );
+        await until(() => late!.contacts.any((c) => c.canSendOutbound));
+        await until(
+          () => phone.contacts.any(
+            (c) => c.deviceId == late!.identity!.deviceId && c.canSendOutbound,
+          ),
+        );
+        // Let the completion loop observe the late participant, which has
+        // not sent done. Its later removal retains the prior behavior.
+        await Future<void>.delayed(const Duration(milliseconds: 650));
+        await phone.removeContact(late.identity!.deviceId, notifyPeer: false);
+      }
+      // This matches the actual phased encoding, "lab-done <phase.id>";
+      // it must not satisfy this non-phased contacts run's "lab-done".
+      await laptop.sendMessage(
+        contact: laptop.contacts.singleWhere((c) => c.deviceId == phoneId),
+        body: 'lab-done old-phase',
+      );
+      await until(
+        () => phone
+            .messagesFor(laptopId)
+            .any(
+              (message) =>
+                  !message.outbound && message.body == 'lab-done old-phase',
+            ),
+      );
+      await laptop.removeContact(phoneId);
+      await until(
+        () => !phone.contacts.any(
+          (contact) => contact.deviceId == laptopId && contact.canSendOutbound,
+        ),
+      );
+      if (afterLinger) {
+        final removedAt = DateTime.now();
+        await phoneRun;
+        final remaining = DateTime.now().difference(removedAt);
+        expect(
+          remaining,
+          kind == 'contacts'
+              ? greaterThanOrEqualTo(const Duration(seconds: 3))
+              : lessThan(const Duration(seconds: 2)),
+        );
+      } else {
+        // Longer than the final wait and one linger tick, still inside
+        // the unchanged five-second linger. No peer done was sent.
+        await Future.any([
+          phoneRun,
+          Future<void>.delayed(const Duration(seconds: 1)),
+        ]);
+        expect(
+          phoneFinished,
+          isFalse,
+          reason: 'A removed peer has not sent done; approval must stay active',
+        );
+      }
+      await laptop.addContactFromInvite(
+        alias: 'lab-1',
+        payload: invite.readAsStringSync(),
+        codephrase: '',
+      );
+      if (afterLinger) {
+        await until(() => phone.pendingContactRequests.isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(
+          laptop.contacts.any(
+            (contact) => contact.deviceId == phoneId && contact.canSendOutbound,
+          ),
+          isFalse,
+        );
+        // Delivery is healthy: ordinary explicit approval completes it
+        // after the debug run has stopped approving on its own.
+        await phone.approvePendingContactRequest(
+          phone.pendingContactRequests.single.id,
+        );
+      }
+      await until(
+        () => laptop.contacts.any(
+          (contact) => contact.deviceId == phoneId && contact.canSendOutbound,
+        ),
+      );
+      await laptop.sendMessage(
+        contact: laptop.contacts.singleWhere((c) => c.deviceId == phoneId),
+        body: 'lab-done',
+      );
+      final phonePath = lateJoin
+          ? await phoneRun.timeout(const Duration(seconds: 2))
+          : await phoneRun;
+      final report = jsonDecode(File(phonePath).readAsStringSync()) as Map;
+      expect(
+        (report['events'] as List).map((e) => e['event']),
+        containsAllInOrder(
+          afterLinger
+              ? ['contact', 'contact-gone']
+              : ['contact', 'contact-gone', 'contact'],
+        ),
+      );
+      expect(
+        (report['steps'] as List)
+            .where(
+              (s) => '${s['step']}'.startsWith('approve ') && s['ok'] == true,
+            )
+            .length,
+        afterLinger
+            ? 1
+            : lateJoin
+            ? 3
+            : 2,
+      );
+    } finally {
+      File('${root.path}/laptop.json.cmd').writeAsStringSync('finish stop\n');
+      if (lateRun != null) {
+        File('${root.path}/late.json.cmd').writeAsStringSync('finish stop\n');
+        await lateRun;
+      }
+      await laptopRun;
+      await phoneRun;
+    }
+  }
+
+  test(
+    'Nostr responder keeps approval alive across a temporary empty contact list',
+    () => nostrContactLinger(),
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+  test(
+    'Nostr contacts responder stops at linger bound when removed peer stays away',
+    () => nostrContactLinger(afterLinger: true),
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+  test(
+    'Nostr non-contacts responder keeps existing empty-list completion',
+    () => nostrContactLinger(afterLinger: true, kind: 'none'),
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+  test(
+    'Nostr contacts phase does not retain a peer that joined only during linger',
+    () => nostrContactLinger(lateJoin: true),
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  test(
     'a lab calls run calls each contact, then the group, with statistics',
     () async {
       final (phone, laptop) = await labPair(

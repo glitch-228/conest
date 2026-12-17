@@ -873,6 +873,12 @@ Future<String> _runDebugRequest(
     List<Map<String, Object?>> contacts,
     List<Map<String, Object?>> timings,
   ) async {
+    // Contacts tests temporarily remove their peers. Keep those peers in
+    // this phase's done exchange so approval survives until they return
+    // or the existing linger limit expires.
+    final contactsToFinish = what == 'contacts'
+        ? {for (final contact in _contacts(controller)) contact.deviceId}
+        : null;
     await Future<void>.delayed(request.wait);
     final carriersAtStart = _carrierReport(controller);
 
@@ -945,18 +951,27 @@ Future<String> _runDebugRequest(
     }
     // Done: say so to every contact, over the transport being tested, then
     // stay (answering, taking late receipts) until each has said so too.
-    for (final contact in _contacts(controller)) {
+    final completingContacts = _contacts(controller);
+    contactsToFinish?.addAll(
+      completingContacts.map((contact) => contact.deviceId),
+    );
+    for (final contact in completingContacts) {
       await step('done ${contact.alias}', () async {
         await controller.sendMessage(contact: contact, body: doneBody);
         return null;
       });
     }
     final lingerUntil = DateTime.now().add(request.linger);
-    bool allDone() => _contacts(controller).every(
-      (contact) => controller
-          .messagesFor(contact.deviceId)
-          .any((m) => !m.outbound && m.body == doneBody),
-    );
+    bool allDone() {
+      bool done(String peer) => controller
+          .messagesFor(peer)
+          .any((m) => !m.outbound && m.body == doneBody);
+      // Late arrivals keep the old current-list behavior; only the phase's
+      // established cohort is retained through a temporary removal.
+      return (contactsToFinish?.every(done) ?? true) &&
+          _contacts(controller).every((contact) => done(contact.deviceId));
+    }
+
     // And until this device's own messages are confirmed: a paced carrier
     // (mail, 50 a minute) is still sending when the others say "done", and
     // stopping then counted queued messages as lost (gate, build 312).
