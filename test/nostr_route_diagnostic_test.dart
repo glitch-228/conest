@@ -280,10 +280,7 @@ void main() {
         trace.record(NostrRouteStage.chosen, attempt: old);
       }
       trace.pairing('first-invite');
-      expect(
-        trace.toJson()['events'] as List,
-        hasLength(NostrRouteDiagnostics.maxEvents),
-      );
+      expect(trace.toJson()['events'] as List, hasLength(320));
       expect(
         (trace.toJson()['markers'] as List).any(
           (e) => e['stage'] == 'paired' && e['peer'] == old.peer,
@@ -335,6 +332,180 @@ void main() {
       expect(serialized, isNot(contains('secret')));
     },
   );
+
+  test(
+    'later invite keeps its peer stages through intervening event overflow',
+    () {
+      var micros = 0;
+      final trace = NostrRouteDiagnostics(micros: () => micros);
+      const privatePeerA = 'private-peer-a';
+      const privatePeerB = 'private-peer-b';
+      final peerA = trace.peer(privatePeerA);
+      trace.pairing(privatePeerA, invite: 1);
+      final peerBSlot = trace.peer(privatePeerB);
+      trace.pairing(privatePeerB, invite: 2);
+      for (var i = 0; i < 100; i++) {
+        micros = 250000 + (250000 * (i + 1) ~/ 101);
+        trace.record(NostrRouteStage.connectionWait, peer: peerA, value: i);
+      }
+      for (var i = 0; i < 100; i++) {
+        micros = 500000 + (250000 * (i + 1) ~/ 101);
+        trace.record(NostrRouteStage.connectionWait, peer: peerBSlot, value: i);
+      }
+      micros = 1000000;
+      trace.pairing(privatePeerA);
+
+      // Simulate 94 s and 2700 unrelated, untagged relay stages while peer B's
+      // invite is still outstanding. Keep these records globally unassigned.
+      for (var i = 0; i < 2700; i++) {
+        micros = 1000000 + (94000000 * (i + 1) ~/ 2700);
+        trace.record(NostrRouteStage.snapshot, value: 10000 + i);
+      }
+      micros = 95000000;
+      for (var i = 0; i < 300; i++) {
+        micros = 95000000 + (1000000 * (i + 1) ~/ 301);
+        trace.record(
+          NostrRouteStage.connectionWait,
+          peer: peerBSlot,
+          value: 20000 + i,
+        );
+      }
+      micros = 96000000;
+      trace.pairing(privatePeerB);
+      for (var i = 0; i < 300; i++) {
+        trace.record(NostrRouteStage.snapshot, value: 30000 + i);
+      }
+
+      final snapshot = trace.toJson();
+      final events = (snapshot['events'] as List).cast<Map>();
+      expect(events, hasLength(384));
+      expect(events.length, lessThanOrEqualTo(NostrRouteDiagnostics.maxEvents));
+      final sequences = events.map((e) => e['seq'] as int).toList();
+      expect(sequences, orderedEquals([...sequences]..sort()));
+      final aValues = events
+          .where((e) => e['peer'] == peerA)
+          .map((e) => e['value'] as int)
+          .toList();
+      final aEvents = events.where((e) => e['peer'] == peerA).toList();
+      expect(aEvents.first['us'], greaterThan(0));
+      expect(aEvents.last['us'], lessThan(1000000));
+      expect(
+        aValues,
+        orderedEquals([
+          ...List.generate(32, (i) => i),
+          ...List.generate(32, (i) => 68 + i),
+        ]),
+      );
+      final bValues = events
+          .where((e) => e['peer'] == peerBSlot)
+          .map((e) => e['value'] as int)
+          .toList();
+      final bEvents = events.where((e) => e['peer'] == peerBSlot).toList();
+      expect(bEvents.first['us'], lessThan(1000000));
+      expect(bEvents.last['us'], greaterThanOrEqualTo(95000000));
+      expect(bEvents.last['us'], lessThan(96000000));
+      expect(
+        bValues,
+        orderedEquals([
+          ...List.generate(32, (i) => i),
+          ...List.generate(32, (i) => 20268 + i),
+        ]),
+      );
+      final globalValues = events
+          .where((e) => e['peer'] == null)
+          .map((e) => e['value'] as int)
+          .toList();
+      expect(
+        globalValues.take(128),
+        orderedEquals(List.generate(128, (i) => 10000 + i)),
+      );
+      expect(
+        globalValues.skip(128),
+        orderedEquals(List.generate(128, (i) => 30000 + 172 + i)),
+      );
+      expect(snapshot['droppedEvents'], 3116);
+      expect(snapshot['droppedMarkers'], 0);
+      expect(snapshot['peerSlots'], 2);
+      final inviteMarkers = (snapshot['markers'] as List)
+          .where((e) => e['stage'] == 'invite')
+          .toList();
+      expect(inviteMarkers.map((e) => e['peer']), [peerA, peerBSlot]);
+      expect(inviteMarkers.map((e) => e['value']), [1, 2]);
+      expect(inviteMarkers.map((e) => e['us']), [0, 0]);
+      final pairedMarkers = (snapshot['markers'] as List)
+          .where((e) => e['stage'] == 'paired')
+          .toList();
+      expect(pairedMarkers.map((e) => e['peer']), [peerA, peerBSlot]);
+      expect(pairedMarkers.map((e) => e['us']), [1000000, 96000000]);
+      expect(
+        (snapshot['markers'] as List).any(
+          (e) => e['stage'] == 'paired' && e['peer'] == peerA,
+        ),
+        isTrue,
+      );
+      expect(
+        (snapshot['markers'] as List).any(
+          (e) => e['stage'] == 'paired' && e['peer'] == peerBSlot,
+        ),
+        isTrue,
+      );
+      final exported = jsonEncode(snapshot);
+      expect(exported, isNot(contains(privatePeerA)));
+      expect(exported, isNot(contains(privatePeerB)));
+      expect(snapshot['schema'], 1);
+    },
+  );
+
+  test('per-peer capture is capped and reports untracked invite windows', () {
+    final trace = NostrRouteDiagnostics();
+    for (
+      var peerIndex = 0;
+      peerIndex < NostrRouteDiagnostics.maxTrackedPairings + 1;
+      peerIndex++
+    ) {
+      final key = 'private-peer-$peerIndex';
+      final slot = trace.peer(key);
+      trace.pairing(key, invite: peerIndex + 1);
+      final count = peerIndex == NostrRouteDiagnostics.maxTrackedPairings
+          ? 300
+          : 100;
+      for (var i = 0; i < count; i++) {
+        trace.record(
+          NostrRouteStage.connectionWait,
+          peer: slot,
+          value: peerIndex * 1000 + i,
+        );
+      }
+    }
+
+    final snapshot = trace.toJson();
+    expect(
+      snapshot['events'] as List,
+      hasLength(NostrRouteDiagnostics.maxEvents),
+    );
+    expect(snapshot['pairingOverflow'], 1);
+    expect(snapshot['droppedEvents'], 4 * 36 + 300 - 256);
+    expect(snapshot['schema'], 1);
+    final exported = jsonEncode(snapshot);
+    for (var i = 0; i < NostrRouteDiagnostics.maxTrackedPairings + 1; i++) {
+      expect(exported, isNot(contains('private-peer-$i')));
+    }
+  });
+
+  test('observed contact without invite is not labeled as an invite', () {
+    final trace = NostrRouteDiagnostics();
+    const privatePeer = 'private-observed-peer';
+    trace.record(NostrRouteStage.connectionWait, value: 1);
+    trace.pairing(privatePeer);
+    trace.record(NostrRouteStage.connectionWait, peer: 1, value: 2);
+
+    final snapshot = trace.toJson();
+    final markers = snapshot['markers'] as List;
+    expect(markers.map((e) => e['stage']), ['paired']);
+    expect((snapshot['events'] as List).map((e) => e['value']), [1, 2]);
+    expect(snapshot['schema'], 1);
+    expect(jsonEncode(snapshot), isNot(contains(privatePeer)));
+  });
 
   test(
     'failed connector records bounded backoff and a new connection generation',

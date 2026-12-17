@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 /// A debug-channel lab bundle may use the debug or profile VM mode. A
 /// mislabeled release bundle still must not collect route diagnostics.
@@ -51,11 +52,12 @@ enum NostrRouteOutcome {
   stopped,
 }
 
-/// Opt-in, in-memory device-lab evidence. Keeps the beginning of a run so
-/// a later burst cannot evict pairing. Half the event slots are reserved
-/// until the first invite/new-contact marker; separate fixed marker slots
-/// retain invite and paired observations even after event saturation.
-/// No network identifiers are exported.
+/// Opt-in, in-memory device-lab evidence. Keeps a bounded global first-and-tail
+/// event window plus bounded first-and-tail windows for invited peers through
+/// their paired markers. Separate fixed marker slots retain run, invite, and
+/// paired observations through event saturation. No network identifiers are
+/// exported; event peer ordinals are local to this trace, and events without a
+/// peer field are not attributable to a particular peer.
 /// `relay.value` has bit 0 for locally configured and bit 1 for the default
 /// relay pool (a cohort, not proof that another device lists the relay).
 /// Snapshot values are NostrRelayState indices; backoff/rest values are
@@ -69,7 +71,13 @@ class NostrRouteDiagnostics {
 
   static const maxEvents = 512;
   static const maxMarkers = 128;
-  static const _windowEvents = maxEvents ~/ 2;
+  // Four per-peer windows keep first and tail attempt stages for distinct
+  // invites. The global first/tail window keeps unassociated relay stages.
+  static const maxTrackedPairings = 4;
+  static const _globalFirstEvents = 128;
+  static const _globalTailEvents = 128;
+  static const _pairingPeerFirstEvents = 32;
+  static const _pairingPeerTailEvents = 32;
   static const maxRelays = 16;
   static const maxPeers = 32;
   static const maxPending = 128;
@@ -77,8 +85,11 @@ class NostrRouteDiagnostics {
   final _relays = <String, int>{};
   final _peers = <String, int>{};
   final _paired = <int>{};
-  final _events = <Map<String, Object>>[];
-  final _pairingEvents = <Map<String, Object>>[];
+  final _globalEvents = _EventWindow(
+    firstLimit: _globalFirstEvents,
+    tailLimit: _globalTailEvents,
+  );
+  final _pairingWindows = <int, _PeerPairingWindow>{};
   final _markers = <Map<String, Object>>[];
   bool _pairingStarted = false;
   int _sequence = 0;
@@ -95,6 +106,7 @@ class NostrRouteDiagnostics {
   int peerOverflow = 0;
   int pendingOverflow = 0;
   int ambiguousOk = 0;
+  int pairingOverflow = 0;
   int get now => _micros();
   bool get closed => _closed;
 
@@ -116,9 +128,28 @@ class NostrRouteDiagnostics {
     if (_closed) return;
     if (invite != null) _pairingStarted = true;
     final slot = peer(key);
-    if (invite == null && (slot == 0 || !_paired.add(slot))) return;
+    if (invite == null) {
+      if (slot == 0 || !_paired.add(slot)) return;
+      record(
+        NostrRouteStage.paired,
+        peer: slot,
+        outcome: NostrRouteOutcome.done,
+      );
+      final window = _pairingWindows[slot];
+      if (window != null) window.active = false;
+      return;
+    }
+    if (slot != 0 &&
+        !_paired.contains(slot) &&
+        !_pairingWindows.containsKey(slot)) {
+      if (_pairingWindows.length < maxTrackedPairings) {
+        _pairingWindows[slot] = _PeerPairingWindow();
+      } else {
+        pairingOverflow++;
+      }
+    }
     record(
-      invite == null ? NostrRouteStage.paired : NostrRouteStage.invite,
+      NostrRouteStage.invite,
       peer: slot,
       value: invite,
       outcome: NostrRouteOutcome.done,
@@ -179,21 +210,12 @@ class NostrRouteDiagnostics {
         stage == NostrRouteStage.run ||
         stage == NostrRouteStage.invite ||
         stage == NostrRouteStage.paired;
-    final target = marker
-        ? _markers
-        : _pairingStarted
-        ? _pairingEvents
-        : _events;
     final sequence = ++_sequence;
-    if (target.length == (marker ? maxMarkers : _windowEvents)) {
-      if (marker) {
-        droppedMarkers++;
-      } else {
-        droppedEvents++;
-      }
+    if (marker && _markers.length == maxMarkers) {
+      droppedMarkers++;
       return;
     }
-    target.add({
+    final event = <String, Object>{
       'seq': sequence,
       'us': now,
       'stage': stage.name,
@@ -206,7 +228,17 @@ class NostrRouteDiagnostics {
       'value': ?value,
       'waitUs': ?elapsed,
       if (outcome != null) 'outcome': outcome.name,
-    });
+    };
+    if (marker) {
+      _markers.add(event);
+      return;
+    }
+    final eventPeer = attempt?.peer ?? peer;
+    final pairing = eventPeer == null ? null : _pairingWindows[eventPeer];
+    final window = pairing != null && pairing.active
+        ? pairing.events
+        : _globalEvents;
+    if (window.add(event)) droppedEvents++;
   }
 
   void expectOk(
@@ -263,8 +295,10 @@ class NostrRouteDiagnostics {
     'relaySlots': _relays.length,
     'peerSlots': _peers.length,
     'okSlots': _pending.length,
-    'events': [..._events, ..._pairingEvents]
-      ..sort((a, b) => (a['seq'] as int).compareTo(b['seq'] as int)),
+    'events': [
+      ..._globalEvents.values,
+      for (final window in _pairingWindows.values) ...window.events.values,
+    ]..sort((a, b) => (a['seq'] as int).compareTo(b['seq'] as int)),
     'markers': List<Map<String, Object>>.of(_markers),
     'droppedMarkers': droppedMarkers,
     'droppedEvents': droppedEvents,
@@ -272,6 +306,7 @@ class NostrRouteDiagnostics {
     'peerOverflow': peerOverflow,
     'pendingOverflow': pendingOverflow,
     'ambiguousOk': ambiguousOk,
+    'pairingOverflow': pairingOverflow,
     'totals': {
       for (final stage in NostrRouteStage.values)
         if (_counts[stage.index] > 0)
@@ -284,6 +319,44 @@ class NostrRouteDiagnostics {
           },
     },
   };
+}
+
+/// Fixed-capacity first-and-tail chronology. Each event costs constant work;
+/// evicting an old tail item increments the caller's bounded loss counter.
+class _EventWindow {
+  _EventWindow({required this.firstLimit, required this.tailLimit});
+
+  final int firstLimit;
+  final int tailLimit;
+  final _first = <Map<String, Object>>[];
+  final _tail = Queue<Map<String, Object>>();
+
+  List<Map<String, Object>> get values => [..._first, ..._tail];
+
+  bool add(Map<String, Object> event) {
+    if (_first.length < firstLimit) {
+      _first.add(event);
+      return false;
+    }
+    var dropped = false;
+    if (_tail.length == tailLimit) {
+      _tail.removeFirst();
+      dropped = true;
+    }
+    _tail.addLast(event);
+    return dropped;
+  }
+}
+
+class _PeerPairingWindow {
+  _PeerPairingWindow()
+    : events = _EventWindow(
+        firstLimit: NostrRouteDiagnostics._pairingPeerFirstEvents,
+        tailLimit: NostrRouteDiagnostics._pairingPeerTailEvents,
+      );
+
+  final _EventWindow events;
+  bool active = true;
 }
 
 int Function() _monotonicClock() {
