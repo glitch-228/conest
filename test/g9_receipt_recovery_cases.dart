@@ -10,7 +10,9 @@ class _G9ReceiptRecoveryFixture {
   int ackAttempts = 0;
   String get peer => alice.identity!.deviceId;
 
-  static Future<_G9ReceiptRecoveryFixture> create() async {
+  static Future<_G9ReceiptRecoveryFixture> create({
+    bool diagnostics = false,
+  }) async {
     final f = _G9ReceiptRecoveryFixture();
     f.alice = await _createController(
       relayClient: f.relay,
@@ -20,6 +22,7 @@ class _G9ReceiptRecoveryFixture {
     f.bob = await _createController(
       relayClient: f.relay,
       displayName: 'Bob',
+      debugBuildId: diagnostics ? 'test@receipt-trace' : null,
       vaultStore: f.vault,
       nowProvider: () => f.clock,
     );
@@ -59,6 +62,325 @@ class _G9ReceiptRecoveryFixture {
 }
 
 void registerG9ReceiptRecoveryCases() {
+  test(
+    'receipt diagnostic flag is explicit, guarded and scoped to one lab run',
+    () async {
+      final parsed = DebugRunRequest.fromArgs(const [
+        '--debug-run=none',
+        '--debug-receipt-diagnostics',
+      ])!;
+      expect(parsed.receiptDiagnostics, isTrue);
+      expect(
+        DebugRunRequest.fromArgs(const [
+          '--debug-run=none',
+        ])!.receiptDiagnostics,
+        isFalse,
+      );
+      final root = _tempDirRemovedAfterTest('conest_receipt_trace_flag_');
+      final relay = _FakeRelayClient();
+      for (final debug in [false, true]) {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: 'trace',
+          debugBuildId: debug ? 'test@trace' : null,
+        );
+        addTearDown(controller.dispose);
+        for (final requested in [false, true]) {
+          var activeAtPath = false;
+          final path = await runDebugRequest(
+            controller,
+            DebugRunRequest(
+              what: 'none',
+              wait: Duration.zero,
+              receiptDiagnostics: requested,
+            ),
+            defaultReportPath: () async {
+              activeAtPath =
+                  controller.activeReceiptDiagnosticsForTesting != null;
+              return '${root.path}/$debug-$requested.json';
+            },
+          );
+          final report = jsonDecode(File(path).readAsStringSync()) as Map;
+          expect(report.containsKey('receiptTrace'), debug && requested);
+          expect(activeAtPath, debug && requested);
+          expect(controller.activeReceiptDiagnosticsForTesting, isNull);
+        }
+      }
+    },
+  );
+
+  Future<(_G9ReceiptRecoveryFixture, MessengerController, GroupRecord)>
+  threePeerReceiptFixture() async {
+    final f = await _G9ReceiptRecoveryFixture.create(diagnostics: true);
+    f.failAcks = false;
+    f.relay.fetchDelay = Duration.zero;
+    final carol = await _createController(
+      relayClient: f.relay,
+      displayName: 'Carol',
+      nowProvider: () => f.clock,
+    );
+    addTearDown(carol.dispose);
+    await _pairControllers(f.bob, carol);
+    final group = await f.bob.createGroup(
+      title: 'receipt-probe',
+      members: [f.bob.contacts.singleWhere((c) => c.deviceId == f.peer)],
+    );
+    await Future.wait([
+      f.alice.settleReceiptsForTesting(),
+      f.bob.settleReceiptsForTesting(),
+      carol.settleReceiptsForTesting(),
+    ]);
+    f.relay.fetchDelay = const Duration(hours: 1);
+    f.relay.storedEnvelopes.clear();
+    return (f, carol, group);
+  }
+
+  test(
+    'a stalled direct receipt does not hold first group or unrelated peer receipt',
+    () async {
+      final (f, carol, group) = await threePeerReceiptFixture();
+      final trace = f.bob.beginReceiptDiagnostics()!;
+      final firstEntered = Completer<void>();
+      final groupEntered = Completer<void>();
+      final otherEntered = Completer<void>();
+      final release = Completer<void>();
+      final attempts = <String, RelayEnvelope>{};
+      f.relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'ack') return null;
+        final id = envelope.acknowledgedMessageId!;
+        attempts[id] = envelope;
+        if (id == 'direct-first') {
+          if (!firstEntered.isCompleted) firstEntered.complete();
+          return release.future;
+        }
+        if (id == 'group-first' && !groupEntered.isCompleted) {
+          groupEntered.complete();
+        }
+        if (id == 'other' && !otherEntered.isCompleted) otherEntered.complete();
+        return null;
+      };
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: f.peer,
+        messageId: 'direct-first',
+        conversationId: 'direct-chat',
+      );
+      await firstEntered.future.timeout(const Duration(seconds: 5));
+      f.clock = f.clock.add(const Duration(seconds: 30));
+      final queuedAt = f.clock;
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: f.peer,
+        messageId: 'direct-next',
+        conversationId: 'direct-chat',
+      );
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: f.peer,
+        messageId: 'group-first',
+        conversationId: group.groupId,
+      );
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: carol.identity!.deviceId,
+        messageId: 'other',
+        conversationId: 'other-chat',
+      );
+      try {
+        await Future.wait([
+          groupEntered.future,
+          otherEntered.future,
+        ]).timeout(const Duration(seconds: 5));
+        expect(
+          attempts.keys,
+          containsAll(['direct-first', 'group-first', 'other']),
+        );
+        expect(attempts.containsKey('direct-next'), isFalse);
+        final diagnostic = trace.toJson();
+        final receipts = diagnostic['receipts'] as List;
+        expect(receipts[1]['queuedDuringWorker'], 1);
+        expect(receipts[1].containsKey('firstDispatchUs'), isFalse);
+        expect(receipts[2]['firstDispatchUs'], isA<int>());
+        expect(receipts[3]['firstDispatchUs'], isA<int>());
+        expect(
+          (diagnostic['attempts'] as List).first.containsKey('end'),
+          isFalse,
+        );
+        expect(
+          (diagnostic['clockShiftUs'] as Map)['max'],
+          greaterThan(29000000),
+        );
+        expect(attempts['group-first']!.createdAt, queuedAt);
+        expect(attempts['other']!.createdAt, queuedAt);
+        expect(
+          release.isCompleted,
+          isFalse,
+          reason: 'independent conversations progressed before the held send',
+        );
+        f.clock = f.clock.add(const Duration(seconds: 30));
+      } finally {
+        release.complete();
+        await f.bob.settleReceiptsForTesting();
+      }
+      expect(attempts['direct-next']!.createdAt, f.clock);
+      expect(f.bob.pendingAckDeliveriesForTesting, isEmpty);
+    },
+  );
+
+  test(
+    'a failed peer rests direct and first group receipts but not unrelated peer',
+    () async {
+      final (f, carol, group) = await threePeerReceiptFixture();
+      final trace = f.bob.beginReceiptDiagnostics()!;
+      final attempts = <RelayEnvelope>[];
+      f.relay.shouldFailStore = (_, _, _, _, envelope) {
+        if (envelope.kind != 'ack') return false;
+        attempts.add(envelope);
+        return envelope.recipientDeviceId == f.peer;
+      };
+      await f.queue('failed-first');
+      final failedAttempts = attempts.length;
+      expect(failedAttempts, greaterThan(0));
+      f.clock = f.clock.add(const Duration(seconds: 6));
+      f.relay.shouldFailStore = (_, _, _, _, envelope) {
+        if (envelope.kind == 'ack') attempts.add(envelope);
+        return false;
+      };
+      for (final (id, conversation) in [
+        ('fresh-direct', 'recovery-chat'),
+        ('first-group', group.groupId),
+      ]) {
+        f.bob.queueReceiptForTesting(
+          contactDeviceId: f.peer,
+          messageId: id,
+          conversationId: conversation,
+        );
+      }
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: carol.identity!.deviceId,
+        messageId: 'healthy-other',
+        conversationId: 'other-chat',
+      );
+      await f.bob.settleReceiptsForTesting();
+      expect(
+        attempts.skip(failedAttempts).map((e) => e.acknowledgedMessageId),
+        ['healthy-other'],
+      );
+      expect(
+        f.bob.pendingAckDeliveriesForTesting.map(
+          (e) => e.acknowledgedMessageId,
+        ),
+        containsAll(['failed-first', 'fresh-direct', 'first-group']),
+      );
+      final diagnostic = trace.toJson();
+      final receipts = diagnostic['receipts'] as List;
+      expect(receipts[1]['restEpoch'], receipts[2]['restEpoch']);
+      expect(receipts[1]['restRemainingMs'], 54000);
+      expect(receipts[1]['firstRest'], isA<Map>());
+      expect(receipts[2].containsKey('firstDispatchUs'), isFalse);
+      expect(receipts[3]['firstDispatchUs'], isA<int>());
+      // Clearing network failure does not bypass the established dead-peer
+      // rest. Once the original deadline passes, both conversations run.
+      f.clock = f.clock.add(const Duration(seconds: 55));
+      await f.bob.retryPendingAckDeliveriesForTesting(force: true);
+      await f.bob.settleReceiptsForTesting();
+      expect(
+        attempts.skip(failedAttempts).map((e) => e.acknowledgedMessageId),
+        containsAll(['healthy-other', 'first-group']),
+      );
+      expect(f.bob.pendingAckDeliveriesForTesting, isEmpty);
+    },
+  );
+
+  test(
+    'earlier direct and group receipt waits delay their own next receipts together',
+    () async {
+      final (f, carol, group) = await threePeerReceiptFixture();
+      final trace = f.bob.beginReceiptDiagnostics()!;
+      final entered = {
+        'prior-direct': Completer<void>(),
+        'prior-group': Completer<void>(),
+      };
+      final healthyEntered = Completer<void>();
+      final release = Completer<void>();
+      final attempts = <String, RelayEnvelope>{};
+      f.relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'ack') return null;
+        final id = envelope.acknowledgedMessageId!;
+        attempts[id] = envelope;
+        if (entered[id] case final gate?) {
+          if (!gate.isCompleted) gate.complete();
+          return release.future;
+        }
+        if (id == 'healthy' && !healthyEntered.isCompleted) {
+          healthyEntered.complete();
+        }
+        return null;
+      };
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      for (final (id, conversation) in [
+        ('prior-direct', 'direct-chat'),
+        ('prior-group', group.groupId),
+      ]) {
+        f.bob.queueReceiptForTesting(
+          contactDeviceId: f.peer,
+          messageId: id,
+          conversationId: conversation,
+        );
+      }
+      await Future.wait(
+        entered.values.map((gate) => gate.future),
+      ).timeout(const Duration(seconds: 5));
+      f.clock = f.clock.add(const Duration(seconds: 30));
+      for (final (id, conversation) in [
+        ('text-direct', 'direct-chat'),
+        ('first-text-group', group.groupId),
+      ]) {
+        f.bob.queueReceiptForTesting(
+          contactDeviceId: f.peer,
+          messageId: id,
+          conversationId: conversation,
+        );
+      }
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: carol.identity!.deviceId,
+        messageId: 'healthy',
+        conversationId: 'other-chat',
+      );
+      try {
+        await healthyEntered.future.timeout(const Duration(seconds: 5));
+        expect(attempts.containsKey('text-direct'), isFalse);
+        expect(attempts.containsKey('first-text-group'), isFalse);
+        final receipts = trace.toJson()['receipts'] as List;
+        expect(receipts[2]['queuedDuringWorker'], 1);
+        expect(receipts[3]['queuedDuringWorker'], 2);
+        expect(receipts[2].containsKey('firstDispatchUs'), isFalse);
+        expect(receipts[3].containsKey('firstDispatchUs'), isFalse);
+        expect(receipts[4]['firstDispatchUs'], isA<int>());
+        expect(attempts['healthy']!.createdAt, f.clock);
+        expect(
+          f.bob.pendingAckDeliveriesForTesting.map(
+            (entry) => entry.acknowledgedMessageId,
+          ),
+          containsAll([
+            'prior-direct',
+            'prior-group',
+            'text-direct',
+            'first-text-group',
+          ]),
+        );
+        f.clock = f.clock.add(const Duration(seconds: 30));
+      } finally {
+        release.complete();
+        await f.bob.settleReceiptsForTesting();
+      }
+      expect(attempts['text-direct']!.createdAt, f.clock);
+      expect(attempts['first-text-group']!.createdAt, f.clock);
+      expect(f.bob.pendingAckDeliveriesForTesting, isEmpty);
+    },
+  );
+
   test(
     'a fresh successful direct send releases one resting receipt pass',
     () async {
@@ -254,9 +576,7 @@ void registerG9ReceiptRecoveryCases() {
     await entered.future;
     await f.bob.updateContactRoutingPreferences(
       f.peer,
-      f.bob.contacts.single.routing.copyWith(
-        lanEnabled: false,
-      ),
+      f.bob.contacts.single.routing.copyWith(lanEnabled: false),
     );
     f.failAcks = false;
     release.complete();

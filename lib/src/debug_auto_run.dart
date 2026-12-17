@@ -42,6 +42,7 @@
 ///          [--debug-idle=SECONDS]         then stay online, idle, this long
 ///                                         (to measure battery and data)
 ///          [--debug-nostr-route-diagnostics] bounded private route trace
+///          [--debug-receipt-diagnostics] bounded private receipt trace
 ///                                         (off by default; debug builds only)
 ///          [--debug-report=PATH] [--debug-wait=20] [--debug-exit]
 ///   adb shell am start -n dev.conest.conest.debug/dev.conest.conest.MainActivity \
@@ -71,6 +72,7 @@ import 'models.dart';
 import 'performance_samples.dart';
 import 'nostr_carrier.dart';
 import 'nostr/route_diagnostics.dart';
+import 'receipt_diagnostics.dart';
 
 class DebugRunRequest {
   const DebugRunRequest({
@@ -106,6 +108,7 @@ class DebugRunRequest {
     this.linkFrom,
     this.deadline,
     this.nostrRouteDiagnostics = false,
+    this.receiptDiagnostics = false,
   });
 
   /// The most a run may take: when it has not finished by then, the report
@@ -115,6 +118,7 @@ class DebugRunRequest {
   final Duration? deadline;
 
   final bool nostrRouteDiagnostics;
+  final bool receiptDiagnostics;
 
   /// `--debug-power=balanced|eco|fast|cold|automatic`: the power setting a
   /// lab run starts with, set as the user's own choice before the identity
@@ -260,6 +264,7 @@ class DebugRunRequest {
     return DebugRunRequest(
       what: what,
       nostrRouteDiagnostics: args.contains('--debug-nostr-route-diagnostics'),
+      receiptDiagnostics: args.contains('--debug-receipt-diagnostics'),
       reportPath: value('debug-report'),
       exitAfter: args.contains('--debug-exit'),
       wait: seconds('debug-wait', const Duration(seconds: 20), 600),
@@ -392,15 +397,20 @@ Future<String> runDebugRequest(
   final trace = request.nostrRouteDiagnostics
       ? controller.beginNostrRouteDiagnostics()
       : null;
+  final receipts = request.receiptDiagnostics
+      ? controller.beginReceiptDiagnostics()
+      : null;
   try {
     return await _runDebugRequest(
       controller,
       request,
       defaultReportPath: defaultReportPath,
       trace: trace,
+      receipts: receipts,
     );
   } finally {
     if (trace != null) controller.endNostrRouteDiagnostics(trace);
+    if (receipts != null) controller.endReceiptDiagnostics(receipts);
   }
 }
 
@@ -409,6 +419,7 @@ Future<String> _runDebugRequest(
   DebugRunRequest request, {
   required Future<String> Function() defaultReportPath,
   required NostrRouteDiagnostics? trace,
+  required ReceiptDiagnostics? receipts,
 }) async {
   final startedAt = DateTime.now().toUtc();
   final path = request.reportPath ?? await defaultReportPath();
@@ -440,6 +451,7 @@ Future<String> _runDebugRequest(
                   const JsonEncoder.withIndent('  ').convert({
                     'kind': request.what,
                     if (trace != null) 'nostrRoutes': trace.toJson(),
+                    if (receipts != null) 'receiptTrace': receipts.toJson(),
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
                     'deviceId': controller.identity?.deviceId,
@@ -1028,6 +1040,7 @@ Future<String> _runDebugRequest(
   }) => {
     'kind': what,
     if (trace != null) 'nostrRoutes': trace.toJson(),
+    if (receipts != null) 'receiptTrace': receipts.toJson(),
     'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,

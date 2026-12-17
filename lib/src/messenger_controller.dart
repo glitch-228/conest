@@ -142,6 +142,7 @@ export 'beam_protocol.dart'
         BeamPackage,
         PreparedBeamTransfer,
         conestBeamMaximumPayloadBytes;
+import 'receipt_diagnostics.dart';
 import 'receipt_sender.dart';
 import 'relay_client.dart';
 import 'relay_v2/session.dart' show RelayV2Unavailable;
@@ -1315,6 +1316,7 @@ class MessengerController extends ChangeNotifier {
   /// a verifiable signature.
   Map<String, String> get pinnedRelayIdentityKeys =>
       Map.unmodifiable(_snapshot.pinnedRelayIdentityKeys);
+
   /// Whether the debug report observed a successfully started native Iroh
   /// adapter, rather than only an endpoint derived from identity keys.
   bool get nativeIrohStartedForDiagnostics {
@@ -5551,6 +5553,58 @@ class MessengerController extends ChangeNotifier {
   NostrCarrierChannel? get nostrChannel => _nostrChannel;
   NostrCarrierChannel? _nostrChannel;
   NostrRouteDiagnostics? _nostrRouteDiagnostics;
+  ReceiptDiagnostics? _receiptDiagnostics;
+
+  @visibleForTesting
+  ReceiptDiagnostics? get activeReceiptDiagnosticsForTesting =>
+      _receiptDiagnostics;
+
+  ReceiptDiagnostics? beginReceiptDiagnostics() {
+    if (_disposed ||
+        !receiptDiagnosticsAllowed(
+          requested: true,
+          debugChannel: _debugBuildId != null,
+          releaseMode: kReleaseMode,
+        )) {
+      return null;
+    }
+    _receiptDiagnostics?.close();
+    final trace = _receiptDiagnostics = ReceiptDiagnostics(policyClock: _now);
+    trace.baseline(
+      running: _receiptQueue.runningCount,
+      waiting: _receiptQueue.waitingCount,
+      pending: _snapshot.pendingAckDeliveries.length,
+    );
+    _receiptQueue.diagnostics = trace;
+    for (final entry in _snapshot.pendingAckDeliveries.take(
+      ReceiptDiagnostics.maxReceipts,
+    )) {
+      _observeReceipt(entry, preexisting: true);
+    }
+    return trace;
+  }
+
+  void endReceiptDiagnostics(ReceiptDiagnostics trace) {
+    trace.close();
+    if (!identical(_receiptDiagnostics, trace)) return;
+    _receiptDiagnostics = null;
+    _receiptQueue.diagnostics = null;
+  }
+
+  void _observeReceipt(PendingAckDelivery entry, {bool preexisting = false}) {
+    final trace = _receiptDiagnostics;
+    if (trace == null || entry.kind.carriesEnvelope) return;
+    final queue = '${entry.targetDeviceId}|${entry.conversationId}';
+    trace.registerQueue(queue, entry.targetDeviceId, entry.conversationId);
+    trace.enqueue(
+      _receiptKey(entry),
+      queue,
+      entry.kind == PendingAckKind.read
+          ? ReceiptDiagnosticKind.read
+          : ReceiptDiagnosticKind.delivered,
+      preexisting: preexisting,
+    );
+  }
 
   @visibleForTesting
   NostrRouteDiagnostics? get activeNostrRouteDiagnosticsForTesting =>
@@ -22228,11 +22282,7 @@ class MessengerController extends ChangeNotifier {
         if (group != null && receipt == 'delivered') {
           final message = _groupMessageById(group.groupId, id);
           if (message?.groupFile != null) {
-            _recordDebugFileConfirmation(
-              id,
-              contact.deviceId,
-              message,
-            );
+            _recordDebugFileConfirmation(id, contact.deviceId, message);
           }
         }
       }
@@ -22259,7 +22309,11 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// When [id] reached this device (what a delivery receipt names).
-  String? _arrivedAtOf(ContactRecord contact, String conversationId, String id) {
+  String? _arrivedAtOf(
+    ContactRecord contact,
+    String conversationId,
+    String id,
+  ) {
     final group = _groupById(conversationId);
     final message = group == null
         ? _messageById(_chatIdFor(contact), id)
@@ -28128,8 +28182,14 @@ class MessengerController extends ChangeNotifier {
         recordError('vault', 'Receipt queue not saved: $error');
       }),
     );
+    final queueKey = '$targetDeviceId|$conversationId';
+    _receiptDiagnostics?.registerQueue(
+      queueKey,
+      targetDeviceId,
+      conversationId,
+    );
     _receiptQueue.schedule(
-      '$targetDeviceId|$conversationId',
+      queueKey,
       () => _sendQueuedReceipts(targetDeviceId, conversationId),
       urgent: urgent,
     );
@@ -28146,6 +28206,7 @@ class MessengerController extends ChangeNotifier {
     String targetDeviceId,
     String conversationId,
   ) async {
+    final receiptTrace = _receiptDiagnostics;
     final skipped = <String>{};
     final clock = Stopwatch()..start();
     var sends = 0;
@@ -28171,6 +28232,18 @@ class MessengerController extends ChangeNotifier {
             }
             final key = _receiptKey(entry);
             final due = _receiptRetryDue.contains(key);
+            if (receiptTrace != null &&
+                resting &&
+                !due &&
+                failure.recoveryKey != key &&
+                entry.targetDeviceId == targetDeviceId &&
+                entry.conversationId == conversationId) {
+              receiptTrace.rest(
+                key,
+                failure,
+                _receiptFailureRest - _now().difference(failure.restedAt),
+              );
+            }
             return entry.targetDeviceId == targetDeviceId &&
                 entry.conversationId == conversationId &&
                 (due ||
@@ -28321,6 +28394,12 @@ class MessengerController extends ChangeNotifier {
                             : rest),
                   ),
           );
+          final epoch = _receiptFailedAt[targetDeviceId]!;
+          receiptTrace?.failure(
+            epoch,
+            targetDeviceId,
+            _receiptFailureRest - _now().difference(epoch.restedAt),
+          );
         }
         while (_receiptFailedAt.length > 256) {
           _receiptFailedAt.remove(_receiptFailedAt.keys.first);
@@ -28328,6 +28407,7 @@ class MessengerController extends ChangeNotifier {
         break;
       }
       if (identical(_receiptFailedAt[targetDeviceId], failure)) {
+        if (failure != null) receiptTrace?.recovered(failure);
         _receiptFailedAt.remove(targetDeviceId);
       }
     }
@@ -28414,7 +28494,11 @@ class MessengerController extends ChangeNotifier {
     }
     final endpoint = route.endpoint;
     return endpoint != null
-        ? _legacyRouteAllowed(endpoint, _effectiveTransports(current), policies) &&
+        ? _legacyRouteAllowed(
+                endpoint,
+                _effectiveTransports(current),
+                policies,
+              ) &&
               _routeHealthTracker.isEligibleNow(endpoint)
         : _transportRegistry?.adapterFor(route.transportKind) != null;
   }
@@ -28462,6 +28546,10 @@ class MessengerController extends ChangeNotifier {
     String conversationId,
     List<PendingAckDelivery> entries,
   ) async {
+    final observation = _receiptDiagnostics?.attempt(
+      '${contact.deviceId}|$conversationId',
+      entries.map(_receiptKey),
+    );
     final now = _now();
     for (final entry in entries) {
       _enqueuePendingAckDelivery(
@@ -28521,11 +28609,14 @@ class MessengerController extends ChangeNotifier {
         createdAt: _now().toUtc(),
         acknowledgedMessageId: first,
       );
+      observation?.encrypted();
+      observation?.transport();
       await _deliverToContact(
         contact: contact,
         recipientDeviceId: contact.deviceId,
         envelope: ack,
       );
+      observation?.finish();
       receiptEnvelopesSent++;
       for (final entry in entries) {
         _clearPendingAckDelivery(
@@ -28536,6 +28627,7 @@ class MessengerController extends ChangeNotifier {
       }
       return true;
     } catch (error) {
+      observation?.finish(error);
       // Stays queued; only an actual send spends its attempt allowance.
       _restoreUnsentReceiptAttempts(entries, error);
       _noteReceiptFailure(error);
@@ -28548,6 +28640,10 @@ class MessengerController extends ChangeNotifier {
     ContactRecord contact,
     PendingAckDelivery entry,
   ) async {
+    final observation = _receiptDiagnostics?.attempt(
+      '${contact.deviceId}|${entry.conversationId}',
+      [_receiptKey(entry)],
+    );
     _enqueuePendingAckDelivery(
       entry.copyWith(lastAttemptedAt: _now(), attempts: entry.attempts + 1),
     );
@@ -28557,10 +28653,13 @@ class MessengerController extends ChangeNotifier {
         contact: contact,
         conversationId: entry.conversationId,
         acknowledgedMessageId: entry.acknowledgedMessageId,
+        observation: observation,
       );
+      observation?.finish();
       receiptEnvelopesSent++;
       return true;
     } catch (error) {
+      observation?.finish(error);
       // Stays queued; the retry loop will pick it up.
       _restoreUnsentReceiptAttempts([entry], error);
       _noteReceiptFailure(error);
@@ -28573,6 +28672,7 @@ class MessengerController extends ChangeNotifier {
     required ContactRecord contact,
     required String conversationId,
     required String acknowledgedMessageId,
+    ReceiptDiagnosticAttempt? observation,
   }) async {
     final receipt = await _crypto.encryptPayloadEnvelope(
       kind: 'ack',
@@ -28592,6 +28692,8 @@ class MessengerController extends ChangeNotifier {
       createdAt: _now().toUtc(),
       acknowledgedMessageId: acknowledgedMessageId,
     );
+    observation?.encrypted();
+    observation?.transport();
     await _deliverToContact(
       contact: contact,
       recipientDeviceId: contact.deviceId,
@@ -28670,6 +28772,10 @@ class MessengerController extends ChangeNotifier {
             )
             .toList(growable: true)
           ..add(entry);
+    _observeReceipt(
+      entry,
+      preexisting: filtered.length <= _snapshot.pendingAckDeliveries.length,
+    );
     _snapshot = _snapshot.copyWith(pendingAckDeliveries: filtered);
   }
 
@@ -28748,6 +28854,9 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     _snapshot = _snapshot.copyWith(pendingAckDeliveries: filtered);
+    _receiptDiagnostics?.clear(
+      '$targetDeviceId|$acknowledgedMessageId|${kind.name}',
+    );
   }
 
   /// nightly.12 unified envelope outbox. Every control envelope (delete,
@@ -28894,6 +29003,7 @@ class MessengerController extends ChangeNotifier {
               ? const Duration(minutes: 30)
               : slower;
         }
+        _receiptDiagnostics?.retry(_receiptKey(entry), delay - waited);
         if (waited < delay) {
           continue;
         }
@@ -28926,6 +29036,11 @@ class MessengerController extends ChangeNotifier {
         final failure = _receiptFailedAt[entry.targetDeviceId];
         if (failure != null &&
             now.difference(failure.restedAt) < _receiptFailureRest) {
+          _receiptDiagnostics?.rest(
+            _receiptKey(entry),
+            failure,
+            _receiptFailureRest - now.difference(failure.restedAt),
+          );
           // Its route just failed: not before it has rested.
           continue;
         }
@@ -39362,6 +39477,7 @@ class MessengerController extends ChangeNotifier {
           return text.contains('"type":"seen"') ||
               text.contains('"type":"have');
         }
+
         final order = [...forDevice]
           ..sort((a, b) {
             if (seenOnly(a.$1) != seenOnly(b.$1)) {
@@ -43726,6 +43842,8 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    final receipts = _receiptDiagnostics;
+    if (receipts != null) endReceiptDiagnostics(receipts);
     final trace = _nostrRouteDiagnostics;
     if (trace != null) endNostrRouteDiagnostics(trace);
     envelopeStageTimings.close();

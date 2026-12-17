@@ -21,6 +21,8 @@ library;
 
 import 'dart:async';
 
+import 'receipt_diagnostics.dart';
+
 class ReceiptSendQueue {
   ReceiptSendQueue({
     this.maxConcurrent = 3,
@@ -45,6 +47,7 @@ class ReceiptSendQueue {
   final Set<String> _again = {};
   final List<Completer<void>> _idleWaiters = [];
   bool _closed = false;
+  ReceiptDiagnostics? diagnostics;
 
   int get runningCount => _running.length;
   int get waitingCount => _waiting.length;
@@ -60,6 +63,12 @@ class ReceiptSendQueue {
     bool urgent = false,
   }) {
     if (_closed) return;
+    diagnostics?.scheduled(
+      key,
+      alreadyRunning: _running.contains(key),
+      running: _running.length,
+      waiting: _waiting.length,
+    );
     if (_running.contains(key)) {
       _again.add(key);
       if (urgent) _urgent.add(key);
@@ -101,7 +110,9 @@ class ReceiptSendQueue {
   }
 
   Future<void> _go(String key, Future<void> Function() run) async {
+    final observation = diagnostics?.worker(key);
     final stall = Timer(stallAfter, () {
+      observation?.stalled(stallAfter);
       if (_running.contains(key) && _stalled.add(key)) _pump();
     });
     try {
@@ -109,6 +120,7 @@ class ReceiptSendQueue {
     } catch (_) {
       // The obligation stays queued in the vault; the retry loop has it.
     } finally {
+      observation?.finish();
       stall.cancel();
       _running.remove(key);
       _stalled.remove(key);
