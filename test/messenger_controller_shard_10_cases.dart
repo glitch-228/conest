@@ -1965,8 +1965,54 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      test(
+        'retry skips a queued update replaced while an earlier send waits',
+        () async {
+          final (alice, _, phone, _, _, _) = await linkedPair();
+          final device = phone.identity!.deviceId;
+          await phone.setShareSettings(true);
+          await alice.setShareSettings(true);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          alice.queueOwnSyncForTesting(device, {
+            'type': 'read',
+            'chat': 'saved',
+          });
+          alice.queueOwnSyncForTesting(device, {
+            'type': 'settings',
+            'values': {'storageReserveEnabled': false},
+          });
+          final started = Completer<void>();
+          final release = Completer<void>();
+          final seen = <String?>[];
+          alice.beforeOwnSyncRetryForTesting = (type) async {
+            seen.add(type);
+            if (type == 'read' && !started.isCompleted) {
+              started.complete();
+              await release.future;
+            }
+          };
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await started.future.timeout(const Duration(seconds: 5));
+          alice.queueOwnSyncForTesting(device, {
+            'type': 'settings',
+            'values': {'storageReserveEnabled': true},
+          });
+          final done = Completer<void>();
+          alice.onOwnSyncRetryPassDoneForTesting = () {
+            if (!done.isCompleted) done.complete();
+          };
+          release.complete();
+          await done.future.timeout(const Duration(seconds: 5));
+          expect(seen, isNot(contains('settings')));
+          alice.beforeOwnSyncRetryForTesting = null;
+          alice.onOwnSyncRetryPassDoneForTesting = null;
+        },
+      );
+
       test('fast confirmation does not survive restart', () async {
-        final folder = await Directory.systemTemp.createTemp('conest-fast-sync-');
+        final folder = await Directory.systemTemp.createTemp(
+          'conest-fast-sync-',
+        );
         VaultStore disk() => VaultStore(
           vaultFileProvider: () async => File('${folder.path}/vault'),
           keyProvider: FileVaultKeyProvider(
@@ -3665,6 +3711,69 @@ void registerMessengerControllerShard10() {
         bytes,
       );
     }, timeout: const Timeout(Duration(seconds: 150)));
+
+    test(
+      'the sender takes its blobs back when the receiver declines',
+      () async {
+        final s = await offlineSender(accept: false);
+        expect(s.relay.blobs.length, greaterThanOrEqualTo(4));
+        expect(s.relay.blobSecrets.length, s.relay.blobs.length);
+        // The network is back, so the cancel can reach the sender.
+        s.relay.shouldFailStore = null;
+        s.alice.onConnectivityChanged(interfaceLabel: 'back');
+        s.bob.onConnectivityChanged(interfaceLabel: 'back');
+        await s.alice.cancelTransfer(s.id);
+        await _waitForIroh(
+          () {
+            unawaited(s.alice.pollNow());
+            unawaited(s.bob.pollNow());
+            return s.relay.blobs.isEmpty;
+          },
+          reason: 'the blobs stayed on the relay: ${s.relay.blobs.length}',
+          timeout: const Duration(seconds: 30),
+        );
+        expect(s.relay.blobDeletes, isNotEmpty);
+        // One request for the file's blocks, not one for each.
+        expect(
+          s.relay.blobDeleteBatches.length,
+          lessThan(s.relay.blobDeletes.length),
+        );
+        // One request for the file's blocks, not one for each.
+        expect(
+          s.relay.blobDeleteBatches.length,
+          lessThan(s.relay.blobDeletes.length),
+        );
+        expect(s.bob.leftBlobCountForTesting(s.id), 0);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+    test('a blob the relay skipped as busy is asked for again, and the other '
+        'blobs are not held up', () async {
+      final saved = MessengerController.blobSlowAfter;
+      MessengerController.blobSlowAfter = const Duration(seconds: 1);
+      addTearDown(() => MessengerController.blobSlowAfter = saved);
+      final s = await offlineSender(accept: false, holdGets: true);
+      final busy = s.relay.blobs.keys.first;
+      // Busy for each relay's first request (the file is on up to two).
+      s.relay.blobDeleteBusyTimes[busy] = 2;
+      s.relay.shouldFailStore = null;
+      s.alice.onConnectivityChanged(interfaceLabel: 'back');
+      s.bob.onConnectivityChanged(interfaceLabel: 'back');
+      await s.alice.cancelTransfer(s.id);
+      await _waitForIroh(
+        () {
+          unawaited(s.alice.pollNow());
+          unawaited(s.bob.pollNow());
+          return s.relay.blobs.isEmpty;
+        },
+        reason: 'blobs stayed: ${s.relay.blobs.length}',
+        timeout: const Duration(seconds: 30),
+      );
+      expect(s.relay.blobDeletes, contains(busy));
+      // The others went in the first request, the busy one in a second.
+      expect(s.relay.blobDeleteBatches.length, greaterThanOrEqualTo(2));
+    }, timeout: const Timeout(Duration(seconds: 90)));
 
     test(
       'the sender takes its blobs back when the receiver declines',

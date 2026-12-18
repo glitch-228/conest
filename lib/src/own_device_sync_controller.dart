@@ -144,12 +144,14 @@ extension OwnDeviceSyncController on MessengerController {
           (payload?.plaintext.contains('"history_wait"') ?? false) &&
           MessengerController._queuedSyncEvent(entry)?['type'] ==
               'history_wait') {
+        _activeSyncRetryEntries.remove(entry);
         changed = true;
         continue;
       }
       if (entry.kind == PendingAckKind.accountSync &&
           payload != null &&
           payload.createdAt.isBefore(now.subtract(const Duration(hours: 1)))) {
+        _activeSyncRetryEntries.remove(entry);
         refreshed.add(
           entry.copyWith(
             payload: QueuedEnvelopePayload(

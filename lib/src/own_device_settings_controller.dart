@@ -13,7 +13,11 @@ extension OwnDeviceSettingsController on MessengerController {
   void _withdrawQueuedSettings() {
     _settingsShareEpoch++;
     final pending = _snapshot.pendingAckDeliveries;
-    final retained = pending.where((e) => !_isQueuedSettingsBundle(e)).toList();
+    final retained = pending.where((entry) {
+      if (!_isQueuedSettingsBundle(entry)) return true;
+      _activeSyncRetryEntries.remove(entry);
+      return false;
+    }).toList();
     if (retained.length != pending.length) {
       _snapshot = _snapshot.copyWith(pendingAckDeliveries: retained);
     }
