@@ -1171,6 +1171,123 @@ void registerMessengerControllerShard04() {
     timeout: const Timeout(Duration(minutes: 2)),
   );
 
+  for (final scenario in ['automatic', 'paused', 'evicted']) {
+    test('early group file probe before projection: $scenario', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final source = await Directory.systemTemp.createTemp('early-probe-');
+      addTearDown(() => source.delete(recursive: true));
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(alice.dispose);
+      final reserving = Completer<void>();
+      final release = Completer<void>();
+      var observeStorage = false;
+      var reservations = 0;
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+        storageCapacityProvider: (_) async {
+          if (observeStorage) {
+            reservations++;
+            if (!reserving.isCompleted) reserving.complete();
+            await release.future;
+          }
+          return const StorageCapacity(freeBytes: 1 << 30, totalBytes: 2 << 30);
+        },
+      );
+      addTearDown(bob.dispose);
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await bob.updateGlobalConnectivity(_irohOnlyConnectivity);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Early probe',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => bob.groups.isNotEmpty);
+      final groupId = group.groupId;
+      final bobId = bob.identity!.deviceId;
+      Future<int> sync() => bob.synchronizeGroupHistory(
+        groupId: groupId,
+        peerDeviceId: alice.identity!.deviceId,
+      );
+      bob.deferGroupFileProjectionForTesting = true;
+      final bytes = [4, 8, 15, 16, 23, 42];
+      final file = await File('${source.path}/file.bin').writeAsBytes(bytes);
+      final id = await alice.publishGroupFile(
+        groupId: groupId,
+        path: file.path,
+        fileName: 'file.bin',
+        mimeType: 'application/octet-stream',
+      );
+      await sync();
+      // The authorized event is already readable. A peer can ask for its
+      // pieces before the message has been projected into Bob's chat.
+      final probe = alice
+          .groupFileSession(id)!
+          .transport
+          .queryAvailability(bobId);
+      expect(await probe.timeout(const Duration(seconds: 5)), isEmpty);
+      final session = bob.groupFileSession(id)!;
+      expect(bob.messagesForGroup(groupId).where((m) => m.id == id), isEmpty);
+      expect(session.download.state, GroupFileDownloadState.checking);
+      if (scenario == 'paused') await session.setPaused(true);
+      if (scenario == 'evicted') await bob.evictGroupFile(groupId, id);
+      expect(reservations, 0);
+      observeStorage = true;
+      bob.deferGroupFileProjectionForTesting = false;
+      await sync();
+      expect(
+        bob.messagesForGroup(groupId).where((m) => m.id == id),
+        hasLength(1),
+      );
+      expect(bob.groupFileSession(id), same(session));
+      if (scenario != 'automatic') {
+        await sync();
+        expect(
+          session.download.state,
+          scenario == 'paused'
+              ? GroupFileDownloadState.paused
+              : GroupFileDownloadState.waiting,
+        );
+        expect(reservations, 0);
+        return;
+      }
+      await _waitForIroh(
+        () => reserving.isCompleted,
+        reason:
+            'projected file still ${session.download.state} after early probe',
+      );
+      await sync(); // Reprojection while the storage check is pending.
+      expect(reservations, 1);
+      release.complete();
+      await _waitForIroh(
+        () => session.download.state == GroupFileDownloadState.complete,
+      );
+      await sync(); // Reprojection after completion.
+      expect(reservations, 1);
+      expect(session.preferences.accepted, isFalse);
+      expect(await File(bob.groupFilePathFor(id)!).readAsBytes(), bytes);
+      await _waitForIroh(
+        () =>
+            alice
+                .messagesForGroup(groupId)
+                .singleWhere((m) => m.id == id)
+                .recipientStates[bobId] ==
+            DeliveryState.delivered,
+      );
+    });
+  }
+
   test(
     'group files get receipts and stay finished with nobody reachable',
     () async {

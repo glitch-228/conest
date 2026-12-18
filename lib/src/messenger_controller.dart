@@ -3749,25 +3749,37 @@ class MessengerController extends ChangeNotifier {
     };
   }
 
+  /// Keep the signed event in the journal until the next projection pass.
+  @visibleForTesting
+  bool deferGroupFileProjectionForTesting = false;
+
   void _projectGroupFile(
     String groupId,
     GroupHistoryEvent event,
     GroupFileManifest manifest,
   ) {
+    if (deferGroupFileProjectionForTesting) return;
     final group = _groupById(groupId);
     if (_disposed || group == null || group.localRemovedAt != null) {
       return;
     }
-    if (!_groupFileSessions.containsKey(event.eventId)) {
+    final existing = _groupMessageById(groupId, event.eventId);
+    final session = _groupFileSessions[event.eventId];
+    // A peer can ask for pieces after journal import but before projection.
+    // That opens a provider session without starting the local download.
+    if (session == null ||
+        (existing == null &&
+            event.authorDeviceId != _requireIdentity().deviceId &&
+            session.download.state == GroupFileDownloadState.checking)) {
+      final start = session == null
+          ? _registerGroupFile(event).then(_startGroupFileDownload)
+          : _startGroupFileDownload(session);
       unawaited(
-        _registerGroupFile(event).then(_startGroupFileDownload).catchError((
-          Object error,
-        ) {
+        start.catchError((Object error) {
           appendDebugLog('Group file download waiting: $error');
         }),
       );
     }
-    final existing = _groupMessageById(groupId, event.eventId);
     if (existing != null) {
       final hasStableOrder =
           existing.body == manifest.caption &&
