@@ -93,6 +93,7 @@ jobs:
       - name: Verify G9 receipt deferrals and durable file diagnostics
         run: |
           flutter test test/limiter_deferral_metadata_test.dart test/nostr_deferral_test.dart test/nostr_route_diagnostic_test.dart test/nostr_route_diagnostic_policy_test.dart test/ratchet_storage_timing_test.dart
+          flutter test test/messenger_controller_shard_05.dart test/messenger_controller_shard_06.dart --name 'a delayed text receipt cannot confirm an unaccepted file|leaves no pause button on a delivered file'
           flutter test test/g9_receipt_recovery_test.dart test/receipt_diagnostics_test.dart test/receipt_sender_test.dart
           flutter test test/nostr_timeout_episode_test.dart test/g9_nostr_timeout_test.dart
           flutter test test/messenger_controller_test.dart --plain-name 'G9 Nostr receipt limiter'
@@ -586,7 +587,14 @@ jobs:
           shared-key: android-bootstrap-native
       - run: flutter pub get
       - name: Install Android NDK
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for attempt in 1 2 3; do
+            yes | "$sdkmanager" --install "ndk;28.2.13676358" > /dev/null && exit 0
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            echo "NDK install attempt $attempt failed. Retrying."
+            sleep 10
+          done
       - name: Build missing-context sabotage and corrected emulator APKs
         run: |
           manifest=android/app/src/main/AndroidManifest.xml

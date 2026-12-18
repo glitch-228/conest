@@ -21265,12 +21265,11 @@ class _AttachmentRow extends StatelessWidget {
     final hasBytes = bytes != null;
     final hasLocalFile = controller.attachmentAvailableLocally(descriptor.id);
     final showImage = _isImage && (hasBytes || hasLocalFile);
-    // A delivered or read message is done, whatever a lingering transfer
-    // record still says (a lost completion once left albums at 100%).
-    // A later message read marks earlier ones read too, uploads still
-    // running included; those keep their controls until every byte is in.
+    // When the peer has every block, there is nothing left to pause.
+    // Keep waiting for its completion notice before claiming delivery.
     final settled =
         (!outbound && hasLocalFile) ||
+        (outbound && snapshot?.phase == TransferPhase.verifying) ||
         ((messageState == DeliveryState.delivered ||
                 messageState == DeliveryState.read) &&
             (snapshot == null || snapshot.progress >= 1));
