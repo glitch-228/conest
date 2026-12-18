@@ -27,6 +27,13 @@ class DevelopmentCheckTest(unittest.TestCase):
         }
         self.assertEqual(select(files, expected | {CONTROLLER}), sorted(expected))
 
+    def test_cable_link_cases_select_only_the_second_shard(self):
+        cases = "test/cable_links_controller_cases.dart"
+        expected = {SMOKE, SHARD + "02.dart"}
+        available = expected | {CONTROLLER, SHARD + "01.dart"}
+        self.assertEqual(select({cases}, available), sorted(expected))
+        self.assertEqual(select({cases, CONTROLLER}, available), sorted(expected))
+
     def test_policy_and_serving_select_integration_tests(self):
         expected = {
             SMOKE, SHARD + "05.dart", SHARD + "06.dart", SHARD + "10.dart",

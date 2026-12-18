@@ -16,6 +16,7 @@ HELPERS = {
     "l10n_controller": "01",
     "telegram_controller": "01",
     "xmpp_controller": "01",
+    "cable_links_controller": "02",
     "g9_nostr_receipt": "07",
     "file_privacy_controller": "13",
     "bitchat_hidden_controller": "15",
