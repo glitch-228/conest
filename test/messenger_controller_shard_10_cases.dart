@@ -935,6 +935,7 @@ void registerMessengerControllerShard10() {
       linkedPair({
         PlatformBridge? phoneBridge,
         VaultStore? aliceVault,
+        Future<Directory> Function()? aliceAttachmentRoot,
         EnergyPolicy? aliceEnergyPolicy,
         bool Function()? aliceStopped,
       }) async {
@@ -952,6 +953,7 @@ void registerMessengerControllerShard10() {
             nowProvider: () => now,
             platformBridge: bridge,
             vaultStore: name == 'Alice' ? aliceVault : null,
+            attachmentRootProvider: name == 'Alice' ? aliceAttachmentRoot : null,
             energyPolicy: name == 'Alice' ? aliceEnergyPolicy : null,
           );
           addTearDown(() async {
@@ -1283,6 +1285,80 @@ void registerMessengerControllerShard10() {
         );
         return id!;
       }
+
+      test('paused linked-device file waits and resumes without acceptance', () async {
+        final folder = await Directory.systemTemp.createTemp('own-file-hold-');
+        VaultStore disk() => VaultStore(
+          vaultFileProvider: () async => File('${folder.path}/vault'),
+          keyProvider: FileVaultKeyProvider(
+            fileProvider: () async => File('${folder.path}/key'),
+          ),
+        );
+        final vault = disk();
+        final reopened = disk();
+        addTearDown(() async {
+          await vault.closeGroupHistory();
+          await reopened.closeGroupHistory();
+          await folder.delete(recursive: true);
+        });
+        var stopped = false;
+        final (alice, bob, phone, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+          aliceAttachmentRoot: () async => Directory('${folder.path}/attachments'),
+          aliceStopped: () => stopped,
+        );
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final bytes = await fileBytes();
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: bytes,
+          fileName: 'paused-own.bin',
+        );
+        String? id;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          unawaited(bob.pollNow());
+          id = alice.messagesFor(bob.identity!.deviceId)
+              .where((m) => m.attachment?.fileName == 'paused-own.bin')
+              .firstOrNull?.attachment?.id;
+          return id != null && alice.attachmentTransferProgress(id!) != null;
+        }, reason: 'the linked file offer did not arrive');
+        expect(alice.attachmentAwaitingAcceptance(id!), isFalse);
+        expect(alice.attachmentAvailableLocally(id!), isFalse);
+        expect(alice.recentDebugLog.any((line) =>
+            line.contains('chunk_req tx') && line.contains(id!)), isFalse);
+        await alice.pollNow();
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await alice.flushPendingChanges();
+        await vault.closeGroupHistory();
+        final again = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: reopened,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+          attachmentRootProvider: () async => Directory('${folder.path}/attachments'),
+        );
+        addTearDown(() async {
+          await again.pollNow();
+          again.dispose();
+          await again.flushPendingChanges();
+        });
+        expect(again.attachmentAwaitingAcceptance(id!), isFalse);
+        expect(again.attachmentAvailableLocally(id!), isFalse);
+        expect(again.recentDebugLog.any((line) =>
+            line.contains('chunk_req tx') && line.contains(id!)), isFalse);
+        await again.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await _waitForIroh(() {
+          unawaited(again.pollNow());
+          unawaited(phone.pollNow());
+          return again.attachmentAvailableLocally(id!);
+        }, reason: 'the linked file did not resume', timeout: const Duration(seconds: 30));
+        expect(await File((await again.attachmentCachePathFor(id!))!).readAsBytes(), bytes);
+      });
 
       test('a file sent from the phone shows on the laptop, fetched from '
           'the phone, and only own devices are served', () async {

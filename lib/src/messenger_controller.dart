@@ -717,7 +717,10 @@ class MessengerController extends ChangeNotifier {
               ));
     // Always the user's current choice, whatever read it.
     _energyPolicy.onPowerChanged = () {
-      if (!_disposed) unawaited(syncColdMode().catchError((Object _) {}));
+      if (!_disposed) {
+        _refreshOwnInboundPolicy();
+        unawaited(syncColdMode().catchError((Object _) {}));
+      }
     };
     _energyPolicy.settingSource = () =>
         _snapshot.identity?.connectivity.energyBudget ??
@@ -2071,6 +2074,7 @@ class MessengerController extends ChangeNotifier {
         backgroundedAt != null &&
         _now().difference(backgroundedAt) >= const Duration(seconds: 3);
     _appInForeground = value;
+    _refreshOwnInboundPolicy();
     _appBackgroundedAtUtc = value ? null : _now();
     if (value && hasIdentity && conestActive) {
       _markRuntimeActivity();
@@ -12108,6 +12112,7 @@ class MessengerController extends ChangeNotifier {
       _withdrawQueuedSettings();
     }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
+    _refreshOwnInboundPolicy();
     if (tellSettings) _tellSharedSettings(prefs);
     if (resumed) _resumeOwnDeviceSync();
     if (restartNative) {
@@ -18205,6 +18210,7 @@ class MessengerController extends ChangeNotifier {
         _networkCostClass == NetworkCostClass.roaming) {
       _fastSyncUntil = null;
     }
+    _refreshOwnInboundPolicy();
     _wakeBlobWaiters();
     appendDebugLog(
       'Connectivity changed ($label) — kicking active transfers + polling.',
@@ -24548,7 +24554,8 @@ class MessengerController extends ChangeNotifier {
     if (state.paused ||
         !state.accepted ||
         state.awaitingAcceptance ||
-        state.partialPath == null) {
+        state.partialPath == null ||
+        (state.fromOwnDevice && !_fileSyncPermission.allowed)) {
       return;
     }
     if (state.noFileRoute) {
@@ -24589,6 +24596,10 @@ class MessengerController extends ChangeNotifier {
         state.requestedInFlight.removeAll(state.sources.remove(source));
         continue;
       }
+      if (target.ownDevice && !_fileSyncPermission.allowed) {
+        state.requestedInFlight.removeAll(state.sources.remove(source));
+        continue;
+      }
       state.requestedInFlight.add(next);
       state.sources.begin(next, source);
       requests.add(_askSourceForBlock(state, source, target, next));
@@ -24604,6 +24615,15 @@ class MessengerController extends ChangeNotifier {
     ContactRecord target,
     int index,
   ) async {
+    if (target.ownDevice && !_fileSyncPermission.allowed) {
+      if (state.fromOwnDevice) {
+        state.requestedInFlight.remove(index);
+        state.sources.reconcile(state.requestedInFlight);
+      } else {
+        state.requestedInFlight.removeAll(state.sources.remove(source));
+      }
+      return;
+    }
     appendDebugLog(
       'chunk_req tx → ${target.alias} idx=$index '
       'attachmentId=${state.descriptor.id}',
@@ -24652,14 +24672,16 @@ class MessengerController extends ChangeNotifier {
   void _armHedgeTimer(_InboundAttachmentState state) {
     state.hedgeTimer?.cancel();
     state.hedgeTimer = null;
-    if (state.paused) return;
+    if (state.paused ||
+        (state.fromOwnDevice && !_fileSyncPermission.allowed)) return;
     final wait = state.sources.nextHedgeIn();
     if (wait == null) return;
     state.hedgeTimer = Timer(wait, () {
       state.hedgeTimer = null;
       if (!identical(_inboundAttachments[state.descriptor.id], state) ||
           state.paused ||
-          state.finalizing) {
+          state.finalizing ||
+          (state.fromOwnDevice && !_fileSyncPermission.allowed)) {
         return;
       }
       state.sources.reconcile(state.requestedInFlight);
@@ -24706,7 +24728,7 @@ class MessengerController extends ChangeNotifier {
       _startInboundRequestWindow(state, sender);
       return;
     }
-    if (askAgain) {
+    if (askAgain && (!sender.ownDevice || _fileSyncPermission.allowed)) {
       await _sendAttachmentChunkRequest(sender, state.descriptor.id, index);
     }
   }
@@ -25185,6 +25207,44 @@ class MessengerController extends ChangeNotifier {
       ) ??
       0;
 
+  bool? _lastOwnInboundAllowed;
+
+  /// Revisit only when policy changes; accepted partials remain durable.
+  void _refreshOwnInboundPolicy() {
+    if (_disposed || !hasIdentity) return;
+    final allowed = _fileSyncPermission.allowed;
+    if (_lastOwnInboundAllowed == allowed) return;
+    _lastOwnInboundAllowed = allowed;
+    for (final state in _inboundAttachments.values.toList(growable: false)) {
+      if (state.fromOwnDevice) {
+        if (!allowed) {
+          state.retryTimer?.cancel();
+          state.retryTimer = null;
+          state.hedgeTimer?.cancel();
+          state.hedgeTimer = null;
+          state.nextRetryAt = null;
+        } else if (!state.paused && state.accepted &&
+            !state.awaitingAcceptance && state.partialPath != null &&
+            !state.finalizing) {
+          final peer = _contactByDeviceId(state.peerDeviceId);
+          if (peer == null) continue;
+          _scheduleAttachmentRetry(state.descriptor.id);
+          _startInboundRequestWindow(state, peer);
+        }
+      } else if (!allowed) {
+        for (final source in state.sources.sources) {
+          if (source.route == SourceRoute.peer &&
+              _contactByDeviceId(source.id)?.ownDevice == true) {
+            state.requestedInFlight.removeAll(state.sources.remove(source));
+          }
+        }
+      } else if (!state.paused && state.accepted &&
+          !state.awaitingAcceptance && state.partialPath != null) {
+        _lookForOtherSources(state);
+      }
+    }
+  }
+
   void _scheduleAttachmentRetry(String attachmentId) {
     final state = _inboundAttachments[attachmentId];
     if (state == null) return;
@@ -25193,7 +25253,8 @@ class MessengerController extends ChangeNotifier {
     if (state.paused ||
         !state.accepted ||
         state.awaitingAcceptance ||
-        state.partialPath == null) {
+        state.partialPath == null ||
+        (state.fromOwnDevice && !_fileSyncPermission.allowed)) {
       state.retryTimer?.cancel();
       return;
     }
@@ -25208,7 +25269,8 @@ class MessengerController extends ChangeNotifier {
     state.retryTimer = Timer(delay, () {
       final s = _inboundAttachments[attachmentId];
       if (s == null) return;
-      if (s.paused || !s.accepted || s.partialPath == null) {
+      if (s.paused || !s.accepted || s.partialPath == null ||
+          (s.fromOwnDevice && !_fileSyncPermission.allowed)) {
         // Became paused during the wait — drop without escalating.
         return;
       }
@@ -31108,7 +31170,10 @@ class MessengerController extends ChangeNotifier {
   }
 
   void _coldChanged() {
-    if (!_disposed) notifyListeners();
+    if (!_disposed) {
+      _refreshOwnInboundPolicy();
+      notifyListeners();
+    }
   }
 
   Future<void> _coldSyncing = Future<void>.value();
