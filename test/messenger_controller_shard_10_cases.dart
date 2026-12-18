@@ -2027,52 +2027,195 @@ void registerMessengerControllerShard10() {
         expect(presetOf(alice), AutoDownloadPreset.low);
       });
 
-      test('shared settings settle equal-time edits by device id', () async {
-        final (alice, _, phone, network, relay, advance) = await linkedPair();
-        final a = alice.identity!;
-        final p = phone.identity!;
-        await alice.setShareSettings(true);
-        await phone.setShareSettings(true);
-        advance(const Duration(seconds: 5));
-        network.blockedPairs
-          ..add((a.irohEndpointId!, p.irohEndpointId!))
-          ..add((p.irohEndpointId!, a.irohEndpointId!));
-        relay.shouldFailStore = (_, _, _, _, envelope) =>
-            envelope.recipientDeviceId == a.deviceId ||
-            envelope.recipientDeviceId == p.deviceId;
-        await alice.updateGlobalConnectivity(
-          alice.identity!.connectivity.copyWith(
-            autoDownloadPreset: AutoDownloadPreset.low,
-          ),
-        );
-        await phone.updateGlobalConnectivity(
-          phone.identity!.connectivity.copyWith(
-            autoDownloadPreset: AutoDownloadPreset.high,
-          ),
-        );
-        final stamp = alice.identity!.connectivity.settingsChangedAt!;
-        relay.shouldFailStore = null;
-        network.blockedPairs.clear();
-        await phone.sendAccountSyncForTesting(a.deviceId, {
-          'type': 'settings',
-          'at': stamp.toIso8601String(),
-          'values': {'autoDownloadPreset': 'high'},
-        });
-        await alice.sendAccountSyncForTesting(p.deviceId, {
-          'type': 'settings',
-          'at': stamp.toIso8601String(),
-          'values': {'autoDownloadPreset': 'low'},
-        });
-        final winner = a.deviceId.compareTo(p.deviceId) > 0
-            ? AutoDownloadPreset.low
-            : AutoDownloadPreset.high;
-        await _waitForIroh(() {
-          unawaited(alice.pollNow());
-          unawaited(phone.pollNow());
-          return alice.identity!.connectivity.autoDownloadPreset == winner &&
-              phone.identity!.connectivity.autoDownloadPreset == winner;
-        }, reason: 'replicas did not converge');
-      });
+      test(
+        'shared settings settle equal-time edits and survive a restart',
+        () async {
+          final folder = await Directory.systemTemp.createTemp(
+            'conest-settings-',
+          );
+          VaultStore disk() => VaultStore(
+            vaultFileProvider: () async => File('${folder.path}/vault'),
+            keyProvider: FileVaultKeyProvider(
+              fileProvider: () async => File('${folder.path}/key'),
+            ),
+          );
+          final vault = disk();
+          final reopened = disk();
+          addTearDown(() async {
+            await vault.closeGroupHistory();
+            await reopened.closeGroupHistory();
+            await folder.delete(recursive: true);
+          });
+          var stopped = false;
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final a = alice.identity!;
+          final p = phone.identity!;
+          await alice.setShareSettings(true);
+          await phone.setShareSettings(true);
+          advance(const Duration(seconds: 5));
+          final unshared = a.connectivity.energyBudget;
+          network.blockedPairs
+            ..add((a.irohEndpointId!, p.irohEndpointId!))
+            ..add((p.irohEndpointId!, a.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, envelope) =>
+              envelope.recipientDeviceId == a.deviceId ||
+              envelope.recipientDeviceId == p.deviceId;
+          Future<void> change(
+            MessengerController c,
+            AutoDownloadPreset value,
+          ) => c.updateGlobalConnectivity(
+            c.identity!.connectivity.copyWith(autoDownloadPreset: value),
+          );
+          await change(alice, AutoDownloadPreset.low);
+          await change(phone, AutoDownloadPreset.high);
+          final stamp = alice.identity!.connectivity.settingsChangedAt!;
+          expect(phone.identity!.connectivity.settingsChangedAt, stamp);
+          final aliceWins = a.deviceId.compareTo(p.deviceId) > 0;
+          final winner = aliceWins
+              ? AutoDownloadPreset.low
+              : AutoDownloadPreset.high;
+          relay.shouldFailStore = null;
+          network.blockedPairs.clear();
+          Map<String, Object> event(AutoDownloadPreset preset, DateTime at) => {
+            'type': 'settings',
+            'at': at.toIso8601String(),
+            'values': {'autoDownloadPreset': preset.name},
+          };
+          await phone.sendAccountSyncForTesting(
+            a.deviceId,
+            event(AutoDownloadPreset.high, stamp),
+          );
+          await alice.sendAccountSyncForTesting(
+            p.deviceId,
+            event(AutoDownloadPreset.low, stamp),
+          );
+          Future<void> settle(
+            MessengerController receiver,
+            bool Function() done,
+          ) => _waitForIroh(
+            () {
+              unawaited(receiver.pollNow());
+              unawaited(phone.pollNow());
+              return done();
+            },
+            reason: 'replicas did not converge',
+            timeout: const Duration(seconds: 5),
+          );
+          await settle(
+            alice,
+            () =>
+                alice.identity!.connectivity.autoDownloadPreset == winner &&
+                phone.identity!.connectivity.autoDownloadPreset == winner,
+          );
+          await alice.flushPendingChanges();
+          alice.dispose();
+          stopped = true;
+          await vault.closeGroupHistory();
+          final again = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: reopened,
+            createIdentity: false,
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(again.dispose);
+          expect(again.identity!.connectivity.autoDownloadPreset, winner);
+          final before = again.identity!.connectivity
+              .toJson()['settingsClocks'];
+          expect(
+            before,
+            containsPair(
+              'autoDownloadPreset',
+              '${stamp.millisecondsSinceEpoch}|${aliceWins ? a.deviceId : p.deviceId}',
+            ),
+          );
+          await phone.sendAccountSyncForTesting(
+            a.deviceId,
+            event(
+              AutoDownloadPreset.medium,
+              stamp.subtract(const Duration(seconds: 1)),
+            ),
+          );
+          await phone.sendAccountSyncForTesting(a.deviceId, {
+            'type': 'settings',
+            'at': stamp.add(const Duration(seconds: 1)).toIso8601String(),
+            'values': {'storageReserveEnabled': false, 'energyBudget': 'saver'},
+          });
+          await settle(
+            again,
+            () => !again.identity!.connectivity.storageReserveEnabled,
+          );
+          expect(again.identity!.connectivity.autoDownloadPreset, winner);
+          await phone.sendAccountSyncForTesting(a.deviceId, {
+            'type': 'settings',
+            'at': stamp
+                .add(const Duration(milliseconds: 500))
+                .toIso8601String(),
+            'values': {
+              'irohTransferLimitEnabled': false,
+              'storageReserveEnabled': true,
+            },
+          });
+          await settle(
+            again,
+            () => !again.identity!.connectivity.irohTransferLimitEnabled,
+          );
+          expect(again.identity!.connectivity.storageReserveEnabled, isFalse);
+          expect(
+            again.identity!.connectivity.settingsChangedAt,
+            stamp.add(const Duration(seconds: 1)),
+          );
+          expect(again.identity!.connectivity.energyBudget, unshared);
+        },
+      );
+
+      test(
+        'settings sharing respects the saved category on both paths',
+        () async {
+          final (alice, _, phone, _, _, advance) = await linkedPair();
+          await phone.setShareSettings(true);
+          final restricted = GlobalConnectivityPreferences.fromJson({
+            ...alice.identity!.connectivity.toJson(),
+            'shareSettings': true,
+            'ownDeviceSync': {
+              'mode': 'custom',
+              'cats': {'settings': 'off'},
+            },
+          });
+          await alice.updateGlobalConnectivity(restricted);
+          final before = alice.identity!.connectivity.settingsChangedAt;
+          await alice.updateStorageReserveEnabled(false);
+          expect(alice.identity!.connectivity.settingsChangedAt, before);
+          advance(const Duration(seconds: 5));
+          await phone.updateIrohTransferLimitEnabled(false);
+          for (var i = 0; i < 10; i++) {
+            await alice.pollNow();
+            await phone.pollNow();
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(phone.identity!.connectivity.storageReserveEnabled, isTrue);
+          expect(alice.identity!.connectivity.irohTransferLimitEnabled, isTrue);
+          final enabled = GlobalConnectivityPreferences.fromJson({
+            ...alice.identity!.connectivity.toJson(),
+            'ownDeviceSync': {
+              'mode': 'custom',
+              'cats': {'settings': 'all'},
+            },
+            'shareSettings': false,
+          });
+          await alice.updateGlobalConnectivity(enabled);
+          expect(alice.identity!.connectivity.settingsChangedAt, before);
+          advance(const Duration(seconds: 5));
+          await alice.setShareSettings(true);
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            return !phone.identity!.connectivity.storageReserveEnabled;
+          }, reason: 'restoring both permissions did not resume sharing');
+        },
+      );
 
       test('turning sharing off withdraws a queued settings bundle', () async {
         final (alice, _, phone, _, _, advance) = await linkedPair();
