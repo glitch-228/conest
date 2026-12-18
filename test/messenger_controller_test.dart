@@ -71,6 +71,10 @@ import 'support/fake_call_network.dart' show FakeCallMedia;
 import 'package:conest/src/group_file_download.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/iroh_ffi_bridge.dart';
+import 'package:conest/src/net/cable_links.dart';
+import 'package:conest/src/net/link_interfaces.dart';
+import 'package:conest/src/net/link_table.dart';
+import 'support/strict_link_fakes.dart';
 import 'package:conest/src/iroh_transport.dart';
 import 'package:conest/src/lan_direct.dart';
 import 'package:conest/src/local_relay_node.dart';
@@ -171,6 +175,7 @@ part 'l10n_controller_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
 part 'discord_controller_cases.dart';
+part 'cable_links_controller_cases.dart';
 part 'group_accounts_controller_cases.dart';
 part 'messenger_controller_shard_01_cases.dart';
 part 'messenger_controller_shard_02_cases.dart';
@@ -736,6 +741,24 @@ class _FakeRelayClient extends RelayClient {
   Future<void>? Function(RelayEnvelope envelope)? storeGateFor;
   final List<String> storeAttempts = <String>[];
 
+  /// Strict addressing for LAN hosts (private and link-local IPv4): a store
+  /// to a `host:port` that is not listed is refused (nobody is there), and
+  /// a store to a listed one reaches only the device that owns it. What a
+  /// store reaches nobody else: an address that belongs to someone else
+  /// (a forger, a proxy) takes the envelope and keeps it. Null: as before,
+  /// where every host delivers to whoever the envelope is for.
+  Map<String, String>? reachableAddresses;
+
+  /// What a proxy does with an envelope it took: hands it to [recipientId].
+  void deliverDirectly(String recipientId, RelayEnvelope envelope) {
+    _queues.putIfAbsent(recipientId, () => <RelayEnvelope>[]).add(envelope);
+  }
+
+  static bool _isLanHost(String host) =>
+      RegExp(
+        r'^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)',
+      ).hasMatch(host);
+
   /// An error to throw for stores to [host] (a network's own error).
   Object? Function(String host)? storeErrorFor;
   final List<String> fetchAttempts = <String>[];
@@ -1027,6 +1050,18 @@ class _FakeRelayClient extends RelayClient {
     }
     final key = _key(host, port, protocol);
     storeAttempts.add('$host:$port');
+    final addressed = reachableAddresses;
+    if (addressed != null && _isLanHost(host)) {
+      final owner = addressed['$host:$port'];
+      if (owner == null) {
+        throw StateError('Nobody answers at $host:$port');
+      }
+      if (owner != recipientDeviceId) {
+        // Taken by someone else: kept there, never delivered.
+        storedEnvelopes.add(envelope);
+        return true;
+      }
+    }
     if (!_isRouteAllowed(_storeAllowedHosts, host, port, protocol)) {
       throw StateError('Route unavailable for $key');
     }
@@ -1445,6 +1480,7 @@ Future<MessengerController> _createController({
   Future<Directory> Function()? telegramDirectory,
   Future<Directory> Function()? dataRoot,
   Future<Directory> Function()? legacyAttachmentRoot,
+  CableLinkEnvironment? cableLinkEnvironment,
 }) async {
   Directory? attachmentBase;
   final controller = MessengerController(
@@ -1477,6 +1513,7 @@ Future<MessengerController> _createController({
     signedRelayDefaultsLoader: signedRelayDefaultsLoader,
     enableLongPoll: enableLongPoll,
     enablePairingBeacon: false,
+    cableLinkEnvironment: cableLinkEnvironment,
     platformBridge: platformBridge,
     groupCallMedia: groupCallMedia,
     lanDirectChannel: lanDirectChannel,
@@ -1649,6 +1686,22 @@ class _InProcessIrohNetwork {
   /// Every envelope send tried over this network, delivered or not.
   final sendAttempts = <String, int>{};
 
+  /// The direct addresses an endpoint reports about itself (its status):
+  /// per endpoint, else [directAddresses].
+  final directAddressesOf = <String, List<String>>{};
+  List<String> directAddresses = const [];
+
+  /// The dial hints of every envelope send: (sender, recipient, hints).
+  final hintsSent = <(String, String, List<String>)>[];
+
+  /// Hints Rust would refuse (more than 8, or not a socket address with a
+  /// numeric zone at most). One of those fails the whole send there.
+  final refusedHints = <String>[];
+
+  static final _rustSocketAddress = RegExp(
+    r'^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:.]+(%\d+)?\]):\d{1,5}$',
+  );
+
   Future<TransportRegistry?> registry(IdentityRecord identity) async {
     final bridge = _InProcessIrohBridge(this, identity.irohEndpointId!);
     bridges[bridge.endpointId] = bridge;
@@ -1696,7 +1749,8 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     required List<String> relayUrls,
   }) async => IrohBridgeStatus(
     endpointId: endpointId,
-    directAddresses: const [],
+    directAddresses:
+        network.directAddressesOf[endpointId] ?? network.directAddresses,
     relayEnabled: relayEnabled,
   );
   @override
@@ -1741,6 +1795,22 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     }
     network.sendAttempts[endpointId] =
         (network.sendAttempts[endpointId] ?? 0) + 1;
+    network.hintsSent.add((
+      endpointId,
+      remoteEndpointId,
+      List.of(directAddresses),
+    ));
+    // As strict as Rust: one hint it cannot read fails the whole send.
+    if (directAddresses.length > 8) {
+      network.refusedHints.add('more than eight hints');
+      throw StateError('at most eight direct Iroh address hints');
+    }
+    for (final hint in directAddresses) {
+      if (!_InProcessIrohNetwork._rustSocketAddress.hasMatch(hint)) {
+        network.refusedHints.add(hint);
+        throw StateError('parse direct Iroh address hint $hint');
+      }
+    }
     if (!network.bridges.containsKey(endpointId)) {
       throw StateError('Sender offline');
     }

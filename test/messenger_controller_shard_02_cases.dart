@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard02() {
+  _cableLinkControllerTests();
   group('contact recovery', () {
     late _FakeRelayClient relay;
     late MessengerController alice;

@@ -66,6 +66,11 @@ import 'attachment_block_worker.dart';
 import 'iroh_transport.dart';
 import 'lan_direct.dart';
 import 'local_relay_node.dart';
+import 'net/cable_links.dart';
+import 'net/iroh_hint_book.dart';
+import 'net/link_interfaces.dart';
+import 'net/link_table.dart';
+import 'net/link_watcher.dart';
 import 'matrix_carrier.dart';
 import 'matrix_client.dart';
 import 'matrix_native.dart';
@@ -625,6 +630,7 @@ class MessengerController extends ChangeNotifier {
     StorageCapacityProvider? storageCapacityProvider,
     bool enableLongPoll = true,
     bool enablePairingBeacon = true,
+    CableLinkEnvironment? cableLinkEnvironment,
     LanDirectChannel? lanDirectChannel,
     NativeAttachmentCrypto? attachmentCrypto,
     String? debugBuildId,
@@ -700,6 +706,13 @@ class MessengerController extends ChangeNotifier {
            storageCapacityProvider ?? defaultStorageCapacityProvider,
        _longPollEnabled = enableLongPoll,
        _pairingBeaconEnabled = enablePairingBeacon,
+       _cableLinkEnvironment =
+           cableLinkEnvironment ??
+           (enablePairingBeacon && !kIsWeb
+               ? CableLinkEnvironment(
+                   androidFallback: Platform.isAndroid,
+                 )
+               : null),
        _lanDirectChannel = lanDirectChannel,
        _nativeAttachmentCrypto =
            attachmentCrypto ?? NativeAttachmentCrypto.tryCreate(),
@@ -776,11 +789,14 @@ class MessengerController extends ChangeNotifier {
       nowProvider: _now,
     );
     _routeHealthTracker = RouteHealthTracker(nowProvider: _now)
-      ..onOutcome = ((route, ok, error) =>
-          _noteRouteOutcome(_historyRouteOf(route), ok, error))
+      ..onOutcome = ((route, ok, error) {
+        _cable?.noteRouteOutcome(route, ok);
+        _noteRouteOutcome(_historyRouteOf(route), ok, error);
+      })
       ..rateLimitedUntil = ((route) => (_relayClient as _ScoringRelayClient)
           .rateLimitedUntil(route.host, route.port));
     _localRelayNode.onEnvelopeStored = _handleLocalEnvelopeStored;
+    _cable = _createCableLinks();
   }
 
   final VaultStore _vaultStore;
@@ -879,6 +895,7 @@ class MessengerController extends ChangeNotifier {
     await _refreshLanAddresses(persist: false);
     await _ensureLocalRelayRunning();
     await _ensurePairingBeaconRunning();
+    _syncCableLinks();
     _applyAndroidBackgroundPreference();
     for (final contact in _snapshot.contacts) {
       _pumpOutboundQueue(contact);
@@ -904,6 +921,7 @@ class MessengerController extends ChangeNotifier {
     _scheduledMessageTimer = null;
     unawaited(_platformBridge.scheduleAndroidScheduledMessageWakeup(null));
     await _stopPairingBeacon();
+    _syncCableLinks();
     await _detachMatrixTransport();
     _closeBitchatGateway();
     await _stopNostrDirect();
@@ -932,6 +950,12 @@ class MessengerController extends ChangeNotifier {
   Timer? _transferNotificationTimer;
   final bool _longPollEnabled;
   final bool _pairingBeaconEnabled;
+  final CableLinkEnvironment? _cableLinkEnvironment;
+
+  /// Contacts found on cables and USB tethering links (null where there is
+  /// no such thing: the web, and tests that do not ask for it).
+  CableLinks? _cable;
+  CableLinks? get cableLinks => _cable;
   bool _longPollRunning = false;
   // Reference count: while > 0, `notifyListeners` defers and sets the
   // pending flag instead of dispatching. The last `_processEnvelopes` to
@@ -2084,6 +2108,7 @@ class MessengerController extends ChangeNotifier {
         _now().difference(backgroundedAt) >= const Duration(seconds: 3);
     _appInForeground = value;
     _refreshOwnInboundPolicy();
+    _cable?.watcher.setForeground(value);
     _appBackgroundedAtUtc = value ? null : _now();
     if (value && hasIdentity && conestActive) {
       _markRuntimeActivity();
@@ -4349,14 +4374,21 @@ class MessengerController extends ChangeNotifier {
           'iroh relay ${connectivity.irohRelayEnabled ? 'on' : 'off'}',
       'network ${_networkCostClass.name}, energy '
           '${_energyPolicy.modeFor(_networkCostClass).name}',
+      // (What goes to the contact names no link-local route: the cable
+      // address means something on one cable only.)
       for (final route in _candidateRoutesForContact(contact).take(24))
-        'route ${route.kind.name} ${route.label}',
+        if (!isLinkScopedHost(route.host))
+          'route ${route.kind.name} ${route.label}',
       for (final kind in _carrierTransports.keys)
         'carrier ${kind.name}'
             '${contact.carrierAddress(kind) == null ? ' (they have none)' : ''}',
       if (contact.irohEndpointId != null) 'their iroh endpoint known',
     ].take(TransportTestSide.maxLines).toList();
   }
+
+  @visibleForTesting
+  List<String> transportInventoryForTesting(ContactRecord contact) =>
+      _transportInventoryFor(contact);
 
   /// The latest errors about [contact] (recorded with its device id, so
   /// nothing about anyone else goes to it).
@@ -12211,6 +12243,7 @@ class MessengerController extends ChangeNotifier {
       await _stopTransportRegistry();
     }
     await _applyGlobalConnectivityState();
+    _syncCableLinks();
     // That started everything the flags allow: cold mode stops what it
     // should again.
     _cold.markAllUp();
@@ -12982,6 +13015,7 @@ class MessengerController extends ChangeNotifier {
     _fastOutboundTimers.clear();
     _outboundRetryTimers.clear();
     _peerLanDirect.clear();
+    _cable?.reset();
     notifyListeners();
     if (onPostReset != null) {
       try {
@@ -13410,7 +13444,10 @@ class MessengerController extends ChangeNotifier {
       bio: invite.bio,
       relayCapable: invite.relayCapable,
       publicKeyBase64: isPending ? '' : invite.publicKeyBase64,
-      routeHints: prunePeerEndpointsByKind(invite.routeHints),
+      routeHints: prunePeerEndpointsByKind(
+        invite.routeHints,
+        dropLinkScoped: true,
+      ),
       safetyNumber: safetyNumber,
       trustedAt: _now(),
       pendingVerification: isPending,
@@ -13610,7 +13647,10 @@ class MessengerController extends ChangeNotifier {
           : retired,
       alias: alias.trim().isEmpty ? null : alias.trim(),
       displayName: invite.displayName,
-      routeHints: prunePeerEndpointsByKind(invite.routeHints),
+      routeHints: prunePeerEndpointsByKind(
+        invite.routeHints,
+        dropLinkScoped: true,
+      ),
       clearRemoteRemovedAt: true,
       pairingState: approvalGranted
           ? ContactPairingState.accepted
@@ -13943,7 +13983,10 @@ class MessengerController extends ChangeNotifier {
         bio: invite.bio,
         relayCapable: invite.relayCapable,
         publicKeyBase64: invite.publicKeyBase64,
-        routeHints: prunePeerEndpointsByKind(invite.routeHints),
+        routeHints: prunePeerEndpointsByKind(
+          invite.routeHints,
+          dropLinkScoped: true,
+        ),
         safetyNumber: await _crypto.deriveSafetyNumber([
           base64Decode(me.publicKeyBase64),
           base64Decode(invite.publicKeyBase64),
@@ -18334,6 +18377,7 @@ class MessengerController extends ChangeNotifier {
       'Connectivity changed ($label) — kicking active transfers + polling.',
     );
     unawaited(noteNetwork(label));
+    _cable?.note(LinkEventSource.connectivity);
     _routeHealthTracker.clearBackoffWindows();
     _irohSkipUntil.clear();
     if (_transportRegistry?.adapterFor(TransportKind.iroh)
@@ -18354,6 +18398,7 @@ class MessengerController extends ChangeNotifier {
     // An address learned on the old interface is no longer trusted as a LAN
     // destination. Both peers exchange fresh, authenticated endpoint hints.
     _peerLanDirect.clear();
+    _reseedCableLanDirect();
     // The routes that worked before may not now (a VPN, another network, a
     // network that blocks some): re-check the usual contacts, quietly.
     _networkRecheckTimer?.cancel();
@@ -19348,6 +19393,7 @@ class MessengerController extends ChangeNotifier {
     List<PeerEndpoint>? routes,
     String? probeId,
     DateTime? sentAt,
+    bool cableProbeOk = false,
   }) async {
     // Skip the send entirely for non-sendable contacts. _sendRouteUpdate
     // historically bypassed _deliverToContact (which has the same
@@ -19396,6 +19442,13 @@ class MessengerController extends ChangeNotifier {
         'coldAwake': _coldAwakeNames(),
       },
       ..._localLanDirectHintPayload(contact),
+      ..._linkPortsPayload(),
+      // A cable probe names the address it goes to, inside the encrypted
+      // payload: only that address's owner can say it is its own.
+      if (reason == 'cable_probe' && routes != null && routes.length == 1)
+        'probedAddress': routes.single.host,
+      // The answer to a probe: the address it was sent to is ours.
+      if (cableProbeOk) 'cableProbeOk': true,
     };
     if (effectiveProbeId != null) {
       routeUpdatePayload['probeId'] = effectiveProbeId;
@@ -21049,11 +21102,11 @@ class MessengerController extends ChangeNotifier {
 
   /// A beacon datagram: the old cleartext form is handled as before; a
   /// sealed one (M38-C) is opened first, at most 50 a second.
-  void _onPairingBeaconDatagram(Datagram datagram) {
+  void _onPairingBeaconDatagram(Datagram datagram, {int? viaLink}) {
     final data = datagram.data;
     if (data.isEmpty || data.length > LanBeaconCodec.maxDatagramBytes) return;
     if (data[0] == 0x7b) {
-      _handlePairingBeaconDatagram(datagram);
+      _handlePairingBeaconDatagram(datagram, viaLink: viaLink);
       return;
     }
     final window = _now().millisecondsSinceEpoch ~/ 1000;
@@ -21071,6 +21124,7 @@ class MessengerController extends ChangeNotifier {
             datagram.address,
             datagram.port,
           ),
+          viaLink: viaLink,
         );
       }),
     );
@@ -21084,7 +21138,7 @@ class MessengerController extends ChangeNotifier {
     return [sealed, Uint8List.fromList(utf8.encode(jsonEncode(message)))];
   }
 
-  void _handlePairingBeaconDatagram(Datagram datagram) {
+  void _handlePairingBeaconDatagram(Datagram datagram, {int? viaLink}) {
     try {
       final decoded = jsonDecode(utf8.decode(datagram.data));
       if (decoded is! Map<String, dynamic>) {
@@ -21106,6 +21160,17 @@ class MessengerController extends ChangeNotifier {
             targetPort: datagram.port,
           ),
         );
+        // A cable ping says where its sender is and which relay port to
+        // use (an older build's ping has no port: nothing to note).
+        final pingPort = decoded['relayPort'];
+        if (senderDeviceId != null && pingPort is int) {
+          _cable?.observeBeacon(
+            deviceId: senderDeviceId,
+            address: datagram.address.address,
+            relayPort: pingPort,
+            ifIndex: viaLink,
+          );
+        }
         return;
       }
       if (kind != 'pairing_route') {
@@ -21118,6 +21183,16 @@ class MessengerController extends ChangeNotifier {
       final host = datagram.address.address;
       if (!_isUsableLanBeaconHost(host)) {
         return;
+      }
+      if (senderDeviceId != null) {
+        // On a cable or a link-local address this makes a candidate that
+        // a probe has to confirm (never a saved route: see below).
+        _cable?.observeBeacon(
+          deviceId: senderDeviceId,
+          address: host,
+          relayPort: port,
+          ifIndex: viaLink,
+        );
       }
       final routes = <PeerEndpoint>[
         PeerEndpoint(kind: PeerRouteKind.lan, host: host, port: port),
@@ -21134,7 +21209,9 @@ class MessengerController extends ChangeNotifier {
           route: route,
           seenAt: seenAt,
         );
-        if (senderDeviceId != null) {
+        // A link-local address means something on one cable only: it is
+        // not saved as a contact's route.
+        if (senderDeviceId != null && !isLinkScopedHost(host)) {
           unawaited(
             _rememberContactLanRouteFromBeacon(
               deviceId: senderDeviceId,
@@ -26585,6 +26662,8 @@ class MessengerController extends ChangeNotifier {
 
   /// Releases what waited for [contact] to accept.
   void _contactAccepted(ContactRecord contact) {
+    // A cable may be plugged in already: look for the new contact on it.
+    unawaited(_cable?.pingNow());
     _dropPendingRequestsFrom(contact.deviceId);
     if (_outboundQueueByContact[contact.deviceId]?.isNotEmpty ?? false) {
       _pumpOutboundQueue(contact);
@@ -26718,6 +26797,8 @@ class MessengerController extends ChangeNotifier {
     }
     if (routePayload != null) {
       _cachePeerLanDirectFromPayload(sender.deviceId, routePayload);
+      // Encrypted and from this contact: its Iroh and LAN-direct ports.
+      _cable?.notePorts(sender.deviceId, routePayload['linkPorts']);
       _notePeerCold(
         sender.deviceId,
         routePayload['cold'],
@@ -26792,6 +26873,14 @@ class MessengerController extends ChangeNotifier {
       final pendingKey = _pendingRouteUpdateProbeKey(sender.deviceId, probeId);
       final pending = _pendingRouteUpdateProbes.remove(pendingKey);
       if (pending != null) {
+        // The authenticated answer to a cable probe proves the address.
+        // It counts only with the answerer's word that the address the
+        // probe went to is its own: a forger that passes the probe on
+        // cannot get that.
+        if (pending.reason == 'cable_probe' &&
+            routePayload?['cableProbeOk'] == true) {
+          _cable?.onProbeReply(probeId, sender.deviceId);
+        }
         if (pending.reason == 'heartbeat' || pending.reason == 'chat_resume') {
           _reachability.noteHeartbeatReply(
             sender.deviceId,
@@ -26812,6 +26901,25 @@ class MessengerController extends ChangeNotifier {
       final replySentAt = sentAt ?? envelope.createdAt;
       unawaited(
         () async {
+          // A cable probe is answered on every address held for the sender
+          // first: offline there is no other way back.
+          final cableRoutes = reason == 'cable_probe'
+              ? _cable?.replyRoutes(sender.deviceId) ?? const <PeerEndpoint>[]
+              : const <PeerEndpoint>[];
+          final probeOk =
+              reason == 'cable_probe' &&
+              _ownsProbedAddress(routePayload?['probedAddress']);
+          if (cableRoutes.isNotEmpty) {
+            await _sendRouteUpdate(
+              replyContact,
+              requestReply: false,
+              reason: reason,
+              probeId: probeId,
+              sentAt: replySentAt,
+              routes: cableRoutes,
+              cableProbeOk: probeOk,
+            ).catchError((Object _) => false);
+          }
           await _refreshLanAddresses(persist: false, advertise: false);
           await _sendRouteUpdate(
             replyContact,
@@ -26819,6 +26927,7 @@ class MessengerController extends ChangeNotifier {
             reason: reason,
             probeId: probeId,
             sentAt: replySentAt,
+            cableProbeOk: probeOk,
           );
         }().catchError((Object error) {
           appendDebugLog('Route update reply not sent: $error');
@@ -26926,7 +27035,7 @@ class MessengerController extends ChangeNotifier {
     }
     final incoming = GroupRecord.fromJson(
       Map<String, dynamic>.of(groupPayload)..remove('mirroredVia'),
-    );
+    ).withoutLinkScopedRoutes();
     for (final profile in incoming.memberProfiles) {
       final signingKey = profile.signingPublicKeyBase64;
       final endpoint = profile.irohEndpointId;
@@ -27422,7 +27531,10 @@ class MessengerController extends ChangeNotifier {
       displayName: invite.displayName,
       bio: invite.bio.isEmpty ? existing.bio : invite.bio,
       relayCapable: invite.relayCapable,
-      routeHints: prunePeerEndpointsByKind(invite.routeHints),
+      routeHints: prunePeerEndpointsByKind(
+        invite.routeHints,
+        dropLinkScoped: true,
+      ),
       signingPublicKeyBase64: invite.signingPublicKeyBase64,
       irohEndpointId: invite.irohEndpointId,
       capabilities: invite.capabilities,
@@ -31522,6 +31634,7 @@ class MessengerController extends ChangeNotifier {
         wakeMinutes: me?.connectivity.coldWakeMinutes ?? defaultColdWakeMinutes,
       );
       if (was != _cold.active) {
+        _syncCableLinks();
         _reschedulePolling();
         // One relay subscription while cold (also in the background), the
         // usual ones otherwise.
@@ -32991,6 +33104,7 @@ class MessengerController extends ChangeNotifier {
     }
     final deliveredEndpoint = result.endpoint;
     if (deliveredEndpoint?.kind == PeerRouteKind.lan) {
+      _cable?.touch(contact.deviceId, deliveredEndpoint!.host);
       await _rememberLanRoutesForContact(
         deviceId: contact.deviceId,
         routes: [deliveredEndpoint!],
@@ -33815,12 +33929,19 @@ class MessengerController extends ChangeNotifier {
       deviceId: contact.deviceId,
       transportIdentity: contact.irohEndpointId,
       identityPinned: contact.hasPinnedIrohIdentity,
-      directAddresses: contact.directInternetRouteHints
-          .where((route) => route.protocol == PeerRouteProtocol.udp)
-          .map(_irohSocketAddressForRoute)
-          .nonNulls
-          .take(8)
-          .toList(growable: false),
+      directAddresses: _cable != null && _cableLinksActive
+          ? _cable!.irohHints(
+              deviceId: contact.deviceId,
+              stored: contact.directInternetRouteHints,
+              lanHints: contact.lanRouteHints,
+              healthOf: routeHealthFor,
+            )
+          : contact.directInternetRouteHints
+                .where((route) => route.protocol == PeerRouteProtocol.udp)
+                .map(_irohSocketAddressForRoute)
+                .nonNulls
+                .take(8)
+                .toList(growable: false),
       allowRelay:
           allowRelay &&
           (global?.irohRelayEnabled ?? false) &&
@@ -34986,6 +35107,8 @@ class MessengerController extends ChangeNotifier {
   List<PeerEndpoint> _candidateRoutesForContact(ContactRecord contact) {
     return _withRelayScoringTieBreak(
       dedupePeerEndpoints([
+        // A cable the contact proved itself on is the most direct way.
+        ...?_cable?.candidateRoutes(contact.deviceId),
         ...contact.prioritizedRouteHints,
         ..._lanRediscoveryRoutesForContact(contact),
       ]),
@@ -35319,7 +35442,10 @@ class MessengerController extends ChangeNotifier {
     required Iterable<PeerEndpoint> routes,
   }) async {
     final lanRoutes = dedupePeerEndpoints(
-      routes.where((route) => route.kind == PeerRouteKind.lan),
+      routes.where(
+        (route) =>
+            route.kind == PeerRouteKind.lan && !isLinkScopedHost(route.host),
+      ),
     );
     if (lanRoutes.isEmpty) {
       return;
@@ -35351,7 +35477,10 @@ class MessengerController extends ChangeNotifier {
     required Iterable<PeerEndpoint> routes,
   }) async {
     final lanRoutes = dedupePeerEndpoints(
-      routes.where((route) => route.kind == PeerRouteKind.lan),
+      routes.where(
+        (route) =>
+            route.kind == PeerRouteKind.lan && !isLinkScopedHost(route.host),
+      ),
     );
     if (lanRoutes.isEmpty) {
       return;
@@ -35654,19 +35783,17 @@ class MessengerController extends ChangeNotifier {
     }
     final previous = _peerLanDirect[peerDeviceId];
     final hosts = addresses.cast<String>();
-    final localHosts = <String>[
-      ..._localLanAddressesCache,
-      ...?_snapshot.identity?.lanAddresses,
-    ];
-    bool sameSubnet(String host) => localHosts.any((local) {
-      final a = InternetAddress.tryParse(host)?.rawAddress;
-      final b = InternetAddress.tryParse(local)?.rawAddress;
-      return a?.length == 4 &&
-          b?.length == 4 &&
-          a![0] == b![0] &&
-          a[1] == b[1] &&
-          a[2] == b[2];
-    });
+    final sameSubnet = _isOnOwnSubnet;
+    // A cable the contact proved itself on stays the way to its files while
+    // nothing it says can be reached from one of our own subnets: an address
+    // from some other private network is no better.
+    if (previous != null &&
+        isLinkScopedHost(previous.host) &&
+        !hosts.any(sameSubnet) &&
+        (_cable?.isConfirmedAddress(peerDeviceId, previous.host) ?? false)) {
+      previous.cachedAt = DateTime.now().toUtc();
+      return;
+    }
     final host =
         previous != null &&
             previous.port == port &&
@@ -41089,7 +41216,7 @@ class MessengerController extends ChangeNotifier {
     if (me == null || raw is! Map<String, dynamic>) return false;
     final GroupRecord incoming;
     try {
-      incoming = GroupRecord.fromJson(raw);
+      incoming = GroupRecord.fromJson(raw).withoutLinkScopedRoutes();
     } catch (_) {
       return false;
     }
@@ -44296,6 +44423,256 @@ class MessengerController extends ChangeNotifier {
   /// this helper instead so the cryptographic randomness avoids that.
   String newAlbumId() => _randomId('alb');
 
+  // ---- Cable and USB links (M54a) ----
+
+  CableLinks? _createCableLinks() {
+    final environment = _cableLinkEnvironment;
+    if (environment == null || kIsWeb) return null;
+    final links = CableLinks(
+      now: _now,
+      interfaceSource: environment.interfaceSource,
+      pingSockets: environment.pingSockets,
+      androidFallback: environment.androidFallback,
+      pingListens: environment.pingListens,
+      enabled: () => _cableLinksActive,
+      isKnownDevice: _isCableContact,
+      buildPing: _cablePingPayloads,
+      feedBeacon: (datagram, ifIndex) =>
+          _onPairingBeaconDatagram(datagram, viaLink: ifIndex),
+      sendProbe: _sendCableProbe,
+      newProbeId: () => _randomId('cable'),
+      onConfirmed: _onCableLinkConfirmed,
+      onDropped: _onCableLinksDropped,
+      networkChanged: _cableNetworkChanged,
+      log: appendDebugLog,
+    );
+    links.watcher.setForeground(_appInForeground);
+    return links;
+  }
+
+  /// Cable links run while the setting is on, LAN is on, and Conest is
+  /// neither dormant nor asleep (cold mode).
+  bool get _cableLinksActive {
+    final connectivity = _snapshot.identity?.connectivity;
+    return !_disposed &&
+        conestActive &&
+        connectivity != null &&
+        connectivity.lanEnabled &&
+        connectivity.cableLinksEnabled &&
+        !_cold.isCold(TransportKind.lan.name);
+  }
+
+  /// Only contacts count: the probe is a route update, which carries this
+  /// device's invite, and a group member who is no contact must not get it.
+  bool _isCableContact(String deviceId) {
+    if (deviceId == _snapshot.identity?.deviceId) return false;
+    final contact = _contactByDeviceId(deviceId);
+    return contact != null && contact.canSendOutbound;
+  }
+
+  /// A cable ping: the old discovery ping, with the relay port added so the
+  /// answer can come back to this device.
+  Future<List<Uint8List>> _cablePingPayloads() async {
+    final me = _snapshot.identity;
+    if (me == null || !_localRelayNode.isRunning) return const <Uint8List>[];
+    return _beaconPayloads({
+      'app': 'conest',
+      'kind': 'pairing_ping',
+      'version': 1,
+      'deviceId': me.deviceId,
+      'relayPort': me.localRelayPort,
+    });
+  }
+
+  /// One route update to the contact, over this address alone, asking for
+  /// an answer. Not sent to anyone else.
+  Future<bool> _sendCableProbe(LinkEntry entry, String probeId) async {
+    final contact = _contactByDeviceId(entry.deviceId);
+    if (contact == null) return false;
+    return _sendRouteUpdate(
+      contact,
+      requestReply: true,
+      reason: 'cable_probe',
+      routes: [entry.route],
+      probeId: probeId,
+    );
+  }
+
+  /// Whether [address] (named inside a cable probe) is one of this device's
+  /// own: only then is the probe's answer a proof for the address it went
+  /// to. A listing that is behind (a cable just plugged in) is asked to
+  /// catch up, and the next probe is answered.
+  bool _ownsProbedAddress(Object? address) {
+    if (address is! String || _cable == null) return false;
+    if (_cable!.ownsAddress(address) ||
+        (_snapshot.identity?.lanAddresses.contains(address) ?? false)) {
+      return true;
+    }
+    _cable!.requestRelist();
+    return false;
+  }
+
+  /// Whether [host] (IPv4) shares a /24 with an address of this device: on
+  /// the network, a cable or tethering link included.
+  bool _isOnOwnSubnet(String host) {
+    final a = InternetAddress.tryParse(host)?.rawAddress;
+    if (a == null || a.length != 4) return false;
+    return [
+      ..._localLanAddressesCache,
+      ...?_snapshot.identity?.lanAddresses,
+      ...?_cable?.ownV4Addresses,
+    ].any((local) {
+      final b = InternetAddress.tryParse(local)?.rawAddress;
+      return b?.length == 4 && a[0] == b![0] && a[1] == b[1] && a[2] == b[2];
+    });
+  }
+
+  /// The contact proved itself at [entry]: files can go over the cable.
+  void _onCableLinkConfirmed(LinkEntry entry) {
+    // The answer just came by this route: delivery tries it before it waits
+    // for an Iroh dial that offline would only time out.
+    _routeHealthTracker.recordSuccess(
+      entry.route,
+      fetch: false,
+      latency: const Duration(milliseconds: 5),
+    );
+    _seedCableLanDirect(entry);
+    _flushContactSoon(entry.deviceId);
+  }
+
+  /// The cable as the LAN-direct file endpoint of the contact, unless it
+  /// already has one on a network of ours (one on another private network,
+  /// which we cannot reach, does not count).
+  void _seedCableLanDirect(LinkEntry entry) {
+    final ports = _cable?.hints.portsFor(entry.deviceId);
+    final direct = ports?.direct;
+    final existing = _peerLanDirect[entry.deviceId];
+    final haveLanAddress =
+        existing != null &&
+        _lanDirectEndpointUsable(existing) &&
+        !isLinkScopedHost(existing.host) &&
+        _isOnOwnSubnet(existing.host);
+    if (direct != null && !haveLanAddress) {
+      _peerLanDirect[entry.deviceId] = LanDirectEndpoint(
+        host: entry.address,
+        port: direct,
+        cachedAt: DateTime.now().toUtc(),
+        binaryBlockVersion: ports?.binary ?? 0,
+      );
+      appendDebugLog(
+        'Cable LAN-direct endpoint for ${entry.deviceId}: '
+        '${entry.address}:$direct.',
+      );
+      _resumeTransfersForLanEndpoint(entry.deviceId);
+    }
+  }
+
+  /// A cable went (or its route kept failing): what was seeded from it
+  /// goes, and a transfer that only had it waits for another way.
+  void _onCableLinksDropped(List<LinkEntry> removed) {
+    for (final entry in removed) {
+      final endpoint = _peerLanDirect[entry.deviceId];
+      if (endpoint != null && endpoint.host == entry.address) {
+        _peerLanDirect.remove(entry.deviceId);
+      }
+    }
+    for (final state in _outboundAttachments.values.where(
+      (entry) => entry.requiresLan,
+    )) {
+      final peer = _contactByDeviceId(state.peerDeviceId);
+      if (peer == null || !_hasUsableLargeDirectTransport(peer)) {
+        _setTransferSessionState(
+          state.descriptor.id,
+          TransferState.waitingForLan,
+          error: 'Waiting for a direct route after the cable was removed.',
+        );
+      }
+    }
+  }
+
+  Future<void> _cableNetworkChanged() async {
+    final iroh = _transportRegistry?.adapterFor(TransportKind.iroh);
+    if (iroh is IrohTransportAdapter) await iroh.networkChanged();
+  }
+
+  /// A connectivity change forgot every LAN-direct endpoint; the cables the
+  /// contacts proved themselves on are still there. Seeded again at once, and
+  /// each is asked again (an answer renews its route health).
+  void _reseedCableLanDirect() {
+    final cable = _cable;
+    if (cable == null) return;
+    for (final entry in cable.confirmedEntries) {
+      _seedCableLanDirect(entry);
+    }
+    cable.reprobeConfirmed();
+  }
+
+  /// Turns the whole thing on or off with the setting, LAN and cold mode.
+  void _syncCableLinks() {
+    final cable = _cable;
+    if (cable == null || _disposed) return;
+    final active = _cableLinksActive;
+    cable.watcher.setEnabled(active);
+    if (active) {
+      cable.note(LinkEventSource.manual);
+    } else {
+      cable.reset();
+    }
+  }
+
+  /// A platform event about links (the native monitor, Android).
+  void noteLinkEvent(LinkEventSource source) => _cable?.note(source);
+
+  Future<void> Function()? _stopLinkEvents;
+
+  /// What listens for link events is stopped with this controller.
+  void attachLinkEvents(Future<void> Function() stop) => _stopLinkEvents = stop;
+
+  /// The ports this device tells its contacts, inside an encrypted route
+  /// update: Iroh's two (they change at every start) and the LAN-direct
+  /// file server's.
+  Map<String, dynamic> _linkPortsPayload() {
+    if (_cable == null || !_cableLinksActive) return const {};
+    final adapter = _transportRegistry?.adapterFor(TransportKind.iroh);
+    final addresses = adapter is IrohTransportAdapter
+        ? adapter.status?.directAddresses ?? const <String>[]
+        : const <String>[];
+    // The port of a private or link-local address is the one Iroh listens
+    // on; a public IPv4 address Iroh learned from a server is where a NAT
+    // showed it, with a port of the NAT's own.
+    int? irohPort({required bool v6}) {
+      for (final value in addresses) {
+        final parsed = _parseIrohSocketAddress(value);
+        final address = parsed == null
+            ? null
+            : InternetAddress.tryParse(parsed.host);
+        if (parsed != null &&
+            address != null &&
+            (address.type == InternetAddressType.IPv6) == v6 &&
+            (v6 || isLanDiscoveryAddress(parsed.host))) {
+          return parsed.port;
+        }
+      }
+      return null;
+    }
+
+    final direct =
+        _localRelayNode.attachmentIngressPort ?? _lanDirectChannel?.localPort;
+    final ports = LinkPorts(
+      iroh4: irohPort(v6: false),
+      iroh6: irohPort(v6: true),
+      direct: direct,
+      binary: direct == null
+          ? null
+          : (_lanDirectChannel is BinaryLanDirectChannel ? 1 : 0),
+    );
+    return ports.isEmpty ? const {} : {'linkPorts': ports.toJson()};
+  }
+
+  @visibleForTesting
+  TransportPeer transportPeerForTesting(ContactRecord contact) =>
+      _transportPeerForContact(contact, allowRelay: false);
+
   void _handleLocalEnvelopeStored(
     String recipientDeviceId,
     RelayEnvelope envelope,
@@ -44452,6 +44829,10 @@ class MessengerController extends ChangeNotifier {
     if (trace != null) endNostrRouteDiagnostics(trace);
     envelopeStageTimings.close();
     _debugFileTimings.clear();
+    final stopLinkEvents = _stopLinkEvents;
+    _stopLinkEvents = null;
+    if (stopLinkEvents != null) unawaited(stopLinkEvents());
+    _cable?.dispose();
     _cold.dispose();
     _peerCold.clear();
     _peerColdGone.clear();
