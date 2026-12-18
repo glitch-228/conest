@@ -1,3 +1,4 @@
+import 'group_account_member.dart';
 import 'dart:convert';
 import 'dart:math';
 
@@ -3709,6 +3710,10 @@ class GroupRecord {
     this.localRemovedAt,
     this.dissolvedAt,
     this.mirroredVia,
+    this.memberAccounts = const <GroupAccountMember>[],
+    this.confirmNewDevices = false,
+    List<GroupMemberProfile> siblingProfiles = const <GroupMemberProfile>[],
+    List<String> suppressedDeviceIds = const <String>[],
   }) : adminDeviceIds = _normalizedGroupRoleIds(
          ownerDeviceId: ownerDeviceId,
          memberDeviceIds: memberDeviceIds,
@@ -3731,7 +3736,9 @@ class GroupRecord {
        removedDeviceIds = _dedupeIds(
          removedDeviceIds,
        ).where((deviceId) => deviceId != ownerDeviceId).toList(),
-       memberProfiles = _dedupeMemberProfiles(memberProfiles);
+       memberProfiles = _dedupeMemberProfiles(memberProfiles),
+       siblingProfiles = _dedupeMemberProfiles(siblingProfiles),
+       suppressedDeviceIds = List.unmodifiable(suppressedDeviceIds);
 
   final String groupId;
   final String title;
@@ -3770,11 +3777,41 @@ class GroupRecord {
 
   bool get isDissolved => dissolvedAt != null;
 
+  /// This record as members sign and hold it: without the local, resolved
+  /// view of effective siblings.
+  GroupRecord get signedView =>
+      siblingProfiles.isEmpty && suppressedDeviceIds.isEmpty
+      ? this
+      : copyWith(siblingProfiles: const [], suppressedDeviceIds: const []);
+
+  /// Account members (M29): signed, with a device list pinned by digest.
+  /// The device fields above hold their *projection*, which is what apps
+  /// without groupAccountsV1 read. Empty for every group made before.
+  final List<GroupAccountMember> memberAccounts;
+
+  /// Owner-set: a new device of a member account waits for approval.
+  final bool confirmNewDevices;
+
+  /// Local only, never serialized and never on the wire: devices of member
+  /// accounts that act in this group without being in the projection, and
+  /// projected devices that are revoked or unusable here. Rebuilt by
+  /// `resolveGroup` from the signed record and the device lists.
+  final List<GroupMemberProfile> siblingProfiles;
+  final List<String> suppressedDeviceIds;
+
   List<String> get activeMemberDeviceIds => isDissolved
       ? const <String>[]
-      : memberDeviceIds
-            .where((deviceId) => !removedDeviceIds.contains(deviceId))
-            .toList(growable: false);
+      : [
+          for (final deviceId in memberDeviceIds)
+            if (!removedDeviceIds.contains(deviceId) &&
+                !suppressedDeviceIds.contains(deviceId))
+              deviceId,
+          for (final profile in siblingProfiles)
+            if (!removedDeviceIds.contains(profile.deviceId) &&
+                !suppressedDeviceIds.contains(profile.deviceId) &&
+                !memberDeviceIds.contains(profile.deviceId))
+              profile.deviceId,
+        ];
 
   bool hasActiveMember(String deviceId) =>
       activeMemberDeviceIds.contains(deviceId);
@@ -3831,6 +3868,22 @@ class GroupRecord {
         return profile;
       }
     }
+    for (final profile in siblingProfiles) {
+      if (profile.deviceId == deviceId) {
+        return profile;
+      }
+    }
+    return null;
+  }
+
+  /// The member account [deviceId] belongs to, if it is one of a member
+  /// account's devices (projected or not).
+  GroupAccountMember? accountOf(String deviceId) {
+    final accountId = memberProfileFor(deviceId)?.accountId;
+    if (accountId == null) return null;
+    for (final entry in memberAccounts) {
+      if (entry.accountId == accountId) return entry;
+    }
     return null;
   }
 
@@ -3849,8 +3902,16 @@ class GroupRecord {
     DateTime? dissolvedAt,
     bool clearLocalRemovedAt = false,
     String? mirroredVia,
+    List<GroupAccountMember>? memberAccounts,
+    bool? confirmNewDevices,
+    List<GroupMemberProfile>? siblingProfiles,
+    List<String>? suppressedDeviceIds,
   }) {
     return GroupRecord(
+      memberAccounts: memberAccounts ?? this.memberAccounts,
+      confirmNewDevices: confirmNewDevices ?? this.confirmNewDevices,
+      siblingProfiles: siblingProfiles ?? this.siblingProfiles,
+      suppressedDeviceIds: suppressedDeviceIds ?? this.suppressedDeviceIds,
       groupId: groupId,
       title: title ?? this.title,
       ownerDeviceId: ownerDeviceId ?? this.ownerDeviceId,
@@ -3890,12 +3951,25 @@ class GroupRecord {
       'localRemovedAt': localRemovedAt?.toIso8601String(),
       'dissolvedAt': dissolvedAt?.toIso8601String(),
       if (mirroredVia != null) 'mirroredVia': mirroredVia,
+      if (memberAccounts.isNotEmpty)
+        'memberAccounts': [for (final entry in memberAccounts) entry.toJson()],
+      if (confirmNewDevices) 'confirmNewDevices': true,
     };
   }
 
   factory GroupRecord.fromJson(Map<String, dynamic> json) {
     final createdAt = DateTime.parse(json['createdAt'] as String);
     return GroupRecord(
+      // Lenient here (a bad entry is dropped); the membership history parses
+      // the same field strictly before it believes a signed record.
+      memberAccounts: [
+        if (json['memberAccounts'] is List)
+          for (final raw in (json['memberAccounts'] as List).take(
+            maxGroupAccounts,
+          ))
+            ?GroupAccountMember.tryParse(raw),
+      ],
+      confirmNewDevices: json['confirmNewDevices'] == true,
       groupId: json['groupId'] as String,
       title: json['title'] as String,
       ownerDeviceId: json['ownerDeviceId'] as String,
@@ -5488,6 +5562,8 @@ class VaultSnapshot {
     this.pinnedRelayIdentityKeys = const <String, String>{},
     this.relayTokens = const <String, String>{},
     this.pendingAckDeliveries = const <PendingAckDelivery>[],
+    this.pinnedDeviceLists = const <Map<String, dynamic>>[],
+    this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
     this.seenMessageDigests = const <String, String>{},
     this.defaultRelayRouteKeys = const <String>{},
@@ -5496,6 +5572,7 @@ class VaultSnapshot {
     this.customRelaySources = const <CustomRelaySource>[],
     this.heldUnverifiedEnvelopes = const <HeldEnvelope>[],
     this.parkedUnreadable = const <HeldEnvelope>[],
+    this.parkedSiblingEnvelopes = const <HeldEnvelope>[],
     this.pendingContactRequests = const <PendingContactRequest>[],
     this.contactRemovalTombstones = const <String, ContactRemovalTombstone>{},
     this.transferSessions = const <TransferSession>[],
@@ -5565,6 +5642,14 @@ class VaultSnapshot {
   /// with backoff; persisted so retries survive process restarts.
   final List<PendingAckDelivery> pendingAckDeliveries;
 
+  /// Account device lists by digest (M29), as the group membership records
+  /// pin them. Kept while a record references them.
+  final List<Map<String, dynamic>> pinnedDeviceLists;
+
+  /// When the owner's app first saw a device of an account in a group
+  /// ("groupId|deviceId" -> time): admin powers follow 24 hours later.
+  final Map<String, String> groupDeviceFirstSeen;
+
   /// Messages this device carries for a contact, to devices that contact
   /// could not reach. Persisted so they survive restarts; dropped after a
   /// week or once delivered.
@@ -5611,6 +5696,10 @@ class VaultSnapshot {
   /// read again when the peer's bundle arrives. A separate list from the
   /// quarantine above, bounded in bytes, dropped after a day.
   final List<HeldEnvelope> parkedUnreadable;
+
+  /// Group envelopes from a device of a member account whose device list
+  /// has not arrived yet (M29); read again when it does.
+  final List<HeldEnvelope> parkedSiblingEnvelopes;
 
   /// Bootstrap contact exchanges from unknown devices awaiting an explicit
   /// local approval decision.
@@ -5708,6 +5797,8 @@ class VaultSnapshot {
           const <PendingGroupMembershipDelivery>[],
       pinnedRelayIdentityKeys: const <String, String>{},
       pendingAckDeliveries: const <PendingAckDelivery>[],
+      pinnedDeviceLists: const <Map<String, dynamic>>[],
+      groupDeviceFirstSeen: const <String, String>{},
       pendingForwards: const <PendingForward>[],
       seenMessageDigests: const <String, String>{},
       defaultRelayRouteKeys: const <String>{},
@@ -5716,6 +5807,7 @@ class VaultSnapshot {
       customRelaySources: const <CustomRelaySource>[],
       heldUnverifiedEnvelopes: const <HeldEnvelope>[],
       parkedUnreadable: const <HeldEnvelope>[],
+      parkedSiblingEnvelopes: const <HeldEnvelope>[],
       pendingContactRequests: const <PendingContactRequest>[],
       transferSessions: const <TransferSession>[],
       attachmentCacheReferences: const <AttachmentCacheReference>[],
@@ -5738,6 +5830,8 @@ class VaultSnapshot {
     Map<String, String>? pinnedRelayIdentityKeys,
     Map<String, String>? relayTokens,
     List<PendingAckDelivery>? pendingAckDeliveries,
+    List<Map<String, dynamic>>? pinnedDeviceLists,
+    Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
     Map<String, String>? seenMessageDigests,
     Set<String>? defaultRelayRouteKeys,
@@ -5747,6 +5841,7 @@ class VaultSnapshot {
     List<CustomRelaySource>? customRelaySources,
     List<HeldEnvelope>? heldUnverifiedEnvelopes,
     List<HeldEnvelope>? parkedUnreadable,
+    List<HeldEnvelope>? parkedSiblingEnvelopes,
     List<PendingContactRequest>? pendingContactRequests,
     Map<String, ContactRemovalTombstone>? contactRemovalTombstones,
     List<TransferSession>? transferSessions,
@@ -5797,6 +5892,8 @@ class VaultSnapshot {
           pinnedRelayIdentityKeys ?? this.pinnedRelayIdentityKeys,
       relayTokens: relayTokens ?? this.relayTokens,
       pendingAckDeliveries: pendingAckDeliveries ?? this.pendingAckDeliveries,
+      pinnedDeviceLists: pinnedDeviceLists ?? this.pinnedDeviceLists,
+      groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
       defaultRelayRouteKeys:
@@ -5809,6 +5906,8 @@ class VaultSnapshot {
       heldUnverifiedEnvelopes:
           heldUnverifiedEnvelopes ?? this.heldUnverifiedEnvelopes,
       parkedUnreadable: parkedUnreadable ?? this.parkedUnreadable,
+      parkedSiblingEnvelopes:
+          parkedSiblingEnvelopes ?? this.parkedSiblingEnvelopes,
       pendingContactRequests:
           pendingContactRequests ?? this.pendingContactRequests,
       contactRemovalTombstones:
@@ -5871,6 +5970,9 @@ class VaultSnapshot {
       'pendingAckDeliveries': pendingAckDeliveries
           .map((entry) => entry.toJson())
           .toList(),
+      if (pinnedDeviceLists.isNotEmpty) 'pinnedDeviceLists': pinnedDeviceLists,
+      if (groupDeviceFirstSeen.isNotEmpty)
+        'groupDeviceFirstSeen': groupDeviceFirstSeen,
       if (pendingForwards.isNotEmpty)
         'pendingForwards': pendingForwards
             .map((entry) => entry.toJson())
@@ -5890,6 +5992,10 @@ class VaultSnapshot {
           .toList(),
       if (parkedUnreadable.isNotEmpty)
         'parkedUnreadable': parkedUnreadable
+            .map((entry) => entry.toJson())
+            .toList(),
+      if (parkedSiblingEnvelopes.isNotEmpty)
+        'parkedSiblingEnvelopes': parkedSiblingEnvelopes
             .map((entry) => entry.toJson())
             .toList(),
       'pendingContactRequests': pendingContactRequests
@@ -6082,6 +6188,16 @@ class VaultSnapshot {
               .cast<Map<String, dynamic>>()
               .map(PendingAckDelivery.fromJson)
               .toList(),
+      pinnedDeviceLists: [
+        for (final entry in json['pinnedDeviceLists'] as List<dynamic>? ?? const [])
+          if (entry is Map<String, dynamic>) entry,
+      ],
+      groupDeviceFirstSeen: {
+        if (json['groupDeviceFirstSeen'] is Map)
+          for (final entry in (json['groupDeviceFirstSeen'] as Map).entries)
+            if (entry.key is String && entry.value is String)
+              entry.key as String: entry.value as String,
+      },
       pendingForwards: [
         for (final entry
             in json['pendingForwards'] as List<dynamic>? ?? const [])
@@ -6119,6 +6235,11 @@ class VaultSnapshot {
           .cast<Map<String, dynamic>>()
           .map(HeldEnvelope.fromJson)
           .toList(),
+      parkedSiblingEnvelopes:
+          (json['parkedSiblingEnvelopes'] as List<dynamic>? ?? const [])
+              .cast<Map<String, dynamic>>()
+              .map(HeldEnvelope.fromJson)
+              .toList(),
       pendingContactRequests:
           (json['pendingContactRequests'] as List<dynamic>? ?? const [])
               .cast<Map<String, dynamic>>()

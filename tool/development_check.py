@@ -11,6 +11,7 @@ CONTROLLER = "test/messenger_controller_test.dart"
 SHARD = "test/messenger_controller_shard_"
 HELPERS = {
     "discord_controller": "01",
+    "group_accounts_controller": "01",
     "l10n_controller": "01",
     "telegram_controller": "01",
     "xmpp_controller": "01",

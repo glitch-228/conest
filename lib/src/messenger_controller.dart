@@ -162,8 +162,11 @@ import 'transfer/own_device_sync_policy.dart';
 import 'transfer/relay_blobs.dart';
 import 'transfer/route_striper.dart';
 import 'content_routing.dart';
+import 'group_account_member.dart';
+import 'group_accounts.dart';
 
 part 'delta_attachments_controller.dart';
+part 'group_accounts_controller.dart';
 part 'group_call/group_call_controller.dart';
 part 'own_device_settings_controller.dart';
 part 'own_device_sync_controller.dart';
@@ -599,6 +602,12 @@ class DebugAttachmentTestSpec {
       allowIrohRelay: value['allowIrohRelay'] == true,
     );
   }
+}
+
+/// Thrown inside envelope processing: the sender is a device of a member
+/// account that its list has not introduced yet (see `_isUnknownSibling`).
+class _SiblingNotKnownYet implements Exception {
+  const _SiblingNotKnownYet();
 }
 
 class MessengerController extends ChangeNotifier {
@@ -2848,9 +2857,13 @@ class MessengerController extends ChangeNotifier {
       _groupHistoryService ??= GroupHistoryCoordinator(
         vault: _vaultStore,
         identity: _requireIdentity,
-        group: _requireGroup,
+        group: _requireGroupOrPending,
+        lists: _pinnedLists,
+        viewFor: _viewOf,
+        persistLists: _savePinnedListsNow,
+        onEventImported: _noteEventImported,
         send: (groupId, peer, payload) async {
-          final group = _requireGroup(groupId);
+          final group = _requireGroupOrPending(groupId);
           final me = _requireIdentity();
           final contact = _groupMemberContact(group, peer);
           if (_disposed ||
@@ -3576,6 +3589,13 @@ class MessengerController extends ChangeNotifier {
     } catch (_) {
       return;
     }
+    // Revoked or removed while this was decrypted: nothing is kept.
+    final stillThere = _groupById(envelope.conversationId);
+    if (stillThere == null ||
+        !stillThere.hasActiveMember(me.deviceId) ||
+        !stillThere.hasActiveMember(envelope.senderDeviceId)) {
+      return;
+    }
     final frameId = payload['frame'];
     final part = payload['part'];
     final parts = payload['parts'];
@@ -4100,6 +4120,7 @@ class MessengerController extends ChangeNotifier {
     bool passOn = true,
   }) async {
     final count = await _groupHistory.synchronize(groupId, peerDeviceId);
+    await _adoptMembershipHead(groupId);
     await _saveSnapshotSilently();
     // New to this device: other members may not have it either (their
     // author may not reach them). Tell them it changed; each pulls only
@@ -4677,6 +4698,39 @@ class MessengerController extends ChangeNotifier {
 
   /// Members a group's next announcement must reach (another member asked
   /// for them), besides the usual ones.
+  // Groups by account (M29): see group_accounts_controller.dart.
+  PinnedListStore _pinnedLists = PinnedListStore();
+  final Map<String, DeviceListView> _deviceListViews = {};
+  final Map<String, Map<String, GroupMemberProfile>> _siblingAnnounces = {};
+  final Map<String, Map<String, (AccountUpgrade, AccountDeviceList, DateTime)>>
+  _pendingUpgrades = {};
+  final Map<String, DateTime> _siblingAnnounceAt = {};
+  final Map<String, GroupResolution> _groupResolutions = {};
+  final Map<String, DateTime> _lastOwnerRecordAt = {};
+  final Map<String, DateTime> _lastMergeAt = {};
+  final Map<String, Timer> _groupWriterTimers = {};
+  final Set<String> _announcing = {};
+  final Map<String, Set<String>> _passOnQueue = {};
+  final Map<String, Timer> _passOnTimers = {};
+  final Map<String, Set<String>> _haveQueue = {};
+  final Map<String, Timer> _haveTimers = {};
+  final Map<String, Set<String>> _haveFrom = {};
+  final Set<String> _catchUpNeeded = {};
+  Duration _gatewayGrace = const Duration(seconds: 30);
+  bool _assumeSlowRoutes = false;
+  Duration _passOnStep = const Duration(seconds: 2);
+  final Map<String, Timer> _groupDeputyTimers = {};
+  Duration _deputyDelay = const Duration(minutes: 10);
+  final Set<String> _replayingSiblings = {};
+  final Set<String> _joining = {};
+  final Map<String, ({GroupRecord group, String sender, DateTime at})>
+  _pendingJoins = {};
+  final Map<String, String> _announcedFor = {};
+  Duration _ownerWriterDelay = const Duration(seconds: 2);
+  Duration _ownerRecordWindow = const Duration(seconds: 30);
+  Map<String, DateTime> get _deviceFirstSeen => _deviceFirstSeenStore;
+  final Map<String, DateTime> _deviceFirstSeenStore = {};
+
   final Map<String, Set<String>> _groupPassOnTargets = {};
 
   /// When this device last told each member of each group, by
@@ -4781,7 +4835,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _handleGroupHistory(RelayEnvelope envelope) async {
-    final group = _groupById(envelope.conversationId);
+    final group = _groupOrPending(envelope.conversationId);
     final me = _snapshot.identity;
     if (group == null ||
         me == null ||
@@ -4795,7 +4849,30 @@ class MessengerController extends ChangeNotifier {
     final decoded = jsonDecode(
       await _crypto.decryptMessage(contact: sender, envelope: envelope),
     );
+    // Membership may have changed while the envelope was decrypted: nothing
+    // below acts on the group as it was before.
+    final now = _groupOrPending(envelope.conversationId);
+    if (now == null ||
+        now.localRemovedAt != null ||
+        !now.hasActiveMember(me.deviceId) ||
+        !now.hasActiveMember(envelope.senderDeviceId)) {
+      return;
+    }
     if (decoded is Map<String, dynamic>) {
+      if (decoded['version'] == 1 &&
+          decoded['groupId'] == group.groupId &&
+          (decoded['type'] == 'poke' ||
+              decoded['type'] == 'have' ||
+              decoded['type'] == 'catchup')) {
+        await _handlePassOnMessage(now, sender, decoded);
+        return;
+      }
+      if (decoded['version'] == 1 &&
+          decoded['groupId'] == group.groupId &&
+          decoded['type'] == 'devices') {
+        await _handleGroupDevices(now, sender, decoded);
+        return;
+      }
       if (decoded['version'] == 1 &&
           decoded['groupId'] == group.groupId &&
           decoded['type'] == 'changed') {
@@ -4975,6 +5052,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> initialize() async {
     try {
       _snapshot = await _vaultStore.load();
+      _loadGroupAccountState();
       _networkHistory = NetworkHistory.fromJson(_snapshot.networkHistory);
       _loadReportedLinks();
       await _openErrorHistory();
@@ -4983,6 +5061,8 @@ class MessengerController extends ChangeNotifier {
       // their signed dates: that list came only from this device or its
       // link.
       _reconcileOwnDevices(vouchAll: true);
+      await _rebuildDeviceListViews();
+      _rearmOwnerWriters();
       await _openRatchetSessions();
       _createMatrixTransport();
       unawaited(_restoreMatrixClient());
@@ -12791,6 +12871,9 @@ class MessengerController extends ChangeNotifier {
     _groupProjectionRestores.clear();
     await _groupHistoryService?.close();
     _groupHistoryService = null;
+    // Device lists, resolutions, parked sibling envelopes and the owner's
+    // timers belong to the identity that is going away.
+    _clearGroupAccountState();
     _stopLongPoll();
     _pollTimer?.cancel();
     _pollTimer = null;
@@ -16688,12 +16771,15 @@ class MessengerController extends ChangeNotifier {
     if (newMemberIds.isEmpty) {
       return;
     }
-    final active = <String>{...group.activeMemberDeviceIds, ...newMemberIds};
+    // A group with member accounts is edited from its signed record: the
+    // devices this device only resolves from lists are not part of it.
+    final base = group.signedView;
+    final active = <String>{...base.activeMemberDeviceIds, ...newMemberIds};
     if (active.length > _maxGroupMembers) {
       throw ArgumentError('Groups are capped at $_maxGroupMembers members.');
     }
     final updated = _refreshGroupMemberProfiles(
-      group.copyWith(
+      base.copyWith(
         memberDeviceIds: [...active],
         removedDeviceIds: group.removedDeviceIds
             .where((deviceId) => !newMemberIds.contains(deviceId))
@@ -16703,7 +16789,7 @@ class MessengerController extends ChangeNotifier {
       ),
       contacts: members,
     );
-    _upsertGroup(updated);
+    await _commitGroupChange(updated);
     await _persist('Updated group ${updated.title}.');
     await _sendGroupMembershipUpdate(
       updated,
@@ -16729,7 +16815,12 @@ class MessengerController extends ChangeNotifier {
     if (!group.activeMemberDeviceIds.contains(memberDeviceId)) {
       return;
     }
-    final updated = _refreshGroupMemberProfiles(group).copyWith(
+    // A member account is removed as a whole.
+    if (group.accountOf(memberDeviceId) != null) {
+      await _removeAccountMember(group, memberDeviceId);
+      return;
+    }
+    final updated = _refreshGroupMemberProfiles(group.signedView).copyWith(
       adminDeviceIds: group.adminDeviceIds
           .where((deviceId) => deviceId != memberDeviceId)
           .toList(growable: false),
@@ -16743,7 +16834,7 @@ class MessengerController extends ChangeNotifier {
       membershipVersion: group.membershipVersion + 1,
       updatedAt: _now(),
     );
-    _upsertGroup(updated);
+    await _commitGroupChange(updated);
     await _persist('Removed a member from ${updated.title}.');
     await _sendGroupMembershipUpdate(
       updated,
@@ -16780,6 +16871,7 @@ class MessengerController extends ChangeNotifier {
       membershipVersion: group.membershipVersion + 1,
       updatedAt: _now(),
     );
+    // The leaver's own view: the group takes the leave from its message.
     _upsertGroup(updated);
     await _persist('Left group ${updated.title}.');
     await _sendGroupLeave(updated);
@@ -16842,6 +16934,12 @@ class MessengerController extends ChangeNotifier {
         'Ownership can only be transferred to an active member.',
       );
     }
+    if (group.memberAccounts.isNotEmpty) {
+      // The owner's account and its projection are tied to the owner device.
+      throw ArgumentError(
+        'Ownership cannot be transferred in a group with account members yet.',
+      );
+    }
     final previousOwner = me.deviceId;
     final adminIds = [
       previousOwner,
@@ -16865,7 +16963,7 @@ class MessengerController extends ChangeNotifier {
         updatedAt: _now(),
       ),
     );
-    _upsertGroup(updated);
+    await _commitGroupChange(updated);
     await _persist(
       'Transferred ownership of ${updated.title} to ${groupMemberLabel(newOwnerDeviceId)}.',
     );
@@ -16896,13 +16994,13 @@ class MessengerController extends ChangeNotifier {
     final formerActive = group.activeMemberDeviceIds.toList(growable: false);
     final now = _now();
     final updated = _refreshGroupMemberProfiles(
-      group.copyWith(
+      group.signedView.copyWith(
         dissolvedAt: now,
         membershipVersion: group.membershipVersion + 1,
         updatedAt: now,
       ),
     );
-    _upsertGroup(updated);
+    await _commitGroupChange(updated);
     await _persist('Deleted group ${updated.title} for everyone.');
     await _sendGroupMembershipUpdate(
       updated,
@@ -16930,6 +17028,11 @@ class MessengerController extends ChangeNotifier {
     if (!group.hasActiveMember(memberDeviceId)) {
       throw ArgumentError('Roles can only be assigned to active members.');
     }
+    // The role of a member account is the account's.
+    if (group.accountOf(memberDeviceId) != null) {
+      await _setAccountRole(group, memberDeviceId, role);
+      return;
+    }
 
     final adminIds = group.adminDeviceIds
         .where((deviceId) => deviceId != memberDeviceId)
@@ -16947,14 +17050,14 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final updated = _refreshGroupMemberProfiles(
-      group.copyWith(
+      group.signedView.copyWith(
         adminDeviceIds: adminIds,
         moderatorDeviceIds: moderatorIds,
         membershipVersion: group.membershipVersion + 1,
         updatedAt: _now(),
       ),
     );
-    _upsertGroup(updated);
+    await _commitGroupChange(updated);
     await _persist(
       'Updated ${groupMemberLabel(memberDeviceId)} in ${updated.title}.',
     );
@@ -18872,8 +18975,10 @@ class MessengerController extends ChangeNotifier {
     final payload = jsonEncode({
       'version': 1,
       'reason': reason,
-      'group': _groupForWire(profiledGroup),
+      'group': _groupForWire(_withProofAccounts(profiledGroup, historyProof)),
       'historyProof': ?historyProof,
+      if (profiledGroup.memberAccounts.isNotEmpty)
+        'lists': _listsPayloadFor(profiledGroup),
     });
     final now = _now();
     for (final deviceId in targetDeviceIds.toSet()) {
@@ -18882,8 +18987,10 @@ class MessengerController extends ChangeNotifier {
       }
       final contact = _groupMemberContact(profiledGroup, deviceId);
       if (contact == null) {
+        appendDebugLog('Group membership not sent to $deviceId: no contact');
         continue;
       }
+      appendDebugLog('Group membership ($reason) sent to $deviceId');
       final envelope = await _crypto.encryptPayloadEnvelope(
         kind: 'group_membership',
         messageId: _randomId('grpctl'),
@@ -19053,8 +19160,10 @@ class MessengerController extends ChangeNotifier {
       final payload = jsonEncode({
         'version': 1,
         'reason': entry.reason,
-        'group': _groupForWire(profiledGroup),
+        'group': _groupForWire(_withProofAccounts(profiledGroup, historyProof)),
         'historyProof': ?historyProof,
+        if (profiledGroup.memberAccounts.isNotEmpty)
+          'lists': _listsPayloadFor(profiledGroup),
       });
       final envelope = await _crypto.encryptPayloadEnvelope(
         kind: 'group_membership',
@@ -21613,6 +21722,9 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
 
+        // A device of a member account that its list has not introduced yet.
+        if (_isUnknownSibling(envelope)) throw const _SiblingNotKnownYet();
+
         if (envelope.kind == 'group_call_signal') {
           await _measureMatchedEnvelope(
             EnvelopeSampleKind.groupCall,
@@ -21846,7 +21958,11 @@ class MessengerController extends ChangeNotifier {
         // fetched again; the sender's session reset sends it afresh. Held,
         // it kept its relay lease for good: fetched and failed every
         // minute, and each time a reason to offer another session.
-        if (_canBecomeReadable(error)) {
+        if (error is _SiblingNotKnownYet) {
+          // Kept on this device (the lease goes) and read again when the
+          // account's list arrives.
+          if (_parkSiblingEnvelope(envelope)) parked++;
+        } else if (_canBecomeReadable(error)) {
           // A pre-key message ahead of its bundle, or one from a peer we hold
           // no session with: kept here, not on the relay's lease, and read
           // again when the peer's bundle arrives (see [_replayParked]).
@@ -21857,14 +21973,16 @@ class MessengerController extends ChangeNotifier {
         } else {
           failed++;
         }
-        recordError(
-          'receive',
-          'Dropped ${_boundedLogValue(envelope.kind)} '
-              '${_boundedLogValue(envelope.messageId)} from '
-              '${_shortId(envelope.senderDeviceId)}: '
-              '${_envelopeProcessingError(envelope.kind, error)}',
-          subject: envelope.senderDeviceId,
-        );
+        if (error is! _SiblingNotKnownYet) {
+          recordError(
+            'receive',
+            'Dropped ${_boundedLogValue(envelope.kind)} '
+                '${_boundedLogValue(envelope.messageId)} from '
+                '${_shortId(envelope.senderDeviceId)}: '
+                '${_envelopeProcessingError(envelope.kind, error)}',
+            subject: envelope.senderDeviceId,
+          );
+        }
       } finally {
         _inFlightEnvelopeIds.remove(envelope.messageId);
         final copies = _overlappingCopies.remove(envelope.messageId);
@@ -26749,11 +26867,66 @@ class MessengerController extends ChangeNotifier {
     if (me == null) {
       return;
     }
+    // Groups by account: the signed record decides. The wire copy must say
+    // the same as the proof beside it, and this device may be one of an
+    // account's devices that the projection does not name.
+    final accountsMode =
+        incoming.memberAccounts.isNotEmpty ||
+        (_groupById(incoming.groupId)?.memberAccounts.isNotEmpty ?? false);
+    var sentLists = const <AccountDeviceList>[];
+    var meListed = false;
+    if (accountsMode) {
+      final proofText = payload['historyProof'];
+      if (proofText is! String) return;
+      sentLists = _parseLists(payload['lists']);
+      try {
+        final proofGroup = GroupMembershipRecord.fromEvent(
+          GroupHistoryEvent.decode(proofText),
+        ).group;
+        if (!_sameSignedMembership(incoming, proofGroup)) return;
+      } catch (_) {
+        return;
+      }
+      meListed = await _isEffectiveSibling(incoming, sentLists);
+    }
     if (!incoming.memberDeviceIds.contains(me.deviceId) &&
-        !incoming.removedDeviceIds.contains(me.deviceId)) {
+        !incoming.removedDeviceIds.contains(me.deviceId) &&
+        !meListed) {
       return;
     }
     final existing = _groupById(incoming.groupId);
+    if (accountsMode && existing != null) {
+      // The history decides before anything is stored; a record that needs
+      // lists or earlier records waits for the next catch-up.
+      try {
+        final result = await _groupHistory.importMembership(
+          incoming.groupId,
+          payload['historyProof'] as String,
+          deviceLists: sentLists,
+        );
+        if (result == GroupMembershipImport.missingDeviceLists) {
+          _scheduleGroupHistorySync(
+            incoming.groupId,
+            sender.deviceId,
+            passOn: false,
+          );
+          return;
+        }
+      } catch (error) {
+        appendDebugLog('Group membership not accepted: $error');
+        _scheduleGroupHistorySync(
+          incoming.groupId,
+          sender.deviceId,
+          passOn: false,
+        );
+        return;
+      }
+      if (_groupById(incoming.groupId) == null) return;
+      // Two records on one parent: the owner's app resolves the fork.
+      if (await _groupHistory.hasConflict(incoming.groupId)) {
+        _scheduleOwnerWriter(incoming.groupId);
+      }
+    }
     if (existing == null) {
       final senderRole = incoming.roleFor(envelope.senderDeviceId);
       if (incoming.ownerDeviceId != envelope.senderDeviceId &&
@@ -26764,6 +26937,18 @@ class MessengerController extends ChangeNotifier {
       // removed us, or whose request was declined, cancelled or is open.
       if (!sender.canSendOutbound) {
         appendDebugLog('Ignored a new group from a contact not accepted.');
+        return;
+      }
+      // A group that already has account members is believed through its
+      // signed history, back to the owner's root.
+      if (accountsMode &&
+          !await _joinAccountsGroup(
+            incoming,
+            payload['historyProof'] as String,
+            sentLists,
+            sender,
+            meListed,
+          )) {
         return;
       }
     } else {
@@ -26807,6 +26992,7 @@ class MessengerController extends ChangeNotifier {
         return;
       }
       if (!profileUpdate &&
+          !accountsMode &&
           !_isAuthorizedGroupMembershipUpdate(
             existing: existing,
             incoming: incoming,
@@ -26866,12 +27052,29 @@ class MessengerController extends ChangeNotifier {
     await _persist('Updated group ${enriched.title}.');
     if (payload['historyProof'] is String) {
       try {
-        await _groupHistory.importMembership(
+        final result = await _groupHistory.importMembership(
           merged.groupId,
           payload['historyProof'] as String,
+          deviceLists: sentLists,
         );
+        if (accountsMode &&
+            existing == null &&
+            result == GroupMembershipImport.missingDeviceLists) {
+          await _dropProvisionalGroup(merged.groupId);
+          return;
+        }
       } catch (error) {
         appendDebugLog('Group history membership needs catch-up: $error');
+        // A new group in accounts mode is believed only through its proof.
+        if (accountsMode && existing == null) {
+          await _dropProvisionalGroup(merged.groupId);
+          return;
+        }
+      }
+      if (accountsMode) {
+        _persistPinnedLists();
+        _announceOwnDeviceList(onlyGroup: merged.groupId);
+        _scheduleOwnerWriter(merged.groupId);
       }
       _scheduleGroupHistorySync(merged.groupId, sender.deviceId, passOn: false);
     }
@@ -26928,26 +27131,37 @@ class MessengerController extends ChangeNotifier {
     if (groupId == null || groupId.isEmpty || groupId != existing.groupId) {
       return;
     }
+    // Membership may have changed while this was decrypted.
+    final current = _groupById(envelope.conversationId);
+    if (current == null) return;
     // Only members follow leaves; a device showing the group through
     // another of this account's devices takes membership from there.
-    if (!existing.activeMemberDeviceIds.contains(envelope.senderDeviceId) ||
-        !existing.hasActiveMember(me.deviceId)) {
+    if (!current.activeMemberDeviceIds.contains(envelope.senderDeviceId) ||
+        !current.hasActiveMember(me.deviceId)) {
       return;
     }
-    final updated = existing.copyWith(
-      adminDeviceIds: existing.adminDeviceIds
+    // In a group with account members a leave is a signed change: the
+    // owner's app writes the record (an account leaves as a whole), the
+    // other members wait for it.
+    if (current.memberAccounts.isNotEmpty) {
+      _reachability.noteAnySignal(sender.deviceId, at: envelope.createdAt);
+      _memberLeft(current, envelope.senderDeviceId, envelope.createdAt);
+      return;
+    }
+    final updated = current.copyWith(
+      adminDeviceIds: current.adminDeviceIds
           .where((deviceId) => deviceId != envelope.senderDeviceId)
           .toList(growable: false),
-      moderatorDeviceIds: existing.moderatorDeviceIds
+      moderatorDeviceIds: current.moderatorDeviceIds
           .where((deviceId) => deviceId != envelope.senderDeviceId)
           .toList(growable: false),
-      memberDeviceIds: existing.memberDeviceIds
+      memberDeviceIds: current.memberDeviceIds
           .where((deviceId) => deviceId != envelope.senderDeviceId)
           .toList(growable: false),
-      removedDeviceIds: [...existing.removedDeviceIds, envelope.senderDeviceId],
+      removedDeviceIds: [...current.removedDeviceIds, envelope.senderDeviceId],
       membershipVersion: max(
-        existing.membershipVersion + 1,
-        payload['membershipVersion'] as int? ?? existing.membershipVersion + 1,
+        current.membershipVersion + 1,
+        payload['membershipVersion'] as int? ?? current.membershipVersion + 1,
       ),
       updatedAt: envelope.createdAt,
     );
@@ -26984,6 +27198,13 @@ class MessengerController extends ChangeNotifier {
       contact: sender,
       envelope: envelope,
     );
+    // The sender may have been removed, or revoked, while this was decrypted.
+    final stillMembers = _groupById(envelope.conversationId);
+    if (stillMembers == null ||
+        !stillMembers.hasActiveMember(_snapshot.identity!.deviceId) ||
+        !stillMembers.hasActiveMember(envelope.senderDeviceId)) {
+      return;
+    }
     final payload = _crypto.decodeGroupMessagePayload(decoded);
     final historySupported =
         (jsonDecode(decoded) as Map)['groupHistoryVersion'] == 1;
@@ -30431,6 +30652,16 @@ class MessengerController extends ChangeNotifier {
     }
     // Still being signed: the send that follows carries its place.
     if (_groupMessagesBeingRecorded.contains(message.id)) return false;
+    // One device per member account gets it first (see _deferForGateway).
+    if (_deferForGateway(group, contact, message)) return true;
+    // Admitted by a record whose author was revoked since: nothing new goes
+    // there until the owner's record answers.
+    if (group.memberAccounts.isNotEmpty &&
+        (await _groupHistory.devicesAdmittedByRevoked(
+          group.groupId,
+        )).contains(contact.deviceId)) {
+      return true;
+    }
     _noteOutboundAttempt(contact.deviceId, message.id);
     // As stored now: its place in the signed history was added after the
     // caller took its copy.
@@ -31901,6 +32132,14 @@ class MessengerController extends ChangeNotifier {
     }
     final message = _groupMessageById(group.groupId, messageId);
     if (message == null || message.deleted) return false;
+    // Once any device of a member account has read it, nothing more goes to
+    // that member's other devices; the read reaches them by own-device sync.
+    // Only where the others get it by history too (until devices pass
+    // messages on, a live-only message must still reach every device).
+    if (message.groupHistoryEventId != null &&
+        accountHasRead(group, deviceId, message.recipientStates)) {
+      return false;
+    }
     return message.recipientStates[deviceId]?.awaitsRecipientAck ?? true;
   }
 
@@ -36319,7 +36558,9 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(conversations: conversations);
   }
 
-  void _upsertGroup(GroupRecord group) {
+  void _upsertGroup(GroupRecord given) {
+    // Member accounts' effective devices are resolved on every update.
+    final group = _resolveAccountsIn(given);
     final groups = List<GroupRecord>.from(_snapshot.groups);
     final index = groups.indexWhere(
       (candidate) => candidate.groupId == group.groupId,
@@ -36348,6 +36589,10 @@ class MessengerController extends ChangeNotifier {
       if (_groupShapeChanged(before, group)) _syncGroupStateToMirrors(group);
     }
     _snapshot = _snapshot.copyWith(groups: groups);
+    if (group.memberAccounts.isNotEmpty) _announceOnGroupChange(group);
+    if (_snapshot.parkedSiblingEnvelopes.isNotEmpty) {
+      _replaySiblingParked(group.groupId);
+    }
   }
 
   /// [gone] left the group (removed, or left): this device's messages no
@@ -37528,6 +37773,8 @@ class MessengerController extends ChangeNotifier {
     );
     await _saveSnapshotSilently(notify: true);
     _advertiseProfileToContacts();
+    // Groups this device is a member of learn that it is an account now.
+    _announceOwnDeviceList();
   }
 
   /// Signs a new device list ([change] edits the devices and revocations)
@@ -37561,6 +37808,7 @@ class MessengerController extends ChangeNotifier {
     _reconcileOwnDevices();
     await _saveSnapshotSilently(notify: true);
     _advertiseProfileToContacts();
+    _announceOwnDeviceList();
     return list;
   }
 
@@ -39515,6 +39763,7 @@ class MessengerController extends ChangeNotifier {
       // Contacts follow each step, so a later list stays within their step
       // limit.
       _advertiseProfileToContacts();
+      _announceOwnDeviceList();
       return;
     }
     // Only what adds something is merged (a higher version alone, or a
@@ -42323,6 +42572,7 @@ class MessengerController extends ChangeNotifier {
       ApplicationCapability.groupFileRelayV1,
       ApplicationCapability.multiRouteBlocksV1,
       ApplicationCapability.ownDeviceFilesV1,
+      ApplicationCapability.groupAccountsV1,
       ApplicationCapability.xmppCarrierV1,
       ApplicationCapability.telegramCarrierV1,
       ApplicationCapability.discordCarrierV1,
@@ -42814,8 +43064,11 @@ class MessengerController extends ChangeNotifier {
     var delivered = 0;
     var accepted = 0;
     var pending = 0;
-    // Members who left are not counted.
-    final states = message.recipientStates.values
+    // Members who left are not counted; an account is one member.
+    final states = foldAccountDeliveryStates(
+      _groupById(message.conversationId),
+      message.recipientStates,
+    ).values
         .where((state) => state != DeliveryState.canceled)
         .toList();
     if (states.isEmpty) return message.state.label;
@@ -43352,7 +43605,10 @@ class MessengerController extends ChangeNotifier {
         _clearOutboundAttempt(recipientDeviceId, message.id);
       }
       return message.copyWith(
-        state: _aggregateGroupDeliveryState(states),
+        state: _aggregateGroupDeliveryState(
+          states,
+          group: _groupById(groupId),
+        ),
         recipientStates: states,
       );
     }).toList();
@@ -43374,8 +43630,12 @@ class MessengerController extends ChangeNotifier {
   }
 
   DeliveryState _aggregateGroupDeliveryState(
-    Map<String, DeliveryState> recipientStates,
-  ) {
+    Map<String, DeliveryState> given, {
+    GroupRecord? group,
+  }) {
+    // A member account counts as delivered or read when any of its devices
+    // has it (M29): its devices fold into one state, the furthest.
+    final recipientStates = foldAccountDeliveryStates(group, given);
     if (recipientStates.isEmpty) {
       return DeliveryState.delivered;
     }
@@ -43999,6 +44259,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _clearGroupAccountState();
     _clearOwnServing();
     final receipts = _receiptDiagnostics;
     if (receipts != null) endReceiptDiagnostics(receipts);

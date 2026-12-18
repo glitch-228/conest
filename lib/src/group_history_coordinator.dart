@@ -4,6 +4,8 @@ import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'group_accounts.dart';
+import 'account/account_model.dart';
 import 'group_history_event.dart';
 import 'group_file_manifest.dart';
 import 'group_history_journal.dart';
@@ -25,7 +27,25 @@ class GroupHistoryCoordinator {
     required this.onMessage,
     required this.retainedMessages,
     this.onAttachment,
+    this.lists,
+    this.viewFor,
+    this.persistLists,
+    this.onEventImported,
   });
+
+  /// Told of each event that became durable in a group's journal.
+  final void Function(String groupId, GroupHistoryEvent event)?
+  onEventImported;
+
+  /// Saves the device lists durably (called before a membership record that
+  /// pins them is appended to the journal).
+  final Future<void> Function()? persistLists;
+
+  /// Device lists by digest (accounts mode), shared by every group, and the
+  /// per group view of the lists seen. Both belong to the controller, which
+  /// keeps them in the vault.
+  final PinnedListStore? lists;
+  final DeviceListView Function(String groupId)? viewFor;
 
   final VaultStore vault;
   final IdentityRecord Function() identity;
@@ -198,14 +218,36 @@ class GroupHistoryCoordinator {
     }
   }
 
+  /// Owners of groups this device is still joining (not stored yet): the
+  /// profile the invitation named, which the signed root must be anchored to.
+  final _ownerHints = <String, GroupMemberProfile>{};
+
+  void hintOwner(String id, GroupMemberProfile owner) {
+    while (_ownerHints.length >= 16 && !_ownerHints.containsKey(id)) {
+      _ownerHints.remove(_ownerHints.keys.first);
+    }
+    _ownerHints[id] = owner;
+  }
+
+  void dropOwnerHint(String id) => _ownerHints.remove(id);
+
+  /// Pulls the signed membership records (and device lists) of a group this
+  /// device is joining from [peer], which the invitation came from.
+  Future<int> pullMembership(String id, String peer) async {
+    if (_closed || !_ownerHints.containsKey(id)) return 0;
+    final replica = await _replica(id);
+    return replica.pullFrom(_wire(id).remote(peer), carrierDeviceId: peer);
+  }
+
   Future<GroupHistoryReplica> _openReplica(String id) async {
-    final snapshot = group(id);
+    final hinted = _ownerHints[id];
+    final snapshot = hinted == null ? group(id) : null;
     final journal = await vault.openGroupHistory(id);
     final retainedRoot = await journal.readMembershipPage(limit: 1);
     // A retained root is authenticated by this vault's encryption and was
     // validated at import. New groups anchor to their approved owner profile.
     final owner = retainedRoot.isEmpty
-        ? snapshot.memberProfileFor(snapshot.ownerDeviceId)
+        ? (hinted ?? snapshot!.memberProfileFor(snapshot.ownerDeviceId))
         : GroupMembershipRecord.fromEvent(
             retainedRoot.single,
           ).group.memberProfileFor(
@@ -223,6 +265,12 @@ class GroupHistoryCoordinator {
       groupId: id,
       localDeviceId: identity().deviceId,
       trustedOwner: owner!,
+      lists: lists,
+      view: viewFor?.call(id),
+      beforeAppend: persistLists,
+      onImported: onEventImported == null
+          ? null
+          : (event) => onEventImported!(id, event),
     );
   }
 
@@ -281,34 +329,67 @@ class GroupHistoryCoordinator {
   }
 
   Future<GroupHistoryEvent?> prepareMembership(
-    GroupRecord snapshot, {
+    GroupRecord given, {
     GroupHistoryVisibility? visibility,
-  }) => _write(snapshot.groupId, () async {
-    final replica = await _replica(snapshot.groupId);
+  }) => _write(given.groupId, () async {
+    // What is signed is the record as members hold it, never this device's
+    // resolved view with its effective siblings.
+    final base = given.signedView;
+    final replica = await _replica(base.groupId);
+    if (replica.behind) {
+      throw StateError('Waiting for the device lists of this group.');
+    }
     final history = replica.membership;
     final current = history.current;
+    // A fork is resolved by the owner alone, with a record that has every
+    // head as a parent (the group is frozen until then).
+    final fork = history.hasConflict;
     final me = identity();
-    if (history.hasConflict) {
+    if (fork && base.ownerDeviceId != me.deviceId) {
       throw StateError('Group membership conflict needs owner resolution.');
+    }
+    // An account that the previous record already holds is written with the
+    // boundary that record gave it and without the proof of its fold.
+    final snapshot = history.forNextRecord(base);
+    if (fork && snapshot.membershipVersion != history.nextVersion) {
+      throw StateError('The group changed meanwhile; try again.');
     }
     if (visibility != null && snapshot.ownerDeviceId != me.deviceId) {
       throw StateError('Only the group owner can change history visibility.');
     }
     if (current != null &&
         current.group.membershipVersion == snapshot.membershipVersion) {
+      // Someone else's record at this version is not the candidate's.
+      if ((snapshot.memberAccounts.isNotEmpty ||
+              current.group.memberAccounts.isNotEmpty) &&
+          !_sameMembership(history.groupOf(current), snapshot)) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
       return current.proof;
     }
-    if (current == null && snapshot.ownerDeviceId != me.deviceId) return null;
+    if (history.heads.isEmpty && snapshot.ownerDeviceId != me.deviceId) {
+      return null;
+    }
     final parents = history.heads;
     final checkpoints = <String, GroupHistoryCheckpoint>{};
-    final needsAdmissionBoundary = snapshot.activeMemberDeviceIds.any(
-      (device) => current?.admissions[device] == null,
-    );
-    final departedMembers = current == null
+    final needsAdmissionBoundary =
+        snapshot.activeMemberDeviceIds.any(
+          (device) => history.nextAdmission(device) == null,
+        ) ||
+        snapshot.memberAccounts.any(
+          (entry) =>
+              entry.admission == null && !history.holdsAccount(entry.accountId),
+        );
+    final departedMembers = parents.isEmpty
         ? const <String>{}
-        : current.group.activeMemberDeviceIds.toSet().difference(
-            snapshot.activeMemberDeviceIds.toSet(),
-          );
+        : {
+            ...history.activeInSomeHead.difference(
+              snapshot.activeMemberDeviceIds.toSet(),
+            ),
+            // Every author of an account that left, projected or not.
+            for (final held in history.headGroups)
+              ...await _authorsOfDepartedAccounts(replica, held, snapshot),
+          };
     // Admission and departure fences use signed author-sequence checkpoints,
     // never wall clocks. New admissions need a boundary for every author;
     // removals need at least the departing author's last retained event.
@@ -370,11 +451,15 @@ class GroupHistoryCoordinator {
         parents: parents,
         historyVisibility:
             visibility ??
-            current?.historyVisibility ??
+            (parents.isEmpty
+                ? null
+                : fork
+                ? history.mergedVisibility
+                : history.record(parents.first)?.historyVisibility) ??
             GroupHistoryVisibility.allRetained,
         admissions: {
           for (final device in snapshot.activeMemberDeviceIds)
-            device: current?.admissions[device],
+            device: history.nextAdmission(device),
         },
         checkpoints: checkpoints,
       ),
@@ -383,15 +468,124 @@ class GroupHistoryCoordinator {
     return proof;
   });
 
-  Future<void> importMembership(String id, String encoded) =>
-      _write(id, () async {
-        final proof = GroupHistoryEvent.decode(encoded);
-        final replica = await _replica(id);
-        if (await replica.importMembership(proof) ==
-            GroupMembershipImport.missingParents) {
-          throw StateError('Group history needs earlier membership records.');
+  /// Whether two groups name the same members, roles and account entries
+  /// (member profile details such as routes do not count).
+  static bool _sameMembership(GroupRecord a, GroupRecord b) {
+    bool same(Iterable<String> x, Iterable<String> y) {
+      final left = x.toSet();
+      final right = y.toSet();
+      return left.length == right.length && left.containsAll(right);
+    }
+
+    if (a.ownerDeviceId != b.ownerDeviceId ||
+        a.title != b.title ||
+        a.isDissolved != b.isDissolved ||
+        a.confirmNewDevices != b.confirmNewDevices ||
+        !same(a.activeMemberDeviceIds, b.activeMemberDeviceIds) ||
+        !same(a.removedDeviceIds, b.removedDeviceIds) ||
+        !same(a.adminDeviceIds, b.adminDeviceIds) ||
+        !same(a.moderatorDeviceIds, b.moderatorDeviceIds) ||
+        a.memberAccounts.length != b.memberAccounts.length) {
+      return false;
+    }
+    for (final entry in a.memberAccounts) {
+      final other = b.memberAccounts
+          .where((candidate) => candidate.accountId == entry.accountId)
+          .firstOrNull;
+      if (other == null ||
+          other.accountKeyBase64 != entry.accountKeyBase64 ||
+          other.role != entry.role ||
+          other.listDigest != entry.listDigest ||
+          other.listVersion != entry.listVersion ||
+          !same(other.approvedDeviceIds, entry.approvedDeviceIds) ||
+          !same(other.excludedDeviceIds, entry.excludedDeviceIds)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether the signed membership of [id] has competing heads.
+  Future<bool> hasConflict(String id) =>
+      _write(id, () async => (await _replica(id)).membership.hasConflict);
+
+  /// Devices that are members in some head of the signed membership of [id].
+  Future<Set<String>> membersOfHeads(String id) =>
+      _write(id, () async => (await _replica(id)).membership.activeInSomeHead);
+
+  /// The group the owner signs to resolve a fork of [id], or null.
+  Future<GroupRecord?> mergeCandidate(String id) =>
+      _write(id, () async => (await _replica(id)).membership.mergedHeads());
+
+  /// Devices admitted by a record whose author is revoked in the local view.
+  Future<Set<String>> devicesAdmittedByRevoked(String id) async =>
+      (await _replica(id)).admittedByRevoked();
+
+  /// Which of [ids] the journal of [id] holds.
+  Future<Set<String>> retainedIdsOf(String id, List<String> ids) async =>
+      ids.isEmpty ? <String>{} : (await _replica(id)).journal.retainedIds(ids);
+
+  /// The last event of [deviceId] this device holds in the history of [id]:
+  /// where a cutoff for a revoked device of this account can end.
+  Future<GroupHistoryEvent?> authorHeadOf(String id, String deviceId) async =>
+      (await _replica(id)).journal.authorHead(deviceId);
+
+  /// Whether the history of [id] lacks device lists its records pin (a
+  /// restart after a crash): a catch-up must fetch them before anything is
+  /// signed.
+  Future<bool> isBehind(String id) async => (await _replica(id)).behind;
+
+  /// The current signed membership record of [id], if any.
+  Future<GroupMembershipRecord?> currentMembership(String id) =>
+      _write(id, () async => (await _replica(id)).membership.current);
+
+  /// [deviceLists]: the lists the record pins (they travel beside the proof).
+  /// Missing lists are not an error: the caller parks the record.
+  Future<GroupMembershipImport> importMembership(
+    String id,
+    String encoded, {
+    List<AccountDeviceList> deviceLists = const [],
+  }) => _write(id, () async {
+    final proof = GroupHistoryEvent.decode(encoded);
+    final replica = await _replica(id);
+    for (final list in deviceLists.take(16)) {
+      replica.lists.put(list);
+    }
+    final result = await replica.importMembership(proof);
+    if (result == GroupMembershipImport.missingParents) {
+      throw StateError('Group history needs earlier membership records.');
+    }
+    return result;
+  });
+
+  Future<Set<String>> _authorsOfDepartedAccounts(
+    GroupHistoryReplica replica,
+    GroupRecord before,
+    GroupRecord after,
+  ) async {
+    final gone = {
+      for (final entry in before.memberAccounts)
+        if (!after.memberAccounts.any(
+          (held) => held.accountId == entry.accountId,
+        ))
+          entry.accountId,
+    };
+    if (gone.isEmpty) return const {};
+    final result = <String>{};
+    String? cursor;
+    while (true) {
+      final authors = await replica.journal.authors(after: cursor);
+      if (authors.isEmpty) break;
+      for (final author in authors) {
+        final head = await replica.journal.authorHead(author);
+        if (head != null && gone.contains(head.authorAccountId)) {
+          result.add(author);
         }
-      });
+      }
+      cursor = authors.last;
+    }
+    return result;
+  }
 
   /// [seenLamport]: the highest place this device has seen in the group
   /// from live messages not yet in its journal; the new event goes after
@@ -521,6 +715,58 @@ class GroupHistoryCoordinator {
     ),
   );
 
+  /// The mutations to weigh for [original]: every author's latest for a
+  /// message of a member account (any of its devices may change it), else the
+  /// author's own.
+  Future<List<GroupHistoryEvent>> _mutationsFor(
+    GroupHistoryReplica replica,
+    GroupRecord snapshot,
+    GroupHistoryEvent original,
+  ) =>
+      // An account that left since still counts for what it did before.
+      _accountIdsOf(snapshot).contains(original.authorAccountId) ||
+          replica.membership
+              .accountIdsAt(original.membershipId)
+              .contains(original.authorAccountId)
+      ? replica.journal.targetMutations(original.eventId)
+      : replica.journal.messageMutations(original);
+
+  /// The other devices of the member account that [deviceId] belongs to.
+  Set<String> _siblingIds(GroupRecord snapshot, String deviceId) {
+    final accountId = snapshot.memberProfileFor(deviceId)?.accountId;
+    if (accountId == null ||
+        !snapshot.memberAccounts.any((e) => e.accountId == accountId)) {
+      return const {};
+    }
+    return {
+      for (final id in snapshot.activeMemberDeviceIds)
+        if (snapshot.memberProfileFor(id)?.accountId == accountId) id,
+    };
+  }
+
+  bool _ownAccountSibling(GroupRecord snapshot, String senderDeviceId) =>
+      senderDeviceId != identity().deviceId &&
+      _siblingIds(snapshot, identity().deviceId).contains(senderDeviceId);
+
+  Set<String> _accountIdsOf(GroupRecord snapshot) => {
+    for (final entry in snapshot.memberAccounts) entry.accountId,
+  };
+
+  /// The projection of [original] with [mutations], each judged by the
+  /// accounts of the record it names (see [GroupMessageProjection.reduce]).
+  GroupMessageProjection? _reduce(
+    GroupHistoryReplica replica,
+    GroupHistoryEvent original,
+    Iterable<GroupHistoryEvent> mutations,
+  ) {
+    final history = replica.membership;
+    return GroupMessageProjection.reduce(
+      original,
+      mutations,
+      accountIdsAt: (event) => history.accountIdsAt(event.membershipId),
+    );
+  }
+
   Future<void> mutateMessage(
     GroupRecord snapshot,
     ChatMessage message, {
@@ -530,8 +776,8 @@ class GroupHistoryCoordinator {
     if (snapshot.localRemovedAt != null ||
         !snapshot.hasActiveMember(identity().deviceId) ||
         message.conversationId != snapshot.groupId ||
-        message.senderDeviceId != identity().deviceId ||
-        !message.outbound ||
+        !(message.outbound && message.senderDeviceId == identity().deviceId ||
+            _ownAccountSibling(snapshot, message.senderDeviceId)) ||
         message.hasAttachment ||
         message.groupFile != null ||
         message.deleted) {
@@ -543,7 +789,9 @@ class GroupHistoryCoordinator {
       throw ArgumentError('The edited message cannot be empty.');
     }
     // Only the original author may sign retained pre-upgrade outgoing text.
-    await recordOutgoing(snapshot, message);
+    if (message.senderDeviceId == identity().deviceId) {
+      await recordOutgoing(snapshot, message);
+    }
     await _write(snapshot.groupId, () async {
       final current = group(snapshot.groupId);
       if (current.localRemovedAt != null ||
@@ -559,9 +807,10 @@ class GroupHistoryCoordinator {
       if (original == null || membership == null) {
         throw StateError('Waiting for signed group history.');
       }
-      final projected = GroupMessageProjection.reduce(
+      final projected = _reduce(
+        replica,
         original,
-        await replica.journal.messageMutations(original),
+        await _mutationsFor(replica, current, original),
       );
       if (projected == null || projected.deleted) {
         throw StateError('This message has already been deleted.');
@@ -614,13 +863,18 @@ class GroupHistoryCoordinator {
       if (original == null || membership == null) {
         throw StateError('Waiting for signed group history.');
       }
-      final projection = GroupMessageProjection.reduce(
+      final projection = _reduce(
+        replica,
         original,
         await replica.journal.messageMutations(original),
       );
+      // One reaction per account: it is mine if any of my devices set it.
+      final mine = {
+        identity().deviceId,
+        ..._siblingIds(current, identity().deviceId),
+      };
       final active =
-          projection?.reactions[trimmed]?.contains(identity().deviceId) ??
-          false;
+          projection?.reactions[trimmed]?.any(mine.contains) ?? false;
       final reaction = await _sign(
         replica.journal,
         groupId: snapshot.groupId,
@@ -811,7 +1065,7 @@ class GroupHistoryCoordinator {
     GroupHistoryEvent original, {
     bool requireMutation = false,
   }) async {
-    final mutations = await replica.journal.messageMutations(original);
+    final mutations = await _mutationsFor(replica, group(id), original);
     if (requireMutation && mutations.isEmpty) return;
     if (!await replica.membership.canReceive(
       original,
@@ -830,7 +1084,7 @@ class GroupHistoryCoordinator {
     }
     // Recheck local removal after asynchronous journal/authorization reads.
     if (_closed || group(id).localRemovedAt != null) return;
-    final projection = GroupMessageProjection.reduce(original, permitted);
+    final projection = _reduce(replica, original, permitted);
     if (projection != null) {
       onMessage(id, projection);
     }

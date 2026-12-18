@@ -6,6 +6,7 @@ void registerMessengerControllerShard01() {
   _xmppControllerTests();
   _telegramControllerTests();
   _discordControllerTests();
+  _groupAccountsControllerTests();
   test(
     'Android bootstrap requires balanced power to observe a running Iroh adapter',
     () async {
