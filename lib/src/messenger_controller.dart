@@ -29171,7 +29171,11 @@ class MessengerController extends ChangeNotifier {
         try {
           envelope = await _encryptQueuedPayload(contact, payload);
         } catch (_) {
-          if (_settingsWithdrawn(entry, settingsEpoch)) continue;
+          if (_settingsWithdrawn(entry, settingsEpoch) ||
+              (sync && (_liveSyncHeld ||
+                  !_snapshot.pendingAckDeliveries.contains(entry)))) {
+            continue;
+          }
           // Counts as an attempt so an entry that can never be encrypted
           // (for example too large for a session) eventually stops.
           _enqueuePendingAckDelivery(
@@ -29217,7 +29221,11 @@ class MessengerController extends ChangeNotifier {
           acknowledgedMessageId: entry.acknowledgedMessageId,
         );
       }
-      if (_settingsWithdrawn(entry, settingsEpoch) || (sync && _liveSyncHeld)) {
+      if (_settingsWithdrawn(entry, settingsEpoch) ||
+          (sync && (_liveSyncHeld ||
+              !_snapshot.pendingAckDeliveries.contains(entry) ||
+              _contactByDeviceId(entry.targetDeviceId) != contact ||
+              !contact.ownDevice || isOwnDeviceUnconfirmed(contact)))) {
         continue;
       }
       _enqueuePendingAckDelivery(
