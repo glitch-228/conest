@@ -465,6 +465,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     // No wait for a turn here: sealed (if it is not yet) right before the
     // send.
     final wire = await envelope.sealedBytes();
+    envelope.beforeHandoff?.call();
     try {
       final hintedAttempt = _bridge.sendEnvelope(
         remoteEndpointId: endpoint,
@@ -477,6 +478,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
           : hintedAttempt.timeout(_irohDirectHintAttemptTimeout));
     } catch (error) {
       if (mayRetry != null && !mayRetry()) rethrow;
+      envelope.beforeHandoff?.call();
       // A network handoff can leave signed direct hints stale, and endpoint
       // discovery itself can briefly race a relay/NAT update. Retry once
       // without hints so built-in discovery/relay fallback can select the
@@ -532,6 +534,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   }) {
     final operation = TransportEnvelope(
       id: '${range.attachmentId}:${range.offset}',
+      beforeHandoff: range.beforeHandoff,
       recipientDeviceId: peer.deviceId,
       bytes: _encodeIrohAttachmentRangeFrame(range),
       createdAt: DateTime.now().toUtc(),

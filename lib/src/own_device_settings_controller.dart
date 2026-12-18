@@ -12,10 +12,15 @@ extension OwnDeviceSettingsController on MessengerController {
 
   void _withdrawQueuedSettings() {
     _settingsShareEpoch++;
+    // A session reset can replay accepted controls for 30 minutes. Never
+    // restore an earlier opt-in after settings sharing has been turned off.
+    for (final recent in _recentControls.values) {
+      recent.removeWhere((item) => _isQueuedSettingsBundle(item.$1));
+    }
     final pending = _snapshot.pendingAckDeliveries;
     final retained = pending.where((entry) {
       if (!_isQueuedSettingsBundle(entry)) return true;
-      _activeSyncRetryEntries.remove(entry);
+      _invalidateSyncEntry(entry);
       return false;
     }).toList();
     if (retained.length != pending.length) {

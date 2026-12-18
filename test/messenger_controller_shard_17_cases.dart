@@ -1,6 +1,87 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard17() {
+  for (final accepted in [false, true]) {
+    test(
+      accepted
+          ? 'sync handoff after opt-out cannot repopulate the reset cache'
+          : 'sync handoff rejects a superseded retry and purges cached settings',
+      () async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        late TransportRegistry registry;
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          ratchetEngine: FakeRatchetEngine(),
+          transportRegistryFactory: (identity) async {
+            registry = (await network.registry(identity))!;
+            return registry;
+          },
+        );
+        addTearDown(alice.dispose);
+        final phone = await _createController(
+          relayClient: relay,
+          displayName: 'Phone',
+          ratchetEngine: FakeRatchetEngine(),
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(phone.dispose);
+        await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+        await alice.startLinkFromQrCode(await phone.startLinkAsNewDevice());
+        await _waitForIroh(
+          () => phone.linkCode != null && alice.linkCode != null,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        final id = phone.identity!.deviceId;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.linkState == LinkState.linked &&
+              alice.ownDevices.any((d) => d.deviceId == id);
+        });
+
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.setShareSettings(true);
+        final heldId = alice.pendingAckDeliveriesForTesting.singleWhere(
+          (entry) => entry.targetDeviceId == id &&
+              (entry.payload?.plaintext.contains('"type":"settings"') ?? false),
+        ).acknowledgedMessageId;
+        final adapter = _HeldSyncAdapter(heldId, accepted);
+        final original = registry.adapterFor(TransportKind.iroh)!;
+        registry.register(adapter);
+        addTearDown(() {
+          if (!adapter.release.isCompleted) adapter.release.complete();
+          registry.register(original);
+        });
+        final done = Completer<void>();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await adapter.entered.future.timeout(const Duration(seconds: 5));
+        alice.onOwnSyncRetryPassDoneForTesting = () {
+          if (!done.isCompleted) done.complete();
+        };
+        if (accepted) {
+          await alice.setShareSettings(false);
+        } else {
+          alice.queueOwnSyncForTesting(id, {
+            'type': 'settings',
+            'values': {'storageReserveEnabled': false},
+          });
+          await _waitForIroh(() => alice.recentSettingsForTesting(id) == 1);
+        }
+        adapter.release.complete();
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(adapter.stored.contains(heldId), accepted);
+        if (!accepted) {
+          expect(alice.recentSettingsForTesting(id), 1);
+          await alice.setShareSettings(false);
+        }
+        expect(alice.recentSettingsForTesting(id), 0);
+      },
+    );
+  }
+
   group('nightly.12 unified envelope outbox', () {
     test(
       'deleting a message while peer is offline queues for retry and delivers '
@@ -2091,4 +2172,29 @@ void registerMessengerControllerShard17() {
       );
     });
   });
+}
+
+class _HeldSyncAdapter extends _KeepingAdapter {
+  _HeldSyncAdapter(this.heldId, this.afterHandoff)
+    : super(kind: TransportKind.iroh, path: TransportPathKind.direct);
+
+  final String heldId;
+  final bool afterHandoff;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<DeliveryReceipt> sendEnvelope({
+    required TransportPeer peer,
+    required RouteCandidate route,
+    required TransportEnvelope envelope,
+  }) async {
+    if (envelope.id == heldId) {
+      if (afterHandoff) envelope.beforeHandoff?.call();
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    }
+    if (envelope.id != heldId || !afterHandoff) envelope.beforeHandoff?.call();
+    return super.sendEnvelope(peer: peer, route: route, envelope: envelope);
+  }
 }

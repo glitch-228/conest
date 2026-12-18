@@ -367,12 +367,14 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
       if (channel != null) {
         await paced(() async {
           await realize();
+          envelope.beforeHandoff?.call();
           await channel.sendFrame(address, frames[index], transactionId);
         });
         continue;
       }
       Future<void> send() async {
         await realize();
+        envelope.beforeHandoff?.call();
         return client!.sendToDevice(matrixCarrierEventType, {
           address.userId: {address.deviceId: frames[index]},
         }, transactionId: transactionId);

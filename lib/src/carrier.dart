@@ -721,6 +721,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           guarded(() async {
             // The turn has come: seal now, not before the wait.
             await realize();
+            envelope.beforeHandoff?.call();
             return channel.sendTrackedFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),
@@ -750,6 +751,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           timeLeft: timeLeft(),
           guarded(() async {
             await realize();
+            envelope.beforeHandoff?.call();
             return (channel as InboxCarrierChannel).sendInboxFrame(
               address,
               frames[index],
@@ -761,15 +763,18 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
       } else {
         await _paced(
           guarded(() async {
-            if (channel is LazyFrameCarrierChannel && !realFrames) {
+            if (channel is LazyFrameCarrierChannel &&
+                (!realFrames || envelope.beforeHandoff != null)) {
               // The channel seals after its own waits (connection, login).
               final index0 = index;
               return channel.sendFrameLazy(address, () async {
                 await realize();
+                envelope.beforeHandoff?.call();
                 return frames[index0];
               });
             }
             await realize();
+            envelope.beforeHandoff?.call();
             return channel.sendFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),

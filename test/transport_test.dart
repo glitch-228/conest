@@ -348,6 +348,65 @@ void main() {
     },
   );
 
+  test('Iroh checks a block before the first native send', () async {
+    final bridge = _FakeIrohBridge(endpointId: 'endpoint-peer');
+    final adapter = IrohTransportAdapter(
+      bridge: bridge,
+      secretKeySeed: Uint8List(32),
+      relayEnabled: true,
+      expectedEndpointId: 'endpoint-peer',
+    );
+    await adapter.start();
+    addTearDown(adapter.stop);
+    await expectLater(
+      adapter.sendAttachmentRange(
+        peer: peer,
+        route: _route(TransportKind.iroh, TransportPathKind.direct),
+        range: AttachmentRange(
+          attachmentId: 'attachment-1',
+          offset: 0,
+          bytes: Uint8List(1),
+          sha256Base64: base64Encode(Uint8List(32)),
+          beforeHandoff: () => throw const TransportSendCancelled('Paused'),
+        ),
+      ),
+      throwsA(isA<TransportSendCancelled>()),
+    );
+    expect(bridge.sendCalls, 0);
+  });
+
+  test('Iroh rechecks a sync update before the endpoint retry', () async {
+    final bridge = _FakeIrohBridge(endpointId: 'endpoint-peer')
+      ..failFirstSend = true;
+    final adapter = IrohTransportAdapter(
+      bridge: bridge,
+      secretKeySeed: Uint8List(32),
+      relayEnabled: true,
+      expectedEndpointId: 'endpoint-peer',
+    );
+    await adapter.start();
+    addTearDown(adapter.stop);
+    await expectLater(
+      adapter.sendEnvelope(
+        peer: peer,
+        route: _route(TransportKind.iroh, TransportPathKind.direct),
+        envelope: TransportEnvelope(
+          id: 'sync',
+          recipientDeviceId: peer.deviceId,
+          bytes: Uint8List(1),
+          createdAt: DateTime.utc(2026),
+          beforeHandoff: () {
+            if (bridge.sendCalls != 0) {
+              throw const TransportSendCancelled('Replaced');
+            }
+          },
+        ),
+      ),
+      throwsA(isA<TransportSendCancelled>()),
+    );
+    expect(bridge.sendCalls, 1);
+  });
+
   test('Iroh startup rejects an endpoint identity mismatch', () async {
     final bridge = _FakeIrohBridge(endpointId: 'unexpected');
     final adapter = IrohTransportAdapter(

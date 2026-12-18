@@ -12758,6 +12758,9 @@ class MessengerController extends ChangeNotifier {
     _errorHistory = null;
     _parkedOwnSync.clear();
     _clearOwnServing();
+    _sendingSync.clear();
+    _activeSyncRetryEntries.clear();
+    _recentControls.clear();
     _fastSyncUntil = null;
     _peerCold.clear();
     _peerColdGone.clear();
@@ -23493,6 +23496,13 @@ class MessengerController extends ChangeNotifier {
         !state.paused &&
         (!state.servesOwnDevice ||
             _mayContinueOwnFile(requester, authorizedList));
+    void beforeBlockHandoff() {
+      if (!stillActive() || (state.servesOwnDevice && turn?.reserved != true)) {
+        throw const TransportSendCancelled('File block no longer active.');
+      }
+      turn?.handedOff = true;
+    }
+
     // A file served to an own device is not a transfer of this one: its
     // state is not shown or changed by the serving.
     void setSession(TransferState to, {String? error}) {
@@ -23646,7 +23656,7 @@ class MessengerController extends ChangeNotifier {
         hash: digestBytes,
         ciphertext: packedChunk,
       );
-      turn?.handedOff = true;
+      beforeBlockHandoff();
       var ok = await binaryLanChannel!.putAttachmentBlock(
         host: binaryLanEndpoint!.host,
         port: binaryLanEndpoint.port,
@@ -23660,7 +23670,7 @@ class MessengerController extends ChangeNotifier {
         // handoff/socket churn without forcing the receiver to wait for its
         // conservative 30-second durable-range timer.
         await Future<void>.delayed(const Duration(milliseconds: 250));
-        if (!stillActive()) return false;
+        beforeBlockHandoff();
         ok = await binaryLanChannel.putAttachmentBlock(
           host: binaryLanEndpoint.host,
           port: binaryLanEndpoint.port,
@@ -23705,13 +23715,9 @@ class MessengerController extends ChangeNotifier {
       try {
         final receipt = await _deliverIrohAttachmentRange(
           contact: requester,
-          beginAttempt: () {
-            if (!stillActive()) return false;
-            turn?.handedOff = true;
-            return true;
-          },
+          beginAttempt: stillActive,
           range: AttachmentRange(
-            mayRetry: stillActive,
+            beforeHandoff: beforeBlockHandoff,
             attachmentId: attachmentId,
             offset: index * state.descriptor.chunkSize,
             bytes: packedChunk,
@@ -23883,7 +23889,7 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
-      turn?.handedOff = true;
+      beforeBlockHandoff();
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -23939,9 +23945,9 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     try {
-      turn?.handedOff = true;
       final deliveredVia = await _deliverToContact(
         contact: requester,
+        beforeHandoff: beforeBlockHandoff,
         recipientDeviceId: requester.deviceId,
         envelope: envelope,
         allowRelayedPaths: !state.requiresLan || allowLargeIrohRelay,
@@ -28849,6 +28855,60 @@ class MessengerController extends ChangeNotifier {
   final Set<PendingAckDelivery> _activeSyncRetryEntries = {};
   int _activeSyncRetryPasses = 0;
 
+  // A first attempt can also wait behind a limiter while a newer update
+  // replaces it. Track only live sends, independently of retry pass lifetime.
+  final _sendingSync = Set<PendingAckDelivery>.identity();
+
+  void _invalidateSyncEntry(PendingAckDelivery entry) {
+    _activeSyncRetryEntries.remove(entry);
+    _sendingSync.remove(entry);
+  }
+
+  Future<void> _deliverQueuedSync(
+    ContactRecord contact,
+    PendingAckDelivery entry,
+    RelayEnvelope envelope,
+    int settingsEpoch, {
+    bool allowPausedRefusal = false,
+  }) async {
+    // Decode at most once per attempt, even on a many-frame carrier.
+    final type = _queuedSyncEvent(entry)?['type'];
+    final mayReportPause = allowPausedRefusal && type == 'history_wait';
+    bool withdrawn() =>
+        type == 'settings' &&
+        (settingsEpoch != _settingsShareEpoch ||
+            identity?.connectivity.sharesOwnDeviceSettings != true);
+    _sendingSync.add(entry);
+    try {
+      await _deliverToContact(
+        contact: contact,
+        recipientDeviceId: contact.deviceId,
+        envelope: envelope,
+        beforeHandoff: () {
+          final current = _contactByDeviceId(contact.deviceId);
+          if (_disposed ||
+              !_sendingSync.contains(entry) ||
+              withdrawn() ||
+              (_liveSyncHeld && !mayReportPause) ||
+              !_syncTrafficAllowed(type) ||
+              current == null ||
+              !current.ownDevice ||
+              !current.canSendOutbound ||
+              !_sameKeys(current, contact) ||
+              isOwnDeviceUnconfirmed(current)) {
+            throw const TransportSendCancelled('Sync update no longer valid.');
+          }
+        },
+      );
+      // Withdrawal can race completion even after the last byte went out.
+      if (_sendingSync.contains(entry) && !withdrawn()) {
+        _rememberAcceptedControl(entry);
+      }
+    } finally {
+      _sendingSync.remove(entry);
+    }
+  }
+
   void _enqueuePendingAckDelivery(PendingAckDelivery entry) {
     final filtered =
         _snapshot.pendingAckDeliveries
@@ -28858,7 +28918,7 @@ class MessengerController extends ChangeNotifier {
                   existing.acknowledgedMessageId ==
                       entry.acknowledgedMessageId &&
                   existing.kind == entry.kind;
-              if (replaced) _activeSyncRetryEntries.remove(existing);
+              if (replaced) _invalidateSyncEntry(existing);
               return !replaced;
             })
             .toList(growable: true)
@@ -28903,7 +28963,7 @@ class MessengerController extends ChangeNotifier {
     // sent again (its session is gone): it goes, the sender resends.
     final withoutStale = _snapshot.pendingAckDeliveries.where((entry) {
       if (!_isStaleSessionCiphertext(entry)) return true;
-      _activeSyncRetryEntries.remove(entry);
+      _invalidateSyncEntry(entry);
       return false;
     }).toList();
     if (withoutStale.length != _snapshot.pendingAckDeliveries.length) {
@@ -28924,7 +28984,7 @@ class MessengerController extends ChangeNotifier {
             // Corrupt and legacy controls are both unsafe to replay.
           }
           changed = true;
-          _activeSyncRetryEntries.remove(entry);
+          _invalidateSyncEntry(entry);
           return entry.copyWith(requiresPeerUpdate: true);
         })
         .toList(growable: false);
@@ -28947,7 +29007,7 @@ class MessengerController extends ChangeNotifier {
               entry.targetDeviceId == targetDeviceId &&
               entry.acknowledgedMessageId == acknowledgedMessageId &&
               entry.kind == kind;
-          if (removed) _activeSyncRetryEntries.remove(entry);
+          if (removed) _invalidateSyncEntry(entry);
           return !removed;
         })
         .toList(growable: false);
@@ -29024,12 +29084,22 @@ class MessengerController extends ChangeNotifier {
     }
     _enqueuePendingAckDelivery(entry);
     try {
-      await _deliverToContact(
-        contact: contact,
-        recipientDeviceId: contact.deviceId,
-        envelope: envelope,
-      );
-      _rememberAcceptedControl(entry);
+      if (kind == PendingAckKind.accountSync) {
+        await _deliverQueuedSync(
+          contact,
+          entry,
+          envelope,
+          settingsEpoch,
+          allowPausedRefusal: _liveSyncHeld,
+        );
+      } else {
+        await _deliverToContact(
+          contact: contact,
+          recipientDeviceId: contact.deviceId,
+          envelope: envelope,
+        );
+        _rememberAcceptedControl(entry);
+      }
       _clearPendingAckDelivery(
         targetDeviceId: contact.deviceId,
         acknowledgedMessageId: envelope.messageId,
@@ -29293,12 +29363,16 @@ class MessengerController extends ChangeNotifier {
         );
         _enqueuePendingAckDelivery(attempted);
         try {
-          await _deliverToContact(
-            contact: contact,
-            recipientDeviceId: contact.deviceId,
-            envelope: envelope,
-          );
-          _rememberAcceptedControl(entry);
+          if (sync) {
+            await _deliverQueuedSync(contact, attempted, envelope, settingsEpoch);
+          } else {
+            await _deliverToContact(
+              contact: contact,
+              recipientDeviceId: contact.deviceId,
+              envelope: envelope,
+            );
+            _rememberAcceptedControl(entry);
+          }
           if (!sync || _activeSyncRetryEntries.contains(attempted)) {
             _clearPendingAckDelivery(
               targetDeviceId: entry.targetDeviceId,
@@ -29307,6 +29381,9 @@ class MessengerController extends ChangeNotifier {
               expected: sync ? attempted : null,
             );
           }
+        } on TransportSendCancelled {
+          // A local cancellation says nothing about reachability.
+          continue;
         } catch (_) {
           // Stays queued.
           if (sync) unreachableOwnDevices.add(entry.targetDeviceId);
@@ -32230,6 +32307,7 @@ class MessengerController extends ChangeNotifier {
     // A retry that leaves out the stores holding the message: finding no
     // other route to try is no error to report.
     bool quietWithoutOtherRoute = false,
+    void Function()? beforeHandoff,
   }) async {
     // Nothing is allocated or timed on the normal path without a failure.
     final receiptFailure = _receiptFailedAt[recipientDeviceId];
@@ -32342,6 +32420,7 @@ class MessengerController extends ChangeNotifier {
       try {
         final endpoint = await _deliverAcrossRoutes(
           routes: untried,
+          beforeHandoff: beforeHandoff,
           recipientDeviceId: recipientDeviceId,
           envelope: envelope,
         );
@@ -32389,6 +32468,7 @@ class MessengerController extends ChangeNotifier {
           contact: contact,
           envelope: envelope,
           policies: registryPolicies,
+          beforeHandoff: beforeHandoff,
           allowRelay: allowRelayedPaths,
           skipRouteIds: suspectsToo
               ? excludeRouteKeys
@@ -33374,6 +33454,7 @@ class MessengerController extends ChangeNotifier {
     required Map<TransportKind, TransportPolicy> policies,
     bool allowRelay = true,
     Set<String> skipRouteIds = const {},
+    void Function()? beforeHandoff,
   }) async {
     final registry = _transportRegistry;
     final global = _snapshot.identity?.connectivity;
@@ -33393,6 +33474,7 @@ class MessengerController extends ChangeNotifier {
         // as big as the sealed one can be (admission counts on it); the
         // adapter asks for the sealed bytes when its turn has come.
         bytes: Uint8List.fromList(utf8.encode(jsonEncode(envelope.toJson()))),
+        beforeHandoff: beforeHandoff,
         sealIsStale: () => envelope.lazy?.isStale ?? false,
         seal: envelope.lazy == null
             ? null
@@ -33468,6 +33550,8 @@ class MessengerController extends ChangeNotifier {
           lastError = StateError(
             'Iroh route ${route.label} rejected attachment range.',
           );
+        } on TransportSendCancelled {
+          return null;
         } catch (error) {
           lastError = error;
           appendDebugLog(
@@ -34318,6 +34402,7 @@ class MessengerController extends ChangeNotifier {
     Duration? lanTimeout,
     Duration? directInternetTimeout,
     Duration? relayTimeout,
+    void Function()? beforeHandoff,
   }) async {
     Object? lastError;
     for (final route in routes) {
@@ -34332,6 +34417,7 @@ class MessengerController extends ChangeNotifier {
         // Sealed here, right before the store: the checks above and the
         // earlier routes are behind it (see [RelayEnvelope.lazy]).
         final onTheWire = await envelope.sealed();
+        beforeHandoff?.call();
         final stored = await _relayClient.storeEnvelope(
           host: route.host,
           port: route.port,
@@ -34358,6 +34444,8 @@ class MessengerController extends ChangeNotifier {
           route,
           error: 'Route did not accept store.',
         );
+      } on TransportSendCancelled {
+        rethrow;
       } catch (error) {
         _routeHealthTracker.recordFailure(route, error: error.toString());
         lastError = error;
@@ -37057,6 +37145,13 @@ class MessengerController extends ChangeNotifier {
     if (recent.length > 32) recent.removeRange(0, recent.length - 32);
   }
 
+  @visibleForTesting
+  int recentSettingsForTesting(String deviceId) =>
+      _recentControls[deviceId]
+          ?.where((item) => _isQueuedSettingsBundle(item.$1))
+          .length ??
+      0;
+
   void _resendRecentControls(ContactRecord peer) {
     final recent = _recentControls.remove(peer.deviceId);
     if (recent == null) return;
@@ -39641,6 +39736,11 @@ class MessengerController extends ChangeNotifier {
           _ => false,
         };
     for (final device in devices) {
+      if (event['type'] == 'settings') {
+        _recentControls[device.deviceId]?.removeWhere(
+          (item) => _isQueuedSettingsBundle(item.$1),
+        );
+      }
       final forDevice = <(PendingAckDelivery, bool)>[];
       final kept = <PendingAckDelivery>[];
       for (final entry in _snapshot.pendingAckDeliveries) {
@@ -39655,7 +39755,7 @@ class MessengerController extends ChangeNotifier {
             queued['type'] == 'sent' || queued['type'] == 'rx',
           ));
         } else {
-          _activeSyncRetryEntries.remove(entry);
+          _invalidateSyncEntry(entry);
         }
       }
       // Room for the new one: receipts and read marks go before sent
@@ -39680,7 +39780,7 @@ class MessengerController extends ChangeNotifier {
           });
         final dropped = order.take(excess).map((e) => e.$1).toSet();
         for (final entry in dropped) {
-          _activeSyncRetryEntries.remove(entry);
+          _invalidateSyncEntry(entry);
         }
         forDevice.removeWhere((e) => dropped.contains(e.$1));
       }
@@ -39823,6 +39923,8 @@ class MessengerController extends ChangeNotifier {
           !mapEquals(_sharedSettingsOf(before), _sharedSettingsOf(after)));
 
   void _tellSharedSettings(GlobalConnectivityPreferences prefs) {
+    // Older bundles may still be encrypting before they enter the queue.
+    _settingsShareEpoch++;
     _syncToOwnDevices({
       'type': 'settings',
       'at': prefs.settingsChangedAt!.toIso8601String(),
@@ -44002,6 +44104,8 @@ class MessengerController extends ChangeNotifier {
   @override
   void dispose() {
     _clearOwnServing();
+    _sendingSync.clear();
+    _recentControls.clear();
     final receipts = _receiptDiagnostics;
     if (receipts != null) endReceiptDiagnostics(receipts);
     final trace = _nostrRouteDiagnostics;
