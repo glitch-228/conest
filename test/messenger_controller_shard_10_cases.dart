@@ -935,6 +935,7 @@ void registerMessengerControllerShard10() {
       linkedPair({
         PlatformBridge? phoneBridge,
         VaultStore? aliceVault,
+        EnergyPolicy? aliceEnergyPolicy,
         bool Function()? aliceStopped,
       }) async {
         final network = _InProcessIrohNetwork();
@@ -951,6 +952,7 @@ void registerMessengerControllerShard10() {
             nowProvider: () => now,
             platformBridge: bridge,
             vaultStore: name == 'Alice' ? aliceVault : null,
+            energyPolicy: name == 'Alice' ? aliceEnergyPolicy : null,
           );
           addTearDown(() async {
             if (name != 'Alice' || aliceStopped?.call() != true) {
@@ -2017,6 +2019,47 @@ void registerMessengerControllerShard10() {
           alice.onOwnSyncRetrySendForTesting = null;
         },
       );
+
+      test('cold background history retries wait while live updates continue', () async {
+        final power = _MutablePower(
+          const PowerState(hasBattery: true, charging: false),
+        );
+        final energy = EnergyPolicy(source: power, isPhone: false);
+        final (alice, _, phone, network, relay, _) = await linkedPair(
+          aliceEnergyPolicy: energy,
+        );
+        final device = phone.identity!.deviceId;
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!,
+        ));
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == device;
+        alice.queueOwnSyncForTesting(device, {'type': 'history_page', 'chat': 'saved'});
+        alice.queueOwnSyncForTesting(device, {'type': 'read', 'chat': 'saved'});
+        await _waitForIroh(() =>
+            alice.queuedSyncForTesting('history_page', device) == 1 &&
+            alice.queuedSyncForTesting('read', device) == 1);
+        await alice.setEnergyBudget(EnergyBudgetSetting.cold);
+        alice.setAppForegroundState(false);
+        expect(alice.ownDeviceSyncPermission.allowed, isFalse);
+        alice.setAppForegroundState(true);
+        expect(alice.ownDeviceSyncPermission.allowed, isTrue);
+        alice.setAppForegroundState(false);
+        relay.shouldFailStore = null;
+        network.blockedPairs.clear();
+        final attempted = <String?>[];
+        alice.onOwnSyncRetrySendForTesting = (event) => attempted.add(event?['type'] as String?);
+        await alice.retryUnacknowledgedMessagesNow();
+        expect(attempted, contains('read'));
+        expect(attempted, isNot(contains('history_page')));
+        expect(alice.queuedSyncForTesting('history_page', device), 1);
+        power.state = const PowerState(hasBattery: true, charging: true);
+        await energy.refresh(force: true);
+        expect(alice.ownDeviceSyncPermission.allowed, isTrue);
+        await alice.retryUnacknowledgedMessagesNow();
+        expect(attempted, contains('history_page'));
+        alice.onOwnSyncRetrySendForTesting = null;
+      });
 
       test('fast confirmation does not survive restart', () async {
         final folder = await Directory.systemTemp.createTemp(

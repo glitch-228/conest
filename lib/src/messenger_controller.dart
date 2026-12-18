@@ -29121,7 +29121,7 @@ class MessengerController extends ChangeNotifier {
             if (!_activeSyncRetryEntries.contains(entry)) continue;
           }
           final target = _contactByDeviceId(entry.targetDeviceId);
-          if (_liveSyncHeld) continue;
+          if (!_syncRetryAllowed(entry)) continue;
           if (target != null && isOwnDeviceUnconfirmed(target)) continue;
         }
         // One failed sync send per device per pass: the rest wait with it.
@@ -29220,7 +29220,7 @@ class MessengerController extends ChangeNotifier {
             envelope = await _encryptQueuedPayload(contact, payload);
           } catch (_) {
             if (_settingsWithdrawn(entry, settingsEpoch) ||
-                (sync && (_liveSyncHeld || !stillQueued()))) {
+                (sync && (!_syncRetryAllowed(entry) || !stillQueued()))) {
               continue;
             }
             // Counts as an attempt so an entry that can never be encrypted
@@ -29278,7 +29278,7 @@ class MessengerController extends ChangeNotifier {
             : null;
         if (_settingsWithdrawn(entry, settingsEpoch) ||
             (sync &&
-                (_liveSyncHeld ||
+                (!_syncRetryAllowed(entry) ||
                     !stillQueued() ||
                     currentSyncContact == null ||
                     !currentSyncContact.ownDevice ||
@@ -39778,6 +39778,8 @@ class MessengerController extends ChangeNotifier {
       batteryPercent: power.hasBattery == false ? null : power.batteryPercent,
       charging: power.charging == true || power.hasBattery == false,
       batterySaver: power.batterySaver,
+      cold: _cold.active,
+      foreground: _appInForeground,
       metered:
           _networkCostClass == NetworkCostClass.metered ||
           _networkCostClass == NetworkCostClass.roaming,
