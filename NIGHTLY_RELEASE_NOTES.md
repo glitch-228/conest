@@ -10,3 +10,5 @@
 - Matrix no longer shows old file details after a message is edited or removed.
 - Withdrawn XMPP messages stay cleared when you reopen a chat.
 - Reactions no longer reappear on withdrawn XMPP messages.
+- Linked devices now agree when you edit the same setting on both at once.
+- Turning off settings sharing clears queued changes for your other devices.
