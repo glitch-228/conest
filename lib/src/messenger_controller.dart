@@ -23210,7 +23210,6 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
-      turn?.handedOff = true;
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -23884,6 +23883,7 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
+      turn?.handedOff = true;
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -28845,16 +28845,22 @@ class MessengerController extends ChangeNotifier {
     unawaited(_saveSnapshotSilently(notify: true));
   }
 
+  // Entries captured by active retry passes. Queue mutations invalidate them.
+  final Set<PendingAckDelivery> _activeSyncRetryEntries = {};
+  int _activeSyncRetryPasses = 0;
+
   void _enqueuePendingAckDelivery(PendingAckDelivery entry) {
     final filtered =
         _snapshot.pendingAckDeliveries
-            .where(
-              (existing) =>
-                  !(existing.targetDeviceId == entry.targetDeviceId &&
-                      existing.acknowledgedMessageId ==
-                          entry.acknowledgedMessageId &&
-                      existing.kind == entry.kind),
-            )
+            .where((existing) {
+              final replaced =
+                  existing.targetDeviceId == entry.targetDeviceId &&
+                  existing.acknowledgedMessageId ==
+                      entry.acknowledgedMessageId &&
+                  existing.kind == entry.kind;
+              if (replaced) _activeSyncRetryEntries.remove(existing);
+              return !replaced;
+            })
             .toList(growable: true)
           ..add(entry);
     _observeReceipt(
@@ -28862,6 +28868,10 @@ class MessengerController extends ChangeNotifier {
       preexisting: filtered.length <= _snapshot.pendingAckDeliveries.length,
     );
     _snapshot = _snapshot.copyWith(pendingAckDeliveries: filtered);
+    if (_activeSyncRetryPasses > 0 &&
+        entry.kind == PendingAckKind.accountSync) {
+      _activeSyncRetryEntries.add(entry);
+    }
   }
 
   static bool _isStaleSessionCiphertext(PendingAckDelivery entry) {
@@ -28891,10 +28901,11 @@ class MessengerController extends ChangeNotifier {
     }
     // A control queued by an older build as session ciphertext cannot be
     // sent again (its session is gone): it goes, the sender resends.
-    final withoutStale = [
-      for (final entry in _snapshot.pendingAckDeliveries)
-        if (!_isStaleSessionCiphertext(entry)) entry,
-    ];
+    final withoutStale = _snapshot.pendingAckDeliveries.where((entry) {
+      if (!_isStaleSessionCiphertext(entry)) return true;
+      _activeSyncRetryEntries.remove(entry);
+      return false;
+    }).toList();
     if (withoutStale.length != _snapshot.pendingAckDeliveries.length) {
       changed = true;
       _snapshot = _snapshot.copyWith(pendingAckDeliveries: withoutStale);
@@ -28913,6 +28924,7 @@ class MessengerController extends ChangeNotifier {
             // Corrupt and legacy controls are both unsafe to replay.
           }
           changed = true;
+          _activeSyncRetryEntries.remove(entry);
           return entry.copyWith(requiresPeerUpdate: true);
         })
         .toList(growable: false);
@@ -28926,14 +28938,18 @@ class MessengerController extends ChangeNotifier {
     required String targetDeviceId,
     required String acknowledgedMessageId,
     required PendingAckKind kind,
+    PendingAckDelivery? expected,
   }) {
     final filtered = _snapshot.pendingAckDeliveries
-        .where(
-          (entry) =>
-              !(entry.targetDeviceId == targetDeviceId &&
-                  entry.acknowledgedMessageId == acknowledgedMessageId &&
-                  entry.kind == kind),
-        )
+        .where((entry) {
+          final removed =
+              (expected == null || identical(entry, expected)) &&
+              entry.targetDeviceId == targetDeviceId &&
+              entry.acknowledgedMessageId == acknowledgedMessageId &&
+              entry.kind == kind;
+          if (removed) _activeSyncRetryEntries.remove(entry);
+          return !removed;
+        })
         .toList(growable: false);
     if (filtered.length == _snapshot.pendingAckDeliveries.length) {
       return;
@@ -28978,18 +28994,22 @@ class MessengerController extends ChangeNotifier {
       payload: payload,
     );
     if (_settingsWithdrawn(entry, settingsEpoch)) return;
-    if (kind == PendingAckKind.accountSync) {
-      final current = _contactByDeviceId(contact.deviceId);
-      if (current == null || !current.ownDevice ||
-          !_sameKeys(current, contact)) return;
-    }
+    final currentSyncContact = kind == PendingAckKind.accountSync
+        ? _contactByDeviceId(contact.deviceId)
+        : null;
     if (kind == PendingAckKind.accountSync &&
-        (_liveSyncHeld ||
-            isOwnDeviceUnconfirmed(_contactByDeviceId(contact.deviceId)!))) {
+        (currentSyncContact == null ||
+            !currentSyncContact.ownDevice ||
+            !_sameKeys(currentSyncContact, contact))) {
+      return;
+    }
+    final unconfirmed =
+        currentSyncContact != null &&
+        isOwnDeviceUnconfirmed(currentSyncContact);
+    if (kind == PendingAckKind.accountSync && (_liveSyncHeld || unconfirmed)) {
       final type = _queuedSyncEvent(entry)?['type'];
       if (OwnDeviceSyncController._droppedWhilePaused.contains(type)) return;
-      if (type != 'history_wait' ||
-          isOwnDeviceUnconfirmed(_contactByDeviceId(contact.deviceId)!)) {
+      if (type != 'history_wait' || unconfirmed) {
         _enqueuePendingAckDelivery(
           entry.copyWith(
             lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(
@@ -29014,6 +29034,7 @@ class MessengerController extends ChangeNotifier {
         targetDeviceId: contact.deviceId,
         acknowledgedMessageId: envelope.messageId,
         kind: kind,
+        expected: kind == PendingAckKind.accountSync ? entry : null,
       );
     } catch (error) {
       appendDebugLog(
@@ -29048,6 +29069,11 @@ class MessengerController extends ChangeNotifier {
   /// bump `attempts` and stay queued up to a cap (after which the
   /// existing message-retry cascade will eventually re-trigger receipt
   /// generation on the receiver side).
+  @visibleForTesting
+  Future<void> Function(String? type)? beforeOwnSyncRetryForTesting;
+  @visibleForTesting
+  void Function()? onOwnSyncRetryPassDoneForTesting;
+
   Future<void> _retryPendingAckDeliveries({bool force = false}) async {
     if (_snapshot.pendingAckDeliveries.isEmpty) {
       return;
@@ -29063,151 +29089,92 @@ class MessengerController extends ChangeNotifier {
       _snapshot.pendingAckDeliveries,
     );
     final unreachableOwnDevices = <String>{};
-    for (final entry in pending) {
-      if (entry.requiresPeerUpdate) {
-        continue;
-      }
-      // A receipt being sent now, maybe waiting for a limiter's turn.
-      if (_receiptsInFlight.contains(_receiptKey(entry))) continue;
-      // What this account's devices tell each other waits for a device that
-      // is away for days: retried ever more slowly, until it expires.
-      final sync = entry.kind == PendingAckKind.accountSync;
-      if (_settingsWithdrawn(entry, settingsEpoch)) {
-        _clearPendingAckDelivery(
-          targetDeviceId: entry.targetDeviceId,
-          acknowledgedMessageId: entry.acknowledgedMessageId,
-          kind: entry.kind,
-        );
-        continue;
-      }
-      if (sync) {
-        final target = _contactByDeviceId(entry.targetDeviceId);
-        if (_liveSyncHeld) continue;
-        if (target != null && isOwnDeviceUnconfirmed(target)) continue;
-      }
-      // One failed sync send per device per pass: the rest wait with it.
-      if (sync && unreachableOwnDevices.contains(entry.targetDeviceId)) {
-        continue;
-      }
-      if (sync &&
-          now.difference(entry.payload?.createdAt ?? entry.lastAttemptedAt) >
-              _syncEventLifetime) {
-        _clearPendingAckDelivery(
-          targetDeviceId: entry.targetDeviceId,
-          acknowledgedMessageId: entry.acknowledgedMessageId,
-          kind: entry.kind,
-        );
-        continue;
-      }
-      if (!sync && entry.attempts >= maxAttempts) {
-        // A receipt that never got through after this many tries is
-        // given up (it only stops the sender's resends); kept, it would
-        // stay in the vault for good.
-        if (entry.kind == PendingAckKind.delivered ||
-            entry.kind == PendingAckKind.read) {
+    _activeSyncRetryPasses++;
+    _activeSyncRetryEntries.addAll(
+      pending.where((entry) => entry.kind == PendingAckKind.accountSync),
+    );
+    try {
+      for (final entry in pending) {
+        if (entry.requiresPeerUpdate) {
+          continue;
+        }
+        // A receipt being sent now, maybe waiting for a limiter's turn.
+        if (_receiptsInFlight.contains(_receiptKey(entry))) continue;
+        // What this account's devices tell each other waits for a device that
+        // is away for days: retried ever more slowly, until it expires.
+        final sync = entry.kind == PendingAckKind.accountSync;
+        if (sync && !_activeSyncRetryEntries.contains(entry)) continue;
+        if (_settingsWithdrawn(entry, settingsEpoch)) {
           _clearPendingAckDelivery(
             targetDeviceId: entry.targetDeviceId,
             acknowledgedMessageId: entry.acknowledgedMessageId,
             kind: entry.kind,
           );
-        }
-        continue;
-      }
-      if (!force) {
-        final waited = now.difference(entry.lastAttemptedAt);
-        var delay = entry.attempts <= 1
-            ? _pendingMessageRetryDelay
-            : _acceptedMessageRetryDelay;
-        if (sync && entry.attempts > maxAttempts) {
-          final slower = delay * (entry.attempts - maxAttempts + 1);
-          delay = slower > const Duration(minutes: 30)
-              ? const Duration(minutes: 30)
-              : slower;
-        }
-        _receiptDiagnostics?.retry(_receiptKey(entry), delay - waited);
-        if (waited < delay) {
           continue;
         }
-      }
-      final group = _groupById(entry.conversationId);
-      final contact = group == null
-          ? _contactByDeviceId(entry.targetDeviceId)
-          : group.hasActiveMember(me.deviceId) &&
-                group.hasActiveMember(entry.targetDeviceId)
-          ? _groupMemberContact(group, entry.targetDeviceId)
-          : null;
-      if (contact == null || contact.isArchived) {
-        // Successor exists or contact removed — drop the stale entry.
-        _clearPendingAckDelivery(
-          targetDeviceId: entry.targetDeviceId,
-          acknowledgedMessageId: entry.acknowledgedMessageId,
-          kind: entry.kind,
-        );
-        continue;
-      }
-      if (contact.pendingVerification) {
-        // Hold the entry; confirm-replacement will drain it once the
-        // unverified key is promoted and the crypto layer can encrypt.
-        continue;
-      }
-      if (!entry.kind.carriesEnvelope) {
-        // Receipts go through the receipt queue: batched where the contact
-        // takes that, and not awaited here, where a send waiting for its
-        // turn in a limiter would hold every message retry behind it.
-        final failure = _receiptFailedAt[entry.targetDeviceId];
-        if (failure != null &&
-            now.difference(failure.restedAt) < _receiptFailureRest) {
-          _receiptDiagnostics?.rest(
-            _receiptKey(entry),
-            failure,
-            _receiptFailureRest - now.difference(failure.restedAt),
+        if (sync) {
+          final hook = beforeOwnSyncRetryForTesting;
+          if (hook != null) {
+            await hook(_queuedSyncEvent(entry)?['type'] as String?);
+            if (!_activeSyncRetryEntries.contains(entry)) continue;
+          }
+          final target = _contactByDeviceId(entry.targetDeviceId);
+          if (_liveSyncHeld) continue;
+          if (target != null && isOwnDeviceUnconfirmed(target)) continue;
+        }
+        // One failed sync send per device per pass: the rest wait with it.
+        if (sync && unreachableOwnDevices.contains(entry.targetDeviceId)) {
+          continue;
+        }
+        if (sync &&
+            now.difference(entry.payload?.createdAt ?? entry.lastAttemptedAt) >
+                _syncEventLifetime) {
+          _clearPendingAckDelivery(
+            targetDeviceId: entry.targetDeviceId,
+            acknowledgedMessageId: entry.acknowledgedMessageId,
+            kind: entry.kind,
           );
-          // Its route just failed: not before it has rested.
           continue;
         }
-        _receiptRetryDue.add(_receiptKey(entry));
-        _scheduleReceiptSend(entry.targetDeviceId, entry.conversationId);
-        continue;
-      }
-      // Control kinds (delete, cancel, edit, call signal, etc.) encrypt their
-      // stored plaintext afresh. Entries queued by older builds still carry
-      // ciphertext and are re-pushed verbatim. `delivered`/`read` kinds
-      // rebuild a fresh `ack` envelope.
-      RelayEnvelope envelope;
-      final queueBeforeEncryption = _snapshot.pendingAckDeliveries;
-      bool stillQueued() =>
-          identical(queueBeforeEncryption, _snapshot.pendingAckDeliveries) ||
-          _snapshot.pendingAckDeliveries.contains(entry);
-      final payload = entry.payload;
-      if (entry.kind.carriesEnvelope && payload != null) {
-        try {
-          envelope = await _encryptQueuedPayload(contact, payload);
-        } catch (_) {
-          if (_settingsWithdrawn(entry, settingsEpoch) ||
-              (sync && (_liveSyncHeld ||
-                  !stillQueued()))) {
+        if (!sync && entry.attempts >= maxAttempts) {
+          // A receipt that never got through after this many tries is
+          // given up (it only stops the sender's resends); kept, it would
+          // stay in the vault for good.
+          if (entry.kind == PendingAckKind.delivered ||
+              entry.kind == PendingAckKind.read) {
+            _clearPendingAckDelivery(
+              targetDeviceId: entry.targetDeviceId,
+              acknowledgedMessageId: entry.acknowledgedMessageId,
+              kind: entry.kind,
+            );
+          }
+          continue;
+        }
+        if (!force) {
+          final waited = now.difference(entry.lastAttemptedAt);
+          var delay = entry.attempts <= 1
+              ? _pendingMessageRetryDelay
+              : _acceptedMessageRetryDelay;
+          if (sync && entry.attempts > maxAttempts) {
+            final slower = delay * (entry.attempts - maxAttempts + 1);
+            delay = slower > const Duration(minutes: 30)
+                ? const Duration(minutes: 30)
+                : slower;
+          }
+          _receiptDiagnostics?.retry(_receiptKey(entry), delay - waited);
+          if (waited < delay) {
             continue;
           }
-          // Counts as an attempt so an entry that can never be encrypted
-          // (for example too large for a session) eventually stops.
-          _enqueuePendingAckDelivery(
-            entry.copyWith(lastAttemptedAt: now, attempts: entry.attempts + 1),
-          );
-          continue;
         }
-      } else if (entry.kind.carriesEnvelope && entry.envelopeJson == null) {
-        // Nothing left to send (malformed entry): drop it.
-        _clearPendingAckDelivery(
-          targetDeviceId: entry.targetDeviceId,
-          acknowledgedMessageId: entry.acknowledgedMessageId,
-          kind: entry.kind,
-        );
-        continue;
-      } else if (entry.kind.carriesEnvelope) {
-        try {
-          envelope = RelayEnvelope.fromJson(entry.envelopeJson!);
-        } catch (_) {
-          // Corrupted entry — drop so we don't loop forever.
+        final group = _groupById(entry.conversationId);
+        final contact = group == null
+            ? _contactByDeviceId(entry.targetDeviceId)
+            : group.hasActiveMember(me.deviceId) &&
+                  group.hasActiveMember(entry.targetDeviceId)
+            ? _groupMemberContact(group, entry.targetDeviceId)
+            : null;
+        if (contact == null || contact.isArchived) {
+          // Successor exists or contact removed — drop the stale entry.
           _clearPendingAckDelivery(
             targetDeviceId: entry.targetDeviceId,
             acknowledgedMessageId: entry.acknowledgedMessageId,
@@ -29215,57 +29182,138 @@ class MessengerController extends ChangeNotifier {
           );
           continue;
         }
-      } else {
-        envelope = await _crypto.encryptPayloadEnvelope(
-          kind: 'ack',
-          messageId: _randomId(
-            entry.kind == PendingAckKind.read ? 'read' : 'ack',
-          ),
-          conversationId: entry.conversationId,
-          senderAccountId: me.accountId,
-          senderDeviceId: me.deviceId,
-          recipientDeviceId: contact.deviceId,
-          contact: contact,
-          plaintext: jsonEncode({
-            'receipt': entry.kind == PendingAckKind.read ? 'read' : 'delivered',
-            'acknowledgedMessageId': entry.acknowledgedMessageId,
-          }),
-          acknowledgedMessageId: entry.acknowledgedMessageId,
+        if (contact.pendingVerification) {
+          // Hold the entry; confirm-replacement will drain it once the
+          // unverified key is promoted and the crypto layer can encrypt.
+          continue;
+        }
+        if (!entry.kind.carriesEnvelope) {
+          // Receipts go through the receipt queue: batched where the contact
+          // takes that, and not awaited here, where a send waiting for its
+          // turn in a limiter would hold every message retry behind it.
+          final failure = _receiptFailedAt[entry.targetDeviceId];
+          if (failure != null &&
+              now.difference(failure.restedAt) < _receiptFailureRest) {
+            _receiptDiagnostics?.rest(
+              _receiptKey(entry),
+              failure,
+              _receiptFailureRest - now.difference(failure.restedAt),
+            );
+            // Its route just failed: not before it has rested.
+            continue;
+          }
+          _receiptRetryDue.add(_receiptKey(entry));
+          _scheduleReceiptSend(entry.targetDeviceId, entry.conversationId);
+          continue;
+        }
+        // Control kinds (delete, cancel, edit, call signal, etc.) encrypt their
+        // stored plaintext afresh. Entries queued by older builds still carry
+        // ciphertext and are re-pushed verbatim. `delivered`/`read` kinds
+        // rebuild a fresh `ack` envelope.
+        RelayEnvelope envelope;
+        bool stillQueued() => _activeSyncRetryEntries.contains(entry);
+        final payload = entry.payload;
+        if (entry.kind.carriesEnvelope && payload != null) {
+          try {
+            envelope = await _encryptQueuedPayload(contact, payload);
+          } catch (_) {
+            if (_settingsWithdrawn(entry, settingsEpoch) ||
+                (sync && (_liveSyncHeld || !stillQueued()))) {
+              continue;
+            }
+            // Counts as an attempt so an entry that can never be encrypted
+            // (for example too large for a session) eventually stops.
+            _enqueuePendingAckDelivery(
+              entry.copyWith(
+                lastAttemptedAt: now,
+                attempts: entry.attempts + 1,
+              ),
+            );
+            continue;
+          }
+        } else if (entry.kind.carriesEnvelope && entry.envelopeJson == null) {
+          // Nothing left to send (malformed entry): drop it.
+          _clearPendingAckDelivery(
+            targetDeviceId: entry.targetDeviceId,
+            acknowledgedMessageId: entry.acknowledgedMessageId,
+            kind: entry.kind,
+          );
+          continue;
+        } else if (entry.kind.carriesEnvelope) {
+          try {
+            envelope = RelayEnvelope.fromJson(entry.envelopeJson!);
+          } catch (_) {
+            // Corrupted entry — drop so we don't loop forever.
+            _clearPendingAckDelivery(
+              targetDeviceId: entry.targetDeviceId,
+              acknowledgedMessageId: entry.acknowledgedMessageId,
+              kind: entry.kind,
+            );
+            continue;
+          }
+        } else {
+          envelope = await _crypto.encryptPayloadEnvelope(
+            kind: 'ack',
+            messageId: _randomId(
+              entry.kind == PendingAckKind.read ? 'read' : 'ack',
+            ),
+            conversationId: entry.conversationId,
+            senderAccountId: me.accountId,
+            senderDeviceId: me.deviceId,
+            recipientDeviceId: contact.deviceId,
+            contact: contact,
+            plaintext: jsonEncode({
+              'receipt': entry.kind == PendingAckKind.read
+                  ? 'read'
+                  : 'delivered',
+              'acknowledgedMessageId': entry.acknowledgedMessageId,
+            }),
+            acknowledgedMessageId: entry.acknowledgedMessageId,
+          );
+        }
+        final currentSyncContact = sync
+            ? _contactByDeviceId(entry.targetDeviceId)
+            : null;
+        if (_settingsWithdrawn(entry, settingsEpoch) ||
+            (sync &&
+                (_liveSyncHeld ||
+                    !stillQueued() ||
+                    currentSyncContact == null ||
+                    !currentSyncContact.ownDevice ||
+                    !_sameKeys(currentSyncContact, contact) ||
+                    isOwnDeviceUnconfirmed(currentSyncContact)))) {
+          continue;
+        }
+        final attempted = entry.copyWith(
+          lastAttemptedAt: now,
+          attempts: entry.attempts + 1,
         );
+        _enqueuePendingAckDelivery(attempted);
+        try {
+          await _deliverToContact(
+            contact: contact,
+            recipientDeviceId: contact.deviceId,
+            envelope: envelope,
+          );
+          _rememberAcceptedControl(entry);
+          if (!sync || _activeSyncRetryEntries.contains(attempted)) {
+            _clearPendingAckDelivery(
+              targetDeviceId: entry.targetDeviceId,
+              acknowledgedMessageId: entry.acknowledgedMessageId,
+              kind: entry.kind,
+              expected: sync ? attempted : null,
+            );
+          }
+        } catch (_) {
+          // Stays queued.
+          if (sync) unreachableOwnDevices.add(entry.targetDeviceId);
+        }
       }
-      final currentSyncContact = sync
-          ? _contactByDeviceId(entry.targetDeviceId)
-          : null;
-      if (_settingsWithdrawn(entry, settingsEpoch) ||
-          (sync && (_liveSyncHeld ||
-              !stillQueued() ||
-              currentSyncContact == null ||
-              !currentSyncContact.ownDevice ||
-              !_sameKeys(currentSyncContact, contact) ||
-              isOwnDeviceUnconfirmed(currentSyncContact)))) {
-        continue;
-      }
-      _enqueuePendingAckDelivery(
-        entry.copyWith(lastAttemptedAt: now, attempts: entry.attempts + 1),
-      );
-      try {
-        await _deliverToContact(
-          contact: contact,
-          recipientDeviceId: contact.deviceId,
-          envelope: envelope,
-        );
-        _rememberAcceptedControl(entry);
-        _clearPendingAckDelivery(
-          targetDeviceId: entry.targetDeviceId,
-          acknowledgedMessageId: entry.acknowledgedMessageId,
-          kind: entry.kind,
-        );
-      } catch (_) {
-        // Stays queued.
-        if (sync) unreachableOwnDevices.add(entry.targetDeviceId);
-      }
+      await _saveSnapshotSilently(notify: false);
+    } finally {
+      onOwnSyncRetryPassDoneForTesting?.call();
+      if (--_activeSyncRetryPasses == 0) _activeSyncRetryEntries.clear();
     }
-    await _saveSnapshotSilently(notify: false);
   }
 
   Future<String?> _sendDebugProbe({
@@ -39601,6 +39649,8 @@ class MessengerController extends ChangeNotifier {
             entry,
             queued['type'] == 'sent' || queued['type'] == 'rx',
           ));
+        } else {
+          _activeSyncRetryEntries.remove(entry);
         }
       }
       // Room for the new one: receipts and read marks go before sent
@@ -39624,6 +39674,9 @@ class MessengerController extends ChangeNotifier {
             return at.compareTo(bt);
           });
         final dropped = order.take(excess).map((e) => e.$1).toSet();
+        for (final entry in dropped) {
+          _activeSyncRetryEntries.remove(entry);
+        }
         forDevice.removeWhere((e) => dropped.contains(e.$1));
       }
       _snapshot = _snapshot.copyWith(
@@ -40141,6 +40194,10 @@ class MessengerController extends ChangeNotifier {
             _queuedSyncEvent(entry)?['type'] == type,
       )
       .length;
+
+  @visibleForTesting
+  void queueOwnSyncForTesting(String deviceId, Map<String, Object?> event) =>
+      _syncToOwnDevices(event, only: deviceId);
 
   /// [sender] has these messages: what was queued to pass them on to it
   /// is not sent.
