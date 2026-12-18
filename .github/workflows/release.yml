@@ -538,6 +538,13 @@ jobs:
           set -euo pipefail
           tag="${{ needs.prepare.outputs.tag }}"
           channel="${{ needs.prepare.outputs.channel }}"
+          # The curated nightly notes are also embedded in the signed manifest.
+          if [ "$channel" = "nightly" ]; then
+            test -s NIGHTLY_RELEASE_NOTES.md
+            cp NIGHTLY_RELEASE_NOTES.md release-notes.md
+            echo "path=release-notes.md" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # The previous release of the same kind: a canary is compared with
           # the previous canary, the others never with a canary.
           if [ "$channel" = "canary" ]; then
@@ -557,14 +564,6 @@ jobs:
             echo
             if [ "$channel" = "stable" ] && [ -f RELEASE_NOTES.md ]; then
               cat RELEASE_NOTES.md
-            elif [ "$channel" = "nightly" ] && [ -f NIGHTLY_RELEASE_NOTES.md ]; then
-              cat NIGHTLY_RELEASE_NOTES.md
-              echo
-              if [ -n "$prev_tag" ]; then
-                echo "Changes since \`$prev_tag\`:"
-                echo
-                git log --no-merges --format='- %s' "$prev_tag..$tag"
-              fi
             else
               if [ -n "$prev_tag" ]; then
                 echo "Changes since \`$prev_tag\`:"
