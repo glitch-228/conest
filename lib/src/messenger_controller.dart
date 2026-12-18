@@ -23210,7 +23210,6 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
-      turn?.handedOff = true;
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -23884,6 +23883,7 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
+      turn?.handedOff = true;
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -28981,7 +28981,9 @@ class MessengerController extends ChangeNotifier {
     if (kind == PendingAckKind.accountSync) {
       final current = _contactByDeviceId(contact.deviceId);
       if (current == null || !current.ownDevice ||
-          !_sameKeys(current, contact)) return;
+          !_sameKeys(current, contact)) {
+        return;
+      }
     }
     if (kind == PendingAckKind.accountSync &&
         (_liveSyncHeld ||
