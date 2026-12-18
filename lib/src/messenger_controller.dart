@@ -28978,10 +28978,18 @@ class MessengerController extends ChangeNotifier {
       payload: payload,
     );
     if (_settingsWithdrawn(entry, settingsEpoch)) return;
-    if (kind == PendingAckKind.accountSync && _liveSyncHeld) {
+    if (kind == PendingAckKind.accountSync) {
+      final current = _contactByDeviceId(contact.deviceId);
+      if (current == null || !current.ownDevice ||
+          !_sameKeys(current, contact)) return;
+    }
+    if (kind == PendingAckKind.accountSync &&
+        (_liveSyncHeld ||
+            isOwnDeviceUnconfirmed(_contactByDeviceId(contact.deviceId)!))) {
       final type = _queuedSyncEvent(entry)?['type'];
       if (OwnDeviceSyncController._droppedWhilePaused.contains(type)) return;
-      if (type != 'history_wait') {
+      if (type != 'history_wait' ||
+          isOwnDeviceUnconfirmed(_contactByDeviceId(contact.deviceId)!)) {
         _enqueuePendingAckDelivery(
           entry.copyWith(
             lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(
@@ -29166,6 +29174,10 @@ class MessengerController extends ChangeNotifier {
       // ciphertext and are re-pushed verbatim. `delivered`/`read` kinds
       // rebuild a fresh `ack` envelope.
       RelayEnvelope envelope;
+      final queueBeforeEncryption = _snapshot.pendingAckDeliveries;
+      bool stillQueued() =>
+          identical(queueBeforeEncryption, _snapshot.pendingAckDeliveries) ||
+          _snapshot.pendingAckDeliveries.contains(entry);
       final payload = entry.payload;
       if (entry.kind.carriesEnvelope && payload != null) {
         try {
@@ -29173,7 +29185,7 @@ class MessengerController extends ChangeNotifier {
         } catch (_) {
           if (_settingsWithdrawn(entry, settingsEpoch) ||
               (sync && (_liveSyncHeld ||
-                  !_snapshot.pendingAckDeliveries.contains(entry)))) {
+                  !stillQueued()))) {
             continue;
           }
           // Counts as an attempt so an entry that can never be encrypted
@@ -29221,11 +29233,16 @@ class MessengerController extends ChangeNotifier {
           acknowledgedMessageId: entry.acknowledgedMessageId,
         );
       }
+      final currentSyncContact = sync
+          ? _contactByDeviceId(entry.targetDeviceId)
+          : null;
       if (_settingsWithdrawn(entry, settingsEpoch) ||
           (sync && (_liveSyncHeld ||
-              !_snapshot.pendingAckDeliveries.contains(entry) ||
-              _contactByDeviceId(entry.targetDeviceId) != contact ||
-              !contact.ownDevice || isOwnDeviceUnconfirmed(contact)))) {
+              !stillQueued() ||
+              currentSyncContact == null ||
+              !currentSyncContact.ownDevice ||
+              !_sameKeys(currentSyncContact, contact) ||
+              isOwnDeviceUnconfirmed(currentSyncContact)))) {
         continue;
       }
       _enqueuePendingAckDelivery(
