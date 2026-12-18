@@ -104,6 +104,23 @@ extension OwnDeviceSyncController on MessengerController {
   bool get _liveSyncHeld =>
       ownDeviceSyncPolicy.permitFor(SyncTraffic.live, _syncConditions).hold;
 
+  /// Recheck a queued history transfer at retry time. Live updates remain
+  /// eligible when only background or battery limits hold bulk work.
+  bool _syncRetryAllowed(PendingAckDelivery entry) =>
+      !_liveSyncHeld &&
+      _syncTrafficAllowed(MessengerController._queuedSyncEvent(entry)?['type']);
+
+  bool _syncTrafficAllowed(Object? type) {
+    if (type == null || type == 'history_page' || type == 'history_req' ||
+        type == 'digest') {
+      return _historySyncPermission.allowed;
+    }
+    if (type == 'have' || type == 'have_q') {
+      return _fileSyncPermission.allowed;
+    }
+    return true;
+  }
+
   /// Whether the fast sync the user confirmed still counts.
   bool get _fastSyncConfirmedNow {
     final until = _fastSyncUntil;
@@ -144,14 +161,14 @@ extension OwnDeviceSyncController on MessengerController {
           (payload?.plaintext.contains('"history_wait"') ?? false) &&
           MessengerController._queuedSyncEvent(entry)?['type'] ==
               'history_wait') {
-        _activeSyncRetryEntries.remove(entry);
+        _invalidateSyncEntry(entry);
         changed = true;
         continue;
       }
       if (entry.kind == PendingAckKind.accountSync &&
           payload != null &&
           payload.createdAt.isBefore(now.subtract(const Duration(hours: 1)))) {
-        _activeSyncRetryEntries.remove(entry);
+        _invalidateSyncEntry(entry);
         refreshed.add(
           entry.copyWith(
             payload: QueuedEnvelopePayload(

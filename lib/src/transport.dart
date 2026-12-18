@@ -102,7 +102,13 @@ class TransportEnvelope {
     this.expiresAt,
     this.seal,
     this.sealIsStale,
+    this.beforeHandoff,
   });
+
+  /// Local validity and accounting check immediately before a send. May
+  /// throw [TransportSendCancelled] after a limiter wait or a route change.
+  /// Never serialized. Applies to every frame, including adapter retries.
+  final void Function()? beforeHandoff;
 
   /// True when the bytes sealed earlier should not be sent again.
   final bool Function()? sealIsStale;
@@ -149,6 +155,7 @@ class AttachmentRange {
     required this.bytes,
     required this.sha256Base64,
     this.mayRetry,
+    this.beforeHandoff,
   });
 
   final String attachmentId;
@@ -159,6 +166,9 @@ class AttachmentRange {
   /// Local cancellation check before an adapter retries the same range.
   /// It is never included in the encoded block.
   final bool Function()? mayRetry;
+
+  /// Runs after frame preparation, at the same boundary as an envelope.
+  final void Function()? beforeHandoff;
 }
 
 class DeliveryReceipt {

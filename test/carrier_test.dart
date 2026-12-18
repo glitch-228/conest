@@ -399,6 +399,69 @@ void main() {
       expect(receipts.length, 1);
     });
 
+    test('a withdrawn sync attempt stops between carrier frames', () async {
+      await adapter.start();
+      final route = (await adapter.discoverRoutes(peer)).single;
+      await expectLater(
+        adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'sync',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(50 * 1024),
+            createdAt: DateTime.utc(2026),
+            beforeHandoff: () {
+              if (channel.sent.isNotEmpty) {
+                throw const TransportSendCancelled('Withdrawn');
+              }
+            },
+          ),
+        ),
+        throwsA(isA<TransportSendCancelled>()),
+      );
+      expect(channel.sent, hasLength(1));
+      await adapter.stop();
+    });
+
+    testWidgets('a withdrawn sync attempt cannot leave a carrier limiter', (
+      tester,
+    ) async {
+      final limiter = NetworkLimiter(
+        const LimiterBudget(name: 'sync', gap: Duration(seconds: 1)),
+        now: tester.binding.clock.now,
+      );
+      adapter.limiter = limiter;
+      await adapter.start();
+      final route = (await adapter.discoverRoutes(peer)).single;
+      await limiter.acquire();
+      var wanted = true;
+      final result = expectLater(
+        adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'sync',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(200),
+            createdAt: tester.binding.clock.now(),
+            beforeHandoff: () {
+              if (!wanted) throw const TransportSendCancelled('Withdrawn');
+            },
+          ),
+        ),
+        throwsA(isA<TransportSendCancelled>()),
+      );
+      await tester.pump();
+      expect(limiter.queueLength, 1);
+      wanted = false;
+      await tester.pump(const Duration(seconds: 1));
+      await result;
+      expect(channel.sent, isEmpty);
+      limiter.close();
+      await adapter.stop();
+    });
+
     test('a session-encrypted envelope is sealed after its turn, not before '
         'it; one that is refused is never sealed', () async {
       final limiter = NetworkLimiter(
