@@ -40,9 +40,11 @@ jobs:
       - run: git diff --exit-code -- pubspec.lock
       - name: Analyze changes and run affected tests
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
-            BASE_SHA=$(git describe --tags --match 'v*-nightly.*' --abbrev=0 HEAD)
+          # A fixup push may supersede a failed or cancelled run. Check the
+          # entire staging batch so suites skipped on that run still execute.
+          if [[ -z "$BASE_SHA" ]]; then
+            BASE_SHA=$(git describe --tags --match 'v*-nightly.*' --abbrev=0 HEAD^)
           fi
           python3 tool/development_check.py "$BASE_SHA"
