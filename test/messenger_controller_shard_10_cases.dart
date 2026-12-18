@@ -932,7 +932,11 @@ void registerMessengerControllerShard10() {
           void Function(Duration),
         )
       >
-      linkedPair({PlatformBridge? phoneBridge}) async {
+      linkedPair({
+        PlatformBridge? phoneBridge,
+        VaultStore? aliceVault,
+        bool Function()? aliceStopped,
+      }) async {
         final network = _InProcessIrohNetwork();
         final relay = _FakeRelayClient();
         var now = DateTime.now().toUtc();
@@ -946,8 +950,13 @@ void registerMessengerControllerShard10() {
             transportRegistryFactory: network.registry,
             nowProvider: () => now,
             platformBridge: bridge,
+            vaultStore: name == 'Alice' ? aliceVault : null,
           );
-          addTearDown(controller.dispose);
+          addTearDown(() {
+            if (name != 'Alice' || aliceStopped?.call() != true) {
+              controller.dispose();
+            }
+          });
           return controller;
         }
 
@@ -2016,6 +2025,66 @@ void registerMessengerControllerShard10() {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
         expect(presetOf(alice), AutoDownloadPreset.low);
+      });
+
+      test('shared settings settle equal-time edits by device id', () async {
+        final (alice, _, phone, network, relay, advance) = await linkedPair();
+        final a = alice.identity!;
+        final p = phone.identity!;
+        await alice.setShareSettings(true);
+        await phone.setShareSettings(true);
+        advance(const Duration(seconds: 5));
+        network.blockedPairs
+          ..add((a.irohEndpointId!, p.irohEndpointId!))
+          ..add((p.irohEndpointId!, a.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == a.deviceId ||
+            envelope.recipientDeviceId == p.deviceId;
+        await alice.updateGlobalConnectivity(
+          alice.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.low,
+          ),
+        );
+        await phone.updateGlobalConnectivity(
+          phone.identity!.connectivity.copyWith(
+            autoDownloadPreset: AutoDownloadPreset.high,
+          ),
+        );
+        final stamp = alice.identity!.connectivity.settingsChangedAt!;
+        relay.shouldFailStore = null;
+        network.blockedPairs.clear();
+        await phone.sendAccountSyncForTesting(a.deviceId, {
+          'type': 'settings',
+          'at': stamp.toIso8601String(),
+          'values': {'autoDownloadPreset': 'high'},
+        });
+        await alice.sendAccountSyncForTesting(p.deviceId, {
+          'type': 'settings',
+          'at': stamp.toIso8601String(),
+          'values': {'autoDownloadPreset': 'low'},
+        });
+        final winner = a.deviceId.compareTo(p.deviceId) > 0
+            ? AutoDownloadPreset.low
+            : AutoDownloadPreset.high;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return alice.identity!.connectivity.autoDownloadPreset == winner &&
+              phone.identity!.connectivity.autoDownloadPreset == winner;
+        }, reason: 'replicas did not converge');
+      });
+
+      test('turning sharing off withdraws a queued settings bundle', () async {
+        final (alice, _, phone, _, _, advance) = await linkedPair();
+        final device = phone.identity!.deviceId;
+        advance(const Duration(days: 8));
+        expect(alice.unconfirmedOwnDevices.single.deviceId, device);
+        await alice.setShareSettings(true);
+        expect(alice.queuedSyncForTesting('settings', device), 1);
+        await alice.setShareSettings(false);
+        expect(alice.queuedSyncForTesting('settings', device), 0);
+        await alice.confirmOwnDevice(device);
+        expect(alice.queuedSyncForTesting('settings', device), 0);
       });
     });
 

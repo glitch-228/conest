@@ -9,6 +9,7 @@ import 'package:conest/src/app_storage.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/ratchet.dart';
 import 'package:conest/src/storage.dart';
+import 'package:conest/src/sync/sync_prefs.dart';
 
 void main() {
   test('a directory still being written to is deleted after retries', () async {
@@ -56,6 +57,82 @@ void main() {
     });
     return directory;
   }
+
+  test('own-device choices survive an encrypted vault upgrade', () async {
+    final root = await createTempRoot('conest_sync_prefs_');
+    VaultStore open() => VaultStore(
+      vaultFileProvider: () async => File(p.join(root.path, 'vault')),
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    final old = IdentityRecord.fromJson({
+      'accountId': 'account',
+      'deviceId': 'device',
+      'displayName': 'Laptop',
+      'createdAt': '2026-01-01T12:00:00Z',
+      'publicKeyBase64': '',
+      'privateKeyBase64': '',
+      'safetyNumber': '',
+      'connectivity': <String, dynamic>{'shareSettings': true},
+    });
+    await open().save(VaultSnapshot.empty().copyWith(identity: old));
+    final saved = await open().load();
+    final prefs = saved.identity!.connectivity;
+    expect(prefs.toJson(), isNot(contains('ownDeviceSync')));
+    expect(prefs.ownDeviceSync, OwnDeviceSyncPrefs.legacy);
+    expect(prefs.sharesOwnDeviceSettings, isTrue);
+    final restricted = OwnDeviceSyncPrefs.legacy
+        .withCategory(SyncCategory.settings, SyncAmount.off)
+        .withWindowDays(7);
+    final edited = GlobalConnectivityPreferences.fromJson({
+      ...prefs.toJson(),
+      'ownDeviceSync': restricted.toWire(),
+    });
+    await open().save(
+      saved.copyWith(
+        identity: saved.identity!.copyWith(
+          connectivity: edited.copyWith(storageReserveEnabled: false),
+        ),
+      ),
+    );
+    final restored = (await open().load()).identity!.connectivity;
+    expect(restored.toJson()['ownDeviceSync'], restricted.toWire());
+    expect(restored.shareSettings, isTrue);
+    expect(restored.sharesOwnDeviceSettings, isFalse);
+    expect(restored.ownDeviceSync, restricted);
+    expect(
+      restored.copyWith(ownDeviceSync: OwnDeviceSyncPrefs.legacy).toJson(),
+      isNot(contains('ownDeviceSync')),
+    );
+    expect(restored.storageReserveEnabled, isFalse);
+  });
+
+  test('an unreadable sync choice does not permit settings sharing', () {
+    for (final raw in [
+      false,
+      {'cats': 'unknown'},
+      {
+        'cats': {'settings': 'new'},
+      },
+    ]) {
+      final prefs = GlobalConnectivityPreferences.fromJson({
+        'shareSettings': true,
+        'ownDeviceSync': raw,
+      });
+      expect(prefs.sharesOwnDeviceSettings, isFalse);
+      expect(
+        GlobalConnectivityPreferences.fromJson(
+          prefs.toJson(),
+        ).sharesOwnDeviceSettings,
+        isFalse,
+      );
+    }
+    expect(
+      const GlobalConnectivityPreferences().sharesOwnDeviceSettings,
+      isFalse,
+    );
+  });
 
   test(
     'secure-storage vault key provider preserves existing behavior',

@@ -14,6 +14,7 @@ import 'energy_budget_setting.dart';
 import 'feature_models.dart';
 import 'group_call/group_call_models.dart';
 import 'content_routing.dart';
+import 'sync/sync_prefs.dart';
 import 'transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'voice_settings.dart';
 import 'notification_rules.dart';
@@ -760,6 +761,8 @@ class GlobalConnectivityPreferences {
     this.coldTransportModes = const {},
     this.shareSettings = false,
     this.settingsChangedAt,
+    this.ownDeviceSyncChoice,
+    this.settingsClocks = const {},
     this.transportPolicies = const {
       TransportKind.lan: TransportPolicy.automatic,
       TransportKind.iroh: TransportPolicy.automatic,
@@ -827,6 +830,14 @@ class GlobalConnectivityPreferences {
   /// When the shared settings last changed (here, or on a device that
   /// shared them).
   final DateTime? settingsChangedAt;
+  /// A vault with no explicit choice keeps its original sync behavior.
+  final OwnDeviceSyncPrefs? ownDeviceSyncChoice;
+  /// Per-key revision of each shared setting. Older vaults have none.
+  final Map<String, String> settingsClocks;
+  OwnDeviceSyncPrefs get ownDeviceSync =>
+      ownDeviceSyncChoice ?? OwnDeviceSyncPrefs.legacy;
+  bool get sharesOwnDeviceSettings =>
+      shareSettings && ownDeviceSync.allows(SyncCategory.settings);
   final Map<TransportKind, TransportPolicy> transportPolicies;
 
   bool get anyEnabled => lanEnabled || onlineEnabled;
@@ -858,6 +869,8 @@ class GlobalConnectivityPreferences {
     Map<String, ColdTransportMode>? coldTransportModes,
     bool? shareSettings,
     DateTime? settingsChangedAt,
+    OwnDeviceSyncPrefs? ownDeviceSync,
+    Map<String, String>? settingsClocks,
     Map<TransportKind, TransportPolicy>? transportPolicies,
     CircumventionPreferences? circumvention,
   }) {
@@ -865,6 +878,8 @@ class GlobalConnectivityPreferences {
       circumvention: circumvention ?? this.circumvention,
       shareSettings: shareSettings ?? this.shareSettings,
       settingsChangedAt: settingsChangedAt ?? this.settingsChangedAt,
+      ownDeviceSyncChoice: ownDeviceSync ?? ownDeviceSyncChoice,
+      settingsClocks: settingsClocks ?? this.settingsClocks,
       contentRefusals: contentRefusals ?? this.contentRefusals,
       syncSpeed: syncSpeed ?? this.syncSpeed,
       energyBudget: energyBudget ?? this.energyBudget,
@@ -915,6 +930,8 @@ class GlobalConnectivityPreferences {
     if (shareSettings) 'shareSettings': true,
     if (settingsChangedAt != null)
       'settingsChangedAt': settingsChangedAt!.toUtc().toIso8601String(),
+    'ownDeviceSync': ?ownDeviceSyncChoice?.toJson(),
+    if (settingsClocks.isNotEmpty) 'settingsClocks': settingsClocks,
     'transportPolicies': transportPoliciesToJson(transportPolicies),
     'transportPolicyVersion': currentTransportPolicyVersion,
   };
@@ -940,6 +957,21 @@ class GlobalConnectivityPreferences {
       settingsChangedAt: DateTime.tryParse(
         json['settingsChangedAt'] as String? ?? '',
       )?.toUtc(),
+      ownDeviceSyncChoice: json['ownDeviceSync'] == null
+          ? null
+          : OwnDeviceSyncPrefs.fromJson(json['ownDeviceSync']) ??
+                OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+      settingsClocks: {
+        if (json['settingsClocks'] case final Map<String, dynamic> clocks)
+          for (final key in const [
+            'autoDownloadPreset',
+            'storageReserveEnabled',
+            'irohTransferLimitEnabled',
+            'suppressReadReceipts',
+          ])
+            if (clocks[key] case final String clock when clock.length <= 200)
+              key: clock,
+      },
       syncSpeed: SyncSpeed.values.firstWhere(
         (value) => value.name == json['syncSpeed'],
         orElse: () => SyncSpeed.steady,

@@ -156,6 +156,7 @@ import 'tor_carrier.dart';
 import 'transport.dart';
 import 'transfer/block_sources.dart';
 import 'transfer/gateway_election.dart';
+import 'sync/hybrid_clock.dart';
 import 'transfer/own_device_sync_policy.dart';
 import 'transfer/relay_blobs.dart';
 import 'transfer/route_striper.dart';
@@ -163,6 +164,7 @@ import 'content_routing.dart';
 
 part 'delta_attachments_controller.dart';
 part 'group_call/group_call_controller.dart';
+part 'own_device_settings_controller.dart';
 part 'voice_settings_controller.dart';
 
 /// Receiving in the background on Android: in every build since v0.4.2
@@ -12065,9 +12067,13 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  Future<void> updateGlobalConnectivity(
-    GlobalConnectivityPreferences prefs,
-  ) async {
+  Future<void> updateGlobalConnectivity(GlobalConnectivityPreferences prefs) =>
+      _updateGlobalConnectivity(prefs, fromOwnDevice: false);
+
+  Future<void> _updateGlobalConnectivity(
+    GlobalConnectivityPreferences prefs, {
+    required bool fromOwnDevice,
+  }) async {
     final me = _requireIdentity();
     prefs = prefs.copyWith(
       irohRelayUrls: normalizeIrohRelayUrls(prefs.irohRelayUrls),
@@ -12086,8 +12092,13 @@ class MessengerController extends ChangeNotifier {
     final refusalsChanged =
         me.connectivity.contentRefusals != prefs.contentRefusals;
     // The settings shared with own devices: a change here is told to them.
-    final tellSettings = _sharedSettingsChanged(me.connectivity, prefs);
-    if (tellSettings) prefs = prefs.copyWith(settingsChangedAt: _now().toUtc());
+    final tellSettings =
+        !fromOwnDevice && _sharedSettingsChanged(me.connectivity, prefs);
+    if (tellSettings) prefs = _stampSharedSettings(me.connectivity, prefs);
+    if (me.connectivity.sharesOwnDeviceSettings &&
+        !prefs.sharesOwnDeviceSettings) {
+      _withdrawQueuedSettings();
+    }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
     if (tellSettings) _tellSharedSettings(prefs);
     if (restartNative) {
@@ -12170,7 +12181,7 @@ class MessengerController extends ChangeNotifier {
     final me = _requireIdentity();
     var next = me.connectivity.copyWith(irohTransferLimitEnabled: enabled);
     final tell = _sharedSettingsChanged(me.connectivity, next);
-    if (tell) next = next.copyWith(settingsChangedAt: _now().toUtc());
+    if (tell) next = _stampSharedSettings(me.connectivity, next);
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: next));
     if (tell) _tellSharedSettings(next);
     await _saveSnapshotSilently();
@@ -12214,7 +12225,7 @@ class MessengerController extends ChangeNotifier {
     final me = _requireIdentity();
     var next = me.connectivity.copyWith(storageReserveEnabled: enabled);
     final tell = _sharedSettingsChanged(me.connectivity, next);
-    if (tell) next = next.copyWith(settingsChangedAt: _now().toUtc());
+    if (tell) next = _stampSharedSettings(me.connectivity, next);
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: next));
     if (tell) _tellSharedSettings(next);
     await _persist(
@@ -28880,6 +28891,7 @@ class MessengerController extends ChangeNotifier {
       kind.carriesEnvelope,
       'use _enqueuePendingAckDelivery for delivered/read kinds',
     );
+    final settingsEpoch = _settingsShareEpoch;
     // Encrypt before queueing so an unusable contact still fails the caller.
     final envelope = await _encryptQueuedPayload(contact, payload);
     final entry = PendingAckDelivery(
@@ -28891,6 +28903,7 @@ class MessengerController extends ChangeNotifier {
       attempts: 1,
       payload: payload,
     );
+    if (_settingsWithdrawn(entry, settingsEpoch)) return;
     _enqueuePendingAckDelivery(entry);
     try {
       await _deliverToContact(
@@ -28947,6 +28960,7 @@ class MessengerController extends ChangeNotifier {
     }
     const maxAttempts = 30;
     final now = _now();
+    final settingsEpoch = _settingsShareEpoch;
     final pending = List<PendingAckDelivery>.from(
       _snapshot.pendingAckDeliveries,
     );
@@ -28960,6 +28974,14 @@ class MessengerController extends ChangeNotifier {
       // What this account's devices tell each other waits for a device that
       // is away for days: retried ever more slowly, until it expires.
       final sync = entry.kind == PendingAckKind.accountSync;
+      if (_settingsWithdrawn(entry, settingsEpoch)) {
+        _clearPendingAckDelivery(
+          targetDeviceId: entry.targetDeviceId,
+          acknowledgedMessageId: entry.acknowledgedMessageId,
+          kind: entry.kind,
+        );
+        continue;
+      }
       if (sync) {
         final target = _contactByDeviceId(entry.targetDeviceId);
         if (target != null && isOwnDeviceUnconfirmed(target)) continue;
@@ -29058,6 +29080,7 @@ class MessengerController extends ChangeNotifier {
         try {
           envelope = await _encryptQueuedPayload(contact, payload);
         } catch (_) {
+          if (_settingsWithdrawn(entry, settingsEpoch)) continue;
           // Counts as an attempt so an entry that can never be encrypted
           // (for example too large for a session) eventually stops.
           _enqueuePendingAckDelivery(
@@ -29103,6 +29126,7 @@ class MessengerController extends ChangeNotifier {
           acknowledgedMessageId: entry.acknowledgedMessageId,
         );
       }
+      if (_settingsWithdrawn(entry, settingsEpoch)) continue;
       _enqueuePendingAckDelivery(
         entry.copyWith(lastAttemptedAt: now, attempts: entry.attempts + 1),
       );
@@ -38274,12 +38298,7 @@ class MessengerController extends ChangeNotifier {
       );
       // Through the one path settings take, and not told on again: the
       // account's devices have these values already.
-      _applyingSharedSettings = true;
-      try {
-        await updateGlobalConnectivity(next);
-      } finally {
-        _applyingSharedSettings = false;
-      }
+      await _updateGlobalConnectivity(next, fromOwnDevice: true);
       if (before.irohTransferLimitEnabled && !next.irohTransferLimitEnabled) {
         _resumeTransfersAfterIrohLimitLifted();
       }
@@ -39598,7 +39617,8 @@ class MessengerController extends ChangeNotifier {
     'irohTransferLimitEnabled': prefs.irohTransferLimitEnabled,
   };
 
-  bool _applyingSharedSettings = false;
+  // Unsent settings from before an opt-out stay withdrawn after re-enabling.
+  int _settingsShareEpoch = 0;
   String? _lastSharedSettingsNotice;
 
   @visibleForTesting
@@ -39610,9 +39630,8 @@ class MessengerController extends ChangeNotifier {
     GlobalConnectivityPreferences before,
     GlobalConnectivityPreferences after,
   ) =>
-      after.shareSettings &&
-      !_applyingSharedSettings &&
-      (!before.shareSettings ||
+      after.sharesOwnDeviceSettings &&
+      (!before.sharesOwnDeviceSettings ||
           !mapEquals(_sharedSettingsOf(before), _sharedSettingsOf(after)));
 
   void _tellSharedSettings(GlobalConnectivityPreferences prefs) {
@@ -39621,62 +39640,6 @@ class MessengerController extends ChangeNotifier {
       'at': prefs.settingsChangedAt!.toIso8601String(),
       'values': _sharedSettingsOf(prefs),
     });
-  }
-
-  /// Settings another own device shared: taken when this device shares too,
-  /// the change is newer than the last one here, and every value is one of
-  /// the shared settings with a value it can have.
-  Future<void> _takeSharedSettings(
-    ContactRecord sender,
-    Map<String, dynamic> event,
-  ) async {
-    final me = identity;
-    final values = event['values'];
-    final at = DateTime.tryParse(event['at'] as String? ?? '')?.toUtc();
-    if (me == null ||
-        !me.connectivity.shareSettings ||
-        at == null ||
-        values is! Map) {
-      return;
-    }
-    final now = _now().toUtc();
-    final when = at.isAfter(now) ? now : at;
-    final last = me.connectivity.settingsChangedAt;
-    if (last != null && !when.isAfter(last)) return;
-    var next = me.connectivity;
-    final preset = values['autoDownloadPreset'];
-    if (preset is String) {
-      final found = AutoDownloadPreset.values
-          .where((value) => value.name == preset)
-          .firstOrNull;
-      if (found != null) next = next.copyWith(autoDownloadPreset: found);
-    }
-    if (values['storageReserveEnabled'] case final bool value) {
-      next = next.copyWith(storageReserveEnabled: value);
-    }
-    if (values['irohTransferLimitEnabled'] case final bool value) {
-      next = next.copyWith(irohTransferLimitEnabled: value);
-    }
-    final limitLifted =
-        me.connectivity.irohTransferLimitEnabled &&
-        !next.irohTransferLimitEnabled;
-    final changed = !mapEquals(
-      _sharedSettingsOf(me.connectivity),
-      _sharedSettingsOf(next),
-    );
-    _applyingSharedSettings = true;
-    try {
-      await updateGlobalConnectivity(next.copyWith(settingsChangedAt: when));
-    } finally {
-      _applyingSharedSettings = false;
-    }
-    if (limitLifted) _resumeTransfersAfterIrohLimitLifted();
-    if (changed) {
-      _lastSharedSettingsNotice =
-          'Settings were changed from your other device '
-          '${sender.deviceName ?? sender.alias}.';
-      _setTransientStatus(_lastSharedSettingsNotice!);
-    }
   }
 
   /// Turns sharing the general settings with own devices on or off.
