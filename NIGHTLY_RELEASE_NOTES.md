@@ -7,3 +7,6 @@
 - Delivery confirmations retry when a direct connection returns.
 - A busy Nostr relay no longer holds up other working routes.
 - Fixed an Android startup failure.
+- Matrix no longer shows old file details after a message is edited or removed.
+- Withdrawn XMPP messages stay cleared when you reopen a chat.
+- Reactions no longer reappear on withdrawn XMPP messages.
