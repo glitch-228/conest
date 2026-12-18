@@ -1,0 +1,48 @@
+name: Development app check
+
+on:
+  pull_request:
+    branches: [feature/matrix-client, 'maintainer/post-nightly-*']
+    types: [opened, reopened, synchronize]
+    paths: &app_paths
+      - 'lib/**'
+      - 'test/**'
+      - 'pubspec.*'
+      - 'analysis_options.yaml'
+      - 'tool/*development_check.py'
+      - '.github/workflows/development-app-check.yml'
+  push:
+    branches: ['maintainer/post-nightly-*']
+    paths: *app_paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: development-app-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m unittest tool.test_development_check
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.41.9"
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: git diff --exit-code -- pubspec.lock
+      - name: Analyze changes and run affected tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            BASE_SHA=$(git describe --tags --match 'v*-nightly.*' --abbrev=0 HEAD)
+          fi
+          python3 tool/development_check.py "$BASE_SHA"
