@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'debug_group_history_trace.dart';
 import 'group_history_event.dart';
 import 'group_file_manifest.dart';
 import 'group_history_journal.dart';
@@ -25,8 +26,10 @@ class GroupHistoryCoordinator {
     required this.onMessage,
     required this.retainedMessages,
     this.onAttachment,
+    this.debugTrace,
   });
 
+  final DebugGroupHistoryTrace? Function()? debugTrace;
   final VaultStore vault;
   final IdentityRecord Function() identity;
   final GroupRecord Function(String groupId) group;
@@ -515,6 +518,7 @@ class GroupHistoryCoordinator {
   GroupHistoryWire _wire(String id) => _wires.putIfAbsent(
     id,
     () => GroupHistoryWire(
+      debugTrace: debugTrace,
       groupId: id,
       localExchange: () => _replica(id),
       send: (peer, payload) => send(id, peer, payload),

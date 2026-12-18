@@ -144,7 +144,7 @@ Future<void> _startDebugRunIfAsked(
 }) async {
   final request = _debugRequest;
   if (request == null) return;
-  controller.beginDebugFileTimingCapture();
+  controller.beginDebugFileTimingCapture(traceHistory: request.what == 'files');
   try {
     final path = await runDebugRequest(
       controller,

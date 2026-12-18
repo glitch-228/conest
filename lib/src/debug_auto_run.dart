@@ -1042,6 +1042,7 @@ Future<String> _runDebugRequest(
     if (trace != null) 'nostrRoutes': trace.toJson(),
     if (receipts != null) 'receiptTrace': receipts.toJson(),
     'fileTimingSchema': 1,
+    'groupHistoryTrace': ?controller.debugGroupHistoryReport,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,
     'build': controller.debugBuildId,

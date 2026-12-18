@@ -80,6 +80,7 @@ import 'envelope_timing.dart';
 import 'envelope_stage_timing.dart';
 import 'performance_samples.dart';
 import 'debug_file_timings.dart';
+import 'debug_group_history_trace.dart';
 import 'reticulum/identity.dart';
 import 'reticulum/rnode_interface.dart';
 import 'reticulum_carrier.dart';
@@ -2842,6 +2843,7 @@ class MessengerController extends ChangeNotifier {
 
   GroupHistoryCoordinator get _groupHistory =>
       _groupHistoryService ??= GroupHistoryCoordinator(
+        debugTrace: () => _historyTrace,
         vault: _vaultStore,
         identity: _requireIdentity,
         group: _requireGroup,
@@ -2865,6 +2867,10 @@ class MessengerController extends ChangeNotifier {
               payload['passTo'] == null &&
               payload['asked'] != true;
           if (payload['type'] == 'changed') groupNoticesSent++;
+          final trace = _historyTrace;
+          void record(HistoryStage stage) =>
+              trace?.record(stage, payload['operation'], payload['requestId']);
+
           Future<void> deliver() async {
             final envelope = await _crypto.encryptPayloadEnvelope(
               kind: 'group_history',
@@ -2887,6 +2893,9 @@ class MessengerController extends ChangeNotifier {
               allowedUnifiedKinds: notice ? const {TransportKind.iroh} : null,
               allowForwarding: !notice,
             );
+            if (trace != null && payload['type'] == 'response') {
+              record(HistoryStage.responseSent);
+            }
           }
 
           // An answer is sent by the handler of the request: it must not wait
@@ -2895,12 +2904,15 @@ class MessengerController extends ChangeNotifier {
           // and asks again; at most 32 answers wait at once.
           if (payload['type'] == 'response') {
             if (_groupHistoryAnswersPending >= 32) {
+              record(HistoryStage.responseBusy);
               throw StateError('Group history answers are backed up.');
             }
+            record(HistoryStage.responseQueued);
             _groupHistoryAnswersPending++;
             unawaited(
               deliver()
                   .catchError((Object error) {
+                    record(HistoryStage.responseSendFailed);
                     if (!_disposed) {
                       appendDebugLog('Group history answer not sent: $error');
                     }
@@ -2910,6 +2922,9 @@ class MessengerController extends ChangeNotifier {
             return;
           }
           await deliver();
+          if (trace != null && payload['type'] == 'request') {
+            record(HistoryStage.requestSent);
+          }
         },
         onMessage: _projectGroupHistoryMessage,
         onAttachment: _projectGroupFile,
@@ -2932,11 +2947,24 @@ class MessengerController extends ChangeNotifier {
   GroupFileSession? groupFileSession(String eventId) =>
       _groupFileSessions[eventId];
 
-  void beginDebugFileTimingCapture() {
+  DebugGroupHistoryTrace? _historyTrace;
+  Map<String, Object>? get debugGroupHistoryReport => _historyTrace?.toJson();
+
+  void _stopHistoryTrace() {
+    _historyTrace?.stop();
+    _historyTrace = null;
+  }
+
+  void beginDebugFileTimingCapture({bool traceHistory = false}) {
+    _stopHistoryTrace();
+    if (traceHistory) _historyTrace = DebugGroupHistoryTrace();
     _debugFileTimings.begin();
   }
 
-  void endDebugFileTimingCapture() => _debugFileTimings.end();
+  void endDebugFileTimingCapture() {
+    _stopHistoryTrace();
+    _debugFileTimings.end();
+  }
 
   int? debugFileCompletionMs(String messageId) =>
       _debugFileTimings.completionMs(messageId);
@@ -12742,6 +12770,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    _stopHistoryTrace();
     _debugFileTimings.clear();
     envelopeStageTimings.clear();
     // What went wrong before belongs to the old identity: gone with it.
@@ -43806,6 +43835,7 @@ class MessengerController extends ChangeNotifier {
     final trace = _nostrRouteDiagnostics;
     if (trace != null) endNostrRouteDiagnostics(trace);
     envelopeStageTimings.close();
+    _stopHistoryTrace();
     _debugFileTimings.clear();
     _cold.dispose();
     _peerCold.clear();

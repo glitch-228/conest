@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'debug_group_history_trace.dart';
 import 'group_history_event.dart';
 import 'group_history_sync.dart';
 
@@ -12,9 +13,11 @@ class GroupHistoryWire {
     required this.groupId,
     required this.send,
     required this.localExchange,
+    this.debugTrace,
     this.timeout = const Duration(seconds: 30),
   });
 
+  final DebugGroupHistoryTrace? Function()? debugTrace;
   final String groupId;
   final Future<void> Function(String peerDeviceId, Map<String, Object?> message)
   send;
@@ -49,11 +52,16 @@ class GroupHistoryWire {
     final id = base64Url.encode(
       List<int>.generate(18, (_) => _random.nextInt(256)),
     );
+    final trace = debugTrace?.call();
+    trace?.record(HistoryStage.requestStarted, operation, id);
     final request = _PendingHistoryRequest(peer, operation);
     _pending[id] = request;
-    final result = request.result.future
-        .timeout(timeout)
-        .whenComplete(() => _pending.remove(id));
+    final result = request.result.future.timeout(timeout).whenComplete(() {
+      _pending.remove(id);
+      if (!request.result.isCompleted) {
+        trace?.record(HistoryStage.timedOut, operation, id);
+      }
+    });
     unawaited(
       Future.sync(
         () => send(peer, {
@@ -65,6 +73,7 @@ class GroupHistoryWire {
           'payload': payload,
         }),
       ).catchError((Object error, StackTrace stack) {
+        trace?.record(HistoryStage.requestSendFailed, operation, id);
         if (!request.result.isCompleted) {
           request.result.completeError(error, stack);
         }
@@ -86,12 +95,20 @@ class GroupHistoryWire {
     if (id is! String || id.isEmpty || id.length > 64 || operation is! String) {
       return false;
     }
+    final trace = debugTrace?.call();
     if (message['type'] == 'response') {
       final pending = _pending[id];
       if (pending == null ||
           pending.peer != authenticatedPeer ||
           pending.operation != operation ||
           pending.result.isCompleted) {
+        trace?.record(
+          pending == null
+              ? HistoryStage.responseUnmatched
+              : HistoryStage.responseRejected,
+          operation,
+          id,
+        );
         return false;
       }
       final payload = message['payload'];
@@ -99,12 +116,15 @@ class GroupHistoryWire {
           message['features'] is List &&
           (message['features'] as List).contains('message-mutations-v1');
       if (message['error'] is String) {
+        trace?.record(HistoryStage.responseError, operation, id);
         pending.result.completeError(
           StateError('Group history peer: ${message['error']}'),
         );
       } else if (payload is Map<String, Object?>) {
+        trace?.record(HistoryStage.responseMatched, operation, id);
         pending.result.complete(payload);
       } else {
+        trace?.record(HistoryStage.responseInvalid, operation, id);
         pending.result.completeError(
           const FormatException('Invalid group history response.'),
         );
@@ -112,6 +132,7 @@ class GroupHistoryWire {
       return true;
     }
     if (message['type'] != 'request') return false;
+    trace?.record(HistoryStage.requestHandled, operation, id);
     final response = <String, Object?>{
       'version': 1,
       'groupId': groupId,

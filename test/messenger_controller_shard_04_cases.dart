@@ -1171,6 +1171,53 @@ void registerMessengerControllerShard04() {
     timeout: const Timeout(Duration(minutes: 2)),
   );
 
+  test('debug file runs match history requests across controllers', () async {
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    Future<MessengerController> create(String name) async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: name,
+        internetRelayHost: null,
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(controller.dispose);
+      await controller.updateGlobalConnectivity(_irohOnlyConnectivity);
+      return controller;
+    }
+
+    final alice = await create('Alice');
+    final bob = await create('Bob');
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(
+      title: 'History diagnostics',
+      members: [alice.contacts.single],
+    );
+    await _waitForIroh(() => bob.groups.isNotEmpty);
+    expect(alice.debugGroupHistoryReport, isNull);
+    alice.beginDebugFileTimingCapture(traceHistory: true);
+    bob.beginDebugFileTimingCapture(traceHistory: true);
+    await bob.synchronizeGroupHistory(
+      groupId: group.groupId,
+      peerDeviceId: alice.identity!.deviceId,
+    );
+
+    Set<Object?> requests(MessengerController controller, String stage) => {
+      for (final event in (controller.debugGroupHistoryReport!['events'] as List)
+          .cast<Map<String, Object>>())
+        if (event['stage'] == stage) event['rpc'],
+    };
+    final matches = requests(bob, 'responseMatched')
+        .intersection(requests(bob, 'requestStarted'))
+        .intersection(requests(alice, 'requestHandled'))
+        .intersection(requests(alice, 'responseQueued'));
+    expect(matches.whereType<String>(), isNotEmpty);
+    alice.endDebugFileTimingCapture();
+    bob.beginDebugFileTimingCapture();
+    expect(alice.debugGroupHistoryReport, isNull);
+    expect(bob.debugGroupHistoryReport, isNull);
+  });
+
   test(
     'group files get receipts and stay finished with nobody reachable',
     () async {
