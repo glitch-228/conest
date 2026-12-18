@@ -24673,7 +24673,9 @@ class MessengerController extends ChangeNotifier {
     state.hedgeTimer?.cancel();
     state.hedgeTimer = null;
     if (state.paused ||
-        (state.fromOwnDevice && !_fileSyncPermission.allowed)) return;
+        (state.fromOwnDevice && !_fileSyncPermission.allowed)) {
+      return;
+    }
     final wait = state.sources.nextHedgeIn();
     if (wait == null) return;
     state.hedgeTimer = Timer(wait, () {

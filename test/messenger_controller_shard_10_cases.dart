@@ -1584,6 +1584,50 @@ void registerMessengerControllerShard10() {
         );
       });
 
+      test('paused linked device holds received contact files until resume', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final bobId = bob.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        await phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == phoneId;
+        network.blockedPairs
+          ..add((bob.identity!.irohEndpointId!, phone.identity!.irohEndpointId!))
+          ..add((phone.identity!.irohEndpointId!, bob.identity!.irohEndpointId!));
+        final bytes = await fileBytes();
+        await bob.sendAttachment(
+          contact: bob.contacts.single, bytes: bytes, fileName: 'held-rx.bin',
+        );
+        await waitForFile(alice, bobId, 'held-rx.bin', alice, phone, bob);
+        final clock = Timer.periodic(
+          const Duration(milliseconds: 100), (_) => advance(const Duration(seconds: 1)),
+        );
+        String? id;
+        try {
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            id = phone.messagesFor(bobId)
+                .where((m) => m.attachment?.fileName == 'held-rx.bin')
+                .firstOrNull?.attachment?.id;
+            return id != null && phone.attachmentTransferProgress(id!) != null;
+          }, reason: 'the linked received file did not arrive');
+        } finally {
+          clock.cancel();
+        }
+        expect(phone.attachmentAwaitingAcceptance(id!), isFalse);
+        expect(phone.attachmentAvailableLocally(id!), isFalse);
+        expect(phone.recentDebugLog.any((line) =>
+            line.contains('chunk_req tx') && line.contains(id!)), isFalse);
+        await phone.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.attachmentAvailableLocally(id!);
+        }, reason: 'the received file did not resume', timeout: const Duration(seconds: 30));
+        expect(await File((await phone.attachmentCachePathFor(id!))!).readAsBytes(), bytes);
+      });
+
       test('a file that reached only the laptop shows on the phone, '
           'fetched from the laptop', () async {
         final (alice, bob, phone, network, relay, advance) = await linkedPair();
