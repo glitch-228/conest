@@ -952,9 +952,15 @@ void registerMessengerControllerShard10() {
             platformBridge: bridge,
             vaultStore: name == 'Alice' ? aliceVault : null,
           );
-          addTearDown(() {
+          addTearDown(() async {
             if (name != 'Alice' || aliceStopped?.call() != true) {
+              if (name == 'Alice' && aliceVault != null) {
+                await controller.pollNow();
+              }
               controller.dispose();
+              if (name == 'Alice' && aliceVault != null) {
+                await controller.flushPendingChanges();
+              }
             }
           });
           return controller;
@@ -2033,9 +2039,11 @@ void registerMessengerControllerShard10() {
         );
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
         expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+        await alice.pollNow();
         await alice.flushPendingChanges();
         alice.dispose();
         stopped = true;
+        await alice.flushPendingChanges();
         await vault.closeGroupHistory();
         final again = await _createController(
           relayClient: relay,
@@ -2044,7 +2052,11 @@ void registerMessengerControllerShard10() {
           createIdentity: false,
           transportRegistryFactory: network.registry,
         );
-        addTearDown(again.dispose);
+        addTearDown(() async {
+          await again.pollNow();
+          again.dispose();
+          await again.flushPendingChanges();
+        });
         expect(again.ownDeviceSyncPolicy.fastConfirmed, isFalse);
         expect(again.ownDeviceSyncPermission.speed, SyncSpeed.steady);
       });
@@ -2376,9 +2388,11 @@ void registerMessengerControllerShard10() {
                 alice.identity!.connectivity.autoDownloadPreset == winner &&
                 phone.identity!.connectivity.autoDownloadPreset == winner,
           );
+          await alice.pollNow();
           await alice.flushPendingChanges();
           alice.dispose();
           stopped = true;
+          await alice.flushPendingChanges();
           await vault.closeGroupHistory();
           final again = await _createController(
             relayClient: relay,
@@ -2387,7 +2401,11 @@ void registerMessengerControllerShard10() {
             createIdentity: false,
             transportRegistryFactory: network.registry,
           );
-          addTearDown(again.dispose);
+          addTearDown(() async {
+            await again.pollNow();
+            again.dispose();
+            await again.flushPendingChanges();
+          });
           expect(again.identity!.connectivity.autoDownloadPreset, winner);
           final before = again.identity!.connectivity
               .toJson()['settingsClocks'];
