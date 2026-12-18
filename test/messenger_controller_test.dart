@@ -1629,6 +1629,7 @@ class _InProcessIrohNetwork {
 
   /// 1:1 file blocks carried (binary Iroh ranges).
   int attachmentRanges = 0;
+  Future<void> Function()? onAttachmentRange;
   void Function(IrohAttachmentRangeFrame range, bool allowRelay)?
       onAttachmentRangeAttempt;
 
@@ -1761,6 +1762,8 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
       network.groupFileHeaders.add(peekGroupFileBinary(range.bytes));
     } else if (range != null) {
       network.attachmentRanges++;
+      final hook = network.onAttachmentRange;
+      if (hook != null) await hook();
     }
     if (range == null) {
       final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;

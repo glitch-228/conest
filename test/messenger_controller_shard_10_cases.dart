@@ -1318,6 +1318,115 @@ void registerMessengerControllerShard10() {
         }, reason: 'Bob did not get the file');
       });
 
+      test(
+        'an own-device file lookup rechecks permission after waiting',
+        () async {
+          final (alice, bob, phone, _, _, advance) = await linkedPair();
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: await fileBytes(),
+            fileName: 'permission.bin',
+          );
+          final id = await waitForFile(
+            alice,
+            bob.identity!.deviceId,
+            'permission.bin',
+            alice,
+            phone,
+            bob,
+          );
+          final requester = alice.identity!.deviceId;
+          expect(await phone.ownDeviceServesForTesting(requester, id), isTrue);
+          advance(const Duration(seconds: 6));
+          final checking = phone.ownDeviceServesForTesting(requester, id);
+          // Change policy after lookup began, before the file check resolves.
+          phone.onConnectivityChanged(interfaceLabel: 'mobile');
+          expect(await checking, isFalse);
+          expect(await phone.ownDeviceServesForTesting(requester, id), isFalse);
+          phone.onConnectivityChanged(interfaceLabel: 'wifi');
+          expect(await phone.ownDeviceServesForTesting(requester, id), isTrue);
+          await phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          expect(await phone.ownDeviceServesForTesting(requester, id), isFalse);
+          await phone.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          advance(const Duration(seconds: 6));
+          final expiring = phone.ownDeviceServesForTesting(requester, id);
+          advance(const Duration(days: 8));
+          expect(await expiring, isFalse);
+        },
+      );
+
+      test(
+        'one deferred block spends one turn and revocation cancels it',
+        () async {
+          final (alice, bob, phone, _, _, advance) = await linkedPair();
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: await fileBytes(),
+            fileName: 'paced.bin',
+          );
+          final id = await waitForFile(
+            alice,
+            bob.identity!.deviceId,
+            'paced.bin',
+            alice,
+            phone,
+            bob,
+          );
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          Future<void> ask() => alice.serveOwnBlockForTesting(device, {
+            'attachmentId': id,
+            'index': 0,
+            'senderIrohBinaryVersion': 1,
+          });
+          expect(await alice.ownDeviceServesForTesting(device, id), isTrue);
+          await ask();
+          expect(alice.ownServeTimerCountForTesting, 0);
+          await ask();
+          expect(alice.ownServeTimerCountForTesting, 1);
+          final busy = alice.ownServeBusyUntilForTesting(device);
+          expect(busy, isNotNull);
+          await ask();
+          expect(alice.ownServeTimerCountForTesting, 1);
+          expect(alice.ownServeBusyUntilForTesting(device), busy);
+          await alice.revokeAccountDevice(device);
+          expect(alice.ownServeTimerCountForTesting, 0);
+          expect(alice.ownServeBusyUntilForTesting(device), isNull);
+          expect(alice.ownServingHeldForTesting(device, id), isFalse);
+        },
+      );
+
+      test('an own-device Iroh retry stops when sync is paused', () async {
+        final (alice, bob, phone, network, _, advance) = await linkedPair();
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: await fileBytes(),
+          fileName: 'retry.bin',
+        );
+        final id = await waitForFile(
+          alice,
+          bob.identity!.deviceId,
+          'retry.bin',
+          alice,
+          phone,
+          bob,
+        );
+        advance(const Duration(seconds: 10));
+        var attempts = 0;
+        network.onAttachmentRange = () async {
+          if (++attempts == 1) {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            throw StateError('First stream dropped while pausing');
+          }
+        };
+        await alice.serveOwnBlockForTesting(phone.identity!.deviceId, {
+          'attachmentId': id,
+          'index': 0,
+          'senderIrohBinaryVersion': 1,
+        });
+        expect(attempts, 1);
+      });
+
       test('serving a file to an own device follows the file and the '
           'message: both must still be there', () async {
         final (alice, bob, phone, _, _, advance) = await linkedPair();
@@ -1855,6 +1964,117 @@ void registerMessengerControllerShard10() {
           }, reason: 'the phone did not catch up from the digest');
         },
       );
+
+      test('fast confirmation does not survive restart', () async {
+        final folder = await Directory.systemTemp.createTemp('conest-fast-sync-');
+        VaultStore disk() => VaultStore(
+          vaultFileProvider: () async => File('${folder.path}/vault'),
+          keyProvider: FileVaultKeyProvider(
+            fileProvider: () async => File('${folder.path}/key'),
+          ),
+        );
+        final vault = disk();
+        final reopened = disk();
+        addTearDown(() async {
+          await vault.closeGroupHistory();
+          await reopened.closeGroupHistory();
+          await folder.delete(recursive: true);
+        });
+        var stopped = false;
+        final (alice, _, _, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+          aliceStopped: () => stopped,
+        );
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await vault.closeGroupHistory();
+        final again = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: reopened,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(again.dispose);
+        expect(again.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+        expect(again.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+      });
+
+      test('fast sync confirmation expires and ends on mobile data', () async {
+        final (alice, _, _, _, _, advance) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        advance(const Duration(hours: 5, minutes: 59));
+        expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.fast);
+        advance(const Duration(minutes: 1));
+        expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+        expect(alice.ownDeviceSyncPermission.bytesPerSecond, isNotNull);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        alice.onConnectivityChanged(interfaceLabel: 'mobile');
+        expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+        alice.onConnectivityChanged(interfaceLabel: 'wifi');
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        advance(const Duration(minutes: -1));
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+      });
+
+      test(
+        'paused sync holds settings through retry and resumes the latest',
+        () async {
+          final (alice, _, phone, _, _, advance) = await linkedPair();
+          final id = phone.identity!.deviceId;
+          await phone.setShareSettings(true);
+          await alice.setShareSettings(true);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          advance(const Duration(seconds: 5));
+          await alice.updateStorageReserveEnabled(false);
+          await alice.updateIrohTransferLimitEnabled(false);
+          await alice.retryUnacknowledgedMessagesNow();
+          for (var i = 0; i < 10; i++) {
+            await phone.pollNow();
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(phone.identity!.connectivity.storageReserveEnabled, isTrue);
+          expect(phone.identity!.connectivity.irohTransferLimitEnabled, isTrue);
+          expect(alice.queuedSyncForTesting('settings', id), 1);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            final prefs = phone.identity!.connectivity;
+            return !prefs.storageReserveEnabled &&
+                !prefs.irohTransferLimitEnabled;
+          }, reason: 'the latest held settings did not arrive on resume');
+        },
+      );
+
+      test('resume discards a queued history refusal', () async {
+        final (alice, _, phone, network, relay, advance) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final id = phone.identity!.deviceId;
+        // The request arrives but its answer cannot reach the requester.
+        relay.shouldFailStore = (_, _, _, _, envelope) =>
+            envelope.recipientDeviceId == id;
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!,
+          phone.identity!.irohEndpointId!,
+        ));
+        await phone.sendAccountSyncForTesting(alice.identity!.deviceId, {
+          'type': 'history_req',
+          'chats': [
+            {'chat': 'saved'},
+          ],
+        });
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.queuedSyncForTesting('history_wait', id) > 0;
+        }, reason: 'the paused responder did not queue its reply');
+        advance(const Duration(hours: 2));
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        expect(alice.queuedSyncForTesting('history_wait', id), 0);
+      });
 
       test('a paused device answers no history, a steady one does', () async {
         final (alice, bob, phone, advance) = await phoneThatMissedOne();

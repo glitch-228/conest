@@ -148,12 +148,17 @@ class AttachmentRange {
     required this.offset,
     required this.bytes,
     required this.sha256Base64,
+    this.mayRetry,
   });
 
   final String attachmentId;
   final int offset;
   final Uint8List bytes;
   final String sha256Base64;
+
+  /// Local cancellation check before an adapter retries the same range.
+  /// It is never included in the encoded block.
+  final bool Function()? mayRetry;
 }
 
 class DeliveryReceipt {

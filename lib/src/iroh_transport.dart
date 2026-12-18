@@ -455,6 +455,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     required TransportPeer peer,
     required RouteCandidate route,
     required TransportEnvelope envelope,
+    bool Function()? mayRetry,
   }) async {
     final endpoint = peer.transportIdentity;
     if (!peer.identityPinned || endpoint == null || endpoint.isEmpty) {
@@ -475,6 +476,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
           ? hintedAttempt
           : hintedAttempt.timeout(_irohDirectHintAttemptTimeout));
     } catch (error) {
+      if (mayRetry != null && !mayRetry()) rethrow;
       // A network handoff can leave signed direct hints stale, and endpoint
       // discovery itself can briefly race a relay/NAT update. Retry once
       // without hints so built-in discovery/relay fallback can select the
@@ -534,7 +536,12 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       bytes: _encodeIrohAttachmentRangeFrame(range),
       createdAt: DateTime.now().toUtc(),
     );
-    return sendEnvelope(peer: peer, route: route, envelope: operation);
+    return sendEnvelope(
+      peer: peer,
+      route: route,
+      envelope: operation,
+      mayRetry: range.mayRetry,
+    );
   }
 
   @override
