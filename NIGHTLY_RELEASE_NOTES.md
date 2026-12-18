@@ -12,3 +12,4 @@
 - Reactions no longer reappear on withdrawn XMPP messages.
 - Linked devices now agree when you edit the same setting on both at once.
 - Turning off settings sharing clears queued changes for your other devices.
+- Fixed a retry that could send a file caption twice and mark the file as delivered too early.

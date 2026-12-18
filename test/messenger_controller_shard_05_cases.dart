@@ -162,6 +162,69 @@ void registerMessengerControllerShard05() {
       }
     });
 
+    test('a delayed text receipt cannot confirm an unaccepted file', () async {
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(
+        bob.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      final peer = bob.identity!.deviceId;
+      final sender = alice.identity!.deviceId;
+      final bytes = Uint8List.fromList([1, 2, 3, 4]);
+      await alice.sendAttachment(
+        contact: alice.contacts.single,
+        bytes: bytes,
+        fileName: 'manual.bin',
+      );
+      await bob.pollNow();
+      final offer = bob.messagesFor(sender).singleWhere((m) => m.hasAttachment);
+      final fileId = offer.attachment!.id;
+      ChatMessage sent() =>
+          alice.messagesFor(peer).singleWhere((m) => m.id == offer.id);
+      expect(bob.attachmentAwaitingAcceptance(fileId), isTrue);
+      expect(sent().state.awaitsRecipientAck, isTrue);
+
+      await alice.retryUnacknowledgedMessagesNow();
+      expect(
+        relay.storedEnvelopes.where(
+          (e) => e.messageId == offer.id && e.kind == 'direct_message',
+        ),
+        isEmpty,
+        reason: 'Retrying the offer as text would confirm an empty message.',
+      );
+
+      // Older senders could have an ordinary receipt in flight for this id.
+      bob.queueReceiptForTesting(
+        contactDeviceId: sender,
+        messageId: offer.id,
+        conversationId: offer.conversationId,
+      );
+      await bob.settleReceiptsForTesting();
+      await alice.pollNow();
+      expect(sent().state.awaitsRecipientAck, isTrue);
+      expect(bob.attachmentAvailableLocally(fileId), isFalse);
+
+      await bob.acceptIncomingAttachment(fileId);
+      for (var i = 0; i < 8 && sent().state.awaitsRecipientAck; i++) {
+        await alice.pollNow();
+        await bob.pollNow();
+      }
+      expect(bob.attachmentBytesFor(fileId), bytes);
+      expect(sent().state, DeliveryState.delivered);
+    });
+
     test('a file that was read shows as read to its sender', () async {
       final relayClient = _FakeRelayClient();
       final root = Directory.systemTemp.createTempSync('conest_read_file_');

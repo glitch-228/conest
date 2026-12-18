@@ -22366,6 +22366,15 @@ class MessengerController extends ChangeNotifier {
     required Set<MessageRoute>? arrivedBy,
     DateTime? arrivedAt,
   }) {
+    // A delayed text ACK can name a file if an older client retried its
+    // caption as a message. Only attachment_complete confirms the bytes.
+    // Read receipts still describe the recipient opening the message.
+    final directMessage = group == null
+        ? _messageById(_chatIdFor(contact), target)
+        : null;
+    if (receipt == 'delivered' && directMessage?.attachment != null) {
+      return false;
+    }
     _noteConfirmed(contact.deviceId, target, arrivedBy: arrivedBy);
     // Came by Nostr: the relays it went through earn their rank.
     if (arrivedBy != null && arrivedBy.contains(MessageRoute.nostrCarrier)) {
@@ -22411,7 +22420,7 @@ class MessengerController extends ChangeNotifier {
         }
         // A receipt from any of the contact's devices counts.
         final chatId = _chatIdFor(contact);
-        final message = _messageById(chatId, target);
+        final message = directMessage;
         if (message == null || !message.outbound) return false;
         final before = message.state;
         if (receipt == 'read') {
@@ -30156,6 +30165,14 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
+  // File offers have a separate transfer queue. Retrying them as ordinary
+  // messages sends only the caption with the same id and earns a text ACK.
+  static bool _needsDirectMessageRetry(ChatMessage message) =>
+      message.outbound &&
+      message.attachment == null &&
+      message.state.awaitsRecipientAck &&
+      message.route != MessageRoute.plainMatrix;
+
   Future<bool> _tryDeliverExistingMessage({
     required ContactRecord contact,
     required ChatMessage message,
@@ -30164,8 +30181,9 @@ class MessengerController extends ChangeNotifier {
     final stored = _messageById(contact.deviceId, message.id);
     if (_locallyDeletedMessageIds.contains(message.id) ||
         stored == null ||
-        // Its receipt came since the caller took its copy.
-        !stored.state.awaitsRecipientAck ||
+        // Recheck the live record as well as the caller's earlier copy.
+        message.attachment != null ||
+        !_needsDirectMessageRetry(stored) ||
         // Sent from another of this account's devices: that one sends it.
         message.senderDeviceId != identity?.deviceId) {
       return true;
@@ -30348,16 +30366,9 @@ class MessengerController extends ChangeNotifier {
         // layer would refuse anyway; this keeps the retry loop quiet.
         continue;
       }
-      final retryable = messagesFor(contact.deviceId)
-          .where(
-            (message) =>
-                message.outbound &&
-                message.state.awaitsRecipientAck &&
-                // Sent as plain Matrix instead: resending over Conest would
-                // deliver it twice.
-                message.route != MessageRoute.plainMatrix,
-          )
-          .toList();
+      final retryable = messagesFor(
+        contact.deviceId,
+      ).where(_needsDirectMessageRetry).toList();
       for (final message in retryable) {
         if (!force &&
             !_shouldRetryUnacknowledgedMessage(contact.deviceId, message)) {
@@ -33092,12 +33103,7 @@ class MessengerController extends ChangeNotifier {
     _irohSkipUntil.remove(deviceId);
     if (!conestActive || _disposed) return;
     final hasWaiting =
-        messagesFor(deviceId).any(
-          (message) =>
-              message.outbound &&
-              message.state.awaitsRecipientAck &&
-              message.route != MessageRoute.plainMatrix,
-        ) ||
+        messagesFor(deviceId).any(_needsDirectMessageRetry) ||
         (_outboundQueueByContact[deviceId]?.isNotEmpty ?? false);
     if (!hasWaiting) return;
     _contactFlushTimers[deviceId]?.cancel();
@@ -33120,14 +33126,9 @@ class MessengerController extends ChangeNotifier {
       if (_outboundQueueByContact[deviceId]?.isNotEmpty ?? false) {
         _pumpOutboundQueue(contact);
       }
-      final waiting = messagesFor(deviceId)
-          .where(
-            (message) =>
-                message.outbound &&
-                message.state.awaitsRecipientAck &&
-                message.route != MessageRoute.plainMatrix,
-          )
-          .toList();
+      final waiting = messagesFor(
+        deviceId,
+      ).where(_needsDirectMessageRetry).toList();
       for (final message in waiting) {
         final delivered = await _tryDeliverExistingMessage(
           contact: contact,
@@ -36810,12 +36811,7 @@ class MessengerController extends ChangeNotifier {
   void _resendWaitingMessages(ContactRecord peer) {
     final me = _snapshot.identity;
     if (me == null) return;
-    final direct = messagesFor(peer.deviceId).any(
-      (message) =>
-          message.outbound &&
-          message.state.awaitsRecipientAck &&
-          message.route != MessageRoute.plainMatrix,
-    );
+    final direct = messagesFor(peer.deviceId).any(_needsDirectMessageRetry);
     final grouped = <(GroupRecord, ContactRecord, ChatMessage)>[];
     for (final group in _snapshot.groups) {
       if (!group.hasActiveMember(me.deviceId) ||
