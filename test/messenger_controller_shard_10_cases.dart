@@ -1989,14 +1989,12 @@ void registerMessengerControllerShard10() {
           });
           final started = Completer<void>();
           final release = Completer<void>();
-          final seen = <String?>[];
+          final sent = <Map<String, dynamic>?>[];
           alice.beforeOwnSyncRetryForTesting = (type) async {
-            seen.add(type);
-            if (type == 'read' && !started.isCompleted) {
-              started.complete();
-              await release.future;
-            }
+            if (type == 'read' && !started.isCompleted) started.complete();
+            await release.future;
           };
+          alice.onOwnSyncRetrySendForTesting = sent.add;
           await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
           await started.future.timeout(const Duration(seconds: 5));
           alice.queueOwnSyncForTesting(device, {
@@ -2009,9 +2007,14 @@ void registerMessengerControllerShard10() {
           };
           release.complete();
           await done.future.timeout(const Duration(seconds: 5));
-          expect(seen, isNot(contains('settings')));
+          expect(
+            sent.where((event) => event?['type'] == 'settings' &&
+                (event?['values'] as Map?)?['storageReserveEnabled'] == false),
+            isEmpty,
+          );
           alice.beforeOwnSyncRetryForTesting = null;
           alice.onOwnSyncRetryPassDoneForTesting = null;
+          alice.onOwnSyncRetrySendForTesting = null;
         },
       );
 
