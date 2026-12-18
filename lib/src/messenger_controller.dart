@@ -165,6 +165,7 @@ import 'content_routing.dart';
 part 'delta_attachments_controller.dart';
 part 'group_call/group_call_controller.dart';
 part 'own_device_settings_controller.dart';
+part 'own_device_sync_controller.dart';
 part 'voice_settings_controller.dart';
 
 /// Receiving in the background on Android: in every build since v0.4.2
@@ -12092,6 +12093,10 @@ class MessengerController extends ChangeNotifier {
     final refusalsChanged =
         me.connectivity.contentRefusals != prefs.contentRefusals;
     // The settings shared with own devices: a change here is told to them.
+    final resumed =
+        me.connectivity.syncSpeed == SyncSpeed.paused &&
+        prefs.syncSpeed != SyncSpeed.paused;
+    if (prefs.syncSpeed != SyncSpeed.fast) _fastSyncUntil = null;
     final tellSettings =
         !fromOwnDevice && _sharedSettingsChanged(me.connectivity, prefs);
     if (tellSettings) prefs = _stampSharedSettings(me.connectivity, prefs);
@@ -12101,6 +12106,7 @@ class MessengerController extends ChangeNotifier {
     }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
     if (tellSettings) _tellSharedSettings(prefs);
+    if (resumed) _resumeOwnDeviceSync();
     if (restartNative) {
       await _stopTransportRegistry();
     }
@@ -12748,6 +12754,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory?.discard();
     _errorHistory = null;
     _parkedOwnSync.clear();
+    _fastSyncUntil = null;
     _peerCold.clear();
     _peerColdGone.clear();
     _coldDirectSkipUntil.clear();
@@ -18190,6 +18197,10 @@ class MessengerController extends ChangeNotifier {
         : normalizedLabel.contains('mobile')
         ? NetworkCostClass.metered
         : NetworkCostClass.unmetered;
+    if (_networkCostClass == NetworkCostClass.metered ||
+        _networkCostClass == NetworkCostClass.roaming) {
+      _fastSyncUntil = null;
+    }
     _wakeBlobWaiters();
     appendDebugLog(
       'Connectivity changed ($label) — kicking active transfers + polling.',
@@ -28913,6 +28924,22 @@ class MessengerController extends ChangeNotifier {
       payload: payload,
     );
     if (_settingsWithdrawn(entry, settingsEpoch)) return;
+    if (kind == PendingAckKind.accountSync && _liveSyncHeld) {
+      final type = _queuedSyncEvent(entry)?['type'];
+      if (OwnDeviceSyncController._droppedWhilePaused.contains(type)) return;
+      if (type != 'history_wait') {
+        _enqueuePendingAckDelivery(
+          entry.copyWith(
+            lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(
+              0,
+              isUtc: true,
+            ),
+            attempts: 0,
+          ),
+        );
+        return;
+      }
+    }
     _enqueuePendingAckDelivery(entry);
     try {
       await _deliverToContact(
@@ -28993,6 +29020,7 @@ class MessengerController extends ChangeNotifier {
       }
       if (sync) {
         final target = _contactByDeviceId(entry.targetDeviceId);
+        if (_liveSyncHeld) continue;
         if (target != null && isOwnDeviceUnconfirmed(target)) continue;
       }
       // One failed sync send per device per pass: the rest wait with it.
@@ -29135,7 +29163,9 @@ class MessengerController extends ChangeNotifier {
           acknowledgedMessageId: entry.acknowledgedMessageId,
         );
       }
-      if (_settingsWithdrawn(entry, settingsEpoch)) continue;
+      if (_settingsWithdrawn(entry, settingsEpoch) || (sync && _liveSyncHeld)) {
+        continue;
+      }
       _enqueuePendingAckDelivery(
         entry.copyWith(lastAttemptedAt: now, attempts: entry.attempts + 1),
       );
@@ -39453,6 +39483,8 @@ class MessengerController extends ChangeNotifier {
           (to == null || to(device)),
     );
     if (devices.isEmpty) return;
+    // A history refusal lets a peer stop asking while we are paused.
+    final held = _liveSyncHeld && event['type'] != 'history_wait';
     final plaintext = jsonEncode({
       'events': [event],
     });
@@ -39527,8 +39559,14 @@ class MessengerController extends ChangeNotifier {
         plaintext: plaintext,
         createdAt: _now().toUtc(),
       );
-      if (isOwnDeviceUnconfirmed(device)) {
-        if (bulky) continue;
+      final unconfirmed = isOwnDeviceUnconfirmed(device);
+      if (held || unconfirmed) {
+        final dropped = unconfirmed
+            ? bulky
+            : OwnDeviceSyncController._droppedWhilePaused.contains(
+                event['type'],
+              );
+        if (dropped) continue;
         _enqueuePendingAckDelivery(
           PendingAckDelivery(
             targetDeviceId: device.deviceId,
@@ -39579,13 +39617,13 @@ class MessengerController extends ChangeNotifier {
   // Sync between own devices (M33): speed policies, digests of what each
   // device holds, and which device passes a contact's message on (M29d).
 
-  bool _fastSyncConfirmed = false;
+  DateTime? _fastSyncUntil;
   final SyncPacer _syncPacer = SyncPacer();
 
   /// The speed policy for syncing with this account's other devices.
   OwnDeviceSyncPolicy get ownDeviceSyncPolicy => OwnDeviceSyncPolicy(
     speed: _snapshot.identity?.connectivity.syncSpeed ?? SyncSpeed.steady,
-    fastConfirmed: _fastSyncConfirmed,
+    fastConfirmed: _fastSyncConfirmedNow,
   );
 
   SyncConditions get _syncConditions {
@@ -39601,8 +39639,14 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// What syncing with own devices may use now.
+  SyncPermission get _historySyncPermission =>
+      ownDeviceSyncPolicy.permitFor(SyncTraffic.bulk, _syncConditions);
+
   SyncPermission get ownDeviceSyncPermission =>
       ownDeviceSyncPolicy.permit(_syncConditions);
+
+  SyncPermission get _fileSyncPermission =>
+      ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions);
 
   /// The general settings that own devices share (when both opt in).
   static Map<String, Object> _sharedSettingsOf(
@@ -39651,7 +39695,10 @@ class MessengerController extends ChangeNotifier {
     bool confirmFast = false,
   }) async {
     final me = _requireIdentity();
-    _fastSyncConfirmed = speed == SyncSpeed.fast && confirmFast;
+    _fastSyncUntil =
+        speed == SyncSpeed.fast && confirmFast && !_syncConditions.metered
+        ? _now().add(OwnDeviceSyncPolicy.fastConfirmationLasts)
+        : null;
     await updateGlobalConnectivity(me.connectivity.copyWith(syncSpeed: speed));
   }
 
@@ -39691,7 +39738,7 @@ class MessengerController extends ChangeNotifier {
   /// Tells [deviceId] what this device holds (digests), and which contacts
   /// it hears (reach), when syncing is allowed.
   void _sendSyncStatusTo(String deviceId) {
-    if (!ownDeviceSyncPermission.allowed) return;
+    if (!_historySyncPermission.allowed) return;
     final digests = _chatDigests();
     if (digests.isNotEmpty) {
       _syncToOwnDevices({
@@ -39711,7 +39758,7 @@ class MessengerController extends ChangeNotifier {
   /// asked for, a few at a time (history is limited as ever).
   void _takeDigests(ContactRecord sender, Object? theirs) {
     if (theirs is! Map || theirs.length > _maxHistoryChats) return;
-    if (!ownDeviceSyncPermission.allowed) return;
+    if (!_historySyncPermission.allowed) return;
     final mine = _chatDigests();
     final parsed = <String, ChatDigest>{};
     for (final entry in theirs.entries) {
@@ -40235,7 +40282,7 @@ class MessengerController extends ChangeNotifier {
   /// This device now holds [attachmentId]: the account's other devices that
   /// understand it are told (they may be fetching it).
   void _announceFileHeld(String attachmentId, int sizeBytes) {
-    if (sizeBytes < _multiSourceMinBytes || !ownDeviceSyncPermission.allowed) {
+    if (sizeBytes < _multiSourceMinBytes || !_fileSyncPermission.allowed) {
       return;
     }
     _syncToOwnDevices({
@@ -40256,7 +40303,7 @@ class MessengerController extends ChangeNotifier {
   void _answerFileQuery(ContactRecord sender, Object? id) {
     if (id is! String || id.isEmpty || id.length > 160) return;
     if (!_locallyAvailableAttachments.contains(id) ||
-        !ownDeviceSyncPermission.allowed) {
+        !_fileSyncPermission.allowed) {
       return;
     }
     _syncToOwnDevices({'type': 'have', 'id': id}, only: sender.deviceId);
@@ -40273,7 +40320,7 @@ class MessengerController extends ChangeNotifier {
         !device.ownDevice ||
         !device.canSendOutbound ||
         isOwnDeviceUnconfirmed(device) ||
-        !ownDeviceSyncPermission.allowed ||
+        !_fileSyncPermission.allowed ||
         !state.sources.add(BlockSource.peer(device.deviceId))) {
       return;
     }
@@ -40297,7 +40344,7 @@ class MessengerController extends ChangeNotifier {
       final device = _contactByDeviceId(deviceId);
       if (device != null) _useOwnDeviceAsSource(state, device);
     }
-    if (!ownDeviceSyncPermission.allowed) return;
+    if (!_fileSyncPermission.allowed) return;
     _syncToOwnDevices(
       {'type': 'have_q', 'id': state.descriptor.id},
       to: (device) =>
@@ -40806,7 +40853,7 @@ class MessengerController extends ChangeNotifier {
   void _answerHistoryRequest(ContactRecord sender, Object? chats) {
     if (chats is! List) return;
     // Paused, or held up by the battery: asked again later.
-    final permission = ownDeviceSyncPermission;
+    final permission = _historySyncPermission;
     if (!permission.allowed) {
       _syncToOwnDevices({
         'type': 'history_wait',

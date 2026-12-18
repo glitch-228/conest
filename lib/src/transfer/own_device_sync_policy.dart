@@ -101,6 +101,9 @@ class OwnDeviceSyncPolicy {
   final int steadyPaths;
   final int lowBatteryPercent;
 
+  /// How long the user's confirmation of fast sync lasts.
+  static const Duration fastConfirmationLasts = Duration(hours: 6);
+
   /// Backlog over which fast is worth offering.
   static const int fastOfferBytes = 200 * 1024 * 1024;
   static const int fastOfferMessages = 5000;
