@@ -29073,6 +29073,8 @@ class MessengerController extends ChangeNotifier {
   Future<void> Function(String? type)? beforeOwnSyncRetryForTesting;
   @visibleForTesting
   void Function()? onOwnSyncRetryPassDoneForTesting;
+  @visibleForTesting
+  void Function(Map<String, dynamic>? event)? onOwnSyncRetrySendForTesting;
 
   Future<void> _retryPendingAckDeliveries({bool force = false}) async {
     if (_snapshot.pendingAckDeliveries.isEmpty) {
@@ -29284,6 +29286,7 @@ class MessengerController extends ChangeNotifier {
                     isOwnDeviceUnconfirmed(currentSyncContact)))) {
           continue;
         }
+        if (sync) onOwnSyncRetrySendForTesting?.call(_queuedSyncEvent(entry));
         final attempted = entry.copyWith(
           lastAttemptedAt: now,
           attempts: entry.attempts + 1,
@@ -29311,8 +29314,10 @@ class MessengerController extends ChangeNotifier {
       }
       await _saveSnapshotSilently(notify: false);
     } finally {
-      onOwnSyncRetryPassDoneForTesting?.call();
-      if (--_activeSyncRetryPasses == 0) _activeSyncRetryEntries.clear();
+      if (--_activeSyncRetryPasses == 0) {
+        _activeSyncRetryEntries.clear();
+        onOwnSyncRetryPassDoneForTesting?.call();
+      }
     }
   }
 
