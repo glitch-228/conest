@@ -2,6 +2,104 @@ part of 'messenger_controller.dart';
 
 /// The speed controls for the existing own-device event queue.
 extension OwnDeviceSyncController on MessengerController {
+  /// Keep the signed device list as the authorization snapshot. If it
+  /// changes during a read or a send, the next request must qualify again.
+  bool _mayContinueOwnFile(
+    ContactRecord requester,
+    Map<String, Object?>? authorizedList,
+  ) =>
+      !_disposed &&
+      authorizedList != null &&
+      identical(identity?.accountDeviceList, authorizedList) &&
+      !isOwnDeviceUnconfirmed(requester) &&
+      ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions).allowed;
+
+  // The pending list holds only the fields needed to retry one request.
+  // Never occupy the inbound handler while waiting for the device's turn.
+  void _deferOwnBlock(
+    String key,
+    ContactRecord requester,
+    Map<String, dynamic> payload,
+    _OwnServeTurn turn,
+    Duration wait,
+  ) {
+    final deviceId = requester.deviceId;
+    if (_ownServeTimers.length >= 64 ||
+        _ownServeTimers.containsKey(key) ||
+        _ownServeTimers.values.where((e) => e.deviceId == deviceId).length >=
+            8) {
+      return;
+    }
+    final request = <String, dynamic>{
+      'attachmentId': payload['attachmentId'],
+      'index': payload['index'],
+      if (payload['senderIrohBinaryVersion'] case final int version)
+        'senderIrohBinaryVersion': version,
+      if (payload['maxIrohBytes'] case final int limit) 'maxIrohBytes': limit,
+    };
+    turn.deferred = true;
+    final timer = Timer(wait, () {
+      _ownServeTimers.remove(key);
+      turn.deferred = false;
+      final current = _contactByDeviceId(deviceId);
+      if (_disposed ||
+          current == null ||
+          !current.ownDevice ||
+          !MessengerController._sameKeys(current, requester)) {
+        turn.finish();
+        return;
+      }
+      unawaited(
+        _handleAttachmentChunkRequest(
+          current,
+          request,
+          reserved: turn,
+        ).catchError((Object error) {
+          appendDebugLog('Deferred own-device block failed: $error');
+        }),
+      );
+    });
+    _ownServeTimers[key] = (timer: timer, deviceId: deviceId);
+  }
+
+  /// Invalidate cached handles and pending turns at the same time.
+  void _clearOwnServing({String? deviceId}) {
+    _ownServeTimers.removeWhere((_, entry) {
+      if (deviceId != null && entry.deviceId != deviceId) return false;
+      entry.timer.cancel();
+      return true;
+    });
+    _ownServing.removeWhere((key, state) {
+      if (deviceId != null && state.peerDeviceId != deviceId) return false;
+      _ownServingCheckedAt.remove(key);
+      unawaited(state.closeFile());
+      return true;
+    });
+    if (deviceId == null) {
+      _ownServeGate.clear();
+    } else {
+      _ownServeGate.forget(deviceId);
+    }
+  }
+
+  @visibleForTesting
+  int get ownServeTimerCountForTesting => _ownServeTimers.length;
+
+  @visibleForTesting
+  DateTime? ownServeBusyUntilForTesting(String deviceId) =>
+      _ownServeGate.busyUntil(deviceId);
+
+  @visibleForTesting
+  Future<void> serveOwnBlockForTesting(
+    String requesterDeviceId,
+    Map<String, dynamic> payload,
+  ) async {
+    final requester = _contactByDeviceId(requesterDeviceId);
+    if (requester != null) {
+      await _handleAttachmentChunkRequest(requester, payload);
+    }
+  }
+
   /// Whether live sync events are held, not sent (sync is paused).
   bool get _liveSyncHeld =>
       ownDeviceSyncPolicy.permitFor(SyncTraffic.live, _syncConditions).hold;
@@ -75,6 +173,41 @@ extension OwnDeviceSyncController on MessengerController {
     unawaited(_retryPendingAckDeliveries().catchError((Object _) {}));
     for (final device in ownDevices) {
       _sendSyncStatusTo(device.deviceId);
+    }
+  }
+}
+
+/// One reservation follows the same block through deferral and fallback.
+/// Only work cancelled before the first transport attempt is refundable.
+class _OwnServeTurn {
+  _OwnServeTurn(this.gate, this.deviceId);
+
+  final OwnDeviceServeGate gate;
+  final String deviceId;
+  SyncPermission? _permission;
+  int _bytes = 0;
+  DateTime? _reservedUntil;
+  bool deferred = false;
+  bool handedOff = false;
+
+  bool get reserved => _permission != null;
+
+  Duration? admit(int bytes, SyncPermission permission) {
+    final delay = gate.admit(deviceId, bytes, permission);
+    if (delay != null) {
+      _bytes = bytes;
+      _reservedUntil = gate.busyUntil(deviceId);
+      _permission = permission;
+    }
+    return delay;
+  }
+
+  void finish() {
+    final permission = _permission;
+    if (permission == null || deferred) return;
+    _permission = null;
+    if (!handedOff) {
+      gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
     }
   }
 }

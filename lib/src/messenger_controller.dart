@@ -157,6 +157,7 @@ import 'transport.dart';
 import 'transfer/block_sources.dart';
 import 'transfer/gateway_election.dart';
 import 'sync/hybrid_clock.dart';
+import 'transfer/own_device_serve_gate.dart';
 import 'transfer/own_device_sync_policy.dart';
 import 'transfer/relay_blobs.dart';
 import 'transfer/route_striper.dart';
@@ -1066,6 +1067,8 @@ class MessengerController extends ChangeNotifier {
   /// Reserving the id here, synchronously, before the first await closes
   /// the window (duplicate acks, double-run control-envelope handlers).
   final Set<String> _inFlightEnvelopeIds = <String>{};
+  late final _ownServeGate = OwnDeviceServeGate(now: _now);
+  final Map<String, ({Timer timer, String deviceId})> _ownServeTimers = {};
   final Set<String> _servingAttachmentBlocks = <String>{};
   final Set<String> _receivingAttachmentBlocks = <String>{};
   Timer? _pollTimer;
@@ -12754,6 +12757,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory?.discard();
     _errorHistory = null;
     _parkedOwnSync.clear();
+    _clearOwnServing();
     _fastSyncUntil = null;
     _peerCold.clear();
     _peerColdGone.clear();
@@ -23206,6 +23210,7 @@ class MessengerController extends ChangeNotifier {
         lanDirectChannel.isRunning &&
         lanDirectEndpoint != null &&
         _lanDirectEndpointUsable(lanDirectEndpoint)) {
+      turn?.handedOff = true;
       final ok = await lanDirectChannel.putEnvelope(
         host: lanDirectEndpoint.host,
         port: lanDirectEndpoint.port,
@@ -23385,23 +23390,36 @@ class MessengerController extends ChangeNotifier {
 
   Future<void> _handleAttachmentChunkRequest(
     ContactRecord requester,
-    Map<String, dynamic> payload,
-  ) async {
+    Map<String, dynamic> payload, {
+    _OwnServeTurn? reserved,
+  }) async {
     final id = payload['attachmentId'];
     final index = payload['index'];
     if (id is! String || index is! int) return;
     final key = '${requester.deviceId}|$id|$index';
-    if (!_servingAttachmentBlocks.add(key)) return;
+    if (_ownServeTimers.containsKey(key) ||
+        !_servingAttachmentBlocks.add(key)) {
+      reserved?.finish();
+      return;
+    }
+    final turn =
+        reserved ??
+        (requester.ownDevice
+            ? _OwnServeTurn(_ownServeGate, requester.deviceId)
+            : null);
     try {
-      await _serveAttachmentChunkRequest(requester, payload);
+      await _serveAttachmentChunkRequest(requester, payload, key, turn);
     } finally {
       _servingAttachmentBlocks.remove(key);
+      turn?.finish();
     }
   }
 
   Future<void> _serveAttachmentChunkRequest(
     ContactRecord requester,
     Map<String, dynamic> payload,
+    String key,
+    _OwnServeTurn? turn,
   ) async {
     final attachmentId = payload['attachmentId'] as String?;
     final index = payload['index'] as int?;
@@ -23419,7 +23437,12 @@ class MessengerController extends ChangeNotifier {
     // nightly.9: cache the requester's LAN-direct endpoint if they
     // advertised one. Subsequent chunk responses can PUT directly to
     // their HTTP server instead of round-tripping the relay.
-    _cachePeerLanDirectFromPayload(requester.deviceId, payload);
+    if (turn?.reserved != true) {
+      _cachePeerLanDirectFromPayload(requester.deviceId, payload);
+    }
+    final authorizedList = requester.ownDevice
+        ? identity?.accountDeviceList
+        : null;
     final registered = _outboundAttachments[attachmentId];
     final found =
         registered != null && registered.peerDeviceId == requester.deviceId
@@ -23438,6 +23461,7 @@ class MessengerController extends ChangeNotifier {
     }
     final state = found;
     if (state.servesOwnDevice) {
+      if (!_mayContinueOwnFile(requester, authorizedList)) return;
       if (_messageById(state.chatId, state.messageId) == null) {
         _dropOwnDeviceServing(requester.deviceId, attachmentId);
         return;
@@ -23467,7 +23491,9 @@ class MessengerController extends ChangeNotifier {
               : _outboundAttachments[attachmentId],
           state,
         ) &&
-        !state.paused;
+        !state.paused &&
+        (!state.servesOwnDevice ||
+            _mayContinueOwnFile(requester, authorizedList));
     // A file served to an own device is not a transfer of this one: its
     // state is not shown or changed by the serving.
     void setSession(TransferState to, {String? error}) {
@@ -23494,6 +23520,24 @@ class MessengerController extends ChangeNotifier {
         TransferState.waitingForLan,
         error: 'Waiting for LAN or direct Iroh; relay use is not automatic.',
       );
+      return;
+    }
+    if (state.servesOwnDevice) {
+      if (turn == null || !stillActive()) return;
+      if (!turn.reserved) {
+        final size = state.descriptor.chunkSize;
+        final bytes = min(size, state.descriptor.sizeBytes - index * size);
+        final wait = turn.admit(
+          bytes,
+          ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions),
+        );
+        if (wait == null) return;
+        if (wait > Duration.zero) {
+          _deferOwnBlock(key, requester, payload, turn, wait);
+          return;
+        }
+      }
+    } else if (turn?.reserved == true) {
       return;
     }
     final Uint8List chunkBytes;
@@ -23596,12 +23640,14 @@ class MessengerController extends ChangeNotifier {
     var relayWithheld = false;
 
     Future<bool> sendOnLan() async {
+      if (!stillActive()) return false;
       final block = LanAttachmentBlock(
         attachmentId: attachmentId,
         index: index,
         hash: digestBytes,
         ciphertext: packedChunk,
       );
+      turn?.handedOff = true;
       var ok = await binaryLanChannel!.putAttachmentBlock(
         host: binaryLanEndpoint!.host,
         port: binaryLanEndpoint.port,
@@ -23643,6 +23689,7 @@ class MessengerController extends ChangeNotifier {
     }
 
     Future<bool> sendOnIroh() async {
+      if (!stillActive()) return false;
       // A quick relay sample must not fill the initial window while the
       // first LAN block is still pending. Direct Iroh remains unrestricted;
       // failure or the existing late-LAN hedge releases relay fallback.
@@ -23659,7 +23706,13 @@ class MessengerController extends ChangeNotifier {
       try {
         final receipt = await _deliverIrohAttachmentRange(
           contact: requester,
+          beginAttempt: () {
+            if (!stillActive()) return false;
+            turn?.handedOff = true;
+            return true;
+          },
           range: AttachmentRange(
+            mayRetry: stillActive,
             attachmentId: attachmentId,
             offset: index * state.descriptor.chunkSize,
             bytes: packedChunk,
@@ -23886,6 +23939,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     try {
+      turn?.handedOff = true;
       final deliveredVia = await _deliverToContact(
         contact: requester,
         recipientDeviceId: requester.deviceId,
@@ -33301,6 +33355,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<DeliveryReceipt?> _deliverIrohAttachmentRange({
+    required bool Function() beginAttempt,
     required ContactRecord contact,
     required AttachmentRange range,
     required bool allowRelay,
@@ -33326,6 +33381,8 @@ class MessengerController extends ChangeNotifier {
       // the endpoint re-discovers a path after a Wi-Fi or NAT handoff.
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
+          // Discovery and the retry delay can outlive a permission change.
+          if (!beginAttempt()) return null;
           final receipt = await adapter
               .sendAttachmentRange(peer: peer, route: route, range: range)
               .timeout(const Duration(seconds: 45));
@@ -39108,6 +39165,12 @@ class MessengerController extends ChangeNotifier {
     final me = identity;
     final list = accountDevices;
     if (me == null || list == null) return;
+    for (final device in ownDevices) {
+      if (list.deviceFor(device.deviceId) == null ||
+          list.revoked.containsKey(device.deviceId)) {
+        _clearOwnServing(deviceId: device.deviceId);
+      }
+    }
     final contacts = <ContactRecord>[
       for (final contact in _snapshot.contacts)
         if (!contact.ownDevice ||
@@ -40145,11 +40208,10 @@ class MessengerController extends ChangeNotifier {
     ContactRecord requester,
     String attachmentId,
   ) async {
-    final me = identity;
-    if (me == null ||
-        !requester.ownDevice ||
+    final authorizedList = identity?.accountDeviceList;
+    if (!requester.ownDevice ||
         !requester.canSendOutbound ||
-        isOwnDeviceUnconfirmed(requester) ||
+        !_mayContinueOwnFile(requester, authorizedList) ||
         accountDevices?.deviceFor(requester.deviceId) == null) {
       return null;
     }
@@ -40169,6 +40231,7 @@ class MessengerController extends ChangeNotifier {
       final path = kept == null || kept.deleted
           ? null
           : await attachmentCachePathFor(attachmentId);
+      if (!_mayContinueOwnFile(requester, authorizedList)) return null;
       if (path != null && path == held.sourcePath) {
         _ownServingCheckedAt[key] = now;
         return identical(_ownServing[key], held) ? held : _ownServing[key];
@@ -40195,6 +40258,7 @@ class MessengerController extends ChangeNotifier {
     } catch (_) {
       return null;
     }
+    if (!_mayContinueOwnFile(requester, authorizedList)) return null;
     // Asked meanwhile by the same device: keep the one that got in first.
     final raced = _ownServing[key];
     if (raced != null) return raced;
@@ -43848,6 +43912,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _clearOwnServing();
     final receipts = _receiptDiagnostics;
     if (receipts != null) endReceiptDiagnostics(receipts);
     final trace = _nostrRouteDiagnostics;
