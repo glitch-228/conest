@@ -1429,6 +1429,385 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      Future<void> outboundPrefs(
+        MessengerController sender,
+        OwnDeviceSyncPrefs prefs,
+      ) => sender.updateGlobalConnectivity(
+        sender.identity!.connectivity.copyWith(ownDeviceSync: prefs),
+      );
+
+      for (final disabled in [SyncCategory.messages, SyncCategory.saved]) {
+        test(
+          'outbound opt-out for ${disabled.name} applies before paused queueing',
+          () async {
+            final (alice, bob, phone, network, relay, advance) =
+                await linkedPair();
+            final bobId = bob.identity!.deviceId;
+            final device = phone.identity!.deviceId;
+            final messages = disabled != SyncCategory.messages;
+            // Only the laptop receives Bob's copy.
+            network.blockedPairs.add((
+              bob.identity!.irohEndpointId!,
+              phone.identity!.irohEndpointId!,
+            ));
+            relay.shouldFailStore = (_, _, _, to, envelope) =>
+                to == device && envelope.senderDeviceId == bobId;
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            await outboundPrefs(
+              alice,
+              OwnDeviceSyncPrefs.legacy.withCategory(disabled, SyncAmount.off),
+            );
+            await alice.sendMessage(
+              contact: alice.contacts.single,
+              body: 'direct note',
+            );
+            await alice.sendMessage(
+              contact: alice.savedMessagesContact!,
+              body: 'saved note',
+            );
+            await bob.sendMessage(
+              contact: bob.contacts.single,
+              body: 'from Bob',
+            );
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              unawaited(bob.pollNow());
+              return alice
+                      .messagesFor(bobId)
+                      .any((m) => m.body == 'from Bob') &&
+                  bob
+                      .messagesFor(alice.identity!.deviceId)
+                      .any((m) => m.body == 'direct note');
+            }, reason: 'ordinary direct delivery must continue');
+            expect(
+              alice.messagesFor(alice.identity!.deviceId).single.body,
+              'saved note',
+            );
+            expect(alice.queuedSyncForTesting('sent', device), 1);
+            expect(alice.queuedSyncForTesting('rx', device), messages ? 1 : 0);
+            advance(const Duration(minutes: 1));
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+            await _waitForIroh(() {
+              unawaited(phone.pollNow());
+              return alice.queuedSyncForTesting('sent', device) == 0 &&
+                  alice.queuedSyncForTesting('rx', device) == 0 &&
+                  (messages
+                      ? phone.messagesFor(bobId).length == 2
+                      : phone.messagesFor(device).length == 1);
+            }, reason: 'the permitted category must still flush');
+            expect(
+              phone.messagesFor(device).map((m) => m.body),
+              messages ? isEmpty : ['saved note'],
+            );
+            expect(
+              phone.messagesFor(bobId).map((m) => m.body),
+              messages ? unorderedEquals(['from Bob', 'direct note']) : isEmpty,
+            );
+          },
+        );
+      }
+
+      test(
+        'outbound opt-out holds persisted notes until an allowed retry',
+        () async {
+          final vault = _MemoryVaultStore();
+          var stopped = false;
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final bobId = bob.identity!.deviceId;
+          final device = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await alice.sendMessage(
+            contact: alice.contacts.single,
+            body: 'queued direct',
+          );
+          await alice.sendMessage(
+            contact: alice.savedMessagesContact!,
+            body: 'queued saved',
+          );
+          expect(alice.queuedSyncForTesting('sent', device), 2);
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+          );
+          await alice.flushPendingChanges();
+          alice.dispose();
+          stopped = true;
+          await alice.flushPendingChanges();
+          vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+          final again = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: vault,
+            createIdentity: false,
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(() async {
+            again.dispose();
+            await again.flushPendingChanges();
+          });
+          expect(again.queuedSyncForTesting('sent', device), 2);
+          final attempted = <String>[];
+          again.onOwnSyncRetrySendForTesting = (event) {
+            if (event?['type'] == 'sent') {
+              attempted.add(event!['chat'] as String);
+            }
+          };
+          await again.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await again.retryUnacknowledgedMessagesNow();
+          expect(attempted, isEmpty);
+          expect(again.queuedSyncForTesting('sent', device), 2);
+          expect(phone.messagesFor(device), isEmpty);
+          expect(phone.messagesFor(bobId), isEmpty);
+          await outboundPrefs(again, OwnDeviceSyncPrefs.legacy);
+          await again.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            return phone.messagesFor(device).isNotEmpty &&
+                phone.messagesFor(bobId).isNotEmpty;
+          }, reason: 'stored events did not survive opt-out');
+          expect(phone.messagesFor(device).single.body, 'queued saved');
+          expect(phone.messagesFor(bobId).single.body, 'queued direct');
+          expect(again.queuedSyncForTesting('sent', device), 0);
+        },
+      );
+
+      test('outbound opt-out keeps the existing queue lifetime', () async {
+        final (alice, _, phone, _, _, advance) = await linkedPair();
+        final device = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(
+          contact: alice.savedMessagesContact!,
+          body: 'old note',
+        );
+        await outboundPrefs(
+          alice,
+          OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+        );
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await alice.retryUnacknowledgedMessagesNow();
+        expect(alice.queuedSyncForTesting('sent', device), 1);
+        advance(const Duration(days: 15));
+        await alice.confirmOwnDevice(device);
+        await alice.retryUnacknowledgedMessagesNow();
+        expect(alice.queuedSyncForTesting('sent', device), 0);
+        expect(phone.messagesFor(device), isEmpty);
+        expect(
+          alice.messagesFor(alice.identity!.deviceId).single.body,
+          'old note',
+        );
+      });
+
+      test('outbound opt-out at dispatch cancels the last handoff', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair();
+        final device = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(
+          contact: alice.savedMessagesContact!,
+          body: 'at handoff',
+        );
+        expect(alice.queuedSyncForTesting('sent', device), 1);
+        Future<void>? changed;
+        final finished = Completer<void>();
+        alice.onOwnSyncRetrySendForTesting = (event) {
+          if (event?['type'] != 'sent') return;
+          changed ??= outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.saved,
+              SyncAmount.off,
+            ),
+          );
+        };
+        alice.onOwnSyncRetryPassDoneForTesting = () {
+          if (changed != null && !finished.isCompleted) finished.complete();
+        };
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await finished.future.timeout(const Duration(seconds: 5));
+        await changed!;
+        alice.onOwnSyncRetrySendForTesting = null;
+        alice.onOwnSyncRetryPassDoneForTesting = null;
+        expect(alice.queuedSyncForTesting('sent', device), 1);
+        expect(phone.messagesFor(device), isEmpty);
+        await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+        await alice.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.messagesFor(device).isNotEmpty;
+        });
+        expect(phone.messagesFor(device).single.body, 'at handoff');
+        expect(alice.queuedSyncForTesting('sent', device), 0);
+      });
+
+      test(
+        'outbound opt-out during a first carrier wait holds the frame',
+        () async {
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+          );
+          final carrier = _FakeCarrierNetwork();
+          const address = 'npub-alice|wss://relay.one';
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          await carrier.join(alice, address);
+          await carrier.join(phone, 'npub-phone|wss://relay.two');
+          await _waitForIroh(
+            () =>
+                alice.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null &&
+                phone.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null,
+          );
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          final channel = _DelayedSyncChannel(carrier, address);
+          addTearDown(() {
+            if (!channel.release.isCompleted) channel.release.complete();
+          });
+          alice.carrierTransport(TransportKind.nostr)!.attach(channel);
+          await alice.sendMessage(
+            contact: alice.savedMessagesContact!,
+            body: 'waiting at carrier',
+          );
+          await _waitForIroh(
+            () =>
+                alice.queuedSyncForTesting('sent', device) == 1 &&
+                channel.waiting.isNotEmpty,
+          );
+          // The preference save includes the asynchronous send now awaiting a turn.
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.saved,
+              SyncAmount.off,
+            ),
+          );
+          await alice.flushPendingChanges();
+          final entry = (await vault.load()).pendingAckDeliveries.singleWhere(
+            (e) =>
+                e.targetDeviceId == device &&
+                e.kind == PendingAckKind.accountSync &&
+                (e.payload?.plaintext.contains('"type":"sent"') ?? false),
+          );
+          final target = carrierSendId(device, entry.payload!.messageId);
+          await _waitForIroh(
+            () => channel.waiting.contains(target),
+            reason: 'note never reached carrier wait',
+          );
+          channel.release.complete();
+          await _waitForIroh(
+            () =>
+                channel.cancelled.contains(target) ||
+                channel.sent.contains(target),
+          );
+          expect(channel.cancelled, contains(target));
+          expect(channel.sent, isNot(contains(target)));
+          expect(alice.queuedSyncForTesting('sent', device), 1);
+          expect(phone.messagesFor(device), isEmpty);
+          await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          await alice.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(() => phone.messagesFor(device).isNotEmpty);
+          expect(channel.sent, contains(target));
+          expect(phone.messagesFor(device).single.body, 'waiting at carrier');
+        },
+      );
+
+      test(
+        'outbound opt-out blocks a captioned Saved note but keeps the local file',
+        () async {
+          final (alice, _, phone, _, _, _) = await linkedPair();
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.saved,
+              SyncAmount.off,
+            ),
+          );
+          await alice.sendAttachment(
+            contact: alice.savedMessagesContact!,
+            bytes: Uint8List.fromList([1, 2, 3]),
+            fileName: 'local.bin',
+            caption: 'local caption',
+          );
+          final note = alice.messagesFor(alice.identity!.deviceId).single;
+          expect(note.body, 'local caption');
+          expect(alice.attachmentAvailableLocally(note.attachment!.id), isTrue);
+          expect(
+            alice.queuedSyncForTesting('sent', phone.identity!.deviceId),
+            0,
+          );
+        },
+      );
+
+      test(
+        'outbound opt-out before retry holds only direct history content',
+        () async {
+          final (alice, bob, phone, network, relay, _) = await linkedPair();
+          final device = phone.identity!.deviceId;
+          final blocked = (
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          );
+          network.blockedPairs.add(blocked);
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          final chat = bob.identity!.deviceId;
+          final message = ChatMessage(
+            id: 'queued-history',
+            conversationId: 'history',
+            senderDeviceId: alice.identity!.deviceId,
+            recipientDeviceId: chat,
+            body: 'held history',
+            outbound: true,
+            state: DeliveryState.relayed,
+            createdAt: DateTime.now().toUtc(),
+          );
+          alice.queueOwnSyncForTesting(device, {
+            'type': 'history_page',
+            'chat': chat,
+            'messages': [jsonEncode(message.toJson())],
+            'more': false,
+          });
+          await _waitForIroh(
+            () => alice.queuedSyncForTesting('history_page', device) == 1,
+          );
+          await alice.retryUnacknowledgedMessagesNow();
+          network.blockedPairs.remove(blocked);
+          relay.shouldFailStore = null;
+          var changed = false;
+          alice.beforeOwnSyncRetryForTesting = (type) async {
+            if (type == 'history_page' && !changed) {
+              changed = true;
+              await outboundPrefs(
+                alice,
+                OwnDeviceSyncPrefs.legacy.withCategory(
+                  SyncCategory.messages,
+                  SyncAmount.off,
+                ),
+              );
+            }
+          };
+          final sent = <String?>[];
+          alice.onOwnSyncRetrySendForTesting = (event) =>
+              sent.add(event?['type'] as String?);
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(changed, isTrue);
+          expect(sent, isNot(contains('history_page')));
+          expect(alice.queuedSyncForTesting('history_page', device), 1);
+          alice.beforeOwnSyncRetryForTesting = null;
+          await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(sent, contains('history_page'));
+          expect(alice.queuedSyncForTesting('history_page', device), 0);
+        },
+      );
+
       test(
         'strict carrier refuses then delivers paused notes in reverse order',
         () async {
@@ -5122,4 +5501,33 @@ class _CarrierRefused implements Exception, ServerSlowDown {
   const _CarrierRefused(this.slowDownFor);
   @override
   final Duration slowDownFor;
+}
+
+/// A connected account waiting for its relay turn before the first byte.
+class _DelayedSyncChannel extends _FakeCarrierChannel
+    implements LazyFrameCarrierChannel {
+  _DelayedSyncChannel(super.network, super.localAddress);
+
+  final release = Completer<void>();
+  final waiting = <String>{};
+  final cancelled = <String>{};
+  final sent = <String>{};
+
+  @override
+  Future<void> sendFrameLazy(
+    String address,
+    Future<Uint8List> Function() makeFrame,
+  ) async {
+    final id = Zone.current[carrierSendZoneKey] as String;
+    waiting.add(id);
+    await release.future;
+    try {
+      final frame = await makeFrame();
+      sent.add(id);
+      await sendFrame(address, frame);
+    } on TransportSendCancelled {
+      cancelled.add(id);
+      rethrow;
+    }
+  }
 }

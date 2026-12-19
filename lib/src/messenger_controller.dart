@@ -29231,7 +29231,11 @@ class MessengerController extends ChangeNotifier {
     bool allowPausedRefusal = false,
   }) async {
     // Decode at most once per attempt, even on a many-frame carrier.
-    final type = _queuedSyncEvent(entry)?['type'];
+    final event = _queuedSyncEvent(entry);
+    final type = event?['type'];
+    if (!_syncContentAllowed(event)) {
+      throw const TransportSendCancelled('Sync content is disabled.');
+    }
     final mayReportPause = allowPausedRefusal && type == 'history_wait';
     bool withdrawn() =>
         type == 'settings' &&
@@ -29250,6 +29254,7 @@ class MessengerController extends ChangeNotifier {
               withdrawn() ||
               (_liveSyncHeld && !mayReportPause) ||
               !_syncTrafficAllowed(type) ||
+              !_syncContentAllowed(event) ||
               current == null ||
               !current.ownDevice ||
               !current.canSendOutbound ||
@@ -29543,14 +29548,17 @@ class MessengerController extends ChangeNotifier {
           );
           continue;
         }
+        Map<String, dynamic>? syncEvent;
         if (sync) {
           final hook = beforeOwnSyncRetryForTesting;
           if (hook != null) {
             await hook(_queuedSyncEvent(entry)?['type'] as String?);
             if (!_activeSyncRetryEntries.contains(entry)) continue;
           }
+          if (_liveSyncHeld) continue;
+          syncEvent = _queuedSyncEvent(entry);
+          if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(entry.targetDeviceId);
-          if (!_syncRetryAllowed(entry)) continue;
           if (target != null && isOwnDeviceUnconfirmed(target)) continue;
         }
         // One failed sync send per device per pass: the rest wait with it.
@@ -29567,6 +29575,8 @@ class MessengerController extends ChangeNotifier {
           );
           continue;
         }
+        // A category opt-out holds existing content until its usual expiry.
+        if (sync && !_syncContentAllowed(syncEvent)) continue;
         if (!sync && entry.attempts >= maxAttempts) {
           // A receipt that never got through after this many tries is
           // given up (it only stops the sender's resends); kept, it would
@@ -29649,7 +29659,7 @@ class MessengerController extends ChangeNotifier {
             envelope = await _encryptQueuedPayload(contact, payload);
           } catch (_) {
             if (_settingsWithdrawn(entry, settingsEpoch) ||
-                (sync && (!_syncRetryAllowed(entry) || !stillQueued()))) {
+                (sync && (!_syncRetryAllowed(syncEvent) || !stillQueued()))) {
               continue;
             }
             // Counts as an attempt so an entry that can never be encrypted
@@ -29707,7 +29717,7 @@ class MessengerController extends ChangeNotifier {
             : null;
         if (_settingsWithdrawn(entry, settingsEpoch) ||
             (sync &&
-                (!_syncRetryAllowed(entry) ||
+                (!_syncRetryAllowed(syncEvent) ||
                     !stillQueued() ||
                     currentSyncContact == null ||
                     !currentSyncContact.ownDevice ||
@@ -29715,7 +29725,7 @@ class MessengerController extends ChangeNotifier {
                     isOwnDeviceUnconfirmed(currentSyncContact)))) {
           continue;
         }
-        if (sync) onOwnSyncRetrySendForTesting?.call(_queuedSyncEvent(entry));
+        if (sync) onOwnSyncRetrySendForTesting?.call(syncEvent);
         final attempted = entry.copyWith(
           lastAttemptedAt: now,
           attempts: entry.attempts + 1,
@@ -40106,7 +40116,7 @@ class MessengerController extends ChangeNotifier {
     String? only,
     bool Function(ContactRecord device)? to,
   }) {
-    if (!conestActive) return;
+    if (!conestActive || !_syncContentAllowed(event)) return;
     // Unconfirmed devices get theirs queued, not sent (until confirmed).
     final devices = ownDevices.where(
       (device) =>
@@ -40539,6 +40549,7 @@ class MessengerController extends ChangeNotifier {
   /// Groups follow.
   void _syncReceivedMessage(String chatId, ChatMessage message) {
     if (!conestActive || message.poll != null || message.outbound) return;
+    if (!_ownSyncAllowsChat(chatId)) return;
     final attachment = _syncedAttachment(message);
     // A file is passed on once it is here (the others fetch it from this
     // device), not while it is still coming.

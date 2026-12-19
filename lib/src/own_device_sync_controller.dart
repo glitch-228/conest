@@ -104,11 +104,24 @@ extension OwnDeviceSyncController on MessengerController {
   bool get _liveSyncHeld =>
       ownDeviceSyncPolicy.permitFor(SyncTraffic.live, _syncConditions).hold;
 
+  /// The queue stores one event per envelope. Direct and Saved content
+  /// includes captions and attachment details. Controls retain their own rules.
+  bool _syncContentAllowed(Map<String, Object?>? event) {
+    final chat = event?['chat'];
+    if (chat is! String) return true;
+    return switch (event?['type']) {
+      'sent' || 'rx' => _ownSyncAllowsChat(chat),
+      'history_page' => _ownSyncAllowsHistory(chat),
+      _ => true,
+    };
+  }
+
   /// Recheck a queued history transfer at retry time. Live updates remain
   /// eligible when only background or battery limits hold bulk work.
-  bool _syncRetryAllowed(PendingAckDelivery entry) =>
+  bool _syncRetryAllowed(Map<String, Object?>? event) =>
       !_liveSyncHeld &&
-      _syncTrafficAllowed(MessengerController._queuedSyncEvent(entry)?['type']);
+      _syncTrafficAllowed(event?['type']) &&
+      _syncContentAllowed(event);
 
   bool _syncTrafficAllowed(Object? type) {
     if (type == null || type == 'history_page' || type == 'history_req' ||
