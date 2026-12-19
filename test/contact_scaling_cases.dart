@@ -190,16 +190,19 @@ void _registerContactScaling() {
           ),
         ),
       );
-      final records = _ReadCountList(
-        List.generate(
+      final records = _ReadCountList([
+        ...List.generate(
           n,
           (i) => ContactReachabilityRecord(
             deviceId: 'd$i',
             lastAnySignalAt: now,
-            lastHeartbeatAttemptAt: heartbeats ? null : now,
+            lastHeartbeatAttemptAt: heartbeats
+                ? null
+                : now.subtract(const Duration(seconds: 1)),
           ),
         ),
-      );
+        if (!profile) ContactReachabilityRecord(deviceId: 'd${n - 1}'),
+      ]);
       final groups = List.generate(
         garrison ? 24 : 0,
         (i) => GroupRecord(
@@ -286,6 +289,17 @@ void _registerContactScaling() {
         // inflate the next trial's controller initialization.
         await tester.runAsync(controller.pollNow);
         final poll = clock.elapsedMicroseconds;
+        if (!profile) {
+          records.reads = 0;
+          await tester.runAsync(controller.pollNow);
+          debugPrint('no-due poll reachability reads n=$n: ${records.reads}');
+          expect(records.reads, greaterThanOrEqualTo(n));
+          expect(records.reads, lessThanOrEqualTo(20 * n));
+          expect(
+            controller.reachabilityRecordFor('d${n - 1}')?.lastHeartbeatAttemptAt,
+            now.subtract(const Duration(seconds: 1)),
+          );
+        }
         if (profile) {
           debugPrint('sample $n $trial $init $frame $reads $statusReads $poll');
         }

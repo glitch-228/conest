@@ -19475,8 +19475,36 @@ class MessengerController extends ChangeNotifier {
     }
     var sent = 0;
     var changed = false;
+    // Eight direct lookups keep short and all-due stretches allocation-free.
+    // Longer synchronous stretches benefit from one index. This is a
+    // heuristic, not a guarantee of savings for intermittent due contacts.
+    // A send yields, so discard this short-lived index before each await.
+    List<ContactReachabilityRecord>? indexedRecords;
+    Map<String, ContactReachabilityRecord>? recordsByDevice;
+    var directReads = 0;
+    ContactReachabilityRecord? currentRecord(String id) {
+      final records = _snapshot.reachabilityRecords;
+      if (!identical(indexedRecords, records)) {
+        indexedRecords = records;
+        recordsByDevice = null;
+        directReads = 0;
+      }
+      if (recordsByDevice == null && directReads++ >= 8 && records.length > 8) {
+        final index = <String, ContactReachabilityRecord>{};
+        for (final record in records) {
+          index.putIfAbsent(record.deviceId, () => record);
+        }
+        recordsByDevice = index;
+      }
+      return recordsByDevice == null
+          ? _reachability.recordByDeviceId(id)
+          : recordsByDevice![id];
+    }
+
     for (final contact in contacts) {
-      final record = _reachability.recordByDeviceId(contact.deviceId);
+      final record = force
+          ? _reachability.recordByDeviceId(contact.deviceId)
+          : currentRecord(contact.deviceId);
       final lastTwoWaySuccessAt = record?.lastTwoWaySuccessAt;
       final heartbeatInterval = _heartbeatIntervalForCurrentRuntime(me);
       if (!force &&
@@ -19492,6 +19520,9 @@ class MessengerController extends ChangeNotifier {
       }
       if (!contact.canSendOutbound) continue;
       changed = true;
+      indexedRecords = null;
+      recordsByDevice = null;
+      directReads = 0;
       final sentHeartbeat = await _sendRouteUpdate(
         contact,
         requestReply: true,
