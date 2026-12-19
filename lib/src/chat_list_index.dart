@@ -4,7 +4,8 @@ part of 'messenger_controller.dart';
 /// controller getters, and keep direct peers and groups in separate namespaces.
 /// No index survives a rebuild, vault reset or account change.
 class ChatListIndex {
-  ChatListIndex(this._controller) {
+  ChatListIndex(this._controller)
+    : _records = _controller._snapshot.reachabilityRecords {
     final snapshot = _controller._snapshot;
     for (final chat in snapshot.conversations) {
       switch (chat.kind) {
@@ -16,18 +17,33 @@ class ChatListIndex {
           break;
       }
     }
-    for (final record in snapshot.reachabilityRecords) {
-      _statuses.putIfAbsent(record.deviceId, () => record);
-    }
   }
 
   final MessengerController _controller;
   final _direct = <String, ConversationRecord>{};
   final _groups = <String, ConversationRecord>{};
-  final _statuses = <String, ContactReachabilityRecord>{};
+  final List<ContactReachabilityRecord> _records;
+
+  // Garrison has no presence chips. Keep the same snapshot but only pay for
+  // the lookup table in layouts that actually show presence.
+  late final _statuses = _indexStatuses();
+
+  Map<String, ContactReachabilityRecord> _indexStatuses() {
+    final statuses = <String, ContactReachabilityRecord>{};
+    for (final record in _records) {
+      statuses.putIfAbsent(record.deviceId, () => record);
+    }
+    return statuses;
+  }
 
   ContactReachabilityState reachability(String id) =>
       _controller._reachability.stateForRecord(_statuses[id]);
+
+  // Garrison's rail only needs unread badges, never a sorted preview.
+  int unreadGroupCount(String id) {
+    final chat = _groups[id];
+    return chat == null ? 0 : _controller._unreadCountForConversation(chat);
+  }
 
   ChatMessage? lastDirectMessage(String id) {
     final chat = _direct[id];

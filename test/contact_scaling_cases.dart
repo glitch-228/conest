@@ -18,11 +18,11 @@ class _ReadCountList<T> extends ListBase<T> {
   void operator []=(int index, T value) => items[index] = value;
 }
 
-class _SignatureTheme extends ConestThemeController {
-  _SignatureTheme() : super.memory();
+class _ListTheme extends ConestThemeController {
+  _ListTheme(this.shell) : super.memory();
 
   @override
-  ConestShell get shell => ConestShell.signature;
+  final ConestShell shell;
 }
 
 void _registerContactScaling() {
@@ -124,23 +124,16 @@ void _registerContactScaling() {
 
   const heartbeats = bool.fromEnvironment('CONTACT_HEARTBEATS');
   const profile = bool.fromEnvironment('CONTACT_SCALING');
-  for (final n
-      in profile
-          ? [
-              10,
-              100,
-              500,
-              if (!heartbeats) ...[1000, 2000],
-            ]
-          : [100]) {
-    testWidgets('Courier first frame limits contact scans n=$n', (
-      tester,
-    ) async {
-      tester.view.physicalSize = const Size(390, 844);
+  void registerFrame(int n, {required bool garrison}) {
+    final shell = garrison ? 'Garrison' : 'Courier';
+    testWidgets('$shell first frame limits contact scans n=$n', (tester) async {
+      tester.view.physicalSize = Size(garrison ? 540 : 390, 844);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      final theme = app.ConestThemeController.memory();
+      final theme = garrison
+          ? _ListTheme(ConestShell.garrison)
+          : app.ConestThemeController.memory();
       final updates = _createUpdateService();
       addTearDown(theme.dispose);
       addTearDown(updates.dispose);
@@ -207,7 +200,43 @@ void _registerContactScaling() {
           ),
         ),
       );
+      final groups = List.generate(
+        garrison ? 24 : 0,
+        (i) => GroupRecord(
+          groupId: 'g$i',
+          title: 'Team $i',
+          ownerDeviceId: vault._snapshot.identity!.deviceId,
+          adminDeviceIds: const [],
+          memberDeviceIds: const ['d0'],
+          removedDeviceIds: const [],
+          membershipVersion: 1,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      for (final group in groups) {
+        conversations.items.add(
+          ConversationRecord(
+            id: group.groupId,
+            kind: ConversationKind.group,
+            peerDeviceId: group.groupId,
+            messages: [
+              ChatMessage(
+                id: 'msg-${group.groupId}',
+                conversationId: group.groupId,
+                senderDeviceId: 'd0',
+                recipientDeviceId: group.groupId,
+                body: 'Team message',
+                outbound: false,
+                state: DeliveryState.delivered,
+                createdAt: now,
+              ),
+            ],
+          ),
+        );
+      }
       final base = vault._snapshot.copyWith(
+        groups: groups,
         contacts: profile ? contacts.items : contacts,
         conversations: conversations,
         reachabilityRecords: records,
@@ -262,9 +291,21 @@ void _registerContactScaling() {
         }
         expect(find.text('Peer 0'), findsOneWidget);
         expect(find.text('Preview 0'), findsOneWidget);
+        if (!profile && garrison) {
+          expect(controller.unreadGroupCountFor('g0'), 1);
+          expect(ChatListIndex(controller).unreadGroupCount('g0'), 1);
+          expect(statusReads, 0);
+          await tester.tap(find.byTooltip('Team 0'));
+          await tester.pump();
+          expect(find.text('Team 0'), findsOneWidget);
+          expect(find.text('Preview 0'), findsNothing);
+          await tester.tap(find.byTooltip('Direct messages'));
+          await tester.pump();
+          expect(find.text('Preview 0'), findsOneWidget);
+        }
         await tester.pumpWidget(const SizedBox.shrink());
-        if (!profile) {
-          final signature = _SignatureTheme();
+        if (!profile && !garrison) {
+          final signature = _ListTheme(ConestShell.signature);
           addTearDown(signature.dispose);
           contacts.reads = 0;
           await tester.pumpWidget(
@@ -297,7 +338,10 @@ void _registerContactScaling() {
           expect(find.text('Preview 0'), findsNothing);
           await tester.pumpWidget(const SizedBox.shrink());
         }
-        controller.dispose();
+        await tester.runAsync(() async {
+          controller.dispose();
+          await vault.closeGroupHistory();
+        });
         await tester.pump(const Duration(milliseconds: 100));
         if (!profile) {
           expect(reads, lessThanOrEqualTo(12 * n));
@@ -305,5 +349,18 @@ void _registerContactScaling() {
         }
       }
     });
+  }
+
+  for (final n
+      in profile
+          ? [
+              10,
+              100,
+              500,
+              if (!heartbeats) ...[1000, 2000],
+            ]
+          : [100]) {
+    registerFrame(n, garrison: false);
+    registerFrame(n, garrison: true);
   }
 }

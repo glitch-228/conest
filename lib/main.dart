@@ -6096,6 +6096,7 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatList');
     final groups = controller.visibleGroups;
+    final chats = ChatListIndex(controller);
     final cellGroup = _activeCellGroup(groups);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6128,7 +6129,7 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
                   _railCell(
                     selected: _cellGroupId == group.groupId,
                     tooltip: group.title,
-                    unread: controller.unreadGroupCountFor(group.groupId),
+                    unread: chats.unreadGroupCount(group.groupId),
                     onTap: () => setState(() => _cellGroupId = group.groupId),
                     child: SealAvatar(
                       seed: group.groupId,
@@ -6150,14 +6151,29 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
         VerticalDivider(width: 1, color: palette.border),
         Expanded(
           child: cellGroup == null
-              ? _homeContent(context)
+              ? _homeContent(context, chats)
               : _groupContent(context, cellGroup),
         ),
       ],
     );
   }
 
-  Widget _homeContent(BuildContext context) {
+  Widget _directRow(ContactRecord contact, ChatListIndex chats) {
+    final summary = chats.summary(contact.deviceId);
+    return _CourierRow(
+      palette: palette,
+      seed: contact.deviceId,
+      title: contact.alias,
+      preview: summary.last?.bodyPreview ?? 'No messages yet',
+      at: summary.last?.createdAt,
+      unread: summary.unread,
+      selected: widget.selectedContactId == contact.deviceId,
+      onTap: () => widget.onContactSelected(contact),
+    );
+  }
+
+  Widget _homeContent(BuildContext context, ChatListIndex chats) {
+    final contacts = controller.contacts;
     return Column(
       children: [
         Padding(
@@ -6216,26 +6232,12 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
                   request: request,
                   compact: true,
                 ),
-              if (controller.contacts.isEmpty)
+              if (contacts.isEmpty)
                 Padding(
                   padding: const EdgeInsets.all(16),
                   child: _EmptyContactsState(palette: palette),
                 ),
-              for (final contact in controller.contacts)
-                _CourierRow(
-                  palette: palette,
-                  seed: contact.deviceId,
-                  title: contact.alias,
-                  preview:
-                      controller
-                          .lastMessageFor(contact.deviceId)
-                          ?.bodyPreview ??
-                      'No messages yet',
-                  at: controller.lastMessageFor(contact.deviceId)?.createdAt,
-                  unread: controller.unreadCountFor(contact.deviceId),
-                  selected: widget.selectedContactId == contact.deviceId,
-                  onTap: () => widget.onContactSelected(contact),
-                ),
+              for (final contact in contacts) _directRow(contact, chats),
             ],
           ),
         ),
