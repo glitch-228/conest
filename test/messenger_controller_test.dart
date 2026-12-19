@@ -52,6 +52,7 @@ import 'package:conest/src/account/account_model.dart';
 import 'package:conest/src/cold_mode.dart';
 import 'package:conest/src/ui/cold_mode_ui.dart';
 import 'package:conest/src/energy_policy.dart';
+import 'package:conest/src/sync/sync_prefs.dart';
 import 'package:conest/src/ui/devices_panel.dart';
 import 'package:conest/src/connection_map.dart';
 import 'package:conest/src/debug_auto_run.dart';
@@ -1671,7 +1672,14 @@ class _InProcessIrohNetwork {
 
   /// 1:1 file blocks carried (binary Iroh ranges).
   int attachmentRanges = 0;
-  Future<void> Function()? onAttachmentRange;
+
+  /// Report the direction even when a test drops an accepted stream.
+  Future<void> Function(
+    (String, String) path,
+    IrohAttachmentRangeFrame range,
+    bool dropped,
+  )?
+  onAttachmentRange;
   void Function(IrohAttachmentRangeFrame range, bool allowRelay)?
       onAttachmentRangeAttempt;
 
@@ -1790,11 +1798,9 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     required bool allowRelay,
     List<String> directAddresses = const [],
   }) async {
-    final observe = network.onAttachmentRangeAttempt;
-    if (observe != null) {
-      final range = decodeIrohAttachmentRangeFrame(bytes);
-      if (range != null && !isGroupFileBinary(range.bytes)) observe(range, allowRelay);
-    }
+    final range = decodeIrohAttachmentRangeFrame(bytes);
+    final directBlock = range != null && !isGroupFileBinary(range.bytes);
+    if (directBlock) network.onAttachmentRangeAttempt?.call(range, allowRelay);
     network.sendAttempts[endpointId] =
         (network.sendAttempts[endpointId] ?? 0) + 1;
     network.hintsSent.add((
@@ -1825,20 +1831,22 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     if (network.blockedEnvelopePairs.contains((endpointId, remoteEndpointId))) {
       throw StateError('Envelope route unreachable');
     }
-    if (network.droppedPairs.contains((endpointId, remoteEndpointId))) {
+    final path = (endpointId, remoteEndpointId);
+    final dropped = network.droppedPairs.contains(path);
+    if (directBlock) {
+      if (!dropped) network.attachmentRanges++;
+      final hook = network.onAttachmentRange;
+      if (hook != null) await hook(path, range, dropped);
+    }
+    if (dropped) {
       return IrohBridgeReceipt(
         endpointId: remoteEndpointId,
         relayed: network.relayed,
         accepted: true,
       );
     }
-    final range = decodeIrohAttachmentRangeFrame(bytes);
-    if (range != null && isGroupFileBinary(range.bytes)) {
+    if (range != null && !directBlock) {
       network.groupFileHeaders.add(peekGroupFileBinary(range.bytes));
-    } else if (range != null) {
-      network.attachmentRanges++;
-      final hook = network.onAttachmentRange;
-      if (hook != null) await hook();
     }
     if (range == null) {
       final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;

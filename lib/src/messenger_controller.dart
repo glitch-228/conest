@@ -100,6 +100,7 @@ import 'platform_bridge.dart';
 import 'radio/byte_link.dart';
 import 'ratchet.dart';
 import 'reachability_tracker.dart';
+import 'sync/sync_prefs.dart';
 import 'staged_attachment.dart';
 import 'account/account_contacts.dart';
 import 'account/account_link.dart';
@@ -18659,6 +18660,23 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
+  // Only a matching stamp written here survives a large clock correction.
+  // Sync imports cannot supply it. Older messages have no device tie-break.
+  HybridClock? _messageEditClock(ChatMessage message, int nowMilliseconds) {
+    final editedAt = message.editedAt;
+    if (editedAt == null || editedAt.microsecondsSinceEpoch < 0) return null;
+    final at = editedAt.millisecondsSinceEpoch;
+    final stored = HybridClock.parse(message.editClock);
+    if (stored != null &&
+        stored.deviceId == identity?.deviceId &&
+        stored.milliseconds == at &&
+        editedAt.microsecond == 0) {
+      return stored.canAdvance ? stored : null;
+    }
+    if (at > nowMilliseconds + HybridClock.maxAhead.inMilliseconds) return null;
+    return HybridClock(at, '');
+  }
+
   Future<void> editMessage({
     required ContactRecord contact,
     required String messageId,
@@ -18669,18 +18687,29 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Edited message cannot be empty.');
     }
     final message = _messageById(contact.deviceId, messageId);
-    if (message == null || !message.outbound) {
+    // A deletion remembered by ID alone can belong to a different chat.
+    if (message == null || !message.outbound || message.deleted) {
       throw ArgumentError('Only your own messages can be edited.');
     }
     if (message.state == DeliveryState.canceled) {
       throw ArgumentError('Canceled messages cannot be edited.');
     }
-    final editedAt = DateTime.now().toUtc();
+    final now = _now().millisecondsSinceEpoch;
+    final clock = HybridClock.next(
+      nowMilliseconds: now,
+      deviceId: _requireIdentity().deviceId,
+      lastSeen: _messageEditClock(message, now),
+    );
+    final editedAt = DateTime.fromMillisecondsSinceEpoch(
+      clock.milliseconds,
+      isUtc: true,
+    );
     _updateMessageBody(
       contact.deviceId,
       messageId,
       body: trimmed,
       editedAt: editedAt,
+      editClock: clock.encode(),
     );
     await _persist('Message edited locally.');
 
@@ -29314,7 +29343,11 @@ class MessengerController extends ChangeNotifier {
     bool allowPausedRefusal = false,
   }) async {
     // Decode at most once per attempt, even on a many-frame carrier.
-    final type = _queuedSyncEvent(entry)?['type'];
+    final event = _queuedSyncEvent(entry);
+    final type = event?['type'];
+    if (!_syncContentAllowed(event)) {
+      throw const TransportSendCancelled('Sync content is disabled.');
+    }
     final mayReportPause = allowPausedRefusal && type == 'history_wait';
     bool withdrawn() =>
         type == 'settings' &&
@@ -29333,6 +29366,7 @@ class MessengerController extends ChangeNotifier {
               withdrawn() ||
               (_liveSyncHeld && !mayReportPause) ||
               !_syncTrafficAllowed(type) ||
+              !_syncContentAllowed(event) ||
               current == null ||
               !current.ownDevice ||
               !current.canSendOutbound ||
@@ -29626,14 +29660,17 @@ class MessengerController extends ChangeNotifier {
           );
           continue;
         }
+        Map<String, dynamic>? syncEvent;
         if (sync) {
           final hook = beforeOwnSyncRetryForTesting;
           if (hook != null) {
             await hook(_queuedSyncEvent(entry)?['type'] as String?);
             if (!_activeSyncRetryEntries.contains(entry)) continue;
           }
+          if (_liveSyncHeld) continue;
+          syncEvent = _queuedSyncEvent(entry);
+          if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(entry.targetDeviceId);
-          if (!_syncRetryAllowed(entry)) continue;
           if (target != null && isOwnDeviceUnconfirmed(target)) continue;
         }
         // One failed sync send per device per pass: the rest wait with it.
@@ -29650,6 +29687,8 @@ class MessengerController extends ChangeNotifier {
           );
           continue;
         }
+        // A category opt-out holds existing content until its usual expiry.
+        if (sync && !_syncContentAllowed(syncEvent)) continue;
         if (!sync && entry.attempts >= maxAttempts) {
           // A receipt that never got through after this many tries is
           // given up (it only stops the sender's resends); kept, it would
@@ -29732,7 +29771,7 @@ class MessengerController extends ChangeNotifier {
             envelope = await _encryptQueuedPayload(contact, payload);
           } catch (_) {
             if (_settingsWithdrawn(entry, settingsEpoch) ||
-                (sync && (!_syncRetryAllowed(entry) || !stillQueued()))) {
+                (sync && (!_syncRetryAllowed(syncEvent) || !stillQueued()))) {
               continue;
             }
             // Counts as an attempt so an entry that can never be encrypted
@@ -29790,7 +29829,7 @@ class MessengerController extends ChangeNotifier {
             : null;
         if (_settingsWithdrawn(entry, settingsEpoch) ||
             (sync &&
-                (!_syncRetryAllowed(entry) ||
+                (!_syncRetryAllowed(syncEvent) ||
                     !stillQueued() ||
                     currentSyncContact == null ||
                     !currentSyncContact.ownDevice ||
@@ -29798,7 +29837,7 @@ class MessengerController extends ChangeNotifier {
                     isOwnDeviceUnconfirmed(currentSyncContact)))) {
           continue;
         }
-        if (sync) onOwnSyncRetrySendForTesting?.call(_queuedSyncEvent(entry));
+        if (sync) onOwnSyncRetrySendForTesting?.call(syncEvent);
         final attempted = entry.copyWith(
           lastAttemptedAt: now,
           attempts: entry.attempts + 1,
@@ -39608,6 +39647,12 @@ class MessengerController extends ChangeNotifier {
   Future<void> sendAccountSyncForTesting(
     String deviceId,
     Map<String, Object?> event,
+  ) => sendAccountSyncBatchForTesting(deviceId, [event]);
+
+  @visibleForTesting
+  Future<void> sendAccountSyncBatchForTesting(
+    String deviceId,
+    List<Map<String, Object?>> events,
   ) async {
     final contact = _contactByDeviceId(deviceId)!;
     final me = _requireIdentity();
@@ -39620,7 +39665,7 @@ class MessengerController extends ChangeNotifier {
       recipientDeviceId: deviceId,
       contact: contact,
       plaintext: jsonEncode({
-        'events': [event],
+        'events': events,
       }),
       createdAt: _now().toUtc(),
     );
@@ -40198,7 +40243,7 @@ class MessengerController extends ChangeNotifier {
     String? only,
     bool Function(ContactRecord device)? to,
   }) {
-    if (!conestActive) return;
+    if (!conestActive || !_syncContentAllowed(event)) return;
     // Unconfirmed devices get theirs queued, not sent (until confirmed).
     final devices = ownDevices.where(
       (device) =>
@@ -40444,8 +40489,12 @@ class MessengerController extends ChangeNotifier {
   /// messages only, the same window on every device.
   Map<String, ChatDigest> _chatDigests() {
     final at = _now();
+    final prefs = identity?.connectivity.ownDeviceSync;
+    final messages = prefs?.allows(SyncCategory.messages) ?? false;
+    final saved = prefs?.allows(SyncCategory.saved) ?? false;
     final cached = _digestCache;
     if (cached != null &&
+        cached.$3 == messages && cached.$4 == saved &&
         at.difference(cached.$1).abs() < const Duration(seconds: 20)) {
       return cached.$2;
     }
@@ -40466,12 +40515,12 @@ class MessengerController extends ChangeNotifier {
       if (ids.isEmpty) continue;
       digests[chat] = ChatDigest.of(ids.take(200).map((m) => m.id));
     }
-    _digestCache = (at, digests);
+    _digestCache = (at, digests, messages, saved);
     return digests;
   }
 
   /// The last digests and when they were made (not recomputed within 20 s).
-  (DateTime, Map<String, ChatDigest>)? _digestCache;
+  (DateTime, Map<String, ChatDigest>, bool, bool)? _digestCache;
 
   /// Tells [deviceId] what this device holds (digests), and which contacts
   /// it hears (reach), when syncing is allowed.
@@ -40627,6 +40676,7 @@ class MessengerController extends ChangeNotifier {
   /// Groups follow.
   void _syncReceivedMessage(String chatId, ChatMessage message) {
     if (!conestActive || message.poll != null || message.outbound) return;
+    if (!_ownSyncAllowsChat(chatId)) return;
     final attachment = _syncedAttachment(message);
     // A file is passed on once it is here (the others fetch it from this
     // device), not while it is still coming.
@@ -41231,7 +41281,7 @@ class MessengerController extends ChangeNotifier {
         message.poll != null) {
       return;
     }
-    final json = jsonEncode(message.toJson());
+    final json = jsonEncode(message.toJson(forSync: true));
     if (json.length > _maxSyncedPayloadChars) return;
     _syncToOwnDevices({
       'type': 'group_message',
@@ -41293,7 +41343,10 @@ class MessengerController extends ChangeNotifier {
     }
     final ChatMessage message;
     try {
-      message = ChatMessage.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      message = ChatMessage.fromJson(
+        jsonDecode(raw) as Map<String, dynamic>,
+        forSync: true,
+      );
     } catch (_) {
       return false;
     }
@@ -41382,7 +41435,7 @@ class MessengerController extends ChangeNotifier {
       'type': 'gtx',
       'chat': group.groupId,
       'id': message.id,
-      'message': jsonEncode(message.toJson()),
+      'message': jsonEncode(message.toJson(forSync: true)),
     }, only: group.mirroredVia);
     await _saveSnapshotSilently(notify: true);
   }
@@ -41406,7 +41459,10 @@ class MessengerController extends ChangeNotifier {
     }
     final ChatMessage message;
     try {
-      message = ChatMessage.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      message = ChatMessage.fromJson(
+        jsonDecode(raw) as Map<String, dynamic>,
+        forSync: true,
+      );
     } catch (_) {
       return;
     }
@@ -41451,6 +41507,19 @@ class MessengerController extends ChangeNotifier {
   static int historyPagesPerHour = 300;
   static const int _maxHistoryChats = 256;
 
+  // Saved is a separate choice even when it is addressed by this device ID.
+  bool _ownSyncAllowsChat(String chat) {
+    final me = identity;
+    if (me == null) return false;
+    final category = chat == 'saved' || chat == me.deviceId
+        ? SyncCategory.saved
+        : SyncCategory.messages;
+    return me.connectivity.ownDeviceSync.allows(category);
+  }
+
+  bool _ownSyncAllowsHistory(String chat) =>
+      chat.startsWith('group:') || _ownSyncAllowsChat(chat);
+
   /// Pages served to each own device in the last hour (a bound on what one
   /// device can ask of another).
   final Map<String, List<DateTime>> _historyPagesServed = {};
@@ -41481,14 +41550,16 @@ class MessengerController extends ChangeNotifier {
     final me = identity;
     if (me == null) return const [];
     return [
-      'saved',
-      for (final contact in _snapshot.contacts)
-        if (!contact.ownDevice &&
-            !contact.isHiddenDevice &&
-            !contact.isLinkedDevice &&
-            !contact.isArchived &&
-            !contact.pendingVerification)
-          contact.deviceId,
+      if (_ownSyncAllowsHistory('saved')) 'saved',
+      if (me.connectivity.ownDeviceSync.allows(SyncCategory.messages)) ...[
+        for (final contact in _snapshot.contacts)
+          if (!contact.ownDevice &&
+              !contact.isHiddenDevice &&
+              !contact.isLinkedDevice &&
+              !contact.isArchived &&
+              !contact.pendingVerification)
+            contact.deviceId,
+      ],
       for (final group in _snapshot.groups)
         if (isActiveInGroup(group)) 'group:${group.groupId}',
     ].take(_maxHistoryChats).toList();
@@ -41508,6 +41579,10 @@ class MessengerController extends ChangeNotifier {
     if (queue == null || asked == null) return;
     while (asked.length < _historyChatsAtOnce && queue.isNotEmpty) {
       final chat = queue.removeAt(0);
+      if (!_ownSyncAllowsHistory(chat)) {
+        queue.removeWhere((pending) => !_ownSyncAllowsHistory(pending));
+        continue;
+      }
       asked.add(chat);
       _askHistory(deviceId, chat);
     }
@@ -41519,6 +41594,11 @@ class MessengerController extends ChangeNotifier {
     Object? cursor,
     int tries = 1,
   }) {
+    if (!_ownSyncAllowsHistory(chat)) {
+      _historyAsked[deviceId]?.remove(chat);
+      _historyAskedAt[deviceId]?.remove(chat);
+      return;
+    }
     (_historyAskedAt[deviceId] ??= {})[chat] = (_now(), cursor, tries);
     historyAsksForTesting++;
     _historyTimers[deviceId] ??= Timer(
@@ -41542,6 +41622,11 @@ class MessengerController extends ChangeNotifier {
     if (_disposed || asked == null || at == null) return;
     final now = _now();
     for (final chat in [...asked]) {
+      if (!_ownSyncAllowsHistory(chat)) {
+        asked.remove(chat);
+        at.remove(chat);
+        continue;
+      }
       final (askedAt, cursor, tries) = at[chat] ?? (now, null, 1);
       if (now.difference(askedAt) < historyAskTimeout) continue;
       if (tries < _historyAskTries) {
@@ -41595,14 +41680,19 @@ class MessengerController extends ChangeNotifier {
   /// hour's pages, it is told when to ask again.
   void _answerHistoryRequest(ContactRecord sender, Object? chats) {
     if (chats is! List) return;
+    final eligible = [
+      for (final item in chats.take(32))
+        if (item is Map && item['chat'] is String &&
+            _ownSyncAllowsHistory(item['chat'] as String)) item,
+    ];
+    if (eligible.isEmpty) return;
     // Paused, or held up by the battery: asked again later.
     final permission = _historySyncPermission;
     if (!permission.allowed) {
       _syncToOwnDevices({
         'type': 'history_wait',
         'chats': [
-          for (final item in chats.take(32))
-            if (item is Map) item,
+          for (final item in eligible) item,
         ],
         'seconds': 300,
       }, only: sender.deviceId);
@@ -41613,14 +41703,14 @@ class MessengerController extends ChangeNotifier {
         .where((at) => now.difference(at) < const Duration(hours: 1))
         .toList();
     final later = <Object?>[];
-    for (final item in chats.take(32)) {
-      if (item is! Map) continue;
+    for (final item in eligible) {
       if (served.length >= historyPagesPerHour) {
         later.add(item);
         continue;
       }
       final chat = item['chat'];
       if (chat is! String || chat.isEmpty || chat.length > 170) continue;
+      if (!_ownSyncAllowsHistory(chat)) continue;
       final held = _historyMessages(chat);
       if (held == null) {
         // Nothing for that chat here: an empty last page ends the asking.
@@ -41659,7 +41749,7 @@ class MessengerController extends ChangeNotifier {
       ChatMessage? last;
       for (final message in candidates) {
         if (page.length >= historyPageMessages) break;
-        final json = jsonEncode(message.toJson());
+        final json = jsonEncode(message.toJson(forSync: true));
         // One too large for any page is left out (the cursor moves past
         // it); one that only overfills this page starts the next.
         if (json.length <= _historyPageChars) {
@@ -41688,7 +41778,9 @@ class MessengerController extends ChangeNotifier {
         _syncToOwnDevices(pageEvent, only: sender.deviceId);
       } else {
         Timer(wait, () {
-          if (!_disposed) _syncToOwnDevices(pageEvent, only: sender.deviceId);
+          if (!_disposed && _ownSyncAllowsHistory(chat)) {
+            _syncToOwnDevices(pageEvent, only: sender.deviceId);
+          }
         });
       }
     }
@@ -41717,15 +41809,21 @@ class MessengerController extends ChangeNotifier {
       for (final item in chats.take(32))
         if (item is Map &&
             item['chat'] is String &&
+            _ownSyncAllowsHistory(item['chat'] as String) &&
             asked.contains(item['chat']))
           item,
     ];
     if (again.isEmpty) return;
     Timer(Duration(seconds: seconds.clamp(10, 3600)), () {
       if (_disposed) return;
+      final stillAllowed = [
+        for (final item in again)
+          if (_ownSyncAllowsHistory(item['chat'] as String)) item,
+      ];
+      if (stillAllowed.isEmpty) return;
       _syncToOwnDevices({
         'type': 'history_req',
-        'chats': again,
+        'chats': stillAllowed,
       }, only: deviceId);
     });
   }
@@ -41783,6 +41881,16 @@ class MessengerController extends ChangeNotifier {
     final me = identity;
     final chat = event['chat'];
     final raw = event['messages'];
+    if (chat is String && !_ownSyncAllowsHistory(chat)) {
+      _historyAsked[sender.deviceId]?.remove(chat);
+      _historyAskedAt[sender.deviceId]?.remove(chat);
+      _historyQueue[sender.deviceId]?.removeWhere((item) => item == chat);
+      _pumpHistory(sender.deviceId);
+      if (_historyAsked[sender.deviceId]?.isEmpty ?? true) {
+        _historyTimers.remove(sender.deviceId)?.cancel();
+      }
+      return false;
+    }
     // After a restart nothing is remembered as asked: a page still on its
     // way (only confirmed own devices get here) goes on from where it is.
     if (chat is String && !_historyAsked.containsKey(sender.deviceId)) {
@@ -41816,7 +41924,7 @@ class MessengerController extends ChangeNotifier {
         if (created != null && created.isAfter(now)) {
           json['createdAt'] = now.toIso8601String();
         }
-        message = ChatMessage.fromJson(json);
+        message = ChatMessage.fromJson(json, forSync: true);
       } catch (_) {
         continue;
       }
@@ -42017,6 +42125,10 @@ class MessengerController extends ChangeNotifier {
       }
       final rawChat = event['chat'];
       if (rawChat is! String || rawChat.isEmpty || rawChat.length > 160) {
+        continue;
+      }
+      if (const {'sent', 'rx'}.contains(event['type']) &&
+          !_ownSyncAllowsChat(rawChat)) {
         continue;
       }
       final chat = rawChat == 'saved' ? me.deviceId : rawChat;
@@ -44108,6 +44220,7 @@ class MessengerController extends ChangeNotifier {
     String messageId, {
     required String body,
     required DateTime editedAt,
+    String? editClock,
   }) {
     if (messageId.isEmpty) {
       return;
@@ -44116,7 +44229,9 @@ class MessengerController extends ChangeNotifier {
       _snapshot.conversations,
     );
     final conversationIndex = conversations.indexWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
+      (conversation) =>
+          conversation.kind == ConversationKind.direct &&
+          conversation.peerDeviceId == peerDeviceId,
     );
     if (conversationIndex == -1) {
       return;
@@ -44127,6 +44242,7 @@ class MessengerController extends ChangeNotifier {
               ? message.copyWith(
                   body: body,
                   editedAt: editedAt,
+                  editClock: editClock,
                   // An edit that changed the link drops its old preview.
                   clearLinkPreview:
                       message.linkPreview != null &&
