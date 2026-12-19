@@ -1002,6 +1002,104 @@ void registerMessengerControllerShard10() {
         );
       }
 
+      test(
+        'strict carrier refuses then delivers paused notes in reverse order',
+        () async {
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+          );
+          final carrier = _SyncCarrier();
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          await carrier.join(alice, 'npub-alice|wss://relay.one');
+          await carrier.join(phone, 'npub-phone|wss://relay.two');
+          await _waitForIroh(
+            () =>
+                alice.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null &&
+                phone.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null,
+            reason: 'no carrier addresses',
+          );
+          // The fake channel has no Nostr relay client to pace its frames.
+          // Install the adapter's real limiter with an injectable clock.
+          var clock = DateTime.now().toUtc();
+          final limiter = NetworkLimiter(
+            const LimiterBudget(name: 'test', maxWait: Duration.zero),
+            now: () => clock,
+          );
+          addTearDown(limiter.close);
+          alice.carrierTransport(TransportKind.nostr)!.limiter = limiter;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, recipient, _) =>
+              recipient == device;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          for (final body in ['first', 'second']) {
+            await alice.sendMessage(
+              contact: alice.savedMessagesContact!,
+              body: body,
+            );
+            advance(const Duration(seconds: 1));
+          }
+          await alice.flushPendingChanges();
+          for (final entry in (await vault.load()).pendingAckDeliveries) {
+            final payload = entry.payload;
+            if (entry.targetDeviceId != device ||
+                payload == null ||
+                payload.kind != 'account_sync') {
+              continue;
+            }
+            final events = jsonDecode(payload.plaintext)['events'] as List;
+            if (events.single['type'] == 'sent') {
+              carrier.target.add(carrierSendId(device, payload.messageId));
+            }
+          }
+          expect(carrier.target, hasLength(2));
+          List<String> notes() =>
+              phone.messagesFor(device).map((m) => m.body).toList();
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(notes(), isEmpty);
+          expect(carrier.refused, isFalse);
+          expect(carrier.held, isEmpty);
+          expect(alice.queuedSyncForTesting('sent', device), 2);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await _waitForIroh(
+            () => limiter.isResting,
+            reason: 'refusal did not rest sender',
+          );
+          expect(limiter.restRemaining, const Duration(minutes: 1));
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(carrier.held, isEmpty);
+          expect(notes(), isEmpty);
+          expect(alice.queuedSyncForTesting('sent', device), 2);
+          advance(const Duration(minutes: 1));
+          clock = clock.add(const Duration(minutes: 1));
+          await alice.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(
+            () => carrier.held.length == 2,
+            reason: 'notes did not reach carrier',
+          );
+          expect(notes(), isEmpty);
+          carrier.releaseLast();
+          await _waitForIroh(
+            () => notes().length == 1,
+            reason: 'second note absent',
+          );
+          expect(notes(), ['second']);
+          carrier.releaseLast();
+          await _waitForIroh(
+            () => notes().length == 2,
+            reason: 'first note absent',
+          );
+          expect(notes(), ['first', 'second']);
+          expect(alice.queuedSyncForTesting('sent', device), 0);
+        },
+      );
+
       test('read on one device, its notification goes on the other', () async {
         final recorder = _RecordingPlatformBridge();
         final (alice, bob, phone, _, _, advance) = await linkedPair(
@@ -4480,4 +4578,35 @@ void registerMessengerControllerShard10() {
       }
     });
   });
+}
+
+/// Refuse the first targeted send and hold subsequent frames for manual
+/// release. Linking, profile exchange and background controls pass through.
+class _SyncCarrier extends _FakeCarrierNetwork {
+  final target = <String>{};
+  bool refused = false;
+
+  @override
+  void deliver(String fromIdentity, String to, Uint8List frame) {
+    if (target.contains(Zone.current[carrierSendZoneKey])) {
+      if (!refused) {
+        refused = true;
+        throw const _CarrierRefused(Duration(minutes: 1));
+      }
+      held.add((fromIdentity, to, frame));
+      return;
+    }
+    super.deliver(fromIdentity, to, frame);
+  }
+
+  void releaseLast() {
+    final (from, to, frame) = held.removeLast();
+    super.deliver(from, to, frame);
+  }
+}
+
+class _CarrierRefused implements Exception, ServerSlowDown {
+  const _CarrierRefused(this.slowDownFor);
+  @override
+  final Duration slowDownFor;
 }
