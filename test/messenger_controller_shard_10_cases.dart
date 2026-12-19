@@ -2373,14 +2373,11 @@ void registerMessengerControllerShard10() {
             alice.identity!.irohEndpointId!,
             phone.identity!.irohEndpointId!,
           );
-          final attempts = <String>[];
-          network.onAttachmentRangeAttempt = (range, _) {
-            if (range.attachmentId == first || range.attachmentId == second) {
-              attempts.add(range.attachmentId);
-            }
-          };
+          final attempts = <(String, bool)>[];
           // Refuse the first stream, then accept the quick retry and drop it.
-          network.onAttachmentRange = () async {
+          network.onAttachmentRange = (route, range, dropped) async {
+            if (route != path) return;
+            attempts.add((range.attachmentId, dropped));
             if (attempts.length == 1) {
               network.droppedPairs.add(path);
               throw StateError('First stream refused');
@@ -2391,10 +2388,8 @@ void registerMessengerControllerShard10() {
             'index': 0,
             'senderIrohBinaryVersion': 1,
           });
-          final before = network.attachmentRanges;
           await ask(first);
-          expect(attempts, [first, first]);
-          expect(network.attachmentRanges, before + 1);
+          expect(attempts, [(first, false), (first, true)]);
           expect(network.droppedPairs.remove(path), isTrue);
           final busy = alice.ownServeBusyUntilForTesting(device)!;
           final rate = alice.ownDeviceSyncPolicy.steadyBytesPerSecond;
@@ -2413,7 +2408,7 @@ void registerMessengerControllerShard10() {
             ),
           );
           expect(timers, contains(delay));
-          expect(attempts, [first, first]);
+          expect(attempts, [(first, false), (first, true)]);
           expect(alice.ownServeTimerCountForTesting, 1);
           final reserved = busy.add(cost(bytes.length - 1));
           expect(alice.ownServeBusyUntilForTesting(device), reserved);
@@ -2422,8 +2417,7 @@ void registerMessengerControllerShard10() {
             () => attempts.length == 3,
             reason: 'deferred block missed',
           );
-          expect(attempts, [first, first, second]);
-          expect(network.attachmentRanges, before + 2);
+          expect(attempts, [(first, false), (first, true), (second, false)]);
           expect(alice.ownServeBusyUntilForTesting(device), reserved);
           expect(alice.ownServeTimerCountForTesting, 0);
         },
@@ -2472,6 +2466,8 @@ void registerMessengerControllerShard10() {
 
       test('an own-device Iroh retry stops when sync is paused', () async {
         final (alice, bob, phone, network, _, advance) = await linkedPair();
+        final laptop = alice.identity!.irohEndpointId!;
+        final mobile = phone.identity!.irohEndpointId!;
         await phone.sendAttachment(
           contact: phone.contacts.single,
           bytes: await fileBytes(),
@@ -2486,19 +2482,33 @@ void registerMessengerControllerShard10() {
           bob,
         );
         advance(const Duration(seconds: 10));
-        var attempts = 0;
-        network.onAttachmentRange = () async {
-          if (++attempts == 1) {
-            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
-            throw StateError('First stream dropped while pausing');
-          }
-        };
-        await alice.serveOwnBlockForTesting(phone.identity!.deviceId, {
+        final block = <String, Object?>{
           'attachmentId': id,
           'index': 0,
           'senderIrohBinaryVersion': 1,
-        });
-        expect(attempts, 1);
+        };
+        final attempts = <(String, int)>[];
+        final reverse = <(String, int)>[];
+        network.onAttachmentRange = (path, range, _) async {
+          final sent = (range.attachmentId, range.offset);
+          if (path == (mobile, laptop)) reverse.add(sent);
+          if (path != (laptop, mobile)) return;
+          attempts.add(sent);
+          if (attempts.length == 1) {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            // The phone can still serve the same block while Alice is paused.
+            // A network-wide count would mistake this for Alice retrying.
+            await phone.serveOwnBlockForTesting(
+              alice.identity!.deviceId,
+              block,
+            );
+            throw StateError('First stream dropped while pausing');
+          }
+        };
+        await alice.serveOwnBlockForTesting(phone.identity!.deviceId, block);
+        expect(reverse, [(id, 0)]);
+        expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.paused);
+        expect(attempts, [(id, 0)]);
       });
 
       test('serving a file to an own device follows the file and the '
