@@ -936,6 +936,7 @@ void registerMessengerControllerShard10() {
         PlatformBridge? phoneBridge,
         VaultStore? aliceVault,
         Future<Directory> Function()? aliceAttachmentRoot,
+        StorageCapacityProvider? aliceStorageCapacity,
         EnergyPolicy? aliceEnergyPolicy,
         bool Function()? aliceStopped,
       }) async {
@@ -953,7 +954,12 @@ void registerMessengerControllerShard10() {
             nowProvider: () => now,
             platformBridge: bridge,
             vaultStore: name == 'Alice' ? aliceVault : null,
-            attachmentRootProvider: name == 'Alice' ? aliceAttachmentRoot : null,
+            attachmentRootProvider: name == 'Alice'
+                ? aliceAttachmentRoot
+                : null,
+            storageCapacityProvider: name == 'Alice'
+                ? aliceStorageCapacity
+                : null,
             energyPolicy: name == 'Alice' ? aliceEnergyPolicy : null,
           );
           addTearDown(() async {
@@ -1001,6 +1007,427 @@ void registerMessengerControllerShard10() {
           },
         );
       }
+
+      for (final (label, prefs) in [
+        (
+          'independent',
+          OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+        ),
+        (
+          'contacts only',
+          OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.contactsOnly),
+        ),
+        (
+          'messages off',
+          OwnDeviceSyncPrefs.legacy.withCategory(
+            SyncCategory.messages,
+            SyncAmount.off,
+          ),
+        ),
+        (
+          'saved off',
+          OwnDeviceSyncPrefs.legacy.withCategory(
+            SyncCategory.saved,
+            SyncAmount.off,
+          ),
+        ),
+        ('legacy default', OwnDeviceSyncPrefs.legacy),
+      ]) {
+        test(
+          'stored $label scopes sibling message and history imports',
+          () async {
+            final vault = _MemoryVaultStore();
+            var stopped = false;
+            final (alice, bob, phone, network, relay, _) = await linkedPair(
+              aliceVault: vault,
+              aliceStopped: () => stopped,
+            );
+            final aliceId = alice.identity!.deviceId;
+            final bobId = bob.identity!.deviceId;
+            final phoneId = phone.identity!.deviceId;
+            await alice.updateGlobalConnectivity(
+              alice.identity!.connectivity.copyWith(ownDeviceSync: prefs),
+            );
+            await alice.pollNow();
+            await alice.flushPendingChanges();
+            alice.dispose();
+            stopped = true;
+            await alice.flushPendingChanges();
+            final contact = vault._snapshot.contacts.firstWhere(
+              (c) => c.deviceId == bobId,
+            );
+            vault._snapshot = vault._snapshot.copyWith(
+              contacts: [
+                ...vault._snapshot.contacts,
+                ContactRecord.fromJson({
+                  ...contact.toJson(),
+                  'deviceId': 'group:probe',
+                }),
+              ],
+            );
+            vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+            final again = await _createController(
+              relayClient: relay,
+              displayName: 'Alice',
+              vaultStore: vault,
+              createIdentity: false,
+              transportRegistryFactory: network.registry,
+            );
+            addTearDown(() async {
+              again.dispose();
+              await again.flushPendingChanges();
+            });
+            expect(again.identity!.connectivity.ownDeviceSync, prefs);
+            final asksBefore = again.historyAsksForTesting;
+            final now = DateTime.now().toUtc();
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'sent',
+              'chat': bobId,
+              'id': 'optout-sent',
+              'createdAt': now.toIso8601String(),
+              'payload': 'must not import',
+            });
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'rx',
+              'chat': bobId,
+              'from': bobId,
+              'id': 'optout-rx',
+              'createdAt': now.toIso8601String(),
+              'payload': 'must not import',
+            });
+            final history = ChatMessage(
+              id: 'optout-history',
+              conversationId: 'history',
+              senderDeviceId: phoneId,
+              recipientDeviceId: bobId,
+              body: 'must not import',
+              outbound: true,
+              state: DeliveryState.relayed,
+              createdAt: now,
+            );
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'history_page',
+              'chat': bobId,
+              'messages': [jsonEncode(history.toJson())],
+              'more': false,
+            });
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'sent',
+              'chat': 'saved',
+              'id': 'optout-saved',
+              'createdAt': now.toIso8601String(),
+              'payload': 'must not import',
+            });
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'sent',
+              'chat': aliceId,
+              'id': 'optout-saved-id',
+              'createdAt': now.toIso8601String(),
+              'payload': 'saved alias',
+            });
+            await phone.sendAccountSyncBatchForTesting(aliceId, [
+              {
+                'type': 'sent',
+                'chat': bobId,
+                'id': 'mixed-message',
+                'payload': 'message',
+              },
+              {
+                'type': 'sent',
+                'chat': 'group:probe',
+                'id': 'prefix-message',
+                'payload': 'message',
+              },
+              {
+                'type': 'sent',
+                'chat': 'saved',
+                'id': 'mixed-saved',
+                'payload': 'saved',
+              },
+              {
+                'type': 'reach',
+                'heard': {'category-sentinel': 123},
+              },
+            ]);
+            if (!prefs.allows(SyncCategory.messages)) {
+              final file = AttachmentDescriptor(
+                id: 'optout-file',
+                fileName: 'test.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 3,
+                chunkSize: 128 * 1024,
+                chunkCount: 1,
+                chunkHashes: const [],
+                fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+                encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+                noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+                createdAt: now,
+              );
+              await phone.sendAccountSyncForTesting(aliceId, {
+                'type': 'rx',
+                'chat': bobId,
+                'from': bobId,
+                'id': 'optout-file-message',
+                'payload': 'file',
+                'attachment': {'descriptor': file.toJson()},
+              });
+            }
+            await _waitForIroh(() {
+              unawaited(again.pollNow());
+              unawaited(phone.pollNow());
+              return again.ownReachForTesting(phoneId)?['category-sentinel'] ==
+                  123;
+            }, reason: 'authenticated sibling mixed bundle was not processed');
+            for (var i = 0; i < 10; i++) {
+              await again.pollNow();
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            }
+            final ids = {
+              ...again.messagesFor(bobId).map((m) => m.id),
+              ...again.messagesFor(aliceId).map((m) => m.id),
+              ...again.messagesFor('group:probe').map((m) => m.id),
+            };
+            final messages = {
+              'optout-sent',
+              'optout-rx',
+              'optout-history',
+              'mixed-message',
+              'prefix-message',
+            };
+            final saved = {'optout-saved', 'optout-saved-id', 'mixed-saved'};
+            expect(
+              ids.intersection(messages),
+              prefs.allows(SyncCategory.messages) ? messages : isEmpty,
+            );
+            expect(
+              ids.intersection(saved),
+              prefs.allows(SyncCategory.saved) ? saved : isEmpty,
+            );
+            expect(ids, isNot(contains('optout-file-message')));
+            expect(again.attachmentTransferProgress('optout-file'), isNull);
+            if (!prefs.allows(SyncCategory.messages) &&
+                !prefs.allows(SyncCategory.saved)) {
+              expect(
+                again.historyAsksForTesting,
+                asksBefore,
+                reason: 'opted-out chats must not trigger history requests',
+              );
+            }
+          },
+        );
+      }
+
+      for (final optOut in [false, true]) {
+        test(
+          'parked sibling message respects current opt-out $optOut on confirmation',
+          () async {
+            final (alice, bob, phone, _, _, advance) = await linkedPair();
+            final aliceId = alice.identity!.deviceId;
+            final bobId = bob.identity!.deviceId;
+            final phoneId = phone.identity!.deviceId;
+            advance(const Duration(days: 8));
+            expect(
+              alice.isOwnDeviceUnconfirmed(alice.ownDevices.single),
+              isTrue,
+            );
+            await phone.sendAccountSyncForTesting(aliceId, {
+              'type': 'sent',
+              'chat': bobId,
+              'id': 'parked-optout',
+              'payload': 'parked',
+            });
+            for (var i = 0; i < 10; i++) {
+              await alice.pollNow();
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            }
+            expect(
+              alice.messagesFor(bobId).any((m) => m.id == 'parked-optout'),
+              isFalse,
+            );
+            if (optOut) {
+              await alice.updateGlobalConnectivity(
+                alice.identity!.connectivity.copyWith(
+                  ownDeviceSync: OwnDeviceSyncPrefs.forMode(
+                    OwnDeviceSyncMode.independent,
+                  ),
+                ),
+              );
+            }
+            await alice.confirmOwnDevice(phoneId);
+            for (var i = 0; i < 10; i++) {
+              await alice.pollNow();
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            }
+            expect(
+              alice.isOwnDeviceUnconfirmed(alice.ownDevices.single),
+              isFalse,
+            );
+            expect(
+              alice.messagesFor(bobId).any((m) => m.id == 'parked-optout'),
+              !optOut,
+            );
+          },
+        );
+      }
+
+      test(
+        'message opt-out preserves sibling read and delivery controls',
+        () async {
+          final (alice, bob, phone, _, _, advance) = await linkedPair();
+          final aliceId = alice.identity!.deviceId;
+          final bobId = bob.identity!.deviceId;
+          await alice.sendMessage(
+            contact: alice.contacts.firstWhere((c) => c.deviceId == bobId),
+            body: 'digest before opt-out',
+          );
+          expect(alice.chatDigestsForTesting(), contains(bobId));
+          await alice.updateGlobalConnectivity(
+            alice.identity!.connectivity.copyWith(
+              ownDeviceSync: OwnDeviceSyncPrefs.forMode(
+                OwnDeviceSyncMode.independent,
+              ),
+            ),
+          );
+          expect(alice.chatDigestsForTesting(), isNot(contains(bobId)));
+          advance(const Duration(minutes: 1));
+          await bob.sendMessage(
+            contact: bob.contacts.single,
+            body: 'direct unread',
+          );
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.unreadCountFor(bobId) > 0;
+          }, reason: 'direct incoming message was not unread');
+          final incoming = alice.messagesFor(bobId).last;
+          await alice.sendMessage(
+            contact: alice.contacts.firstWhere((c) => c.deviceId == bobId),
+            body: 'direct outbound',
+          );
+          final outgoing = alice
+              .messagesFor(bobId)
+              .lastWhere((m) => m.body == 'direct outbound');
+          await phone.sendAccountSyncBatchForTesting(aliceId, [
+            {'type': 'read', 'chat': bobId, 'id': incoming.id},
+            {
+              'type': 'state',
+              'chat': bobId,
+              'id': outgoing.id,
+              'state': 'read',
+            },
+            {
+              'type': 'reach',
+              'heard': {'control-sentinel': 123},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(
+                  phone.identity!.deviceId,
+                )?['control-sentinel'] ==
+                123;
+          }, reason: 'control bundle was not processed');
+          expect(alice.unreadCountFor(bobId), 0);
+          expect(
+            alice
+                .messagesFor(bobId)
+                .firstWhere((m) => m.id == outgoing.id)
+                .state,
+            DeliveryState.read,
+          );
+        },
+      );
+
+      test(
+        'mixed bundle rechecks preference after an attachment wait',
+        () async {
+          final root = await Directory.systemTemp.createTemp('category-wait-');
+          addTearDown(() async {
+            if (await root.exists()) await root.delete(recursive: true);
+          });
+          MessengerController? receiver;
+          var armed = false;
+          var changed = false;
+          final (alice, bob, phone, _, _, _) = await linkedPair(
+            aliceAttachmentRoot: () async => root,
+            aliceStorageCapacity: (_) async {
+              if (armed) {
+                armed = false;
+                await receiver!.updateGlobalConnectivity(
+                  receiver.identity!.connectivity.copyWith(
+                    ownDeviceSync: OwnDeviceSyncPrefs.forMode(
+                      OwnDeviceSyncMode.independent,
+                    ),
+                  ),
+                );
+                changed = true;
+              }
+              return const StorageCapacity(
+                freeBytes: 100 * 1024 * 1024 * 1024,
+                totalBytes: 200 * 1024 * 1024 * 1024,
+              );
+            },
+          );
+          receiver = alice;
+          final aliceId = alice.identity!.deviceId;
+          final bobId = bob.identity!.deviceId;
+          final file = AttachmentDescriptor(
+            id: 'category-wait-file',
+            fileName: 'test.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 3,
+            chunkSize: 128 * 1024,
+            chunkCount: 1,
+            chunkHashes: const [],
+            fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+            encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+            noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+            createdAt: DateTime.now().toUtc(),
+          );
+          armed = true;
+          await phone.sendAccountSyncBatchForTesting(aliceId, [
+            {
+              'type': 'rx',
+              'chat': bobId,
+              'from': bobId,
+              'id': 'before-wait',
+              'payload': 'file',
+              'attachment': {'descriptor': file.toJson()},
+            },
+            {
+              'type': 'sent',
+              'chat': bobId,
+              'id': 'after-wait',
+              'payload': 'must not import',
+            },
+            {
+              'type': 'reach',
+              'heard': {'wait-sentinel': 123},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(
+                  phone.identity!.deviceId,
+                )?['wait-sentinel'] ==
+                123;
+          }, reason: 'mixed bundle did not finish');
+          expect(
+            alice.messagesFor(bobId).any((m) => m.id == 'before-wait'),
+            isTrue,
+          );
+          expect(
+            changed,
+            isTrue,
+            reason: 'attachment preparation must perform the policy change',
+          );
+          // Previously admitted files still need their own cancellation gate.
+          expect(alice.attachmentTransferProgress('category-wait-file'), isNotNull);
+          expect(
+            alice.messagesFor(bobId).any((m) => m.id == 'after-wait'),
+            isFalse,
+          );
+        },
+      );
 
       test(
         'strict carrier refuses then delivers paused notes in reverse order',

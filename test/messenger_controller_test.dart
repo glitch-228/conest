@@ -52,6 +52,7 @@ import 'package:conest/src/account/account_model.dart';
 import 'package:conest/src/cold_mode.dart';
 import 'package:conest/src/ui/cold_mode_ui.dart';
 import 'package:conest/src/energy_policy.dart';
+import 'package:conest/src/sync/sync_prefs.dart';
 import 'package:conest/src/ui/devices_panel.dart';
 import 'package:conest/src/connection_map.dart';
 import 'package:conest/src/debug_auto_run.dart';
