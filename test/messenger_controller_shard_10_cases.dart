@@ -1538,6 +1538,92 @@ void registerMessengerControllerShard10() {
       );
 
       test(
+        'strict carrier steady pacing survives a refused and lost Iroh block',
+        () async {
+          final (alice, bob, phone, network, _, advance) = await linkedPair();
+          Future<String> prepare(String name, Uint8List bytes) async {
+            await phone.sendAttachment(
+              contact: phone.contacts.single,
+              bytes: bytes,
+              fileName: name,
+            );
+            return waitForFile(
+              alice,
+              bob.identity!.deviceId,
+              name,
+              alice,
+              phone,
+              bob,
+            );
+          }
+
+          final bytes = await fileBytes();
+          final first = await prepare('first.bin', bytes);
+          advance(const Duration(seconds: 10));
+          final second = await prepare('second.bin', bytes.sublist(1));
+          advance(const Duration(seconds: 10));
+          final device = phone.identity!.deviceId;
+          final path = (
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          );
+          final attempts = <String>[];
+          network.onAttachmentRangeAttempt = (range, _) {
+            if (range.attachmentId == first || range.attachmentId == second) {
+              attempts.add(range.attachmentId);
+            }
+          };
+          // Refuse the first stream, then accept the quick retry and drop it.
+          network.onAttachmentRange = () async {
+            if (attempts.length == 1) {
+              network.droppedPairs.add(path);
+              throw StateError('First stream refused');
+            }
+          };
+          Future<void> ask(String id) => alice.serveOwnBlockForTesting(device, {
+            'attachmentId': id,
+            'index': 0,
+            'senderIrohBinaryVersion': 1,
+          });
+          final before = network.attachmentRanges;
+          await ask(first);
+          expect(attempts, [first, first]);
+          expect(network.attachmentRanges, before + 1);
+          expect(network.droppedPairs.remove(path), isTrue);
+          final busy = alice.ownServeBusyUntilForTesting(device)!;
+          final rate = alice.ownDeviceSyncPolicy.steadyBytesPerSecond;
+          Duration cost(int size) =>
+              Duration(microseconds: (size * 1e6 / rate).ceil());
+          final delay = cost(bytes.length);
+          // Observe the actual scheduled delay, independent of host timing.
+          final timers = <Duration>[];
+          await runZoned(
+            () => ask(second),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (self, parent, zone, duration, callback) {
+                timers.add(duration);
+                return parent.createTimer(zone, duration, callback);
+              },
+            ),
+          );
+          expect(timers, contains(delay));
+          expect(attempts, [first, first]);
+          expect(alice.ownServeTimerCountForTesting, 1);
+          final reserved = busy.add(cost(bytes.length - 1));
+          expect(alice.ownServeBusyUntilForTesting(device), reserved);
+          advance(delay);
+          await _waitForIroh(
+            () => attempts.length == 3,
+            reason: 'deferred block missed',
+          );
+          expect(attempts, [first, first, second]);
+          expect(network.attachmentRanges, before + 2);
+          expect(alice.ownServeBusyUntilForTesting(device), reserved);
+          expect(alice.ownServeTimerCountForTesting, 0);
+        },
+      );
+
+      test(
         'one deferred block spends one turn and revocation cancels it',
         () async {
           final (alice, bob, phone, _, _, advance) = await linkedPair();
