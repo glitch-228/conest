@@ -25,7 +25,7 @@ concurrency:
 jobs:
   focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,7 +38,8 @@ jobs:
           channel: stable
       - run: flutter pub get --enforce-lockfile
       - run: git diff --exit-code -- pubspec.lock
-      - name: Analyze changes and run affected tests
+      - name: Select affected tests
+        id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -46,5 +47,30 @@ jobs:
           # entire staging batch so suites skipped on that run still execute.
           if [[ -z "$BASE_SHA" ]]; then
             BASE_SHA=$(git describe --tags --match 'v*-nightly.*' --abbrev=0 HEAD^)
+          fi
+          printf 'base=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"
+          NATIVE=$(python3 tool/development_check.py "$BASE_SHA" --needs-native)
+          printf 'native=%s\n' "$NATIVE" >> "$GITHUB_OUTPUT"
+      - name: Install native build dependencies
+        if: steps.selection.outputs.native == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libdbus-1-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.selection.outputs.native == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.selection.outputs.native == 'true'
+      - name: Build candidate native library
+        if: steps.selection.outputs.native == 'true'
+        run: |
+          cargo build --locked --release --manifest-path native/conest_native/Cargo.toml
+          test -s target/release/libconest_native.so
+      - name: Analyze changes and run affected tests
+        env:
+          BASE_SHA: ${{ steps.selection.outputs.base }}
+          NEEDS_NATIVE: ${{ steps.selection.outputs.native }}
+        run: |
+          if [[ "$NEEDS_NATIVE" == true ]]; then
+            export CONEST_FOCUSED_NATIVE_LIBRARY="$GITHUB_WORKSPACE/target/release/libconest_native.so"
           fi
           python3 tool/development_check.py "$BASE_SHA"

@@ -1,9 +1,38 @@
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
-from tool.development_check import CONTROLLER, SHARD, SMOKE, select
+from tool.development_check import CONTROLLER, SHARD, SMOKE, needs_native, run_tests, select
 
 
 class DevelopmentCheckTest(unittest.TestCase):
+    def test_native_requirement_tracks_selected_entrypoints(self):
+        self.assertFalse(needs_native([SMOKE, SHARD + '05.dart']))
+        self.assertTrue(needs_native([SMOKE, SHARD + '02.dart']))
+        self.assertTrue(needs_native([SMOKE, CONTROLLER]))
+
+    def test_native_environment_is_scoped_and_all_suites_run(self):
+        suites = [SMOKE, SHARD + '02.dart', SHARD + '05.dart']
+        with patch('tool.development_check.subprocess.run') as run:
+            run.return_value = SimpleNamespace(returncode=0)
+            run_tests(suites, '/candidate/libconest_native.so')
+        self.assertEqual(run.call_count, 2)
+        ordinary, native = run.call_args_list
+        self.assertEqual(ordinary.args[0][3:], [SMOKE, SHARD + '05.dart'])
+        self.assertNotIn('CONEST_NATIVE_LIBRARY', ordinary.kwargs['env'])
+        self.assertEqual(native.args[0][3:], [SHARD + '02.dart'])
+        self.assertEqual(native.kwargs['env']['CONEST_NATIVE_LIBRARY'], '/candidate/libconest_native.so')
+
+    def test_non_native_runs_once_and_failures_do_not_skip_other_group(self):
+        with patch('tool.development_check.subprocess.run') as run:
+            run_tests([SMOKE], '/candidate/libconest_native.so')
+            run.assert_called_once_with(['flutter', 'test', '--no-pub', SMOKE], check=True)
+        with patch('tool.development_check.subprocess.run') as run:
+            run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0)]
+            with self.assertRaises(SystemExit):
+                run_tests([SMOKE, CONTROLLER], '/candidate/libconest_native.so')
+            self.assertEqual(run.call_count, 2)
+
     def test_nested_provider_and_changed_test_run_once(self):
         test = "test/transfer/file_providers/email_object_io_test.dart"
         source = "lib/src/transfer/file_providers/email_object_io.dart"

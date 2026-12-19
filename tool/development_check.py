@@ -1,6 +1,7 @@
 """Focused Flutter feedback for a development merge. Run from the project root."""
 
 import argparse
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 SMOKE = "test/transport_test.dart"
 CONTROLLER = "test/messenger_controller_test.dart"
 SHARD = "test/messenger_controller_shard_"
+NATIVE_SUITES = {CONTROLLER, SHARD + "02.dart"}
 HELPERS = {
     "contact_scaling": "05",
     "discord_controller": "01",
@@ -64,10 +66,35 @@ def select(changed, available):
     return sorted(suites)
 
 
+def needs_native(suites):
+    return bool(NATIVE_SUITES.intersection(suites))
+
+
+def run_tests(suites, native_library=None):
+    if not native_library or not needs_native(suites):
+        subprocess.run(["flutter", "test", "--no-pub", *suites], check=True)
+        return
+    native = [suite for suite in suites if suite in NATIVE_SUITES]
+    ordinary = [suite for suite in suites if suite not in NATIVE_SUITES]
+    environment = os.environ.copy()
+    environment.pop("CONEST_NATIVE_LIBRARY", None)
+    ordinary_environment = environment.copy()
+    environment["CONEST_NATIVE_LIBRARY"] = native_library
+    failures = []
+    for selected, env in ((ordinary, ordinary_environment), (native, environment)):
+        if selected:
+            result = subprocess.run(["flutter", "test", "--no-pub", *selected], env=env)
+            if result.returncode:
+                failures.append(result.returncode)
+    if failures:
+        raise SystemExit(failures[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base")
     parser.add_argument("--list", action="store_true", help="Only print the test selection")
+    parser.add_argument("--needs-native", action="store_true", help="Print whether selected tests need the native Iroh library")
     args = parser.parse_args()
     diff = subprocess.check_output([
         "git", "diff", "--name-only", "-z", "--no-renames", "--end-of-options",
@@ -76,12 +103,15 @@ def main():
     changed = set(diff.decode().split("\0")) - {""}
     files = sorted(p for p in changed if p.endswith(".dart") and Path(p).is_file())
     suites = select(changed, {str(p) for p in Path("test").rglob("*.dart") if p.is_file()})
+    if args.needs_native:
+        print("true" if needs_native(suites) else "false")
+        return
     print("Selected", *suites, sep="\n", flush=True)
     if args.list:
         return
     if files:
         subprocess.run(["flutter", "analyze", "--no-pub", "--no-fatal-infos", *files], check=True)
-    subprocess.run(["flutter", "test", "--no-pub", *suites], check=True)
+    run_tests(suites, os.environ.get("CONEST_FOCUSED_NATIVE_LIBRARY"))
 
 
 if __name__ == "__main__":
