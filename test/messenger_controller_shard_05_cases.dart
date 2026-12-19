@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard05() {
+  _registerContactScaling();
   group('Read marks', () {
     test(
       'a contact whose clock was ahead cannot hide new messages as read',

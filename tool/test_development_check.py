@@ -38,6 +38,11 @@ class DevelopmentCheckTest(unittest.TestCase):
         }
         self.assertEqual(select(files, expected), sorted(expected))
 
+    def test_chat_list_and_contact_scaling_select_shard_five(self):
+        expected = {SMOKE, SHARD + "05.dart"}
+        for path in ["test/contact_scaling_cases.dart", "lib/src/chat_list_index.dart"]:
+            self.assertEqual(select({path}, expected), sorted(expected))
+
     def test_manifest_and_deleted_tests_keep_smoke(self):
         self.assertEqual(select({"test/gone_test.dart"}, {SMOKE}), [SMOKE])
         self.assertEqual(select(set(), {SMOKE}), [SMOKE])

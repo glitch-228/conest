@@ -10,6 +10,7 @@ SMOKE = "test/transport_test.dart"
 CONTROLLER = "test/messenger_controller_test.dart"
 SHARD = "test/messenger_controller_shard_"
 HELPERS = {
+    "contact_scaling": "05",
     "discord_controller": "01",
     "group_accounts_controller": "01",
     "l10n_controller": "01",
@@ -39,6 +40,8 @@ def select(changed, available):
                 suites.add(SHARD + "10.dart")
             if stem in {"own_device_sync_controller", "own_device_sync_policy"}:
                 suites.update(("test/own_device_sync_policy_test.dart", SHARD + "10.dart"))
+            if stem == "chat_list_index":
+                suites.add(SHARD + "05.dart")
             if stem == "own_device_serve_gate":
                 suites.update((SHARD + "05.dart", SHARD + "06.dart"))
         match = re.fullmatch(SHARD + r"(\d\d)(?:_cases)?\.dart", path)
