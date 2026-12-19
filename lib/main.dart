@@ -11047,7 +11047,7 @@ class _GroupPollCard extends StatelessWidget {
             if (canParticipate &&
                 !closed &&
                 projection
-                        ?.votes[controller.identity?.deviceId]
+                        .votes[controller.identity?.deviceId]
                         ?.optionIndexes
                         .isNotEmpty ==
                     true)
