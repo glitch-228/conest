@@ -4378,6 +4378,225 @@ void registerMessengerControllerShard04() {
     expect(received.isEdited, isTrue);
   });
 
+  test('an early deletion in another chat cannot veto a saved edit', () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(relayClient: relay, displayName: 'Bob');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    final saved = alice.savedMessagesContact!;
+    await alice.sendMessage(
+      contact: saved,
+      body: 'note',
+      outgoingMessageId: 'shared-id',
+    );
+    final crypto = CryptoService(identityProvider: () => bob.identity!);
+    final control = await crypto.encryptPayloadEnvelope(
+      kind: 'message_delete',
+      messageId: 'early-delete',
+      conversationId: crypto.conversationIdFor(saved.deviceId),
+      senderDeviceId: bob.identity!.deviceId,
+      senderAccountId: bob.identity!.accountId,
+      recipientDeviceId: saved.deviceId,
+      contact: bob.contacts.single,
+      plaintext: jsonEncode({'targetMessageId': 'shared-id'}),
+    );
+    expect(await alice.processEnvelopesForTesting([control]), 1);
+    await alice.editMessage(
+      contact: saved,
+      messageId: 'shared-id',
+      body: 'updated',
+    );
+    expect(alice.messagesFor(saved.deviceId).single.body, 'updated');
+  });
+
+  test('a restored impossible edit date cannot block a new edit', () async {
+    final vault = _MemoryVaultStore();
+    final relay = _FakeRelayClient();
+    final owner = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    final saved = owner.savedMessagesContact!;
+    await owner.sendMessage(
+      contact: saved,
+      body: 'note',
+      outgoingMessageId: 'note-id',
+    );
+    await owner.flushPendingChanges();
+    owner.dispose();
+    final original = vault._snapshot.conversations.single;
+    final limit = DateTime.fromMillisecondsSinceEpoch(
+      8640000000000000,
+      isUtc: true,
+    );
+    vault._snapshot = vault._snapshot.copyWith(
+      conversations: [
+        original.copyWith(
+          messages: [
+            original.messages.single.copyWith(
+              editedAt: limit,
+              editClock: '${limit.millisecondsSinceEpoch}|${saved.deviceId}',
+            ),
+          ],
+        ),
+      ],
+    );
+    final now = DateTime.now().toUtc();
+    final restored = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      createIdentity: false,
+      vaultStore: vault,
+      nowProvider: () => now,
+    );
+    addTearDown(restored.dispose);
+    await restored.editMessage(
+      contact: saved,
+      messageId: 'note-id',
+      body: 'new note',
+    );
+    final updated = restored.messagesFor(saved.deviceId).single;
+    expect(updated.body, 'new note');
+    expect(
+      updated.editedAt?.millisecondsSinceEpoch,
+      now.millisecondsSinceEpoch,
+    );
+  });
+
+  test(
+    'restored legacy edit times survive bad clocks and group ID collisions',
+    () async {
+      final vault = _MemoryVaultStore();
+      final relay = _FakeRelayClient();
+      final now = DateTime.now().toUtc();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      final saved = owner.savedMessagesContact!;
+      await owner.sendMessage(
+        contact: saved,
+        body: 'note',
+        outgoingMessageId: 'note-id',
+      );
+      await owner.flushPendingChanges();
+      owner.dispose();
+      final chat = vault._snapshot.conversations.single;
+      final legacyAt = now.add(const Duration(seconds: 1));
+      final legacy = chat.messages.single.copyWith(editedAt: legacyAt);
+      vault._snapshot = vault._snapshot.copyWith(
+        conversations: [
+          ConversationRecord(
+            id: saved.deviceId,
+            kind: ConversationKind.group,
+            peerDeviceId: saved.deviceId,
+            messages: [legacy],
+          ),
+          chat.copyWith(
+            messages: [
+              legacy.copyWith(editClock: '${now.millisecondsSinceEpoch}|other'),
+            ],
+          ),
+        ],
+      );
+      final restored = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      addTearDown(restored.dispose);
+      await restored.editMessage(
+        contact: saved,
+        messageId: 'note-id',
+        body: 'new note',
+      );
+      final updated = restored.messagesFor(saved.deviceId).single;
+      expect(updated.body, 'new note');
+      expect(
+        updated.editedAt?.millisecondsSinceEpoch,
+        legacyAt.millisecondsSinceEpoch + 1,
+      );
+      expect(restored.messagesForGroup(saved.deviceId).single.body, 'note');
+    },
+  );
+
+  test(
+    'successive local edits advance even when the clock stands still',
+    () async {
+      final relay = _FakeRelayClient();
+      final now = DateTime.now().toUtc();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        nowProvider: () => now,
+        vaultStore: vault,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      var aliceStopped = false;
+      addTearDown(() {
+        if (!aliceStopped) alice.dispose();
+      });
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final contact = alice.contacts.single;
+      await alice.sendMessage(contact: contact, body: 'original');
+      final id = alice.messagesFor(contact.deviceId).single.id;
+      await alice.editMessage(contact: contact, messageId: id, body: 'one');
+      final first = alice.messagesFor(contact.deviceId).single;
+      await alice.editMessage(contact: contact, messageId: id, body: 'two');
+      final second = alice.messagesFor(contact.deviceId).single;
+      expect(second.editedAt!.isAfter(first.editedAt!), isTrue);
+      expect(second.editClock, isNot(first.editClock));
+      await alice.flushPendingChanges();
+      alice.dispose();
+      aliceStopped = true;
+      await alice.flushPendingChanges();
+      vault._snapshot = VaultSnapshot.fromJson(
+        jsonDecode(jsonEncode(vault._snapshot.toJson()))
+            as Map<String, dynamic>,
+      );
+      final restored = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        nowProvider: () => now,
+        vaultStore: vault,
+        createIdentity: false,
+      );
+      addTearDown(restored.dispose);
+      expect(
+        restored.messagesFor(contact.deviceId).single.editClock,
+        second.editClock,
+      );
+      await restored.editMessage(
+        contact: restored.contactByDeviceId(contact.deviceId)!,
+        messageId: id,
+        body: 'three',
+      );
+      expect(
+        restored
+            .messagesFor(contact.deviceId)
+            .single
+            .editedAt!
+            .isAfter(second.editedAt!),
+        isTrue,
+      );
+    },
+  );
+
   test('direct reactions update both copies and can be toggled off', () async {
     final relayClient = _FakeRelayClient();
     final alice = await _createController(

@@ -18614,6 +18614,20 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
+  // Legacy messages have no device tie-break. Never treat a malformed or
+  // mismatched stored clock as authority over the visible edit timestamp.
+  HybridClock? _messageEditClock(ChatMessage message, int nowMilliseconds) {
+    final at = message.editedAt?.millisecondsSinceEpoch;
+    if (at == null ||
+        at < 0 ||
+        at > nowMilliseconds + HybridClock.maxAhead.inMilliseconds) {
+      return null;
+    }
+    final stored = HybridClock.parse(message.editClock);
+    if (stored != null && stored.milliseconds == at) return stored;
+    return HybridClock(at, '');
+  }
+
   Future<void> editMessage({
     required ContactRecord contact,
     required String messageId,
@@ -18624,18 +18638,29 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Edited message cannot be empty.');
     }
     final message = _messageById(contact.deviceId, messageId);
-    if (message == null || !message.outbound) {
+    // A deletion remembered by ID alone can belong to a different chat.
+    if (message == null || !message.outbound || message.deleted) {
       throw ArgumentError('Only your own messages can be edited.');
     }
     if (message.state == DeliveryState.canceled) {
       throw ArgumentError('Canceled messages cannot be edited.');
     }
-    final editedAt = DateTime.now().toUtc();
+    final now = _now().millisecondsSinceEpoch;
+    final clock = HybridClock.next(
+      nowMilliseconds: now,
+      deviceId: _requireIdentity().deviceId,
+      lastSeen: _messageEditClock(message, now),
+    );
+    final editedAt = DateTime.fromMillisecondsSinceEpoch(
+      clock.milliseconds,
+      isUtc: true,
+    );
     _updateMessageBody(
       contact.deviceId,
       messageId,
       body: trimmed,
       editedAt: editedAt,
+      editClock: clock.encode(),
     );
     await _persist('Message edited locally.');
 
@@ -41104,7 +41129,7 @@ class MessengerController extends ChangeNotifier {
         message.poll != null) {
       return;
     }
-    final json = jsonEncode(message.toJson());
+    final json = jsonEncode(message.toJson(forSync: true));
     if (json.length > _maxSyncedPayloadChars) return;
     _syncToOwnDevices({
       'type': 'group_message',
@@ -41166,7 +41191,10 @@ class MessengerController extends ChangeNotifier {
     }
     final ChatMessage message;
     try {
-      message = ChatMessage.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      message = ChatMessage.fromJson(
+        jsonDecode(raw) as Map<String, dynamic>,
+        forSync: true,
+      );
     } catch (_) {
       return false;
     }
@@ -41255,7 +41283,7 @@ class MessengerController extends ChangeNotifier {
       'type': 'gtx',
       'chat': group.groupId,
       'id': message.id,
-      'message': jsonEncode(message.toJson()),
+      'message': jsonEncode(message.toJson(forSync: true)),
     }, only: group.mirroredVia);
     await _saveSnapshotSilently(notify: true);
   }
@@ -41279,7 +41307,10 @@ class MessengerController extends ChangeNotifier {
     }
     final ChatMessage message;
     try {
-      message = ChatMessage.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      message = ChatMessage.fromJson(
+        jsonDecode(raw) as Map<String, dynamic>,
+        forSync: true,
+      );
     } catch (_) {
       return;
     }
@@ -41532,7 +41563,7 @@ class MessengerController extends ChangeNotifier {
       ChatMessage? last;
       for (final message in candidates) {
         if (page.length >= historyPageMessages) break;
-        final json = jsonEncode(message.toJson());
+        final json = jsonEncode(message.toJson(forSync: true));
         // One too large for any page is left out (the cursor moves past
         // it); one that only overfills this page starts the next.
         if (json.length <= _historyPageChars) {
@@ -41689,7 +41720,7 @@ class MessengerController extends ChangeNotifier {
         if (created != null && created.isAfter(now)) {
           json['createdAt'] = now.toIso8601String();
         }
-        message = ChatMessage.fromJson(json);
+        message = ChatMessage.fromJson(json, forSync: true);
       } catch (_) {
         continue;
       }
@@ -43981,6 +44012,7 @@ class MessengerController extends ChangeNotifier {
     String messageId, {
     required String body,
     required DateTime editedAt,
+    String? editClock,
   }) {
     if (messageId.isEmpty) {
       return;
@@ -43989,7 +44021,9 @@ class MessengerController extends ChangeNotifier {
       _snapshot.conversations,
     );
     final conversationIndex = conversations.indexWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
+      (conversation) =>
+          conversation.kind == ConversationKind.direct &&
+          conversation.peerDeviceId == peerDeviceId,
     );
     if (conversationIndex == -1) {
       return;
@@ -44000,6 +44034,7 @@ class MessengerController extends ChangeNotifier {
               ? message.copyWith(
                   body: body,
                   editedAt: editedAt,
+                  editClock: editClock,
                   // An edit that changed the link drops its old preview.
                   clearLinkPreview:
                       message.linkPreview != null &&
