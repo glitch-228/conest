@@ -84,7 +84,8 @@ class LinkArchive {
     if (value is Map) {
       return {
         for (final entry in value.entries)
-          if (!_secretName.hasMatch('${entry.key}'))
+          // Keep the visible edit time, never the device-local tie-break.
+          if (entry.key != 'editClock' && !_secretName.hasMatch('${entry.key}'))
             '${entry.key}': _scrub(entry.value),
       };
     }

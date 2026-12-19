@@ -1,3 +1,4 @@
+import 'package:conest/src/link/link_archive.dart';
 import 'package:conest/src/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -39,6 +40,33 @@ void main() {
     editedAt: DateTime.utc(2026, 1, 2),
     editClock: '1767312000000|phone',
   );
+
+  test('a plaintext archive omits the vault-only edit clock', () {
+    final archive = LinkArchive(
+      id: 'archive',
+      createdAt: DateTime.utc(2026),
+      contacts: const [],
+      groups: const [],
+      conversations: [
+        ConversationRecord(
+          id: 'c',
+          kind: ConversationKind.direct,
+          peerDeviceId: 'b',
+          messages: [original],
+        ),
+      ],
+    );
+    final restored = LinkArchive.tryParse(archive.toJson())!;
+    expect(
+      restored.conversations.single.messages.single.editClock,
+      original.editClock,
+    );
+    final exported = LinkArchive.tryParse(restored.toExportJson())!;
+    final message = exported.conversations.single.messages.single;
+    expect(message.body, original.body);
+    expect(message.editedAt, original.editedAt);
+    expect(message.editClock, isNull);
+  });
 
   test('legacy sync messages neither carry nor supply local clocks', () {
     final wire = original.toJson(forSync: true);
