@@ -18614,17 +18614,20 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  // Legacy messages have no device tie-break. Never treat a malformed or
-  // mismatched stored clock as authority over the visible edit timestamp.
+  // Only a matching stamp written here survives a large clock correction.
+  // Sync imports cannot supply it. Older messages have no device tie-break.
   HybridClock? _messageEditClock(ChatMessage message, int nowMilliseconds) {
-    final at = message.editedAt?.millisecondsSinceEpoch;
-    if (at == null ||
-        at < 0 ||
-        at > nowMilliseconds + HybridClock.maxAhead.inMilliseconds) {
-      return null;
-    }
+    final editedAt = message.editedAt;
+    if (editedAt == null || editedAt.microsecondsSinceEpoch < 0) return null;
+    final at = editedAt.millisecondsSinceEpoch;
     final stored = HybridClock.parse(message.editClock);
-    if (stored != null && stored.milliseconds == at) return stored;
+    if (stored != null &&
+        stored.deviceId == identity?.deviceId &&
+        stored.milliseconds == at &&
+        editedAt.microsecond == 0) {
+      return stored.canAdvance ? stored : null;
+    }
+    if (at > nowMilliseconds + HybridClock.maxAhead.inMilliseconds) return null;
     return HybridClock(at, '');
   }
 

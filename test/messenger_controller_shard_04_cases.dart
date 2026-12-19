@@ -4531,6 +4531,77 @@ void registerMessengerControllerShard04() {
   );
 
   test(
+    'a three-hour clock correction preserves only a matching local edit',
+    () async {
+      final relay = _FakeRelayClient();
+      final now = DateTime.now().toUtc();
+      final vault = _MemoryVaultStore();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      final saved = owner.savedMessagesContact!;
+      const ids = ['local', 'legacy', 'wrong-device', 'wrong-time'];
+      for (final id in ids) {
+        await owner.sendMessage(
+          contact: saved,
+          body: 'note',
+          outgoingMessageId: id,
+        );
+        await owner.editMessage(
+          contact: saved,
+          messageId: id,
+          body: 'before restart',
+        );
+      }
+      await owner.flushPendingChanges();
+      owner.dispose();
+      final raw =
+          jsonDecode(jsonEncode(vault._snapshot.toJson()))
+              as Map<String, dynamic>;
+      final messages = raw['conversations'].single['messages'] as List;
+      for (final m in messages) {
+        switch (m['id']) {
+          case 'legacy':
+            m.remove('editClock');
+          case 'wrong-device':
+            m['editClock'] = '${now.millisecondsSinceEpoch}|other';
+          case 'wrong-time':
+            m['editClock'] =
+                '${now.millisecondsSinceEpoch + 1}|${saved.deviceId}';
+        }
+      }
+      vault._snapshot = VaultSnapshot.fromJson(raw);
+      final corrected = now.subtract(const Duration(hours: 3));
+      final restored = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        createIdentity: false,
+        nowProvider: () => corrected,
+      );
+      addTearDown(restored.dispose);
+      for (final id in ids) {
+        await restored.editMessage(
+          contact: restored.savedMessagesContact!,
+          messageId: id,
+          body: 'after restart',
+        );
+        final edited = restored
+            .messagesFor(saved.deviceId)
+            .singleWhere((m) => m.id == id);
+        final expected = id == 'local'
+            ? now.millisecondsSinceEpoch + 1
+            : corrected.millisecondsSinceEpoch;
+        expect(edited.editedAt?.millisecondsSinceEpoch, expected, reason: id);
+        expect(edited.editClock, '$expected|${saved.deviceId}');
+      }
+    },
+  );
+
+  test(
     'successive local edits advance even when the clock stands still',
     () async {
       final relay = _FakeRelayClient();
