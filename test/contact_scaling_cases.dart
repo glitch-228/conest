@@ -18,7 +18,110 @@ class _ReadCountList<T> extends ListBase<T> {
   void operator []=(int index, T value) => items[index] = value;
 }
 
+class _SignatureTheme extends ConestThemeController {
+  _SignatureTheme() : super.memory();
+
+  @override
+  ConestShell get shell => ConestShell.signature;
+}
+
 void _registerContactScaling() {
+  test(
+    'Chat list follows messages, read marks, filters and reachability',
+    () async {
+      final relay = _FakeRelayClient();
+      var now = DateTime.now().toUtc();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final id = bob.identity!.deviceId;
+      expect(ChatListIndex(alice).summary(id).last, isNull);
+      now = now.add(const Duration(seconds: 1));
+      await bob.sendMessage(contact: bob.contacts.single, body: 'First note');
+      await alice.pollNow();
+      final first = ChatListIndex(alice);
+      expect(first.summary(id).unread, 1);
+      expect(first.summary(id).last?.body, 'First note');
+      expect(first.summary(id, group: true).last, isNull);
+      expect(first.reachability(id), alice.reachabilityStateFor(id));
+      expect(first.reachability(id), isNot(ContactReachabilityState.unknown));
+      await alice.markConversationRead(id);
+      expect(ChatListIndex(alice).summary(id).unread, 0);
+      now = now.add(const Duration(seconds: 1));
+      await bob.sendMessage(contact: bob.contacts.single, body: 'Second note');
+      await alice.pollNow();
+      await alice.updateConversationPreferences(
+        ConversationKind.direct,
+        id,
+        pinned: true,
+        archived: true,
+        muted: true,
+      );
+      final next = ChatListIndex(alice).summary(id, query: 'first');
+      expect(next.last?.body, 'Second note');
+      expect(next.match?.body, 'First note');
+      expect(next.unread, alice.unreadCountFor(id));
+      expect(next.archived, isTrue);
+      expect(next.pinned, isTrue);
+      expect(next.muted, isTrue);
+      now = now.add(const Duration(days: 2));
+      expect(
+        ChatListIndex(alice).reachability(id),
+        ContactReachabilityState.unknown,
+      );
+    },
+  );
+
+  test(
+    'Chat list separates matching group and direct IDs and uses first records',
+    () async {
+      final vault = _MemoryVaultStore();
+      final now = DateTime.utc(2026, 1, 1);
+      ConversationRecord chat(ConversationKind kind, String draft) =>
+          ConversationRecord(
+            id: 'same',
+            peerDeviceId: 'same',
+            kind: kind,
+            messages: const [],
+            draft: draft,
+          );
+      vault._snapshot = vault._snapshot.copyWith(
+        conversations: [
+          chat(ConversationKind.group, 'group'),
+          chat(ConversationKind.direct, 'direct'),
+          chat(ConversationKind.group, 'ignored'),
+          chat(ConversationKind.direct, 'ignored'),
+        ],
+        reachabilityRecords: [
+          ContactReachabilityRecord(deviceId: 'same', lastAnySignalAt: now),
+          const ContactReachabilityRecord(deviceId: 'same'),
+        ],
+      );
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      addTearDown(controller.dispose);
+      final index = ChatListIndex(controller);
+      expect(index.summary('same').draft, 'direct');
+      expect(index.summary('same', group: true).draft, 'group');
+      expect(index.reachability('same'), ContactReachabilityState.seenRecently);
+    },
+  );
+
   const heartbeats = bool.fromEnvironment('CONTACT_HEARTBEATS');
   const profile = bool.fromEnvironment('CONTACT_SCALING');
   for (final n
@@ -55,19 +158,21 @@ void _registerContactScaling() {
         await owner.flushPendingChanges();
         owner.dispose();
       });
-      final contacts = List.generate(
-        n,
-        (i) => ContactRecord(
-          accountId: 'a$i',
-          deviceId: 'd$i',
-          alias: 'Peer $i',
-          displayName: 'Peer $i',
-          bio: '',
-          relayCapable: false,
-          publicKeyBase64: _bobInvite().publicKeyBase64,
-          routeHints: const [],
-          safetyNumber: '',
-          trustedAt: now,
+      final contacts = _ReadCountList(
+        List.generate(
+          n,
+          (i) => ContactRecord(
+            accountId: 'a$i',
+            deviceId: 'd$i',
+            alias: 'Peer $i',
+            displayName: 'Peer $i',
+            bio: '',
+            relayCapable: false,
+            publicKeyBase64: _bobInvite().publicKeyBase64,
+            routeHints: const [],
+            safetyNumber: '',
+            trustedAt: now,
+          ),
         ),
       );
       final conversations = _ReadCountList(
@@ -103,7 +208,7 @@ void _registerContactScaling() {
         ),
       );
       final base = vault._snapshot.copyWith(
-        contacts: contacts,
+        contacts: profile ? contacts.items : contacts,
         conversations: conversations,
         reachabilityRecords: records,
       );
@@ -129,6 +234,8 @@ void _registerContactScaling() {
           controller.statusMessage,
           isNot(startsWith('Vault unlock failed')),
         );
+        // Count only the first HomeScreen build. A change to how the list
+        // is stored may legitimately reduce these reads further.
         conversations.reads = records.reads = 0;
         clock.reset();
         await tester.pumpWidget(
@@ -146,18 +253,55 @@ void _registerContactScaling() {
         final reads = conversations.reads;
         final statusReads = records.reads;
         clock.reset();
+        // Join the automatic startup poll so its deferred work cannot
+        // inflate the next trial's controller initialization.
         await tester.runAsync(controller.pollNow);
         final poll = clock.elapsedMicroseconds;
-        if (profile)
+        if (profile) {
           debugPrint('sample $n $trial $init $frame $reads $statusReads $poll');
+        }
         expect(find.text('Peer 0'), findsOneWidget);
         expect(find.text('Preview 0'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
+        if (!profile) {
+          final signature = _SignatureTheme();
+          addTearDown(signature.dispose);
+          contacts.reads = 0;
+          await tester.pumpWidget(
+            MaterialApp(
+              home: app.HomeScreen(
+                controller: controller,
+                updateService: updates,
+                buildInfo: _createBuildInfo(),
+                themeController: signature,
+                palette: app.ConestPalette(),
+              ),
+            ),
+          );
+          expect(contacts.reads, lessThanOrEqualTo(12 * n));
+          await tester.scrollUntilVisible(
+            find.byKey(const ValueKey('d0')),
+            300,
+            scrollable: find.byType(Scrollable).first,
+          );
+          expect(find.text('Peer 0'), findsOneWidget);
+          expect(find.text('Preview 0'), findsOneWidget);
+          await tester.runAsync(
+            () => controller.deleteMessage(
+              contact: contacts.first,
+              messageId: 'm0',
+            ),
+          );
+          await tester.pump();
+          expect(find.text('Peer 0'), findsOneWidget);
+          expect(find.text('Preview 0'), findsNothing);
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
         controller.dispose();
         await tester.pump(const Duration(milliseconds: 100));
         if (!profile) {
-          expect(reads, inInclusiveRange(n, 12 * n));
-          expect(statusReads, inInclusiveRange(n, 4 * n));
+          expect(reads, lessThanOrEqualTo(12 * n));
+          expect(statusReads, lessThanOrEqualTo(4 * n));
         }
       }
     });

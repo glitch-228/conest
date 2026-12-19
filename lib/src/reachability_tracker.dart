@@ -37,8 +37,13 @@ class ReachabilityTracker {
     return null;
   }
 
-  ContactReachabilityState stateFor(String deviceId, {DateTime? now}) {
-    final record = recordByDeviceId(deviceId);
+  ContactReachabilityState stateFor(String deviceId, {DateTime? now}) =>
+      stateForRecord(recordByDeviceId(deviceId), now: now);
+
+  ContactReachabilityState stateForRecord(
+    ContactReachabilityRecord? record, {
+    DateTime? now,
+  }) {
     if (record == null) {
       return ContactReachabilityState.unknown;
     }

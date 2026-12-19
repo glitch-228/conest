@@ -165,6 +165,7 @@ import 'content_routing.dart';
 import 'group_account_member.dart';
 import 'group_accounts.dart';
 
+part 'chat_list_index.dart';
 part 'delta_attachments_controller.dart';
 part 'group_accounts_controller.dart';
 part 'group_call/group_call_controller.dart';
@@ -20648,20 +20649,21 @@ class MessengerController extends ChangeNotifier {
     await _saveSnapshotSilently(notify: false, debounce: true);
   }
 
-  List<ChatMessage> messagesFor(String peerDeviceId) {
-    final conversation = _conversationFor(peerDeviceId);
-    return conversation.messages
-        .where(_isRenderableMessage)
-        .toList(growable: false)
-      ..sort((left, right) => left.createdAt.compareTo(right.createdAt));
-  }
+  List<ChatMessage> messagesFor(String peerDeviceId) =>
+      _orderedMessages(_conversationFor(peerDeviceId));
 
-  List<ChatMessage> messagesForGroup(String groupId) {
-    final conversation = _groupConversation(groupId);
+  List<ChatMessage> messagesForGroup(String groupId) =>
+      _orderedMessages(_groupConversation(groupId));
+
+  static List<ChatMessage> _orderedMessages(ConversationRecord conversation) {
     return conversation.messages
         .where(_isRenderableMessage)
         .toList(growable: false)
-      ..sort(_compareGroupTimelineMessages);
+      ..sort(
+        conversation.kind == ConversationKind.group
+            ? _compareGroupTimelineMessages
+            : (left, right) => left.createdAt.compareTo(right.createdAt),
+      );
   }
 
   /// Group history carries a stable Lamport/author/sequence order. Prefer it

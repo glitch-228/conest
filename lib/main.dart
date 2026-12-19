@@ -5130,13 +5130,6 @@ class _CourierHomeState extends State<_CourierHome> {
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatList');
     final query = _search.text.trim().toLowerCase();
-    ChatMessage? matchingMessage(List<ChatMessage> messages) {
-      for (final message in messages.reversed) {
-        if (message.bodyPreview.toLowerCase().contains(query)) return message;
-      }
-      return null;
-    }
-
     // Unified, recency-sorted conversation entries.
     final folderIds = widget.controller
         .conversationIdsForFolder(_activeFolderId)
@@ -5177,18 +5170,14 @@ class _CourierHomeState extends State<_CourierHome> {
       _source = 'all';
     }
     final showConest = _source == 'all' || _source == 'conest';
+    late final chats = ChatListIndex(widget.controller);
     for (final contact
         in showConest ? widget.controller.contacts : const <ContactRecord>[]) {
       if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId))
         continue;
-      final last = widget.controller.lastMessageFor(contact.deviceId);
-      final prefs = widget.controller.conversationPreferences(
-        ConversationKind.direct,
-        contact.deviceId,
-      );
-      final match = query.isEmpty
-          ? null
-          : matchingMessage(widget.controller.messagesFor(contact.deviceId));
+      final prefs = chats.summary(contact.deviceId, query: query);
+      final last = prefs.last;
+      final match = prefs.match;
       if (query.isNotEmpty &&
           !contact.alias.toLowerCase().contains(query) &&
           match == null) {
@@ -5203,12 +5192,12 @@ class _CourierHomeState extends State<_CourierHome> {
         title: contact.alias,
         preview: match?.bodyPreview ?? last?.bodyPreview ?? 'No messages yet',
         at: last?.createdAt,
-        unread: widget.controller.unreadCountFor(contact.deviceId),
+        unread: prefs.unread,
         selected: widget.selectedContactId == contact.deviceId,
         isGroup: false,
         network: null,
         memberCount: 0,
-        reachability: widget.controller.reachabilityStateFor(contact.deviceId),
+        reachability: chats.reachability(contact.deviceId),
         onTap: () => widget.onContactSelected(contact),
       ));
     }
@@ -5218,14 +5207,9 @@ class _CourierHomeState extends State<_CourierHome> {
             : const <GroupRecord>[]) {
       if (_activeFolderId != 'all' && !folderIds.contains(group.groupId))
         continue;
-      final last = widget.controller.lastGroupMessageFor(group.groupId);
-      final prefs = widget.controller.conversationPreferences(
-        ConversationKind.group,
-        group.groupId,
-      );
-      final match = query.isEmpty
-          ? null
-          : matchingMessage(widget.controller.messagesForGroup(group.groupId));
+      final prefs = chats.summary(group.groupId, group: true, query: query);
+      final last = prefs.last;
+      final match = prefs.match;
       if (query.isNotEmpty &&
           !group.title.toLowerCase().contains(query) &&
           match == null) {
@@ -5243,7 +5227,7 @@ class _CourierHomeState extends State<_CourierHome> {
             last?.bodyPreview ??
             '${group.activeMemberDeviceIds.length} member(s)',
         at: last?.createdAt,
-        unread: widget.controller.unreadGroupCountFor(group.groupId),
+        unread: prefs.unread,
         selected: widget.selectedGroupId == group.groupId,
         isGroup: true,
         network: null,
@@ -6390,11 +6374,16 @@ class _Sidebar extends StatelessWidget {
 
   /// Classic layout — a compact one-line list row per contact (seal · name ·
   /// last message · time · unread badge).
-  List<Widget> _buildClassicRows(BuildContext context) {
+  List<Widget> _buildClassicRows(
+    BuildContext context,
+    List<ContactRecord> contacts,
+    ChatListIndex chats,
+  ) {
     final rows = <Widget>[];
-    for (final contact in controller.contacts) {
-      final preview = controller.lastMessageFor(contact.deviceId);
-      final unread = controller.unreadCountFor(contact.deviceId);
+    for (final contact in contacts) {
+      final summary = chats.summary(contact.deviceId);
+      final preview = summary.last;
+      final unread = summary.unread;
       final selected = selectedContactId == contact.deviceId;
       rows.add(
         InkWell(
@@ -6486,10 +6475,14 @@ class _Sidebar extends StatelessWidget {
   /// Station Feed — an operator packet-log: the latest activity per peer,
   /// newest first, each a typed event row (time gutter · seal · peer · a
   /// SENT/RECV mono tag · snippet).
-  List<Widget> _buildStationFeed(BuildContext context) {
+  List<Widget> _buildStationFeed(
+    BuildContext context,
+    List<ContactRecord> contacts,
+    ChatListIndex chats,
+  ) {
     final entries = <({ContactRecord contact, ChatMessage message})>[];
-    for (final contact in controller.contacts) {
-      final message = controller.lastMessageFor(contact.deviceId);
+    for (final contact in contacts) {
+      final message = chats.lastDirectMessage(contact.deviceId);
       if (message != null) {
         entries.add((contact: contact, message: message));
       }
@@ -6611,6 +6604,9 @@ class _Sidebar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final contacts = controller.contacts;
+    final groups = controller.visibleGroups;
+    late final chats = ChatListIndex(controller);
     final identity = controller.identity!;
     final lanLobbyUnreadCount = controller.unreadLanLobbyCount;
     final localRelayLabel = controller.localRelayRunning
@@ -6855,12 +6851,12 @@ class _Sidebar extends StatelessWidget {
               ),
               const Spacer(),
               IconButton(
-                onPressed: controller.contacts.isEmpty ? null : onCreateGroup,
+                onPressed: contacts.isEmpty ? null : onCreateGroup,
                 icon: const Icon(Icons.group_add_outlined),
                 tooltip: l10nOf(context).groupCreate,
               ),
               Text(
-                "${(controller.visibleGroups.length)}",
+                "${(groups.length)}",
                 style: Theme.of(
                   context,
                 ).textTheme.labelLarge?.copyWith(color: palette.inkSoft),
@@ -6868,11 +6864,11 @@ class _Sidebar extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          if (controller.visibleGroups.isEmpty)
+          if (groups.isEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(
-                controller.contacts.isEmpty
+                contacts.isEmpty
                     ? l10nOf(context).uiAddTrustedContactsBeforeCreating1084CC
                     : l10nOf(context).uiNoGroupsYet5009C6,
                 style: Theme.of(
@@ -6881,22 +6877,17 @@ class _Sidebar extends StatelessWidget {
               ),
             )
           else
-            for (
-              var index = 0;
-              index < controller.visibleGroups.length;
-              index++
-            ) ...[
+            for (var index = 0; index < groups.length; index++) ...[
               if (index > 0) const SizedBox(height: 8),
               Builder(
                 // Stable identity so a reorder/insert can't transiently hand
                 // this slot another group's element.
-                key: ValueKey(controller.visibleGroups[index].groupId),
+                key: ValueKey(groups[index].groupId),
                 builder: (context) {
-                  final group = controller.visibleGroups[index];
-                  final preview = controller.lastGroupMessageFor(group.groupId);
-                  final unreadCount = controller.unreadGroupCountFor(
-                    group.groupId,
-                  );
+                  final group = groups[index];
+                  final summary = chats.summary(group.groupId, group: true);
+                  final preview = summary.last;
+                  final unreadCount = summary.unread;
                   final selected = selectedGroupId == group.groupId;
                   final myDeviceId = controller.identity?.deviceId ?? '';
                   final hasLeft =
@@ -6988,7 +6979,7 @@ class _Sidebar extends StatelessWidget {
           ],
           // The "Contacts · 0" header above an empty-state card is redundant —
           // show the header only when there is something to count.
-          if (controller.contacts.isEmpty)
+          if (contacts.isEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: _EmptyContactsState(palette: palette),
@@ -7005,7 +6996,7 @@ class _Sidebar extends StatelessWidget {
                 ),
                 const Spacer(),
                 Text(
-                  "${(controller.contacts.length)}",
+                  "${(contacts.length)}",
                   style: Theme.of(
                     context,
                   ).textTheme.labelLarge?.copyWith(color: palette.inkSoft),
@@ -7014,27 +7005,20 @@ class _Sidebar extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             if (homeLayout == ConestHomeLayout.classic)
-              ..._buildClassicRows(context)
+              ..._buildClassicRows(context, contacts, chats)
             else if (homeLayout == ConestHomeLayout.stationFeed)
-              ..._buildStationFeed(context)
+              ..._buildStationFeed(context, contacts, chats)
             else
-              for (
-                var index = 0;
-                index < controller.contacts.length;
-                index++
-              ) ...[
+              for (var index = 0; index < contacts.length; index++) ...[
                 if (index > 0) const SizedBox(height: 8),
                 Builder(
-                  key: ValueKey(controller.contacts[index].deviceId),
+                  key: ValueKey(contacts[index].deviceId),
                   builder: (context) {
-                    final contact = controller.contacts[index];
-                    final preview = controller.lastMessageFor(contact.deviceId);
-                    final unreadCount = controller.unreadCountFor(
-                      contact.deviceId,
-                    );
-                    final reachabilityState = controller.reachabilityStateFor(
-                      contact.deviceId,
-                    );
+                    final contact = contacts[index];
+                    final summary = chats.summary(contact.deviceId);
+                    final preview = summary.last;
+                    final unreadCount = summary.unread;
+                    final reachabilityState = chats.reachability(contact.deviceId);
                     final selected = selectedContactId == contact.deviceId;
                     return InkWell(
                       borderRadius: BorderRadius.circular(18),
