@@ -637,6 +637,34 @@ void _telegramControllerTests() {
   });
 
   group('Telegram bridge between own devices', () {
+    testWidgets('bridge chat opens and clears its projected unread count', (tester) async {
+      final controller = (await tester.runAsync(() => _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Phone',
+      )))!;
+      addTearDown(controller.dispose);
+      expect(controller.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '1', 'title': 'Bridge chat', 'from': 'Bob',
+        'text': 'A message', 'out': false,
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      final source = TelegramBridgeChatSource(controller);
+      expect(source.chats().single.unread, 1);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Builder(builder: (context) => Scaffold(body: TextButton(
+          onPressed: () => source.chats(context).single.open(context),
+          child: const Text('Open bridge'),
+        ))),
+      ));
+      await tester.tap(find.text('Open bridge'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TelegramBridgedChatScreen), findsOneWidget);
+      expect(find.text('A message'), findsOneWidget);
+      expect(source.chats().single.unread, 0);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     test('relays chosen chats as text to a device without Telegram', () async {
       final keys = TelegramApiKeys.parse(
         '424242',
@@ -648,6 +676,8 @@ void _telegramControllerTests() {
         ..addChat(10, 'Bob', order: 300)
         ..addChat(11, 'Secret group', order: 200)
         ..addChat(1, '', userId: 1, order: 100);
+      final phoneEngine = FakeTdEngine(loggedIn: true, selfId: 99)
+        ..addChat(10, 'Bob', order: 300);
       final dir = await Directory.systemTemp.createTemp('conest-tg-br-');
       addTearDown(() => dir.delete(recursive: true));
       Future<MessengerController> make(
@@ -660,14 +690,14 @@ void _telegramControllerTests() {
           transportRegistryFactory: network.registry,
           telegramApiKeys: telegram ? keys : null,
           telegramDirectory: () async => dir,
-          tdEngineFactory: telegram ? () => engine : null,
+          tdEngineFactory: telegram ? () => name == 'Phone' ? phoneEngine : engine : null,
         );
         addTearDown(controller.dispose);
         return controller;
       }
 
       final laptop = await make('Laptop', telegram: true);
-      final phone = await make('Phone');
+      final phone = await make('Phone', telegram: true);
       final qr = await phone.startLinkAsNewDevice();
       await laptop.startLinkFromQrCode(qr);
       await _waitForIroh(
@@ -728,11 +758,34 @@ void _telegramControllerTests() {
       expect(inbox.chats['1']!.saved, isTrue);
       expect(inbox.chats.containsKey('11'), isFalse);
       expect(inbox.chats['10']!.unread, 1);
+      final bridge = TelegramBridgeChatSource(phone);
+      expect(bridge.chats().singleWhere((chat) => chat.id == '10').unread, 1);
       phone.markBridgedTelegramRead('10');
       expect(phone.telegramBridgeInbox.chats['10']!.unread, 0);
+      expect(bridge.chats().singleWhere((chat) => chat.id == '10').unread, 0);
       // The phone holds no session and no key.
       expect(phone.telegram.enabled, isFalse);
       expect(phone.telegram.client, isNull);
+      expect(bridge.active, isTrue);
+      expect(bridge.chats().map((chat) => chat.id), contains('10'));
+      await phone.telegram.enable();
+      await _waitForIroh(() => phone.telegram.client?.auth == TgAuth.ready &&
+          phone.telegram.client?.selfUserId == 99);
+      expect(phone.telegram.client!.selfUserId, 99);
+      expect(bridge.active, isFalse);
+      expect(bridge.chats(), isEmpty);
+      expect(phone.telegramBridgeInbox.chats['10']!.messages.single.text, 'relayed hi');
+      phoneEngine.emit({'@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'}});
+      await _waitForIroh(() => phone.telegram.client?.auth == TgAuth.waitPhone);
+      expect(bridge.active, isTrue);
+      expect(bridge.chats().singleWhere((chat) => chat.id == '10').unread, 0);
+      await phone.telegram.stop();
+      expect(bridge.active, isTrue);
+      expect(bridge.chats().map((chat) => chat.id), contains('10'));
+      await phone.resetIdentity();
+      expect(bridge.active, isFalse);
+      expect(bridge.chats(), isEmpty);
     });
   });
 }

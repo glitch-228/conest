@@ -259,10 +259,12 @@ class TelegramBridgeChatSource extends NetworkChatSource {
   String get label => 'Telegram';
 
   @override
-  bool get active => controller.telegramBridgeInbox.chats.isNotEmpty;
+  bool get active => controller.telegram.client?.auth != TgAuth.ready &&
+      controller.telegramBridgeInbox.chats.isNotEmpty;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) => [
+    if (active)
     for (final chat in controller.telegramBridgeInbox.chats.values)
       NetworkChat(
         network: id,
