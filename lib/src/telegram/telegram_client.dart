@@ -89,6 +89,11 @@ class TelegramClient extends ChangeNotifier {
 
   final Map<int, TgChat> chats = {};
   final Map<int, List<TgMessage>> _messages = {};
+  // updateFile replaces progress only. Other history writes must invalidate
+  // these locations before changing row order or file associations.
+  static const _trackedFiles = 8;
+  static const _locationsPerFile = 256;
+  final _fileLocations = <int, List<({int chat, int index, int message})>>{};
   final Map<int, String> userNames = {};
 
   /// Users that are bots (their chats get no plugin command expansion).
@@ -171,6 +176,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   Future<void> close() async {
+    _fileLocations.clear();
     _closed = true;
     _unreadCaptureOwners.clear();
     _unreadAnchors.clear();
@@ -360,6 +366,7 @@ class TelegramClient extends ChangeNotifier {
         final old = tdInt(update['old_message_id']);
         if (message != null && old != null) {
           final list = _messages[message.chatId];
+          _fileLocations.clear();
           list?.removeWhere((m) => m.id == old);
           _addMessage(message);
           _relay(message);
@@ -383,6 +390,7 @@ class TelegramClient extends ChangeNotifier {
 
   void _onAuthState(Object? state) {
     if (state is! Map) return;
+    _fileLocations.clear();
     _ownName = null;
     _unreadCaptureOwners.clear();
     _unreadAnchors.clear();
@@ -420,6 +428,7 @@ class TelegramClient extends ChangeNotifier {
 
   void _clear() {
     chats.clear();
+    _fileLocations.clear();
     _messages.clear();
     userNames.clear();
     files.clear();
@@ -528,6 +537,7 @@ class TelegramClient extends ChangeNotifier {
 
   void _addMessage(TgMessage message, {bool live = false}) {
     _noteHistoryChange(message.chatId);
+    _fileLocations.clear();
     final list = _messages.putIfAbsent(message.chatId, () => []);
     final index = list.indexWhere((m) => m.id == message.id);
     if (index >= 0) {
@@ -538,6 +548,7 @@ class TelegramClient extends ChangeNotifier {
       // Pending outgoing messages are relayed once, when they are sent.
       if (live && message.sendState == TgSendState.sent) _relay(message);
       while (list.length > maxTelegramMessagesPerChat) {
+        _fileLocations.clear();
         list.removeAt(0);
       }
     }
@@ -559,6 +570,7 @@ class TelegramClient extends ChangeNotifier {
     final index = list.indexWhere((m) => m.id == messageId);
     if (index < 0) return;
     if (chatId != null) _noteHistoryChange(chatId);
+    _fileLocations.clear();
     list[index] = change(list[index]);
     final chat = chats[chatId];
     if (chat?.lastMessage?.id == messageId) chat!.lastMessage = list[index];
@@ -571,6 +583,7 @@ class TelegramClient extends ChangeNotifier {
     final chatId = tdInt(update['chat_id']);
     if (chatId != null) _noteHistoryChange(chatId);
     final list = chatId == null ? null : _messages[chatId];
+    _fileLocations.clear();
     final ids = {for (final id in _list(update['message_ids'])) tdInt(id)};
     if (list == null) return;
     for (var i = 0; i < list.length; i++) {
@@ -598,27 +611,68 @@ class TelegramClient extends ChangeNotifier {
       Map<String, dynamic>.from(json),
     );
     if (files.length < 2000 || previous != null) files[id] = next;
-    // Messages keep a copy of the file: refresh those that show it.
-    for (final list in _messages.values) {
-      for (var i = 0; i < list.length; i++) {
-        final file = list[i].content.file;
-        if (file != null && file.id == id) {
-          list[i] = list[i].copyWith(
-            content: list[i].content.withFile(
-              TgFile(
-                id: id,
-                name: file.name,
-                size: next.size,
-                path: next.path,
-                downloading: next.downloading,
-                downloadedBytes: next.downloadedBytes,
-              ),
-            ),
-          );
+    _refreshFileRows(id, next);
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  int? cachedFileRowsForTesting(int id) => _fileLocations[id]?.length;
+
+  void _refreshFileRows(int id, TgFile next) {
+    void refresh(List<TgMessage> rows, int index) {
+      final message = rows[index];
+      rows[index] = message.copyWith(
+        content: message.content.withFile(
+          TgFile(
+            id: id,
+            name: message.content.file!.name,
+            size: next.size,
+            path: next.path,
+            downloading: next.downloading,
+            downloadedBytes: next.downloadedBytes,
+          ),
+        ),
+      );
+    }
+
+    final cached = _fileLocations[id];
+    if (cached != null) {
+      final valid = cached.every((location) {
+        final rows = _messages[location.chat];
+        return rows != null &&
+            location.index < rows.length &&
+            rows[location.index].id == location.message &&
+            rows[location.index].content.file?.id == id;
+      });
+      if (valid) {
+        for (final location in cached) {
+          refresh(_messages[location.chat]!, location.index);
+        }
+        return;
+      }
+      _fileLocations.remove(id);
+    }
+
+    final locations = <({int chat, int index, int message})>[];
+    var overflow = false;
+    for (final rows in _messages.values) {
+      for (var i = 0; i < rows.length; i++) {
+        final row = rows[i];
+        if (row.content.file?.id != id) continue;
+        refresh(rows, i);
+        if (locations.length < _locationsPerFile) {
+          locations.add((chat: row.chatId, index: i, message: row.id));
+        } else {
+          overflow = true;
         }
       }
     }
-    notifyListeners();
+    // Never use a partial index. An eviction only costs a fresh scan.
+    if (overflow) return;
+    if (_fileLocations.length >= _trackedFiles) {
+      _fileLocations.remove(_fileLocations.keys.first);
+    }
+    _fileLocations[id] = locations;
   }
 
   // Chats.
@@ -727,6 +781,7 @@ class TelegramClient extends ChangeNotifier {
       if (merged.length > maxTelegramMessagesPerChat) {
         merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
       }
+      _fileLocations.clear();
       _messages[id] = merged;
       for (final row in rows) {
         if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
@@ -1048,6 +1103,7 @@ class TelegramClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _fileLocations.clear();
     _closed = true;
     _unreadCaptureOwners.clear();
     _unreadAnchors.clear();

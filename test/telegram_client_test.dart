@@ -922,6 +922,193 @@ void main() {
   });
 
   group('files', () {
+    Map<String, dynamic> document(int id, String name) => {
+      '@type': 'messageDocument',
+      'document': {
+        'file_name': name,
+        'document': {'id': id, 'size': 100, 'local': {}},
+      },
+    };
+
+    void addFile(FakeTdEngine engine, int chat, int message, int file) {
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(
+          id: message,
+          chatId: chat,
+          content: document(file, '$chat-$message.pdf'),
+        ),
+      });
+    }
+
+    void progress(FakeTdEngine engine, int id, int bytes) {
+      engine.emit({
+        '@type': 'updateFile',
+        'file': {
+          'id': id,
+          'size': 100,
+          'local': {'is_downloading_active': true, 'downloaded_size': bytes},
+        },
+      });
+    }
+
+    test(
+      'progress reaches duplicate rows, insertions and edited references',
+      () async {
+        final (client, engine) = await signedIn();
+        addFile(engine, 10, 4, 77);
+        addFile(engine, 11, 4, 77);
+        addFile(engine, 11, 5, 88);
+        await pump(0);
+        var notices = 0;
+        client.addListener(() {
+          if (++notices == 1) progress(engine, 77, 20);
+        });
+        progress(engine, 77, 10);
+        await pump(0);
+        expect(notices, 2);
+        expect(client.cachedFileRowsForTesting(77), 2);
+        TgFile? file(int chat, int row) =>
+            client.visibleMessage(chat, row)?.content.file;
+        for (final chat in [10, 11]) {
+          expect(file(chat, 4)?.downloadedBytes, 20);
+          expect(file(chat, 4)?.name, '$chat-4.pdf');
+        }
+        addFile(engine, 10, 2, 88);
+        addFile(engine, 11, 6, 77);
+        progress(engine, 77, 30);
+        await pump(0);
+        expect(file(10, 2)?.downloadedBytes, 0);
+        expect(file(10, 4)?.downloadedBytes, 30);
+        expect(file(11, 6)?.downloadedBytes, 30);
+        engine.emit({
+          '@type': 'updateMessageContent',
+          'chat_id': 11,
+          'message_id': 5,
+          'new_content': document(77, 'edited.pdf'),
+        });
+        progress(engine, 77, 40);
+        await pump(0);
+        expect(file(11, 5)?.downloadedBytes, 40);
+        expect(client.cachedFileRowsForTesting(77), 4);
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 11,
+          'message_ids': [4],
+          'is_permanent': true,
+        });
+        progress(engine, 77, 50);
+        await pump(0);
+        expect(file(11, 4), isNull);
+        expect(file(11, 5)?.downloadedBytes, 50);
+        expect(client.cachedFileRowsForTesting(77), 3);
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateClosed'},
+        });
+        await pump(0);
+        expect(client.cachedFileRowsForTesting(77), isNull);
+        expect(client.messagesOf(11), isEmpty);
+      },
+    );
+
+    test('progress never uses a partial or evicted location list', () async {
+      final (client, engine) = await signedIn();
+      for (var i = 1; i <= 257; i++) {
+        addFile(engine, 10, i, 77);
+      }
+      for (var i = 1; i <= 9; i++) {
+        addFile(engine, 11, i, i);
+      }
+      progress(engine, 77, 10);
+      progress(engine, 77, 20);
+      for (var i = 1; i <= 9; i++) {
+        progress(engine, i, 10);
+      }
+      await pump(0);
+      expect(client.cachedFileRowsForTesting(77), isNull);
+      expect(client.messagesOf(10), hasLength(257));
+      expect(
+        client
+            .messagesOf(10)
+            .every((m) => m.content.file!.downloadedBytes == 20),
+        isTrue,
+      );
+      expect(client.cachedFileRowsForTesting(1), isNull);
+      expect(client.cachedFileRowsForTesting(2), 1);
+      progress(engine, 1, 30);
+      await pump(0);
+      expect(client.visibleMessage(11, 1)?.content.file?.downloadedBytes, 30);
+      expect(client.cachedFileRowsForTesting(1), 1);
+      expect(client.cachedFileRowsForTesting(2), isNull);
+    });
+
+    test(
+      'trim and send success refresh the exact remaining file rows',
+      () async {
+        final (client, engine) = await signedIn();
+        for (var i = 1; i <= maxTelegramMessagesPerChat; i++) {
+          addFile(engine, 10, i, i == 1 || i == 3 ? 77 : 88);
+        }
+        progress(engine, 77, 10);
+        addFile(engine, 10, 401, 88);
+        progress(engine, 77, 20);
+        await pump(0);
+        expect(client.cachedFileRowsForTesting(77), 1);
+        expect(client.visibleMessage(10, 1), isNull);
+        expect(client.visibleMessage(10, 2)?.content.file?.downloadedBytes, 0);
+        expect(client.visibleMessage(10, 3)?.content.file?.downloadedBytes, 20);
+        engine.emit({
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 2,
+          'message': FakeTdEngine.message(
+            id: 402,
+            chatId: 10,
+            outgoing: true,
+            content: document(77, 'sent.pdf'),
+          ),
+        });
+        progress(engine, 77, 30);
+        await pump(0);
+        expect(client.visibleMessage(10, 2), isNull);
+        expect(
+          client.visibleMessage(10, 402)?.content.file?.downloadedBytes,
+          30,
+        );
+        expect(client.cachedFileRowsForTesting(77), 2);
+      },
+    );
+
+    test('a captured page replaces cached empty file locations', () async {
+      final engine = FakeTdEngine(loggedIn: true);
+      final chat = engine.addChat(
+        10,
+        'Alice',
+        unread: 1,
+        messages: [
+          FakeTdEngine.message(id: 1, chatId: 10),
+          FakeTdEngine.message(
+            id: 2,
+            chatId: 10,
+            content: document(77, 'new.pdf'),
+          ),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 1;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      progress(engine, 77, 10);
+      await pump(0);
+      expect(client.cachedFileRowsForTesting(77), 0);
+      await client.openChat(10, captureUnread: true);
+      progress(engine, 77, 20);
+      await pump(0);
+      expect(client.visibleMessage(10, 2)?.content.file?.downloadedBytes, 20);
+      expect(client.cachedFileRowsForTesting(77), 1);
+    });
+
     test('a download shows progress, then its path', () async {
       final (client, engine) = await signedIn(
         seed: (engine) {
