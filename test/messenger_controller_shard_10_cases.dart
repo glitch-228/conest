@@ -1273,6 +1273,71 @@ void registerMessengerControllerShard10() {
         );
       }
 
+      for (final change in ['held reset', 'new profile', 'vault reload']) {
+        test('history digest follows profile after $change', () async {
+          final vault = _MemoryVaultStore();
+          final bridge = _HeldResetBridge();
+          final now = DateTime.utc(2026, 12, 1);
+          Future<MessengerController> make(_MemoryVaultStore store) =>
+              _createController(
+                relayClient: _FakeRelayClient(),
+                displayName: 'Owner',
+                platformBridge: bridge,
+                vaultStore: store,
+                nowProvider: () => now,
+              );
+          Future<void> save(MessengerController controller, String id) async {
+            await controller.sendMessage(
+              contact: controller.savedMessagesContact!,
+              body: 'Note',
+              outgoingMessageId: id,
+            );
+            await controller.flushPendingChanges();
+          }
+
+          final alice = await make(vault);
+          addTearDown(alice.dispose);
+          await save(alice, 'prior');
+          final cached = alice.chatDigestsForTesting();
+          expect(cached, {'saved': ChatDigest.of(['prior'])});
+          expect(alice.chatDigestsForTesting(), same(cached));
+          final old = alice.identity!.deviceId;
+          if (change == 'vault reload') {
+            final replacement = _MemoryVaultStore();
+            final other = await make(replacement);
+            await save(other, 'current');
+            final id = other.identity!.deviceId;
+            other.dispose();
+            vault._snapshot = VaultSnapshot.fromJson(
+              replacement._snapshot.toJson(),
+            );
+            await alice.initialize();
+            expect(alice.identity!.deviceId, id);
+          } else {
+            final entered = bridge.started = Completer<void>();
+            final release = bridge.release = Completer<void>();
+            final reset = alice.resetIdentity();
+            try {
+              await entered.future.timeout(const Duration(seconds: 5));
+              expect(alice.identity!.deviceId, old);
+              if (change == 'held reset') {
+                expect(alice.chatDigestsForTesting(), isEmpty);
+              }
+            } finally {
+              release.complete();
+              await reset;
+            }
+            await alice.createIdentity(displayName: 'Replacement');
+            expect(alice.identity!.deviceId, isNot(old));
+            expect(alice.chatDigestsForTesting(), isEmpty);
+            await save(alice, 'current');
+          }
+          final fresh = alice.chatDigestsForTesting();
+          expect(fresh, {'saved': ChatDigest.of(['current'])});
+          expect(alice.chatDigestsForTesting(), same(fresh));
+        });
+      }
+
       test(
         'message opt-out preserves sibling read and delivery controls',
         () async {

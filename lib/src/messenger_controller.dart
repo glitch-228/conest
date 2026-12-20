@@ -5182,6 +5182,7 @@ class MessengerController extends ChangeNotifier {
     try {
       final restored = await _vaultStore.load();
       if (_disposed || !identical(approvalGeneration, _contactApprovalGeneration)) return;
+      _digestCache = null;
       _snapshot = restored;
       _relayOwner = identity == null ? null : Object();
       _loadGroupAccountState();
@@ -13156,6 +13157,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    _digestCache = null;
     _relayOwner = null;
     _portPreference = null;
     _contactApprovalGeneration = Object();
@@ -13400,6 +13402,7 @@ class MessengerController extends ChangeNotifier {
         !identical(approvalGeneration, _contactApprovalGeneration)) {
       throw StateError('Identity creation was superseded.');
     }
+    _digestCache = null;
     final publishedGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = Object();
     _relayOwner = Object();
@@ -39659,6 +39662,7 @@ class MessengerController extends ChangeNotifier {
             when !known.ownDevice && !_sameKeys(known, c))
           c.deviceId,
     };
+    _digestCache = null;
     _snapshot = snapshot.copyWith(
       identity: me.copyWith(
         accountId: accountId as String,
@@ -41190,10 +41194,12 @@ class MessengerController extends ChangeNotifier {
   /// The chats' ids in short, for the other devices to compare: recent
   /// messages only, the same window on every device.
   Map<String, ChatDigest> _chatDigests() {
+    final me = identity;
+    if (_disposed || _contactApprovalResets != 0 || me == null) return const {};
     final at = _now();
-    final prefs = identity?.connectivity.ownDeviceSync;
-    final messages = prefs?.allows(SyncCategory.messages) ?? false;
-    final saved = prefs?.allows(SyncCategory.saved) ?? false;
+    final prefs = me.connectivity.ownDeviceSync;
+    final messages = prefs.allows(SyncCategory.messages);
+    final saved = prefs.allows(SyncCategory.saved);
     final cached = _digestCache;
     if (cached != null &&
         cached.$3 == messages && cached.$4 == saved &&
@@ -45738,6 +45744,7 @@ class MessengerController extends ChangeNotifier {
   void dispose() {
     _relayOwner = null;
     _portPreference = null;
+    _digestCache = null;
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
     _pausedSavedIntents = null;
