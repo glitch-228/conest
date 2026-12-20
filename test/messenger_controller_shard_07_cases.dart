@@ -1951,6 +1951,52 @@ void registerMessengerControllerShard07() {
   });
 
   group('Nostr carrier', () {
+    test('a held Nostr probe cannot overwrite a newer setup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      relays.relay('wss://second.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (uri.host == 'first.test') {
+            if (!entered.isCompleted) entered.complete();
+            await release.future;
+          }
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final probing = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.enableNostrCarrier(relays: ['wss://second.test']);
+      release.complete();
+      await probing;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://second.test']);
+    });
+    test('a held Nostr probe cannot undo a later disable', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final enabling = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.disableNostrCarrier();
+      release.complete();
+      await enabling;
+      expect(controller.nostrCarrierConfig, isNull);
+      expect(controller.nostrChannel, isNull);
+    });
     test('a reentrant registration prevents the old Nostr disable cleanup', () async {
       final relays = FakeNostrRelays();
       relays.relay('wss://first.test');

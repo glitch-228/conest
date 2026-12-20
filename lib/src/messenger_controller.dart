@@ -5955,6 +5955,12 @@ class MessengerController extends ChangeNotifier {
     List<String> candidates = nostrRelayCandidates,
   }) async {
     _requireIdentity();
+    final owner = _contactApprovalGeneration;
+    final priorSettings = _nostrSettingsTurn;
+    bool current(Object settings) => !_disposed && _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(settings, _nostrSettingsTurn);
+    if (!current(priorSettings)) return;
     var probed = <String>[];
     // Only when Nostr may go online: otherwise nothing is contacted.
     if (relays == null &&
@@ -5964,6 +5970,7 @@ class MessengerController extends ChangeNotifier {
         candidates,
         connector: _nostrConnector,
       );
+      if (!current(priorSettings)) return;
       appendDebugLog(
         'Nostr setup: relays answering here, fastest first: '
         '${probed.isEmpty ? 'none, using the defaults' : probed.join(', ')}',
@@ -5994,11 +6001,18 @@ class MessengerController extends ChangeNotifier {
           relays: parsed,
           since: _now().millisecondsSinceEpoch ~/ 1000,
         );
-    _nostrSettingsTurn = Object();
+    if (!current(priorSettings)) return;
+    final published = _nostrSettingsTurn = Object();
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts, 'nostr': config.toJson()},
     );
-    await _persist('Nostr carrier set up.');
+    try {
+      await _persist('Nostr carrier set up.');
+    } catch (_) {
+      if (!current(published)) return;
+      rethrow;
+    }
+    if (!current(published)) return;
     await _startNostrCarrier();
   }
 
