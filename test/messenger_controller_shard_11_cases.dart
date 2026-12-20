@@ -308,6 +308,89 @@ void registerMessengerControllerShard11() {
       expect(find.textContaining('No calls yet'), findsOneWidget);
     });
 
+    testWidgets('Courier canary routing menu rejects stale owners', (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final relay = _FakeRelayClient();
+      final alice = (await tester.runAsync(() => _createController(relayClient: relay, displayName: 'Alice')))!;
+      final bob = (await tester.runAsync(() => _createController(relayClient: relay, displayName: 'Bob')))!;
+      final carol = (await tester.runAsync(() => _createController(relayClient: relay, displayName: 'Carol')))!;
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      await tester.runAsync(() async { await _pairControllers(alice, bob); await _pairControllers(alice, carol); await alice.setUserMode(UserMode.advanced); });
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      Widget home(UpdateChannel channel) => MaterialApp(
+        home: ListenableBuilder(listenable: alice, builder: (context, _) => app.HomeScreen(
+          key: ValueKey(channel), controller: alice, updateService: updates,
+          buildInfo: ConestBuildInfo(appName: 'Conest', packageName: 'test', version: '1',
+            buildNumber: '1', channel: channel, isDebugBuild: true),
+          themeController: theme, palette: app.ConestPalette(),
+        )),
+      );
+      Future<void> openChat(UpdateChannel channel) async {
+        await tester.pumpWidget(home(channel));
+        await tester.pump();
+        await tester.tap(find.text('Bob').first);
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      await openChat(UpdateChannel.stable);
+      await tester.tap(find.byTooltip('Chat options'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Transport policy'), findsNothing);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pump(const Duration(milliseconds: 300));
+      await openChat(UpdateChannel.canary);
+      final menu = tester.widget<PopupMenuButton<String>>(find.ancestor(
+        of: find.byTooltip('Chat options'), matching: find.byType(PopupMenuButton<String>)).first);
+      await tester.runAsync(() => alice.setUserMode(UserMode.normal));
+      menu.onSelected!('routing');
+      await tester.pump();
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsNothing);
+      await tester.runAsync(() => alice.setUserMode(UserMode.advanced));
+      await tester.pump();
+      await tester.tap(find.byTooltip('Chat options'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Transport policy'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      final save = tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Save').last);
+      await tester.runAsync(() => alice.updateDisplayName('Alice changed'));
+      save.onPressed!();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      expect(alice.contacts.firstWhere((c) => c.deviceId == bob.identity!.deviceId).routing.policyFor(TransportKind.lan), TransportPolicy.automatic);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byTooltip('Chat options'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Transport policy'));
+      await tester.pump(const Duration(milliseconds: 300));
+      final lan = find.descendant(of: find.byKey(const ValueKey('contact-tier-editor')),
+        matching: find.byKey(const ValueKey(TransportKind.lan)));
+      await tester.ensureVisible(lan);
+      await tester.tap(lan);
+      await tester.pump();
+      await tester.ensureVisible(find.text('Save').last);
+      await tester.tap(find.text('Save').last);
+      await tester.pump();
+      expect(alice.contacts.firstWhere((c) => c.deviceId == bob.identity!.deviceId).routing.policyFor(TransportKind.lan), TransportPolicy.preferred);
+      final oldMenu = tester.widget<PopupMenuButton<String>>(find.ancestor(
+        of: find.byTooltip('Chat options'), matching: find.byType(PopupMenuButton<String>)).first);
+      await tester.tap(find.text('Carol').first);
+      await tester.pump(const Duration(milliseconds: 300));
+      oldMenu.onSelected!('routing');
+      await tester.pump();
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets('contact tier editor is canary only and saves the draft', (
       tester,
     ) async {

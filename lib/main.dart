@@ -8374,6 +8374,7 @@ class _TelegramChatHeader extends StatelessWidget {
     required this.onSearch,
     this.onBack,
     this.onConnectionDetails,
+    this.onRouting,
     this.onCall,
   });
   final ConestPalette palette;
@@ -8384,6 +8385,7 @@ class _TelegramChatHeader extends StatelessWidget {
   final VoidCallback onSearch;
   final VoidCallback? onBack;
   final VoidCallback? onConnectionDetails;
+  final VoidCallback? onRouting;
   final VoidCallback? onCall;
 
   @override
@@ -8454,13 +8456,23 @@ class _TelegramChatHeader extends StatelessWidget {
           PopupMenuButton<String>(
             tooltip: l10nOf(context).uiChatOptionsA40D0F,
             icon: const Icon(Icons.more_vert),
-            onSelected: (action) =>
-                action == 'details' ? onDetails() : onConnectionDetails?.call(),
+            onSelected: (action) {
+              switch (action) {
+                case 'details': onDetails();
+                case 'connection': onConnectionDetails?.call();
+                case 'routing': onRouting?.call();
+              }
+            },
             itemBuilder: (_) => [
               PopupMenuItem(
                 value: 'details',
                 child: Text(l10nOf(context).uiChatDetails15DAEC),
               ),
+              if (onRouting != null)
+                PopupMenuItem(
+                  value: 'routing',
+                  child: Text(l10nOf(context).uiTransportPolicy088D79),
+                ),
               if (onConnectionDetails != null)
                 PopupMenuItem(
                   value: 'connection',
@@ -12344,6 +12356,9 @@ class _ChatPanelState extends State<_ChatPanel> {
                 widget.replyTarget!.recipientDeviceId == contact.deviceId)
         ? widget.replyTarget
         : null;
+    final routingContact = contact;
+    final routingController = controller;
+    final routingIdentity = controller.identity;
     final body = Padding(
       padding: widget.telegramLayout
           ? EdgeInsets.zero
@@ -12371,6 +12386,22 @@ class _ChatPanelState extends State<_ChatPanel> {
                 seed: contact.deviceId,
                 onBack: widget.onBack,
                 onDetails: saved ? () {} : widget.onShowProfile,
+                onRouting: !saved && widget.canaryFeatures && controller.userMode.showsNetworkDetail
+                    ? () {
+                        bool current() => mounted && widget.canaryFeatures &&
+                            identical(widget.controller, routingController) &&
+                            ModalRoute.of(context)?.isActive == true &&
+                            controller.userMode.showsNetworkDetail &&
+                            identical(controller.identity, routingIdentity) &&
+                            identical(widget.contact, routingContact) &&
+                            identical(controller.contacts.where((c) => c.deviceId == routingContact.deviceId).firstOrNull, routingContact);
+                        if (!current() || ModalRoute.of(context)?.isCurrent != true) return;
+                        unawaited(_ConnectivityChip(
+                          canaryFeatures: true, contact: routingContact,
+                          controller: controller, palette: palette,
+                        )._open(context, strictSnapshot: true, stillCurrent: current));
+                      }
+                    : null,
                 onConnectionDetails: saved
                     ? null
                     : () => setState(
@@ -19452,7 +19483,11 @@ class _ConnectivityChip extends StatelessWidget {
     }
   }
 
-  Future<void> _open(BuildContext context) async {
+  Future<void> _open(BuildContext context, {
+    bool strictSnapshot = false,
+    bool Function()? stillCurrent,
+  }) async {
+    final title = l10nOf(context).uiRoutingValueFC4557(contact.alias);
     final global =
         controller.identity?.connectivity ??
         const GlobalConnectivityPreferences();
@@ -19467,8 +19502,10 @@ class _ConnectivityChip extends StatelessWidget {
     await showDialog<void>(
       context: context,
       builder: (_) => _ConnectivityDialog(
-        title: l10nOf(context).uiRoutingValueFC4557((contact.alias).toString()),
+        title: title,
         canaryFeatures: canaryFeatures,
+        strictSnapshot: strictSnapshot,
+        stillCurrent: stillCurrent,
         controller: controller,
         contactId: contact.deviceId,
         sourceIdentity: controller.identity,
@@ -19520,6 +19557,8 @@ class _ConnectivityDialog extends StatefulWidget {
   const _ConnectivityDialog({
     required this.title,
     required this.canaryFeatures,
+    this.strictSnapshot = false,
+    this.stillCurrent,
     required this.controller,
     required this.contactId,
     required this.sourceIdentity,
@@ -19533,6 +19572,8 @@ class _ConnectivityDialog extends StatefulWidget {
 
   final String title;
   final bool canaryFeatures;
+  final bool strictSnapshot;
+  final bool Function()? stillCurrent;
   final MessengerController controller;
   final String contactId;
   final IdentityRecord? sourceIdentity;
@@ -19559,7 +19600,8 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
     final current = widget.controller.contacts
         .where((c) => c.deviceId == widget.contactId)
         .firstOrNull;
-    return identical(current, widget.sourceContact) &&
+    return (!widget.strictSnapshot || widget.stillCurrent?.call() == true) &&
+        identical(current, widget.sourceContact) &&
         identical(widget.controller.identity, widget.sourceIdentity) &&
         identical(current?.routing, widget.initial) &&
         identical(widget.controller.identity?.connectivity, widget.global);
@@ -19622,7 +19664,8 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
         : false;
     final tierValid =
         sourceCurrent && _tierMoves.every((kind) => _tierEligible(kind, true));
-    final canSave = (_lan || _online) && (!_tierTouched || tierValid);
+    final canSave = (_lan || _online) &&
+        (!widget.strictSnapshot || sourceCurrent) && (!_tierTouched || tierValid);
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -19751,6 +19794,11 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
         FilledButton(
           onPressed: canSave
               ? () {
+                  if (widget.strictSnapshot &&
+                      (!_sourceCurrent ||
+                          ModalRoute.of(context)?.isCurrent != true)) {
+                    return;
+                  }
                   if (_tierTouched &&
                       (!_sourceCurrent ||
                           !_tierMoves.every(
