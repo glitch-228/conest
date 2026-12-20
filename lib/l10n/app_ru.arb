@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "менять отправляемое",
   "telegramPermCommands": "добавлять команды",
   "telegramDownloads": "Загрузки",
+  "telegramLatestMessages": "К последним сообщениям",
   "telegramEarlierMessages": "Более ранние сообщения",
   "telegramNoEarlier": "Нет более ранних сообщений для показа.",
   "telegramHistoryLimit": "В этом чате уже загружен максимум сообщений ({limit}).",

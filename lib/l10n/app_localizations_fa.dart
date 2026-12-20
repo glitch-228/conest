@@ -6230,6 +6230,9 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramDownloads => 'دانلودها';
 
   @override
+  String get telegramLatestMessages => 'رفتن به آخرین پیام‌ها';
+
+  @override
   String get telegramEarlierMessages => 'پیام‌های قبلی';
 
   @override

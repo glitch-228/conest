@@ -5960,6 +5960,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramDownloads => '下载';
 
   @override
+  String get telegramLatestMessages => '转到最新消息';
+
+  @override
   String get telegramEarlierMessages => '更早的消息';
 
   @override

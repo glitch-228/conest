@@ -6222,6 +6222,9 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramDownloads => 'Unduhan';
 
   @override
+  String get telegramLatestMessages => 'Buka pesan terbaru';
+
+  @override
   String get telegramEarlierMessages => 'Pesan sebelumnya';
 
   @override

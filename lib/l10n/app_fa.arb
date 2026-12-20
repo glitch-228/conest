@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "تغییر آنچه می‌فرستید",
   "telegramPermCommands": "افزودن دستورها",
   "telegramDownloads": "دانلودها",
+  "telegramLatestMessages": "رفتن به آخرین پیام‌ها",
   "telegramEarlierMessages": "پیام‌های قبلی",
   "telegramNoEarlier": "پیام قبلی برای نمایش وجود ندارد.",
   "telegramHistoryLimit": "تعداد پیام‌های بارگذاری‌شده در این گفتگو به سقف {limit} رسیده است.",

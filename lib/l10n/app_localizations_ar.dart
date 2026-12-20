@@ -6356,6 +6356,9 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramDownloads => 'التنزيلات';
 
   @override
+  String get telegramLatestMessages => 'الانتقال إلى أحدث الرسائل';
+
+  @override
   String get telegramEarlierMessages => 'الرسائل الأقدم';
 
   @override

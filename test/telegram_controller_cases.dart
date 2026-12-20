@@ -1059,6 +1059,106 @@ void _telegramControllerTests() {
       });
     }
 
+    for (final centered in [false, true]) {
+      testWidgets(
+        'Telegram explicit latest preserves unread until a real scroll centered=$centered',
+        (tester) async {
+          final (owner, engine) = await openFixture(
+            tester,
+            writable: true,
+            canary: true,
+            nested: true,
+            inboxMarker: centered ? 485 : null,
+            rows: [
+              for (var i = 1; i <= 500; i++)
+                FakeTdEngine.message(
+                  id: i,
+                  chatId: 10,
+                  text: i > 100 && i < 470 ? 'filtered' : 'm$i',
+                ),
+            ],
+          );
+          final client = owner.telegram.client!;
+          client.mods.hiddenWords = ['filtered'];
+          for (var i = 0; i < 7; i++) {
+            await client.loadOlder(10);
+          }
+          await tester.pumpAndSettle();
+          final composer = find.byKey(const ValueKey('telegram-composer'));
+          await tester.enterText(composer, 'my draft');
+          final list = find.byType(ListView).last;
+          final earlier = find.byKey(const ValueKey('telegram-earlier-open'));
+          final scroll = centered
+              ? tester
+                    .widget<CustomScrollView>(
+                      find.byType(CustomScrollView).last,
+                    )
+                    .controller!
+              : tester.widget<ListView>(list).controller!;
+          for (var i = 0; i < 3 && earlier.evaluate().isEmpty; i++) {
+            scroll.jumpTo(scroll.position.maxScrollExtent);
+            await tester.pumpAndSettle();
+          }
+          await tester.ensureVisible(earlier);
+          await tester.pumpAndSettle();
+          expect(scroll.offset, greaterThan(0));
+          final before = engine.count('viewMessages');
+          await tester.tap(earlier);
+          await tester.pumpAndSettle();
+          engine.emit({
+            '@type': 'updateNewMessage',
+            'message': FakeTdEngine.message(
+              id: 501,
+              chatId: 10,
+              text: 'latest',
+            ),
+          });
+          await tester.pumpAndSettle();
+          expect(engine.count('viewMessages'), before);
+          final latest = find.byKey(const ValueKey('telegram-earlier-latest'));
+          final stale = tester.widget<IconButton>(latest).onPressed!;
+          final context = tester.element(latest);
+          unawaited(
+            showDialog<void>(
+              context: context,
+              builder: (_) => const AlertDialog(title: Text('Dialog')),
+            ),
+          );
+          await tester.pumpAndSettle();
+          stale();
+          await tester.pumpAndSettle();
+          expect(find.text('Dialog'), findsOneWidget);
+          Navigator.of(context, rootNavigator: true).pop();
+          await tester.pumpAndSettle();
+          expect(latest, findsOneWidget);
+          expect(scroll.offset, greaterThan(0));
+          expect(engine.count('viewMessages'), before);
+          await tester.tap(latest);
+          await tester.pumpAndSettle();
+          expect(scroll.offset, 0);
+          expect(find.text('latest'), findsOneWidget);
+          expect(
+            tester.widget<TextField>(composer).controller!.text,
+            'my draft',
+          );
+          expect(engine.count('viewMessages'), before);
+          await tester.drag(list, const Offset(0, 350));
+          await tester.pumpAndSettle();
+          expect(engine.count('viewMessages'), before);
+          await tester.drag(list, const Offset(0, -1000));
+          await tester.pumpAndSettle();
+          expect(engine.count('viewMessages'), before + 1);
+          expect(
+            engine.requests.lastWhere(
+              (r) => r['@type'] == 'viewMessages',
+            )['message_ids'],
+            [501],
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
     Future<_HeldChatEngine> openDownload(
       WidgetTester tester, {
       required bool canary,

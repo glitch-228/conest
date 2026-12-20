@@ -10031,6 +10031,12 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Return to the latest messages in the live Telegram chat.
+  ///
+  /// In en, this message translates to:
+  /// **'Go to latest messages'**
+  String get telegramLatestMessages;
+
   /// Open a read-only page of older Telegram messages.
   ///
   /// In en, this message translates to:

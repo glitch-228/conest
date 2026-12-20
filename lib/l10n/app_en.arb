@@ -9210,6 +9210,10 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramLatestMessages": "Go to latest messages",
+  "@telegramLatestMessages": {
+    "description": "Return to the latest messages in the live Telegram chat."
+  },
   "telegramEarlierMessages": "Earlier messages",
   "telegramNoEarlier": "No earlier messages to show.",
   "@telegramEarlierMessages": {

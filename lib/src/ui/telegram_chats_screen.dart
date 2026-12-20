@@ -786,12 +786,23 @@ class _TelegramChatScreenState extends State<_ChatSession>
     _scrollingHistory = false;
     _userReached = null;
     try {
-      await Navigator.of(context).push<void>(
+      final latest = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
           builder: (_) =>
               _EarlierMessages(history: history, stillCurrent: current),
         ),
       );
+      if (latest == true && current() && history.current && _scroll.hasClients) {
+        // Programmatic movement cannot stand in for the user's scroll.
+        _userReached = null;
+        _scrollingHistory = false;
+        _blockAutoRead = true;
+        _requireScrollAfterHistory = true;
+        _scroll.jumpTo(0);
+        if (_initialUnreadAnchor != null) {
+          setState(() => _initialUnreadAnchor = null);
+        }
+      }
     } finally {
       if (identical(_earlier, history)) _earlier = null;
       history.onRetired = null;
@@ -1351,7 +1362,19 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
     final rows = page.visibleRows;
     final material = MaterialLocalizations.of(context);
     return Scaffold(
-      appBar: AppBar(title: Text(l10n.telegramEarlierMessages)),
+      appBar: AppBar(
+        title: Text(l10n.telegramEarlierMessages),
+        actions: [
+          IconButton(
+            key: const ValueKey('telegram-earlier-latest'),
+            tooltip: l10n.telegramLatestMessages,
+            icon: const Icon(Icons.vertical_align_bottom),
+            onPressed: () {
+              if (_canPublish()) Navigator.of(context).pop(true);
+            },
+          ),
+        ],
+      ),
       body: SafeArea(
         child: Column(
           children: [
