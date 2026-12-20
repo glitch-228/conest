@@ -6845,4 +6845,7 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get cableLinksOff => 'Mati';
+
+  @override
+  String get profileImportTelegramName => 'Impor nama dari Telegram';
 }

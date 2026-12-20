@@ -6847,4 +6847,7 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get cableLinksOff => 'خاموش';
+
+  @override
+  String get profileImportTelegramName => 'وارد کردن نام از تلگرام';
 }

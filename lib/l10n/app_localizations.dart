@@ -11066,6 +11066,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Off'**
   String get cableLinksOff;
+
+  /// Settings button to preview the current Telegram display name before importing it.
+  ///
+  /// In en, this message translates to:
+  /// **'Import name from Telegram'**
+  String get profileImportTelegramName;
 }
 
 class _AppLocalizationsDelegate

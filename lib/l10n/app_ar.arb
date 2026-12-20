@@ -1823,5 +1823,6 @@
   "cableLinksHelpPlug": "وصّل كابلاً أو شغّل مشاركة الإنترنت عبر USB. يعثر Conest على جهات اتصالك بنفسه، دون راوتر ودون إنترنت.",
   "cableLinksHelpLinux": "في Linux بدون راوتر، اختر «محلي الوصلة فقط» في إعدادات الشبكة على الطرفين.",
   "cableLinksHelpWindows": "قد يسأل Windows إن كان يُسمح لـ Conest باستخدام هذه الشبكة: اختر نعم.",
-  "cableLinksOff": "متوقف"
+  "cableLinksOff": "متوقف",
+  "profileImportTelegramName": "استيراد الاسم من Telegram"
 }

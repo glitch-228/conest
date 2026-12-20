@@ -1823,5 +1823,6 @@
   "cableLinksHelpPlug": "Подключите кабель или включите USB-модем. Conest сам найдёт контакты, без роутера и без интернета.",
   "cableLinksHelpLinux": "В Linux без роутера включите «Только локальная связь» (link-local) в сетевых настройках на обоих концах.",
   "cableLinksHelpWindows": "Windows может спросить, разрешить ли Conest в этой сети: выберите «Да».",
-  "cableLinksOff": "Выключено"
+  "cableLinksOff": "Выключено",
+  "profileImportTelegramName": "Импортировать имя из Telegram"
 }

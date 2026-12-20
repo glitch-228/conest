@@ -6969,4 +6969,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get cableLinksOff => 'متوقف';
+
+  @override
+  String get profileImportTelegramName => 'استيراد الاسم من Telegram';
 }

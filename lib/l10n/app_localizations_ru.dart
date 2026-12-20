@@ -6981,4 +6981,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get cableLinksOff => 'Выключено';
+
+  @override
+  String get profileImportTelegramName => 'Импортировать имя из Telegram';
 }
