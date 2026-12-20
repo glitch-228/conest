@@ -26,6 +26,7 @@ class _Api implements MatrixNativeApi {
           {'roomId': '!inv:x', 'invited': true},
         ],
       },
+      'messages' => {'events': <Object>[], 'end': null},
       _ => throw StateError('Unexpected operation: $op'),
     };
   }
@@ -35,6 +36,7 @@ void main() {
   late MatrixClientService client;
   late MatrixTimeline timeline;
   late _Api api;
+  late List<String> callsAtReady;
 
   MatrixTimelineItem add(
     String id, {
@@ -70,13 +72,15 @@ void main() {
       onSession: (_) async {},
     );
     addTearDown(client.dispose);
+    await client.restore({});
+    await Future<void>.delayed(Duration.zero);
     timeline = client.timeline('!r:x');
     add('first');
-    await client.restore({});
+    callsAtReady = List.of(api.calls);
   });
 
   tearDown(() {
-    expect(api.calls, ['restore', 'start_sync', 'rooms']);
+    expect(api.calls, callsAtReady);
   });
 
   test('own text and peer text have different actions', () {

@@ -93,6 +93,14 @@ void main() {
       find.byKey(const ValueKey('matrix-partner-verified')),
       findsOneWidget,
     );
+    native.rooms = [{
+      'roomId': '!dm:x', 'name': 'Another', 'direct': true,
+      'encrypted': true, 'directTargets': ['@other:x'],
+    }];
+    await tester.runAsync(client.refreshRooms);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('matrix-partner-verified')), findsNothing);
+    expect(find.byKey(const ValueKey('matrix-verify-partner')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -203,6 +211,48 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('an old Matrix menu cannot act after switching rooms away and back', (tester) async {
+    final native = FakeMatrixNative(FakeMatrixHub())..rooms = [
+      {'roomId': '!r:x', 'name': 'Room'}, {'roomId': '!other:x', 'name': 'Other'},
+    ];
+    late MatrixClientService client;
+    await tester.runAsync(() async {
+      client = MatrixClientService(api: native,
+          store: () async => (path: '/store', passphrase: 'p'), onSession: (_) async {});
+      await client.signInWithPassword(homeserver: 'https://x', user: 'alice', password: 'p');
+      await client.refreshRooms();
+    });
+    addTearDown(client.dispose);
+    final forwarded = <String>[];
+    forwardTextToConest = (context, text) async => forwarded.add(text);
+    addTearDown(() => forwardTextToConest = null);
+    final room = ValueNotifier('!r:x');
+    addTearDown(room.dispose);
+    await tester.pumpWidget(MaterialApp(home: ValueListenableBuilder<String>(
+      valueListenable: room,
+      builder: (_, id, __) => MatrixRoomScreen(client: client, roomId: id, palette: ConestPalette()),
+    )));
+    await tester.runAsync(() async {
+      native.emit({'type': 'timeline', 'roomId': '!r:x', 'events': [
+        {'event_id': r'$1', 'type': 'm.room.message', 'sender': '@bob:x',
+         'origin_server_ts': 1, 'content': {'msgtype': 'm.text', 'body': 'private'}},
+      ]});
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    });
+    await tester.pump();
+    final bubble = tester.widget(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_MatrixBubble'));
+    (bubble as dynamic).onLongPress();
+    await tester.pumpAndSettle();
+    room.value = '!other:x';
+    await tester.pump();
+    room.value = '!r:x';
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('matrix-forward')));
+    await tester.pumpAndSettle();
+    expect(forwarded, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('an older Matrix send does not clear a newer draft', (tester) async {
     final native = _HeldMatrixNative()
       ..rooms = [{'roomId': '!r:x', 'name': 'Room', 'direct': false, 'encrypted': true}];
@@ -272,7 +322,7 @@ void main() {
   });
 
   for (final removed in [false, true]) {
-  testWidgets('room ${removed ? 'replacement preserves' : 'summary refresh clears'} an unchanged sent draft', (tester) async {
+  testWidgets('room ${removed ? 'replacement retires' : 'summary refresh clears'} an unchanged sent draft', (tester) async {
     final native = _HeldMatrixNative()
       ..rooms = [{'roomId': '!r:x', 'name': 'Room', 'direct': false, 'encrypted': true}];
     late MatrixClientService client;
@@ -298,7 +348,8 @@ void main() {
     await tester.runAsync(client.refreshRooms);
     native.release.complete();
     await tester.pumpAndSettle();
-    expect(find.text('send once'), removed ? findsOneWidget : findsNothing);
+    expect(find.text('send once'), findsNothing);
+    if (removed) expect(find.text('Unavailable'), findsOneWidget);
     expect(native.sentMessages, hasLength(1));
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -376,11 +427,82 @@ void main() {
     await tester.pump();
     expect(oldNative.entered.isCompleted, isTrue);
     await tester.pumpWidget(host(newClient));
+    expect(find.text('send once'), findsNothing);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await tester.pump();
+    final readsBefore = newNative.ops.where((op) => op == 'read_receipt').length;
+    newClient.timeline('!r:x').appendAll([
+      {'event_id': r'$new', 'type': 'm.room.message', 'sender': '@b:x',
+       'origin_server_ts': 1, 'content': {'msgtype': 'm.text', 'body': 'unnotified'}},
+    ]);
+    await tester.runAsync(() async {
+      oldNative.emit({'type': 'timeline', 'roomId': '!r:x', 'events': [
+        {'event_id': r'$old', 'type': 'm.room.message', 'sender': '@b:x',
+         'origin_server_ts': 1, 'content': {'msgtype': 'm.text', 'body': 'old event'}},
+      ]});
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    });
+    await tester.pump();
+    expect(newNative.ops.where((op) => op == 'read_receipt').length, readsBefore);
+    await tester.enterText(find.byType(TextField), 'new account draft');
     oldNative.release.complete();
     await tester.pumpAndSettle();
-    expect(find.text('send once'), findsOneWidget);
+    expect(find.text('new account draft'), findsOneWidget);
     expect(oldNative.sentMessages, hasLength(1));
     expect(newNative.sentMessages, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('sign-out retires a Matrix room and its private draft', (tester) async {
+    final native = FakeMatrixNative(FakeMatrixHub())
+      ..rooms = [{'roomId': '!r:x', 'name': 'Room'}];
+    late MatrixClientService client;
+    await tester.runAsync(() async {
+      client = MatrixClientService(api: native,
+          store: () async => (path: '/store', passphrase: 'p'), onSession: (_) async {});
+      await client.signInWithPassword(homeserver: 'https://x', user: 'alice', password: 'p');
+      await client.refreshRooms();
+    });
+    addTearDown(client.dispose);
+    await tester.pumpWidget(MaterialApp(home: MatrixRoomScreen(
+      client: client, roomId: '!r:x', palette: ConestPalette(),
+    )));
+    await tester.enterText(find.byType(TextField), 'private draft');
+    await tester.runAsync(() => client.signOut(force: true));
+    await tester.pump();
+    expect(find.text('private draft'), findsNothing);
+    expect(find.text('Unavailable'), findsOneWidget);
+    await tester.runAsync(() async {
+      await client.signInWithPassword(homeserver: 'https://x', user: 'alice', password: 'p');
+      await client.refreshRooms();
+    });
+    await tester.pump();
+    expect(find.text('private draft'), findsNothing);
+    expect(find.text('Unavailable'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('switching Matrix rooms clears the old room draft', (tester) async {
+    final native = FakeMatrixNative(FakeMatrixHub())..rooms = [
+      {'roomId': '!r:x', 'name': 'Room'}, {'roomId': '!other:x', 'name': 'Other'},
+    ];
+    late MatrixClientService client;
+    await tester.runAsync(() async {
+      client = MatrixClientService(api: native,
+          store: () async => (path: '/store', passphrase: 'p'), onSession: (_) async {});
+      await client.signInWithPassword(homeserver: 'https://x', user: 'alice', password: 'p');
+      await client.refreshRooms();
+    });
+    addTearDown(client.dispose);
+    Widget host(String roomId) => MaterialApp(home: MatrixRoomScreen(
+      client: client, roomId: roomId, palette: ConestPalette(),
+    ));
+    await tester.pumpWidget(host('!r:x'));
+    await tester.enterText(find.byType(TextField), 'private old room draft');
+    await tester.pumpWidget(host('!other:x'));
+    expect(find.text('private old room draft'), findsNothing);
+    await tester.enterText(find.byType(TextField), 'new room draft');
+    expect(find.text('new room draft'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
