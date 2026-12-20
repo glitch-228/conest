@@ -669,6 +669,7 @@ void _telegramControllerTests() {
       String? hold,
       bool writable = false,
       bool canary = false,
+      bool nested = false,
       int? inboxMarker,
       List<Map<String, dynamic>>? rows,
       _HeldChatEngine? replacement,
@@ -734,15 +735,19 @@ void _telegramControllerTests() {
         );
         return c;
       }))!;
+      final screen = TelegramChatScreen(
+        controller: controller,
+        chatId: 10,
+        canaryFeatures: canary,
+      );
+      Widget wrapNavigator(Widget child) => Navigator(
+        onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) => child),
+      );
       await tester.pumpWidget(
         MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          home: TelegramChatScreen(
-            controller: controller,
-            chatId: 10,
-            canaryFeatures: canary,
-          ),
+          home: nested ? wrapNavigator(wrapNavigator(screen)) : screen,
         ),
       );
       await tester.pumpAndSettle();
@@ -1197,6 +1202,63 @@ void _telegramControllerTests() {
             .map((r) => r['chat_id']),
         [11],
       );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram root dialog blocks nested reads until dismissed', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(
+        tester,
+        hold: 'openChat',
+        nested: true,
+        canary: true,
+      );
+      final context = tester.element(find.byType(TelegramChatScreen));
+      unawaited(
+        showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('Dialog')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 0);
+      expect(engine.count('viewSponsoredMessage'), 0);
+      Navigator.of(context, rootNavigator: true).pop();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 1);
+      expect(engine.count('viewSponsoredMessage'), 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram nested live messages wait for the root dialog', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester, nested: true, canary: true);
+      expect(engine.count('viewMessages'), 1);
+      final context = tester.element(find.byType(TelegramChatScreen));
+      unawaited(
+        showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('Dialog')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final id in [101, 102]) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: 10),
+        });
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), 1);
+      }
+      Navigator.of(context, rootNavigator: true).pop();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 2);
+      final last = engine.requests.lastWhere((r) => r['@type'] == 'viewMessages');
+      expect(last['message_ids'], [102]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

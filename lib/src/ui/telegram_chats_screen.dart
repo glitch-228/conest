@@ -14,6 +14,7 @@ import '../telegram/telegram_client.dart';
 import '../telegram/telegram_bridge.dart';
 import '../telegram/telegram_models.dart';
 import 'horizontal_chip_row.dart';
+import 'route_visibility.dart';
 
 /// What to call a chat: Saved Messages by its own name.
 String telegramChatTitle(BuildContext? context, TgChat chat) =>
@@ -354,7 +355,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool get _visible {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
-        (ModalRoute.isCurrentOf(context) ?? false);
+        TickerMode.valuesOf(context).enabled &&
+        allContainingRoutesCurrent(context);
   }
 
   bool _historyScroll(ScrollNotification notification) {
@@ -895,7 +897,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
       _initialUnreadAnchor = null;
     }
     _renderedNewest = messages.firstOrNull;
-    if (ModalRoute.isCurrentOf(context) == true) _scheduleVisible();
+    if (allContainingRoutesCurrent(context)) {
+      _scheduleVisible();
+    } else {
+      // A nested route need not rebuild when a root dialog closes.
+      // Scope focus is a wakeup only, never evidence of visibility.
+      FocusScope.of(context);
+    }
     final anchorIndex = _initialUnreadAnchor == null
         ? -1
         : messages.indexWhere((message) => message.id == _initialUnreadAnchor);
