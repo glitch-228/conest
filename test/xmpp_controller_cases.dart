@@ -398,6 +398,112 @@ void _xmppControllerTests() {
         find.descendant(of: find.byType(ListView), matching: find.text('hey')),
         findsOneWidget,
       );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(alice.disableXmppChats);
+      await tester.pump(const Duration(seconds: 1));
+    });
+    testWidgets('XMPP read follows visible current chat and retires on replacement', (tester) async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa')..addAccount('bob', 'pb');
+      late MessengerController alice;
+      await tester.runAsync(() async {
+        alice = await person(server, _FakeRelayClient(), 'Alice');
+        await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
+        for (var i = 0; i < 200 && !(alice.xmppChatClient?.connected ?? false); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(alice.xmppChatClient!.connected, isTrue);
+        alice.xmppChatClient!.startChat('bob@xmpp.test');
+      });
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: navigator,
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Navigator(onGenerateRoute: (_) => MaterialPageRoute<void>(
+          builder: (_) => XmppChatScreen(controller: alice, jid: 'bob@xmpp.test'),
+        )),
+      ));
+      await tester.pumpAndSettle();
+      Future<void> inject(int from, int through) async {
+        final received = Completer<void>();
+        final previous = alice.xmppChats.chats['bob@xmpp.test']!.messages.length;
+        void listener() {
+          if ((alice.xmppChats.chats['bob@xmpp.test']?.messages.length ?? 0) >= previous + through - from + 1 && !received.isCompleted) received.complete();
+        }
+        alice.addListener(listener);
+        try {
+          await tester.runAsync(() async {
+            for (var id = from; id <= through; id++) {
+              server.inject(XmppElement('message', attributes: {
+                'from': 'bob@xmpp.test/x', 'to': 'alice@xmpp.test',
+                'type': 'chat', 'id': 'covered-$id',
+              }, children: [XmppElement('body', text: 'message $id')]));
+            }
+            await Future<void>.delayed(Duration.zero);
+          });
+          await tester.pump(const Duration(seconds: 1));
+          await tester.runAsync(() => received.future.timeout(const Duration(seconds: 5)));
+          await tester.pumpAndSettle();
+        } finally {
+          alice.removeListener(listener);
+        }
+      }
+      int unread() => alice.xmppChats.chats['bob@xmpp.test']!.unread;
+      int markers() => server.received.where((e) => e.child('displayed', XmppNs.markers) != null).length;
+      navigator.currentState!.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('Cover'))));
+      await tester.pumpAndSettle();
+      await inject(1, 1);
+      expect(unread(), 1);
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(unread(), 0);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      final initialMarkers = markers();
+      expect(initialMarkers, 1);
+      alice.notifyListeners();
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(markers(), initialMarkers);
+      navigator.currentState!.push(DialogRoute<void>(context: navigator.currentContext!, builder: (_) => const AlertDialog(content: Text('Dialog'))));
+      await tester.pumpAndSettle();
+      await inject(2, 2);
+      expect(unread(), 1);
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(unread(), 0);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await inject(3, 3);
+      expect(unread(), 1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(unread(), 0);
+      await inject(4, 23);
+      expect(unread(), 0);
+      final scroll = tester.state<ScrollableState>(find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)));
+      scroll.position.jumpTo(300);
+      await tester.pumpAndSettle();
+      await inject(24, 24);
+      expect(unread(), 1);
+      scroll.position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(unread(), 0);
+      navigator.currentState!.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('Cover again'))));
+      await tester.pumpAndSettle();
+      final oldClient = alice.xmppChatClient;
+      await tester.runAsync(() async {
+        await alice.disableXmppChats();
+        await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
+        for (var i = 0; i < 200 && !(alice.xmppChatClient?.connected ?? false); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      expect(identical(oldClient, alice.xmppChatClient), isFalse);
+      await inject(25, 25);
+      expect(unread(), 1);
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(unread(), 1);
+      await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(alice.disableXmppChats);
     });
   });

@@ -12,6 +12,7 @@ import '../xmpp/xmpp_chat_client.dart';
 import '../xmpp/xmpp_chats.dart';
 import '../xmpp/xmpp_files.dart';
 import 'linked_text.dart';
+import 'route_visibility.dart';
 import 'xmpp_omemo_screens.dart';
 
 /// What to call [jid] in XMPP chats: the room's subject or the contact
@@ -134,8 +135,18 @@ class XmppChatScreen extends StatefulWidget {
   State<XmppChatScreen> createState() => _XmppChatScreenState();
 }
 
-class _XmppChatScreenState extends State<XmppChatScreen> {
+class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObserver {
   final _text = TextEditingController();
+  final _scroll = ScrollController();
+  final _viewportKey = GlobalKey();
+  final _newestKey = GlobalKey();
+  XmppChatClient? _readClient;
+  int? _readGeneration;
+  Object? _readChat;
+  XmppChatMessage? _renderedNewest;
+  Object? _renderedRevision;
+  bool _readScheduled = false;
+  bool _readPending = false;
   XmppChatMessage? _replyTo;
   XmppChatMessage? _editing;
   bool _busy = false;
@@ -145,33 +156,117 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
 
   XmppChatClient? get _client => widget.controller.xmppChatClient;
 
+  void _bindReadScope() {
+    _readClient = widget.controller.xmppChatClient;
+    _readGeneration = _readClient?.readGeneration;
+    _readChat = widget.controller.xmppChats.chats[widget.jid]?.incarnation;
+    _renderedNewest = null;
+    _renderedRevision = null;
+    _seen = -1;
+  }
+
   @override
   void initState() {
     super.initState();
+    _bindReadScope();
     widget.controller.addListener(_changed);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _markRead());
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_scheduleRead);
+    _requestRead();
+  }
+
+  @override
+  void didUpdateWidget(covariant XmppChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller) || oldWidget.jid != widget.jid) {
+      oldWidget.controller.removeListener(_changed);
+      widget.controller.addListener(_changed);
+      // A reused route does not inherit read authority for another scope.
+      _readPending = false;
+      _readClient = null;
+      _readGeneration = null;
+      _readChat = null;
+      _renderedNewest = null;
+      _renderedRevision = null;
+      _seen = -1;
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _scroll.removeListener(_scheduleRead);
+    _scroll.dispose();
     widget.controller.removeListener(_changed);
     _text.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRead();
+  }
+
   void _changed() {
     if (!mounted) return;
     setState(() {});
-    _markRead();
+    _requestRead();
+  }
+
+  void _requestRead() {
+    _readPending = true;
+    _scheduleRead();
+  }
+
+  void _scheduleRead() {
+    if (!mounted || !_readPending || _readScheduled) return;
+    _readScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScheduled = false;
+      if (mounted) _markRead();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _newestFullyVisible() {
+    final viewport = _viewportKey.currentContext?.findRenderObject();
+    final newest = _newestKey.currentContext?.findRenderObject();
+    if (viewport is! RenderBox || newest is! RenderBox ||
+        !viewport.hasSize || !newest.hasSize || viewport.size.isEmpty || newest.size.isEmpty) {
+      return false;
+    }
+    final bounds = viewport.localToGlobal(Offset.zero) & viewport.size;
+    final row = newest.localToGlobal(Offset.zero) & newest.size;
+    return bounds.contains(row.topLeft) && bounds.contains(row.bottomRight - const Offset(0.01, 0.01));
   }
 
   void _markRead() {
+    final client = _readClient;
     final chat = widget.controller.xmppChats.chats[widget.jid];
-    if (chat == null || chat.request) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final rendered = _renderedNewest;
+    if (client == null || !identical(client, _client) || _readGeneration == null ||
+        client.readGeneration != _readGeneration || chat == null || chat.request ||
+        !identical(chat.incarnation, _readChat) || chat.messages.isEmpty) {
+      _readPending = false;
+      return;
+    }
+    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        !allContainingRoutesCurrent(context) || !TickerMode.valuesOf(context).enabled ||
+        !_scroll.hasClients || _scroll.position.extentBefore > 0 ||
+        _scroll.position.viewportDimension <= 0 || !_newestFullyVisible() ||
+        rendered == null || !identical(chat.messages.last, rendered) ||
+        !identical(rendered.revision, _renderedRevision)) {
+      return;
+    }
     final count = chat.messages.length;
-    if (chat.unread == 0 && count == _seen) return;
+    if (chat.unread == 0 && count == _seen) {
+      _readPending = false;
+      return;
+    }
+    _readPending = false;
     _seen = count;
-    _client?.markRead(widget.jid);
+    client.markRead(widget.jid);
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -337,6 +432,9 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
     final chat = controller.xmppChats.chats[widget.jid];
     final client = _client;
     final theme = Theme.of(context);
+    _renderedNewest = chat?.messages.lastOrNull;
+    _renderedRevision = _renderedNewest?.revision;
+    if (allContainingRoutesCurrent(context)) _scheduleRead();
     final palette = ConestPalette(brightness: Theme.of(context).brightness);
     if (chat == null) {
       return Scaffold(
@@ -437,14 +535,19 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
               ],
             ),
           Expanded(
-            child: ListView.builder(
+            child: SizedBox.expand(
+              key: _viewportKey,
+              child: ListView.builder(
+              controller: _scroll,
               reverse: true,
               padding: const EdgeInsets.all(8),
               itemCount: chat.messages.length,
               itemBuilder: (context, index) {
                 final message = chat.messages[chat.messages.length - 1 - index];
-                return _bubble(context, chat, message, palette);
+                final bubble = _bubble(context, chat, message, palette);
+                return index == 0 ? KeyedSubtree(key: _newestKey, child: bubble) : bubble;
               },
+              ),
             ),
           ),
           if (_replyTo != null || _editing != null)

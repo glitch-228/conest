@@ -158,6 +158,9 @@ class XmppChatClient {
 
   bool get connected => session.state == XmppSessionState.connected;
 
+  /// Local lifetime of a started client, for retiring delayed UI actions.
+  int? get readGeneration => _started ? _clientGeneration : null;
+
   void start() {
     if (_started) return;
     _started = true;
