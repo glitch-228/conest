@@ -547,7 +547,9 @@ jobs:
           flutter test --no-pub test/usb_probe_test.dart
           flutter build apk --debug --target-platform android-arm64 --target lib/usb_probe.dart --dart-define=CONEST_USB_PROBE=true
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-debug.apk "dist/conest-usb-probe-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+          apk=build/app/outputs/flutter-apk/app-debug.apk
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" | python3 tool/device_lab/check_usb_manifest.py
+          cp "$apk" "dist/conest-usb-probe-android-arm64-${GITHUB_RUN_NUMBER}.apk"
       - name: Build isolated debug APK
         if: ${{ !inputs.usb_probe }}
         env:
