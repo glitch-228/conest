@@ -217,6 +217,96 @@ void main() {
     expect(peer.media.opened, isFalse);
   });
 
+  test('a missing microphone cannot prevent leaving after failed recovery', () async {
+    final net = FakeCallNetwork();
+    addTearDown(net.dispose);
+    final media = _MissingMicrophone();
+    final peer = await net.add('p0', mediaOverride: media);
+    await net.add('p1');
+    await net.connect(['p0', 'p1']);
+    final room = peer.service.active!;
+    expect(room.connected, isTrue);
+    media.failOpen = true;
+    await expectLater(peer.service.reopenMedia(), throwsStateError);
+    expect(media.opened, isFalse);
+    final closes = media.closes;
+    final leaving = peer.service.leave();
+    expect(room.leaving, isTrue);
+    final frames = net.datagrams.length;
+    await peer.service.sendAudio(Uint8List.fromList([7]));
+    await leaving;
+    expect(net.datagrams, hasLength(frames));
+    expect(media.closes, closes + 1);
+    expect(room.ended, isTrue);
+    expect(peer.service.active, isNull);
+    expect(peer.service.mediaBusy, isFalse);
+    media.failOpen = false;
+    await peer.service.join('group');
+    expect(peer.service.active, isNot(same(room)));
+    expect(media.opened, isTrue);
+  });
+
+  test('leave during device close prevents a stale open before rejoining', () async {
+    final net = FakeCallNetwork();
+    addTearDown(net.dispose);
+    final media = _MissingMicrophone();
+    final peer = await net.add('p0', mediaOverride: media);
+    await net.add('p1');
+    await net.connect(['p0', 'p1']);
+    final prior = peer.service.active!;
+    final opens = media.opens;
+    final closed = media.closed = Completer<void>();
+    final gate = media.gate = Completer<void>();
+    final recovery = peer.service.reopenMedia();
+    await closed.future;
+    final leaving = peer.service.leave();
+    final joining = peer.service.join('group');
+    gate.complete();
+    await expectLater(recovery, throwsStateError);
+    await leaving;
+    final joined = await joining;
+    expect(joined, isNot(same(prior)));
+    expect(joined, same(peer.service.active));
+    expect(media.opens, opens + 1);
+    expect(media.opened, isTrue);
+  });
+
+  test('leave still closes media if mute and leave fanout both fail', () async {
+    final net = _FailingMembers();
+    addTearDown(net.dispose);
+    final media = _MissingMicrophone();
+    final peer = await net.add('p0', mediaOverride: media);
+    await net.add('p1');
+    await net.connect(['p0', 'p1']);
+    await Future<void>.delayed(Duration.zero);
+    net.fail = true;
+    media.failMute = true;
+    await expectLater(peer.service.leave(), throwsStateError);
+    net.fail = false;
+    expect(media.opened, isFalse);
+    expect(peer.service.active, isNull);
+    expect(peer.service.mediaBusy, isFalse);
+  });
+
+  test('failed close keeps the media owner busy after mute failure', () async {
+    final net = FakeCallNetwork();
+    addTearDown(net.dispose);
+    final media = _MissingMicrophone();
+    final peer = await net.add('p0', mediaOverride: media);
+    await net.add('p1');
+    await net.connect(['p0', 'p1']);
+    media.failMute = true;
+    media.failClose = true;
+    await expectLater(
+      peer.service.leave(),
+      throwsA(isA<StateError>().having((e) => e.message, 'reason', 'Close failed')),
+    );
+    expect(media.opened, isTrue);
+    expect(peer.service.mediaBusy, isTrue);
+    media.failClose = false;
+    await media.close();
+  });
+
   test('a reopened audio device keeps who is heard and the mute', () async {
     final net = await network(3);
     await net.connect(['p0', 'p1', 'p2']);
@@ -406,4 +496,47 @@ void main() {
     expect(sent.length, 9);
     expect(firsts.length, greaterThan(1));
   });
+}
+
+class _FailingMembers extends FakeCallNetwork {
+  bool fail = false;
+
+  @override
+  List<GroupCallMember> members(String group) {
+    if (fail) throw StateError('Membership unavailable');
+    return super.members(group);
+  }
+}
+
+class _MissingMicrophone extends FakeCallMedia {
+  Completer<void>? closed;
+  Completer<void>? gate;
+  bool failMute = false;
+  bool failClose = false;
+  int opens = 0;
+  bool failOpen = false;
+  int closes = 0;
+
+  @override
+  Future<void> open(String groupId) async {
+    opens++;
+    if (failOpen) throw StateError('Device removed');
+    await super.open(groupId);
+  }
+
+  @override
+  Future<void> setMuted(bool value) async {
+    if (failMute || !opened) throw StateError('No microphone');
+    await super.setMuted(value);
+  }
+
+  @override
+  Future<void> close() async {
+    closes++;
+    if (failClose) throw StateError('Close failed');
+    await super.close();
+    closed?.complete();
+    closed = null;
+    await gate?.future;
+  }
 }
