@@ -268,14 +268,25 @@ class TransportSendCancelled implements Exception {
   String toString() => message;
 }
 
+/// A short-lived registration observation; it grants no access after retirement.
+class TransportRegistration {
+  TransportRegistration._(this.instance);
+  final TransportInstanceKey instance;
+}
+
 class TransportRegistry {
   TransportRegistry(
     Iterable<TransportAdapter> adapters, {
     DateTime Function()? now,
   }) : _adapters = {for (final adapter in adapters) adapter.kind: adapter},
-       _now = now ?? DateTime.now;
+       _now = now ?? DateTime.now {
+    for (final kind in _adapters.keys) {
+      _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
+    }
+  }
 
   final Map<TransportKind, TransportAdapter> _adapters;
+  final Map<TransportKind, TransportRegistration> _registrations = {};
 
   // Discovery and ordered fallback can span account replacement. Even the
   // same adapter object may be registered again with another account.
@@ -338,21 +349,38 @@ class TransportRegistry {
       ? _adapters[instance.$1]
       : null;
 
+  TransportRegistration? registrationFor(TransportInstanceKey instance) {
+    if (instance != defaultTransportInstance(instance.$1)) return null;
+    return _registrations[instance.$1];
+  }
+
+  /// Valid only for this registry and the exact still-current registration.
+  TransportAdapter? adapterForRegistration(TransportRegistration registration) {
+    final kind = registration.instance.$1;
+    if (!identical(_registrations[kind], registration)) return null;
+    return adapterForInstance(registration.instance);
+  }
+
   /// Adds an adapter that becomes available after startup (for example
   /// Matrix after sign-in). The caller starts it.
   void register(TransportAdapter adapter) {
     final kind = adapter.kind;
     _adapters[kind] = adapter;
+    _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
     _registeredAt[kind] = ++_generation;
   }
 
-  TransportAdapter? unregister(TransportKind kind) => _adapters.remove(kind);
+  TransportAdapter? unregister(TransportKind kind) {
+    _registrations.remove(kind);
+    return _adapters.remove(kind);
+  }
 
   Future<void> start() => Future.wait(_adapters.values.map((a) => a.start()));
   Future<void> stop() {
     final stopped = ++_generation;
     for (final kind in _adapters.keys) {
       _registeredAt[kind] = stopped;
+      _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
     }
     return Future.wait(
       _adapters.values.toList(growable: false).map((a) => a.stop()),
@@ -466,7 +494,8 @@ class TransportRegistry {
       if (!route.permitsPayload(envelope.bytes.length)) continue;
       final instance = route.instance;
       if (instance != defaultTransportInstance(route.transport)) continue;
-      final adapter = adapterForInstance(instance);
+      final registration = registrationFor(instance);
+      final adapter = registration == null ? null : adapterForRegistration(registration);
       if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
@@ -482,7 +511,10 @@ class TransportRegistry {
       // Raised by the limiter while THIS send waits for its turn.
       final waiting = LimiterWaitProbe();
       // The caller's stillWanted hook can synchronously retire this route.
-      if (!_current(route.transport, discovery)) continue;
+      if (!_current(route.transport, discovery) ||
+          !identical(adapterForRegistration(registration!), adapter)) {
+        continue;
+      }
       try {
         final receipt =
             await runZoned(
