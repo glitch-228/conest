@@ -462,6 +462,65 @@ void main() {
       expect(client.chats[10]!.lastMessage!.id, 102);
     });
 
+    for (final scenario in ['confirmed', 'between', 'newer', 'other chat']) {
+      test('Telegram temporary preview handles $scenario', () async {
+        final (client, engine) = await signedIn();
+        final chat = client.chats[10]!;
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': {
+            ...FakeTdEngine.message(
+              id: 9000,
+              chatId: 10,
+              text: 'Pending',
+              outgoing: true,
+              sender: 1,
+            ),
+            'sending_state': {'@type': 'messageSendingStatePending'},
+          },
+        });
+        if (scenario == 'between' || scenario == 'newer') {
+          engine.emit({
+            '@type': 'updateNewMessage',
+            'message': FakeTdEngine.message(
+              id: scenario == 'between' ? 8000 : 9500,
+              chatId: 10,
+              text: 'Incoming',
+            ),
+          });
+        }
+        await pump(0);
+        final old = chat.lastMessage!;
+        if (scenario != 'newer') {
+          expect(old.sendState, TgSendState.sending);
+        }
+        final confirmed = {
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 9000,
+          'message': FakeTdEngine.message(
+            id: 1000,
+            chatId: scenario == 'other chat' ? 11 : 10,
+            text: 'Sent',
+            outgoing: true,
+            sender: 1,
+          ),
+        };
+        engine.emit(confirmed);
+        await pump(0);
+        final tail = chat.lastMessage!;
+        expect(tail, same(client.messagesOf(10).last));
+        expect(tail.content.text, switch (scenario) {
+          'confirmed' => 'Sent',
+          'other chat' => 'Pending',
+          _ => 'Incoming',
+        });
+        engine.emit(confirmed);
+        await pump(0);
+        expect(chat.lastMessage!.id, tail.id);
+        expect(chat.unread, 2);
+      });
+    }
+
     test('lists come newest first, with Saved Messages and folders', () async {
       final (client, _) = await signedIn();
       expect(client.chatList().map((c) => c.title), [

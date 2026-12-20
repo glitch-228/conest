@@ -437,6 +437,21 @@ class TelegramClient extends ChangeNotifier {
           final list = _messages[message.chatId];
           _fileLocations.clear();
           list?.removeWhere((m) => m.id == old);
+          final chat = chats[message.chatId];
+          final last = chat?.lastMessage;
+          if (auth == TgAuth.ready &&
+              selfUserId > 0 &&
+              last != null &&
+              last.chatId == message.chatId &&
+              last.id == old &&
+              last.outgoing &&
+              last.sendState == TgSendState.sending &&
+              message.outgoing &&
+              message.sendState == TgSendState.sent) {
+            // The final ID can be lower than the temporary ID. Compare it
+            // against the remaining timeline, including intervening messages.
+            chat!.lastMessage = list?.lastOrNull;
+          }
           _addMessage(message);
           _relay(message);
         }
