@@ -111,6 +111,22 @@ class MatrixCarrierStatus {
   final String? lastError;
 }
 
+final class _MatrixRoute extends RouteCandidate {
+  const _MatrixRoute({
+    required this.generation,
+    required this.owner,
+    required super.transport,
+    required super.path,
+    required super.routeId,
+    required super.label,
+    required super.trust,
+    required super.maximumPayloadBytes,
+  });
+
+  final Object generation;
+  final Object owner;
+}
+
 /// Store-and-forward route through the user's Matrix account: Conest
 /// envelopes are sealed, chunked and sent as to-device messages to the
 /// peer's Conest-specific Matrix device, and read back from `/sync`.
@@ -123,8 +139,11 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     Duration syncTimeout = const Duration(seconds: 30),
     DateTime Function()? now,
     MatrixCarrierChannel? channel,
+    Object? Function(String userId, String deviceId, Uri homeserver)?
+    sessionOwner,
   }) : _sealer = sealer,
        _channel = channel,
+       _sessionOwner = sessionOwner,
        _clientFactory = clientFactory ?? MatrixClient.new,
        _onSyncToken = onSyncToken,
        _onSessionRevoked = onSessionRevoked,
@@ -134,6 +153,16 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
 
   final MatrixCarrierSealer _sealer;
   final MatrixCarrierChannel? _channel;
+  final Object? Function(String, String, Uri)? _sessionOwner;
+
+  Object? get _activeOwner {
+    final current = session;
+    if (current == null || _stopped) return null;
+    final lookup = _sessionOwner;
+    return lookup == null
+        ? _generation
+        : lookup(current.userId, current.deviceId, current.homeserver);
+  }
 
   /// The account's turn-taking on Matrix (see [NetworkBudgets.matrix]): a
   /// server's `retry_after_ms` is obeyed exactly, by every chat sending
@@ -159,7 +188,8 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
   MatrixClient? _client;
   String? _since;
   bool _started = false;
-  int _generation = 0;
+  bool _stopped = false;
+  Object _generation = Object();
   bool _syncing = false;
   String? _lastError;
 
@@ -199,7 +229,7 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
       // The owning client syncs; this adapter only seals and reassembles.
       _externalSession = session;
       _lastError = null;
-      _generation++;
+      _generation = Object();
       _emitStatus();
       return;
     }
@@ -207,14 +237,14 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     _client = _clientFactory(session);
     _since = since;
     _lastError = null;
-    _generation++;
+    _generation = Object();
     if (_started) unawaited(_syncLoop(_generation));
     _emitStatus();
   }
 
   /// Stops using the current session without signing it out.
   void detach() {
-    _generation++;
+    _generation = Object();
     _externalSession = null;
     _held.clear();
     _client?.close();
@@ -242,6 +272,7 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
   Future<void> start() async {
     if (_started) return;
     _started = true;
+    _stopped = false;
     if (_client != null) unawaited(_syncLoop(_generation));
     final held = List.of(_held);
     _held.clear();
@@ -268,7 +299,8 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
   @override
   Future<void> stop() async {
     _started = false;
-    _generation++;
+    _stopped = true;
+    _generation = Object();
     _syncing = false;
     _client?.close();
     _client = null;
@@ -286,9 +318,13 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     final address = MatrixAddress.decode(
       peer.transportAddresses[TransportKind.matrix],
     );
-    if (current == null || address == null) return const <RouteCandidate>[];
+    final generation = _generation;
+    final owner = _activeOwner;
+    if (current == null || address == null || owner == null) return const [];
     return [
-      RouteCandidate(
+      _MatrixRoute(
+        generation: generation,
+        owner: owner,
         transport: TransportKind.matrix,
         path: TransportPathKind.storeForward,
         routeId: 'matrix:${address.encode()}',
@@ -305,6 +341,21 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     required RouteCandidate route,
     required TransportEnvelope envelope,
   }) async {
+    void requireCurrent() {
+      if (route is! _MatrixRoute ||
+          !identical(route.owner, _activeOwner) ||
+          !identical(route.generation, _generation)) {
+        throw TransportRegistrationRetired(kind);
+      }
+    }
+
+    void beforeHandoff() {
+      requireCurrent();
+      envelope.beforeHandoff?.call();
+      requireCurrent();
+    }
+
+    requireCurrent();
     final client = _client;
     final channel = _channel;
     final address = MatrixAddress.decode(
@@ -320,12 +371,16 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
       MatrixClient.newTransactionId(),
       await _sealer.seal(peer.deviceId, envelope.bytes),
     );
+    requireCurrent();
     var realFrames = envelope.seal == null;
     Future<void> realize() async {
+      requireCurrent();
       if (realFrames) return;
+      final bytes = await envelope.sealedBytes();
+      requireCurrent();
       frames = matrixCarrierFrames(
         MatrixClient.newTransactionId(),
-        await _sealer.seal(peer.deviceId, await envelope.sealedBytes()),
+        await _sealer.seal(peer.deviceId, bytes),
       );
       realFrames = true;
     }
@@ -352,6 +407,7 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     }
     var begun = false;
     Future<T> paced<T>(Future<T> Function() send) async {
+      requireCurrent();
       if (turns == null) return send();
       // The first frame may be refused; once one has gone the envelope is
       // finished, not dropped half-way.
@@ -367,14 +423,14 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
       if (channel != null) {
         await paced(() async {
           await realize();
-          envelope.beforeHandoff?.call();
+          beforeHandoff();
           await channel.sendFrame(address, frames[index], transactionId);
         });
         continue;
       }
       Future<void> send() async {
         await realize();
-        envelope.beforeHandoff?.call();
+        beforeHandoff();
         return client!.sendToDevice(matrixCarrierEventType, {
           address.userId: {address.deviceId: frames[index]},
         }, transactionId: transactionId);
@@ -419,7 +475,7 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
   @override
   Future<void> cancel(String operationId) async {}
 
-  Future<void> _syncLoop(int generation) async {
+  Future<void> _syncLoop(Object generation) async {
     var backoff = const Duration(seconds: 2);
     while (_started && generation == _generation) {
       final client = _client;
@@ -467,7 +523,7 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     }
   }
 
-  Future<void> _receive(MatrixToDeviceEvent event, int generation) async {
+  Future<void> _receive(MatrixToDeviceEvent event, Object generation) async {
     if (!_sealer.acceptsSender(event.sender)) return;
     final sealed = _reassembler.add(event.sender, event.content);
     if (sealed == null) return;
