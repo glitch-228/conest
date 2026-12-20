@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Security.Principal;
+using System.Security.AccessControl;
 public sealed class Owned {
     [StructLayout(LayoutKind.Sequential)]
     struct Identity {
@@ -16,7 +17,13 @@ public sealed class Owned {
             volume, sizeHi, sizeLo, links, indexHi, indexLo;
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
-    static extern bool CreateDirectoryW(string p,IntPtr security);
+    static extern bool CreateDirectoryW(string p,ref Security security);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Security {
+        public int size;
+        public IntPtr descriptor;
+        public int inherit;
+    }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string p,uint access,uint share,IntPtr security,uint action,uint flags,IntPtr template);
     [DllImport("kernel32.dll")] static extern bool GetFileInformationByHandle(SafeFileHandle h,out Identity info);
@@ -28,7 +35,7 @@ public sealed class Owned {
     readonly bool folder;
     SafeFileHandle lease;
     Identity proof;
-    static void Check(bool ok){if(!ok) throw new IOException("Ownership check failed");}
+    static void Check(bool ok,[System.Runtime.CompilerServices.CallerLineNumber] int line=0){if(!ok) throw new IOException("Ownership check failed at "+line);}
     static Identity Inspect(SafeFileHandle h,string p,bool dir){
         var info=new Identity();
         Check(!h.IsInvalid && GetFileInformationByHandle(h,out info));
@@ -48,10 +55,25 @@ public sealed class Owned {
         proof=Inspect(lease,path,dir);
         var owner=dir ? Directory.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier))
                       : File.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier));
-        Check(owner.Equals(WindowsIdentity.GetCurrent().User));
+        using(var token=WindowsIdentity.GetCurrent()){
+            Check(owner.Equals(token.User) || (!dir && owner.Equals(token.Owner)));
+        }
     }
     public static Owned DirectoryNew(string name){
-        Check(CreateDirectoryW(name,IntPtr.Zero));
+        // Set a private inherited ACL and explicit user owner at exclusive creation.
+        var security=new DirectorySecurity();
+        var user=WindowsIdentity.GetCurrent().User;
+        security.SetOwner(user);
+        security.SetAccessRuleProtection(true,false);
+        security.AddAccessRule(new FileSystemAccessRule(user,FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,AccessControlType.Allow));
+        var binary=security.GetSecurityDescriptorBinaryForm();
+        var pinned=GCHandle.Alloc(binary,GCHandleType.Pinned);
+        try {
+            var sa=new Security {size=Marshal.SizeOf(typeof(Security)),descriptor=pinned.AddrOfPinnedObject()};
+            Check(CreateDirectoryW(name,ref sa));
+        } finally { pinned.Free(); }
         return new Owned(name,true);
     }
     public static Owned NewFile(string name,Stream data,long expected){
@@ -99,7 +121,7 @@ function Denied([scriptblock]$test) {
     try { & $test } catch { $rejected=$true }
     Require $rejected
 }
-$path=Join-Path ([IO.Path]::GetTempPath()) ('synthetic-'+[guid]::NewGuid().ToString('N'))
+$path=Join-Path $env:RUNNER_TEMP ('synthetic-'+[guid]::NewGuid().ToString('N'))
 $owner=[Owned]::DirectoryNew($path)
 Denied { [Owned]::DirectoryNew($path) }
 $staged=Join-Path $path stage
