@@ -158,6 +158,99 @@ void _xmppControllerTests() {
       expect(bob.contacts.single.carrierAddress(TransportKind.xmpp), isNull);
     });
 
+    test('a held XMPP setup cannot undo an explicit removal', () async {
+      final server = FakeXmppServer()..captchaAnswer = 'abc';
+      final alice = await person(server, _FakeRelayClient(), 'Alice');
+      final asked = Completer<void>();
+      final answer = Completer<String?>();
+      final setup = alice.enableXmppCarrier(
+        servers: ['xmpp.test'],
+        captchaSolver: (_) { asked.complete(); return answer.future; },
+      );
+      await asked.future;
+      await alice.disableXmppCarrier();
+      answer.complete('abc');
+      expect(await setup, isNull);
+      expect(alice.xmppCarrierConfig, isNull);
+      expect(alice.xmppChannel, isNull);
+    });
+
+    test('a held XMPP setup cannot cross an identity reset', () async {
+      final server = FakeXmppServer()..captchaAnswer = 'abc';
+      final alice = await person(server, _FakeRelayClient(), 'Alice');
+      final asked = Completer<void>();
+      final answer = Completer<String?>();
+      final setup = alice.enableXmppCarrier(
+        servers: ['xmpp.test'],
+        captchaSolver: (_) { asked.complete(); return answer.future; },
+      );
+      await asked.future;
+      await alice.resetIdentity();
+      answer.complete('abc');
+      expect(await setup, isNull);
+      expect(alice.xmppCarrierConfig, isNull);
+      expect(alice.xmppChannel, isNull);
+    });
+
+    test('a held XMPP removal cannot erase a newer account', () async {
+      final server = FakeXmppServer()
+        ..addAccount('alice', 'pa')
+        ..addAccount('other', 'pb');
+      final alice = await person(server, _FakeRelayClient(), 'Alice');
+      expect(await alice.enableXmppCarrier(jid: 'alice@xmpp.test', password: 'pa'), 'alice@xmpp.test');
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.xmpp,
+          sealer: alice.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await alice.registerCarrierTransport(carrier, advertise: false);
+      final removing = alice.disableXmppCarrier();
+      await channel.stopEntered.future;
+      final replacing = alice.enableXmppCarrier(jid: 'other@xmpp.test', password: 'pb');
+      await alice.registerCarrierTransport(carrier, advertise: false);
+      channel.firstStop.complete();
+      await removing;
+      expect(await replacing, 'other@xmpp.test');
+      expect(alice.xmppCarrierConfig?.jid, 'other@xmpp.test');
+    });
+
+    test('a held XMPP save cannot detach a newer registration', () async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa');
+      final vault = _DelayedVaultStore();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice', vaultStore: vault,
+        xmppNetwork: XmppNetwork(connector: server.connect,
+          webSocketConnector: server.connectWebSocket, webSocketLookup: null),
+      );
+      addTearDown(alice.dispose);
+      await alice.flushPendingChanges();
+      vault.writeStarted = Completer<void>();
+      final release = vault.releaseWrite = Completer<void>();
+      final setup = alice.enableXmppCarrier(jid: 'alice@xmpp.test', password: 'pa');
+      await vault.writeStarted!.future;
+      final replacement = CarrierTransportAdapter(kind: TransportKind.xmpp,
+          sealer: alice.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(_FakeCarrierNetwork(), 'replacement'));
+      await alice.registerCarrierTransport(replacement, advertise: false);
+      release.complete();
+      expect(await setup, isNull);
+      expect(alice.carrierTransport(TransportKind.xmpp), same(replacement));
+    });
+
+    test('an XMPP setup still reports a vault save failure', () async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa');
+      final vault = _FailingVaultStore();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice', vaultStore: vault,
+        xmppNetwork: XmppNetwork(connector: server.connect,
+          webSocketConnector: server.connectWebSocket, webSocketLookup: null),
+      );
+      addTearDown(alice.dispose);
+      await alice.flushPendingChanges();
+      vault.failNextSave = true;
+      await expectLater(alice.enableXmppCarrier(jid: 'alice@xmpp.test', password: 'pa'),
+          throwsA(isA<FileSystemException>()));
+    });
+
     test('only one XMPP set-up runs at a time', () async {
       final server = FakeXmppServer()..captchaAnswer = 'abc';
       final relay = _FakeRelayClient();
@@ -281,6 +374,52 @@ void _xmppControllerTests() {
         throwsStateError,
       );
       expect(alice.xmppCarrierConfig, isNull);
+    });
+    testWidgets('a replaced XMPP panel keeps its new password draft', (tester) async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final alice = (await tester.runAsync(() => _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        xmppNetwork: XmppNetwork(
+          connector: (host, port, {required tls, alpn}) async {
+            if (!entered.isCompleted) entered.complete();
+            await release.future;
+            throw StateError('test connection ended');
+          },
+          webSocketConnector: server.connectWebSocket,
+          webSocketLookup: null,
+        ),
+      )))!;
+      final bob = (await tester.runAsync(() => person(server, _FakeRelayClient(), 'Bob')))!;
+      Widget panel(MessengerController controller) => MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(body: SingleChildScrollView(child: XmppCarrierPanel(controller: controller))),
+      );
+      await tester.pumpWidget(panel(alice));
+      await tester.tap(find.byKey(const ValueKey('xmpp-own-account')));
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('xmpp-jid-field')), 'alice@xmpp.test');
+      await tester.enterText(find.byKey(const ValueKey('xmpp-password-field')), 'pa');
+      await tester.tap(find.byKey(const ValueKey('xmpp-carrier-switch')));
+      await tester.pump();
+      await tester.runAsync(() => entered.future);
+      await tester.pumpWidget(panel(bob));
+      await tester.tap(find.byKey(const ValueKey('xmpp-own-account')));
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('xmpp-password-field')), 'new-draft');
+      await tester.runAsync(alice.disableXmppCarrier);
+      release.complete();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 46));
+      await tester.pump(const Duration(seconds: 60));
+      final field = tester.widget<TextField>(find.byKey(const ValueKey('xmpp-password-field')));
+      expect(field.controller!.text, 'new-draft');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async { alice.dispose(); });
+      await tester.pump(const Duration(seconds: 5));
     });
     testWidgets('Settings shows the XMPP account and its state', (
       tester,
