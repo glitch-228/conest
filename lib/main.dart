@@ -4,6 +4,7 @@ import 'src/ui/energy_budget_setting_tile.dart';
 import 'src/ui/horizontal_chip_row.dart';
 import 'src/ui/relay_access_dialog.dart';
 import 'src/ui/profile_name_import.dart';
+import 'src/ui/transport_tier_editor.dart';
 import 'src/ui/localized_labels.dart';
 import 'src/ui/localized_ui_text.dart';
 import 'dart:async';
@@ -3657,6 +3658,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           .toDouble();
                       if (!isWide && selectedContact != null) {
                         return _ChatPanel(
+                          canaryFeatures: widget.buildInfo.canaryFeatures,
                           telegramLayout:
                               widget.themeController.shell ==
                               ConestShell.courier,
@@ -3861,6 +3863,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   : selectedContact == null
                                   ? _EmptyChatState(palette: palette)
                                   : _ChatPanel(
+                                      canaryFeatures: widget.buildInfo.canaryFeatures,
                                       telegramLayout:
                                           widget.themeController.shell ==
                                           ConestShell.courier,
@@ -11190,6 +11193,7 @@ class _ChatPanel extends StatefulWidget {
   const _ChatPanel({
     super.key,
     this.telegramLayout = false,
+    required this.canaryFeatures,
     required this.controller,
     required this.palette,
     required this.contact,
@@ -11207,6 +11211,7 @@ class _ChatPanel extends StatefulWidget {
   });
 
   final bool telegramLayout;
+  final bool canaryFeatures;
   final MessengerController controller;
   final ConestPalette palette;
   final ContactRecord contact;
@@ -12531,6 +12536,8 @@ class _ChatPanelState extends State<_ChatPanel> {
                         palette: palette,
                       ),
                       _ConnectivityChip(
+                        key: const ValueKey('contact-routing-chip'),
+                        canaryFeatures: widget.canaryFeatures,
                         contact: contact,
                         controller: controller,
                         palette: palette,
@@ -19474,11 +19481,14 @@ class _ConnectivityOfflineBanner extends StatelessWidget {
 
 class _ConnectivityChip extends StatelessWidget {
   const _ConnectivityChip({
+    super.key,
+    required this.canaryFeatures,
     required this.contact,
     required this.controller,
     required this.palette,
   });
 
+  final bool canaryFeatures;
   final ContactRecord contact;
   final MessengerController controller;
   final ConestPalette palette;
@@ -19537,6 +19547,11 @@ class _ConnectivityChip extends StatelessWidget {
       context: context,
       builder: (_) => _ConnectivityDialog(
         title: l10nOf(context).uiRoutingValueFC4557((contact.alias).toString()),
+        canaryFeatures: canaryFeatures,
+        controller: controller,
+        contactId: contact.deviceId,
+        sourceIdentity: controller.identity,
+        sourceContact: contact,
         initial: contact.routing,
         global: global,
         kinds: controller.configurableTransports,
@@ -19583,6 +19598,11 @@ class _ConnectivityChip extends StatelessWidget {
 class _ConnectivityDialog extends StatefulWidget {
   const _ConnectivityDialog({
     required this.title,
+    required this.canaryFeatures,
+    required this.controller,
+    required this.contactId,
+    required this.sourceIdentity,
+    required this.sourceContact,
     required this.initial,
     required this.global,
     required this.kinds,
@@ -19591,6 +19611,11 @@ class _ConnectivityDialog extends StatefulWidget {
   });
 
   final String title;
+  final bool canaryFeatures;
+  final MessengerController controller;
+  final String contactId;
+  final IdentityRecord? sourceIdentity;
+  final ContactRecord sourceContact;
   final ContactRoutingPreferences initial;
 
   /// Advanced mode: what goes over which transport, as a table.
@@ -19606,6 +19631,27 @@ class _ConnectivityDialog extends StatefulWidget {
 }
 
 class _ConnectivityDialogState extends State<_ConnectivityDialog> {
+  bool _tierTouched = false;
+  final _tierMoves = <TransportKind>{};
+
+  bool get _sourceCurrent {
+    final current = widget.controller.contacts
+        .where((c) => c.deviceId == widget.contactId)
+        .firstOrNull;
+    return identical(current, widget.sourceContact) &&
+        identical(widget.controller.identity, widget.sourceIdentity) &&
+        identical(current?.routing, widget.initial) &&
+        identical(widget.controller.identity?.connectivity, widget.global);
+  }
+
+  bool _tierEligible(TransportKind kind, bool sourceCurrent) =>
+      sourceCurrent &&
+      widget.global.policyFor(kind) == TransportPolicy.automatic &&
+      (_policies[kind] == TransportPolicy.automatic ||
+          _policies[kind] == TransportPolicy.preferred) &&
+      (kind != TransportKind.lan || _lan) &&
+      (!kind.isOnline || _online);
+
   late bool _lan = widget.initial.lanEnabled;
   late bool _online = widget.initial.onlineEnabled;
   late bool _irohRelay = widget.initial.irohRelayEnabled;
@@ -19642,94 +19688,140 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final canSave = _lan || _online;
-    return AlertDialog(
-      title: Text(widget.title),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CheckboxListTile(
-            value: _lan,
-            onChanged: widget.global.lanEnabled
-                ? (v) => setState(() => _lan = v ?? false)
-                : null,
-            title: Text(l10nOf(context).uiLAN2ECD17),
-            subtitle: widget.global.lanEnabled
-                ? Text(l10nOf(context).uiSameNetworkDelivery94E793)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
+  Widget build(BuildContext context) => widget.canaryFeatures && widget.advanced
+      ? ListenableBuilder(
+          listenable: widget.controller,
+          builder: (context, _) => _buildDialog(context),
+        )
+      : _buildDialog(context);
+
+  Widget _buildDialog(BuildContext context) {
+    final sourceCurrent = widget.canaryFeatures && widget.advanced
+        ? _sourceCurrent
+        : false;
+    final tierValid =
+        sourceCurrent && _tierMoves.every((kind) => _tierEligible(kind, true));
+    final canSave = (_lan || _online) && (!_tierTouched || tierValid);
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        CheckboxListTile(
+          value: _lan,
+          onChanged: widget.global.lanEnabled
+              ? (v) => setState(() => _lan = v ?? false)
+              : null,
+          title: Text(l10nOf(context).uiLAN2ECD17),
+          subtitle: widget.global.lanEnabled
+              ? Text(l10nOf(context).uiSameNetworkDelivery94E793)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        SwitchListTile.adaptive(
+          value: _irohRelay,
+          onChanged: _online && widget.global.irohRelayEnabled
+              ? (value) => setState(() => _irohRelay = value)
+              : null,
+          title: Text(l10nOf(context).uiAllowIrohRelayFallback35227B),
+          subtitle: widget.global.irohRelayEnabled
+              ? Text(l10nOf(context).uiVisibleAndOnlineOnlyDirectEA8902)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        const SizedBox(height: 8),
+        for (final kind in widget.kinds)
+          _TransportPolicySelector(
+            kind: kind,
+            value: _policies[kind] ?? TransportPolicy.disabled,
+            enabled: widget.global.policyFor(kind) != TransportPolicy.disabled,
+            onChanged: (value) => setState(() {
+              _policies[kind] = value;
+              if (value != TransportPolicy.automatic &&
+                  value != TransportPolicy.preferred) {
+                _tierMoves.remove(kind);
+              }
+            }),
           ),
-          SwitchListTile.adaptive(
-            value: _irohRelay,
-            onChanged: _online && widget.global.irohRelayEnabled
-                ? (value) => setState(() => _irohRelay = value)
-                : null,
-            title: Text(l10nOf(context).uiAllowIrohRelayFallback35227B),
-            subtitle: widget.global.irohRelayEnabled
-                ? Text(l10nOf(context).uiVisibleAndOnlineOnlyDirectEA8902)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
+        if (widget.canaryFeatures && widget.advanced) ...[
+          TransportTierEditor(
+            key: const ValueKey('contact-tier-editor'),
+            policies: _policies,
+            editable: {
+              for (final kind in widget.kinds)
+                if (_tierEligible(kind, sourceCurrent)) kind,
+            },
+            policyLabel: (policy) => policy == TransportPolicy.preferred
+                ? l10nOf(context).uiPreferred0A3E0D
+                : l10nOf(context).uiAutomaticAC9041,
+            transportLabel: (kind) => transportKindLabel(context, kind),
+            moveLabel: (kind, policy) =>
+                '${transportKindLabel(context, kind)} · ${policy == TransportPolicy.preferred ? l10nOf(context).uiMoveEarlier07DD6F : l10nOf(context).uiMoveLaterBB4C84}',
+            onMove: (kind, policy) {
+              if (!_tierEligible(kind, _sourceCurrent)) {
+                return;
+              }
+              setState(() {
+                _policies[kind] = policy;
+                _tierTouched = true;
+                _tierMoves.add(kind);
+              });
+            },
           ),
           const SizedBox(height: 8),
-          for (final kind in widget.kinds)
-            _TransportPolicySelector(
-              kind: kind,
-              value: _policies[kind] ?? TransportPolicy.disabled,
-              enabled:
-                  widget.global.policyFor(kind) != TransportPolicy.disabled,
-              onChanged: (value) => setState(() => _policies[kind] = value),
-            ),
-          CheckboxListTile(
-            value: _online,
-            onChanged: widget.global.onlineEnabled
-                ? (v) => setState(() => _online = v ?? false)
-                : null,
-            title: Text(l10nOf(context).uiOnlineC3E839),
-            subtitle: widget.global.onlineEnabled
-                ? Text(l10nOf(context).uiRelayInternetDeliveryD64AB6)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
-          ),
-          if (_lan && _online) ...[
-            const SizedBox(height: 8),
-            Text(l10nOf(context).uiPrefer13F662),
-            const SizedBox(height: 4),
-            SegmentedButton<RoutingPreference>(
-              segments: [
-                ButtonSegment(
-                  value: RoutingPreference.lan,
-                  label: Text(l10nOf(context).uiLAN2ECD17),
-                ),
-                ButtonSegment(
-                  value: RoutingPreference.online,
-                  label: Text(l10nOf(context).uiOnlineC3E839),
-                ),
-              ],
-              selected: {_preferred},
-              onSelectionChanged: (sel) =>
-                  setState(() => _preferred = sel.first),
-            ),
-          ],
-          SwitchListTile.adaptive(
-            key: const ValueKey('carry-for-contact'),
-            value: _carry,
-            onChanged: (value) => setState(() => _carry = value),
-            title: Text(l10nOf(context).uiCarryTheirMessages22FD33),
-            subtitle: Text(l10nOf(context).uiWhenThisContactCannotReach5C3FF8),
-            contentPadding: EdgeInsets.zero,
-          ),
-          // On top of this device's own choices, for this contact.
-          ContentRoutingSettings(
-            refusals: _refusals,
-            showTable: widget.advanced,
-            onChanged: (next) => setState(() => _refusals = next),
-          ),
-          const SizedBox(height: 12),
-          Text(_resolvedLabel(), style: Theme.of(context).textTheme.bodySmall),
         ],
-      ),
+        CheckboxListTile(
+          value: _online,
+          onChanged: widget.global.onlineEnabled
+              ? (v) => setState(() => _online = v ?? false)
+              : null,
+          title: Text(l10nOf(context).uiOnlineC3E839),
+          subtitle: widget.global.onlineEnabled
+              ? Text(l10nOf(context).uiRelayInternetDeliveryD64AB6)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        if (_lan && _online) ...[
+          const SizedBox(height: 8),
+          Text(l10nOf(context).uiPrefer13F662),
+          const SizedBox(height: 4),
+          SegmentedButton<RoutingPreference>(
+            segments: [
+              ButtonSegment(
+                value: RoutingPreference.lan,
+                label: Text(l10nOf(context).uiLAN2ECD17),
+              ),
+              ButtonSegment(
+                value: RoutingPreference.online,
+                label: Text(l10nOf(context).uiOnlineC3E839),
+              ),
+            ],
+            selected: {_preferred},
+            onSelectionChanged: (sel) => setState(() => _preferred = sel.first),
+          ),
+        ],
+        SwitchListTile.adaptive(
+          key: const ValueKey('carry-for-contact'),
+          value: _carry,
+          onChanged: (value) => setState(() => _carry = value),
+          title: Text(l10nOf(context).uiCarryTheirMessages22FD33),
+          subtitle: Text(l10nOf(context).uiWhenThisContactCannotReach5C3FF8),
+          contentPadding: EdgeInsets.zero,
+        ),
+        // On top of this device's own choices, for this contact.
+        ContentRoutingSettings(
+          refusals: _refusals,
+          showTable: widget.advanced,
+          onChanged: (next) => setState(() => _refusals = next),
+        ),
+        const SizedBox(height: 12),
+        Text(_resolvedLabel(), style: Theme.of(context).textTheme.bodySmall),
+      ],
+    );
+    return AlertDialog(
+      title: Text(widget.title),
+      content: widget.canaryFeatures
+          ? SingleChildScrollView(child: content)
+          : content,
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -19738,6 +19830,13 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
         FilledButton(
           onPressed: canSave
               ? () {
+                  if (_tierTouched &&
+                      (!_sourceCurrent ||
+                          !_tierMoves.every(
+                            (kind) => _tierEligible(kind, true),
+                          ))) {
+                    return;
+                  }
                   // From what was there: a setting this dialog does not
                   // show is kept, not reset.
                   widget.onSave(

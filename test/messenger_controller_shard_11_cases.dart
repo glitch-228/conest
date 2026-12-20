@@ -308,6 +308,147 @@ void registerMessengerControllerShard11() {
       expect(find.textContaining('No calls yet'), findsOneWidget);
     });
 
+    testWidgets('contact tier editor is canary only and saves the draft', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final relay = _FakeRelayClient();
+      final alice = (await tester.runAsync(
+        () => _createController(relayClient: relay, displayName: 'Alice'),
+      ))!;
+      final bob = (await tester.runAsync(
+        () => _createController(relayClient: relay, displayName: 'Bob'),
+      ))!;
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await tester.runAsync(() async {
+        await _pairControllers(alice, bob);
+        await alice.setUserMode(UserMode.advanced);
+        final global = alice.identity!.connectivity;
+        await alice.updateGlobalConnectivity(
+          global.copyWith(
+            transportPolicies: {
+              ...global.transportPolicies,
+              TransportKind.iroh: TransportPolicy.preferred,
+            },
+          ),
+        );
+        await alice.sendMessage(contact: alice.contacts.single, body: 'hello');
+      });
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.runAsync(() => theme.setShell(ConestShell.garrison));
+      Widget home(UpdateChannel channel) => MaterialApp(
+        home: ListenableBuilder(
+          listenable: alice,
+          builder: (context, _) => app.HomeScreen(
+            key: ValueKey(channel),
+            controller: alice,
+            updateService: updates,
+            buildInfo: ConestBuildInfo(
+              appName: 'Conest',
+              packageName: 'test',
+              version: '1',
+              buildNumber: '1',
+              channel: channel,
+              isDebugBuild: true,
+            ),
+            themeController: theme,
+            palette: app.ConestPalette(),
+          ),
+        ),
+      );
+      Future<void> open(UpdateChannel channel) async {
+        await tester.pumpWidget(home(channel));
+        await tester.pump();
+        await tester.tap(find.text('Bob').first);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.byKey(ValueKey('chat-${bob.identity!.deviceId}')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('contact-routing-chip')));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await open(UpdateChannel.stable);
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsNothing);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pump(const Duration(milliseconds: 300));
+      await open(UpdateChannel.canary);
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('contact-tier-editor')),
+          matching: find.byKey(const ValueKey(TransportKind.iroh)),
+        ),
+        findsNothing,
+      );
+      final lan = find.descendant(
+        of: find.byKey(const ValueKey('contact-tier-editor')),
+        matching: find.byKey(const ValueKey(TransportKind.lan)),
+      );
+      await tester.ensureVisible(lan);
+      await tester.tap(lan);
+      await tester.pump();
+      expect(
+        alice.contacts.single.routing.policyFor(TransportKind.lan),
+        TransportPolicy.automatic,
+      );
+      final lanToggle = find.widgetWithText(CheckboxListTile, 'LAN');
+      await tester.ensureVisible(lanToggle);
+      await tester.tap(lanToggle);
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'Save').last,
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(lanToggle);
+      await tester.pump();
+      final save = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Save').last,
+      );
+      await tester.runAsync(() => alice.updateDisplayName('Alice updated'));
+      save.onPressed!();
+      await tester.pump();
+      expect(
+        alice.contacts.single.routing.policyFor(TransportKind.lan),
+        TransportPolicy.automatic,
+      );
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('contact-routing-chip')));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.ensureVisible(lan);
+      await tester.tap(lan);
+      await tester.pump();
+      await tester.ensureVisible(find.text('Save').last);
+      await tester.tap(find.text('Save').last);
+      await tester.pump();
+      expect(
+        alice.contacts.single.routing.policyFor(TransportKind.lan),
+        TransportPolicy.preferred,
+      );
+      expect(
+        alice.contacts.single.routing.policyFor(TransportKind.optical),
+        TransportPolicy.askBeforeUse,
+      );
+      expect(
+        alice.contacts.single.routing.policyFor(TransportKind.localSend),
+        TransportPolicy.disabled,
+      );
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets('simple mode shows only personal settings until asked', (
       tester,
     ) async {
