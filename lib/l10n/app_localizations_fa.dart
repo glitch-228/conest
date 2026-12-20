@@ -9,6 +9,41 @@ class AppLocalizationsFa extends AppLocalizations {
   AppLocalizationsFa([String locale = 'fa']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return 'حساب‌های اعضا ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'دستگاه‌ها ($count) · مالک: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'حساب $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'دستگاه‌های گروه: $count';
+  }
+
+  @override
+  String get groupAccountConflict => 'کلید حساب با کلید مخاطب شما متفاوت است';
+
+  @override
+  String get groupAccountFork => 'فهرست‌های دستگاه‌ها متناقض‌اند';
+
+  @override
+  String get groupAwaitingDevices => 'برخی دستگاه‌ها در انتظار تأیید هستند.';
+
+  @override
+  String get groupUnverifiedDevices => 'تأیید برخی دستگاه‌ها ممکن نبود.';
+
+  @override
+  String get groupAccountUnknown => 'وضعیت حساب در دسترس نیست';
+
+  @override
   String get modeChooseTitle => 'Conest چطور نمایش داده شود؟';
 
   @override

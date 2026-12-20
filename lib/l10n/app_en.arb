@@ -1,5 +1,64 @@
 {
   "@@locale": "en",
+  "groupAccountsHeading": "Member accounts ({count})",
+  "@groupAccountsHeading": {
+    "description": "Group details, account membership. Member accounts ({count})",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupDevicesHeading": "Devices ({count}) · Owner: {name}",
+  "@groupDevicesHeading": {
+    "description": "Group details, account membership. Devices ({count}) · Owner: {name}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupAccountIndex": "Account {count}",
+  "@groupAccountIndex": {
+    "description": "Group details, account membership. Account {count}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupAccountDevices": "Devices in group: {count}",
+  "@groupAccountDevices": {
+    "description": "Group details, account membership. Devices in group: {count}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupAccountConflict": "Account key differs from your contact’s key",
+  "@groupAccountConflict": {
+    "description": "Group details, account membership. Account key differs from your contact’s key"
+  },
+  "groupAccountFork": "Conflicting device lists",
+  "@groupAccountFork": {
+    "description": "Group details, account membership. Conflicting device lists"
+  },
+  "groupAwaitingDevices": "Some devices are awaiting approval.",
+  "@groupAwaitingDevices": {
+    "description": "Group details, account membership. Some devices are awaiting approval."
+  },
+  "groupUnverifiedDevices": "Some devices could not be verified.",
+  "@groupUnverifiedDevices": {
+    "description": "Group details, account membership. Some devices could not be verified."
+  },
+  "groupAccountUnknown": "Account status unavailable",
+  "@groupAccountUnknown": {
+    "description": "Group details, account membership. Account status unavailable"
+  },
   "modeChooseTitle": "How should Conest look?",
   "@modeChooseTitle": {
     "description": "Heading of the screen where a new user picks Simple, Standard or Advanced mode."

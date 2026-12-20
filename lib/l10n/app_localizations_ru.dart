@@ -9,6 +9,43 @@ class AppLocalizationsRu extends AppLocalizations {
   AppLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return 'Аккаунты участников ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Устройства ($count) · Владелец: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Аккаунт $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Устройств в группе: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Ключ аккаунта не совпадает с ключом контакта';
+
+  @override
+  String get groupAccountFork => 'Списки устройств противоречат друг другу';
+
+  @override
+  String get groupAwaitingDevices => 'Некоторые устройства ожидают одобрения.';
+
+  @override
+  String get groupUnverifiedDevices =>
+      'Не удалось проверить некоторые устройства.';
+
+  @override
+  String get groupAccountUnknown => 'Статус аккаунтов недоступен';
+
+  @override
   String get modeChooseTitle => 'Как должен выглядеть Conest?';
 
   @override
