@@ -1338,6 +1338,127 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      test('ordinary history retry preserves another linked peer', () async {
+        final (alice, _, phone, network, relay, advance) = await linkedPair();
+        final tablet = await _createController(
+          relayClient: relay,
+          displayName: 'Tablet',
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(tablet.dispose);
+        final qr = await tablet.startLinkAsNewDevice();
+        await alice.startLinkFromQrCode(qr);
+        await _waitForIroh(() => tablet.linkCode != null && alice.linkCode != null);
+        await tablet.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(() => tablet.linkState == LinkState.linked);
+        final kept = phone.identity!.deviceId;
+        final removed = tablet.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        alice.forgetHistoryAsksForTesting();
+        for (final peer in [kept, removed]) {
+          alice.expireHistoryAsksForTesting(peer);
+          alice.askHistoryForTesting(peer);
+        }
+        await alice.revokeAccountDevice(removed);
+        final after = alice.historyAsksForTesting;
+        advance(MessengerController.historyAskTimeout);
+        alice.expireHistoryAsksForTesting(removed);
+        expect(alice.historyAsksForTesting, after);
+        alice.expireHistoryAsksForTesting(kept);
+        expect(alice.historyAsksForTesting, greaterThan(after));
+      });
+
+      for (final change in [
+        'held reset', 'revoked', 'active', 'same profile', 'different profile',
+      ]) {
+        test('ordinary history retry timer after $change', () async {
+          final gate = _HeldResetBridge();
+          final vault = change.endsWith('profile') ? _MemoryVaultStore() : null;
+          final (alice, _, phone, _, _, advance) = await linkedPair(
+            aliceBridge: gate,
+            aliceVault: vault,
+          );
+          final peer = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          alice.forgetHistoryAsksForTesting();
+          alice.expireHistoryAsksForTesting(peer);
+          late Timer timer;
+          runZoned(
+            () => alice.askHistoryForTesting(peer),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (self, parent, zone, delay, callback) {
+                final created = parent.createTimer(zone, delay, callback);
+                if (delay == MessengerController.historyAskTimeout) {
+                  timer = created;
+                }
+                return created;
+              },
+            ),
+          );
+          expect(timer.isActive, isTrue);
+          final count = alice.historyAsksForTesting;
+          final expected = alice.queuedSyncEventsForTesting('history_req', peer);
+          expect(expected, isNotEmpty);
+          if (vault != null) {
+            await alice.flushPendingChanges();
+            final before = alice.identity!.deviceId;
+            if (change == 'different profile') {
+              final fresh = _MemoryVaultStore();
+              final other = await _createController(
+                relayClient: _FakeRelayClient(),
+                displayName: 'Owner',
+                vaultStore: fresh,
+              );
+              await other.flushPendingChanges();
+              other.dispose();
+              vault._snapshot = fresh._snapshot;
+            }
+            vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+            await alice.initialize();
+            expect(alice.identity!.deviceId == before, change == 'same profile');
+          }
+          advance(MessengerController.historyAskTimeout);
+          if (change == 'different profile') {
+            expect(timer.isActive, isFalse);
+            alice.expireHistoryAsksForTesting(peer);
+            expect(alice.historyAsksForTesting, count);
+            return;
+          }
+          if (change == 'active' || change == 'same profile') {
+            expect(timer.isActive, isTrue);
+            alice.expireHistoryAsksForTesting(peer);
+            expect(alice.historyAsksForTesting, greaterThan(count));
+            return;
+          }
+          if (change == 'revoked') {
+            await alice.revokeAccountDevice(peer);
+            expect(alice.ownDevices, isEmpty);
+            expect(timer.isActive, isFalse);
+            alice.expireHistoryAsksForTesting(peer);
+            expect(alice.historyAsksForTesting, count);
+            return;
+          }
+          final entered = gate.started = Completer<void>();
+          final release = gate.release = Completer<void>();
+          final reset = alice.resetIdentity();
+          try {
+            await entered.future.timeout(const Duration(seconds: 5));
+            expect(alice.identity, isNotNull);
+            expect(timer.isActive, isFalse);
+            alice.expireHistoryAsksForTesting(peer);
+            expect(alice.historyAsksForTesting, count);
+            expect(
+              alice.queuedSyncEventsForTesting('history_req', peer),
+              expected,
+            );
+          } finally {
+            release.complete();
+            await reset;
+          }
+        });
+      }
+
       test(
         'message opt-out preserves sibling read and delivery controls',
         () async {

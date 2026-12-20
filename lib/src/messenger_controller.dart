@@ -5208,6 +5208,17 @@ class MessengerController extends ChangeNotifier {
       final restored = await _vaultStore.load();
       if (_disposed || !identical(approvalGeneration, _contactApprovalGeneration)) return;
       _digestCache = null;
+      final prior = identity;
+      final next = restored.identity;
+      if (prior != null &&
+          (next == null ||
+              prior.deviceId != next.deviceId ||
+              prior.accountId != next.accountId ||
+              prior.accountKeyPublicBase64 != next.accountKeyPublicBase64 ||
+              prior.publicKeyBase64 != next.publicKeyBase64 ||
+              prior.signingPublicKeyBase64 != next.signingPublicKeyBase64)) {
+        _retireHistoryRequests();
+      }
       _snapshot = restored;
       _relayOwner = identity == null ? null : Object();
       _loadGroupAccountState();
@@ -13200,8 +13211,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory = null;
     _parkedOwnSync.clear();
     _clearOwnServing();
-    _cancelHistoryPages();
-    _cancelHistoryWaits();
+    _retireHistoryRequests();
     _encryptingSent.clear();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
@@ -13428,6 +13438,7 @@ class MessengerController extends ChangeNotifier {
       throw StateError('Identity creation was superseded.');
     }
     _digestCache = null;
+    _retireHistoryRequests();
     final publishedGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = Object();
     _relayOwner = Object();
@@ -39688,6 +39699,9 @@ class MessengerController extends ChangeNotifier {
           c.deviceId,
     };
     _digestCache = null;
+    if (me.accountId != accountId || me.accountKeyPublicBase64 != accountKey) {
+      _retireHistoryRequests();
+    }
     _snapshot = snapshot.copyWith(
       identity: me.copyWith(
         accountId: accountId as String,
@@ -40515,8 +40529,7 @@ class MessengerController extends ChangeNotifier {
       if (list.deviceFor(device.deviceId) == null ||
           list.revoked.containsKey(device.deviceId)) {
         _clearOwnServing(deviceId: device.deviceId);
-        _cancelHistoryPages(deviceId: device.deviceId);
-        _cancelHistoryWaits(deviceId: device.deviceId);
+        _retireHistoryRequests(peer: device.deviceId);
       }
     }
     final contacts = <ContactRecord>[
@@ -41220,7 +41233,7 @@ class MessengerController extends ChangeNotifier {
   /// messages only, the same window on every device.
   Map<String, ChatDigest> _chatDigests() {
     final me = identity;
-    if (_disposed || _contactApprovalResets != 0 || me == null) return const {};
+    if (_historyInactive || me == null) return const {};
     final at = _now();
     final prefs = me.connectivity.ownDeviceSync;
     final messages = prefs.allows(SyncCategory.messages);
@@ -42388,6 +42401,33 @@ class MessengerController extends ChangeNotifier {
       !contact.isArchived &&
       !contact.pendingVerification;
 
+  // Disposal calls out to other services before the main disposed flag is set.
+  bool _historyClosing = false;
+  bool get _historyInactive =>
+      _historyClosing || _disposed || _contactApprovalResets != 0;
+
+  // Volatile request state only. Persisted envelopes and the serving budget
+  // have their own lifetimes. One departing peer cannot reset a chat's limit.
+  void _retireHistoryRequests({String? peer}) {
+    _cancelHistoryPages(deviceId: peer);
+    _cancelHistoryWaits(deviceId: peer);
+    if (peer != null) {
+      _historyTimers.remove(peer)?.cancel();
+      _historyQueue.remove(peer);
+      _historyAsked.remove(peer);
+      _historyAskedAt.remove(peer);
+      return;
+    }
+    for (final timer in _historyTimers.values) {
+      timer.cancel();
+    }
+    _historyTimers.clear();
+    _historyQueue.clear();
+    _historyAsked.clear();
+    _historyAskedAt.clear();
+    _historyTaken.clear();
+  }
+
   /// The chats this device shows, by the names history pages use.
   List<String> get _historyChats {
     final me = identity;
@@ -42410,6 +42450,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Asks [deviceId] for the recent history of every chat shown here.
   void _requestHistoryFrom(String deviceId) {
+    if (_historyInactive) return;
     _cancelHistoryWaits(deviceId: deviceId);
     _historyQueue[deviceId] = _historyChats;
     _historyAsked[deviceId] = {};
@@ -42439,7 +42480,7 @@ class MessengerController extends ChangeNotifier {
     Object? cursor,
     int tries = 1,
   }) {
-    if (!_ownSyncAllowsHistory(chat)) {
+    if (_historyInactive || !_ownSyncAllowsHistory(chat)) {
       _historyAsked[deviceId]?.remove(chat);
       _historyAskedAt[deviceId]?.remove(chat);
       return;
@@ -42464,7 +42505,7 @@ class MessengerController extends ChangeNotifier {
     _historyTimers.remove(deviceId);
     final asked = _historyAsked[deviceId];
     final at = _historyAskedAt[deviceId];
-    if (_disposed || asked == null || at == null) return;
+    if (_historyInactive || asked == null || at == null) return;
     final now = _now();
     for (final chat in [...asked]) {
       if (!_ownSyncAllowsHistory(chat)) {
@@ -45767,6 +45808,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _historyClosing = true;
     _relayOwner = null;
     _portPreference = null;
     _digestCache = null;
@@ -45777,8 +45819,7 @@ class MessengerController extends ChangeNotifier {
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
-    _cancelHistoryPages();
-    _cancelHistoryWaits();
+    _retireHistoryRequests();
     _encryptingSent.clear();
     _sendingSync.clear();
     _recentControls.clear();
@@ -45838,10 +45879,6 @@ class MessengerController extends ChangeNotifier {
     _linkExpiry = null;
     _seenTimer?.cancel();
     _seenTimer = null;
-    for (final timer in _historyTimers.values) {
-      timer.cancel();
-    }
-    _historyTimers.clear();
     _lanAdvertiseTimer?.cancel();
     for (final timer in _lanRecheckTimers) {
       timer.cancel();
