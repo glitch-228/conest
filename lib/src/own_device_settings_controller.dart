@@ -69,6 +69,7 @@ extension OwnDeviceSettingsController on MessengerController {
   Future<void> _takeSharedSettings(
     ContactRecord sender,
     Map<String, dynamic> event,
+    bool Function() currentLink,
   ) async {
     final me = identity;
     final current = _contactByDeviceId(sender.deviceId);
@@ -132,7 +133,7 @@ extension OwnDeviceSettingsController on MessengerController {
       clocks[key] = remote.encode();
       accepted = true;
     }
-    if (!accepted) return;
+    if (!accepted || !currentLink() || !identical(identity, me)) return;
     final limitLifted =
         before.irohTransferLimitEnabled && !next.irohTransferLimitEnabled;
     final changed = !mapEquals(
@@ -146,8 +147,16 @@ extension OwnDeviceSettingsController on MessengerController {
       ),
       fromOwnDevice: true,
     );
-    if (limitLifted) _resumeTransfersAfterIrohLimitLifted();
-    if (changed) {
+    if (!currentLink()) return;
+    if (limitLifted && identity?.connectivity.irohTransferLimitEnabled == false) {
+      _resumeTransfersAfterIrohLimitLifted();
+      if (!currentLink()) return;
+    }
+    final applied = identity?.connectivity;
+    if (changed &&
+        applied != null &&
+        applied.sharesOwnDeviceSettings &&
+        mapEquals(applied.settingsClocks, clocks)) {
       _lastSharedSettingsNotice =
           'Settings were changed from your other device '
           '${sender.deviceName ?? sender.alias}.';
