@@ -2906,6 +2906,75 @@ void _telegramControllerTests() {
       });
     }
 
+    for (final scenario in [
+      'actor',
+      'replacement',
+      'choice',
+      'choice ABA',
+      'inactive',
+      'enable',
+      'disable',
+      'export',
+      'export replacement',
+    ]) {
+      testWidgets('Telegram chat menu isolates $scenario', (tester) async {
+        final (owner, engine) = await openFixture(tester, writable: true);
+        final client = owner.telegram.client!;
+        final bridge = owner.telegram.bridge;
+        if (scenario == 'disable') bridge.setChat(10, true);
+        var launches = 0;
+        const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            launches++;
+            return null;
+          },
+        );
+        await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+        await tester.pumpAndSettle();
+        switch (scenario) {
+          case 'actor':
+            client.selfUserId++;
+            client.refresh();
+          case 'replacement' || 'export replacement':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'Replacement'),
+            });
+          case 'choice' || 'choice ABA':
+            bridge.setChat(10, true);
+            if (scenario == 'choice ABA') bridge.setChat(10, false);
+            client.refresh();
+          case 'inactive':
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(
+          scenario.startsWith('export')
+              ? find.text('Export loaded messages')
+              : find.byKey(const ValueKey('telegram-relay-chat')),
+        );
+        await tester.pumpAndSettle();
+        if (scenario == 'inactive') {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpAndSettle();
+        }
+        expect(launches, scenario == 'export' ? 1 : 0);
+        expect(
+          bridge.chats.contains(10),
+          scenario == 'enable' || scenario == 'choice',
+        );
+        // Flush the existing debounced settings save in the two positive cases.
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     testWidgets('Telegram retires an open reply sheet on login change', (
       tester,
     ) async {

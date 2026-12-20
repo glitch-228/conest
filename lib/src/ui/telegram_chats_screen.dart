@@ -1275,32 +1275,51 @@ class _TelegramChatScreenState extends State<_ChatSession>
       appBar: AppBar(
         title: Text(telegramChatTitle(context, chat)),
         actions: [
-          PopupMenuButton<String>(
+          PopupMenuButton<VoidCallback>(
             key: const ValueKey('telegram-chat-menu'),
-            onSelected: (value) {
-              if (value == 'export') unawaited(_export());
-              if (value == 'relay') {
-                final service = widget.controller.telegram;
-                final on = service.bridge.chats.contains(widget.chatId);
-                if (!service.bridge.setChat(widget.chatId, !on)) {
-                  _toast(StateError('Too many relayed chats.'));
-                }
-                service.saveBridge();
-                setState(() {});
-              }
-            },
-            itemBuilder: (_) => [
-              PopupMenuItem(value: 'export', child: Text(l10n.telegramExport)),
-              if (chat.kind != TgChatKind.saved)
-                CheckedPopupMenuItem(
-                  key: const ValueKey('telegram-relay-chat'),
-                  value: 'relay',
-                  checked: widget.controller.telegram.bridge.chats.contains(
-                    widget.chatId,
-                  ),
-                  child: Text(l10n.telegramRelayChat),
+            // A rebuild can replace onSelected while the menu is open.
+            // Keep each choice bound to its original owner and display.
+            onSelected: (choose) => choose(),
+            itemBuilder: (_) {
+              final owner = widget.controller.identity;
+              final bridge = _service.bridge;
+              final revision = bridge.chatRevision;
+              final on = bridge.chats.contains(chat.id);
+              bool current() =>
+                  mounted &&
+                  identical(client, _client) &&
+                  identical(owner, widget.controller.identity) &&
+                  identical(_service, widget.controller.telegram) &&
+                  identical(chat, client.chats[widget.chatId]) &&
+                  _visible;
+              return [
+                PopupMenuItem(
+                  value: () {
+                    if (current()) unawaited(_export());
+                  },
+                  child: Text(l10n.telegramExport),
                 ),
-            ],
+                if (chat.kind != TgChatKind.saved)
+                  CheckedPopupMenuItem(
+                    key: const ValueKey('telegram-relay-chat'),
+                    value: () {
+                      if (!current() ||
+                          !identical(bridge, _service.bridge) ||
+                          !identical(revision, bridge.chatRevision) ||
+                          on != bridge.chats.contains(chat.id)) {
+                        return;
+                      }
+                      if (!bridge.setChat(chat.id, !on)) {
+                        _toast(StateError('Too many relayed chats.'));
+                        return;
+                      }
+                      _service.saveBridge();
+                    },
+                    checked: on,
+                    child: Text(l10n.telegramRelayChat),
+                  ),
+              ];
+            },
           ),
         ],
       ),

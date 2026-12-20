@@ -14,6 +14,11 @@ class TelegramBridgeSettings {
   bool savedMessages;
   final Set<int> chats;
 
+  // A menu that has stayed open through two opposing choices is stale
+  // even when the displayed checkmark matches the final setting.
+  Object _chatRevision = Object();
+  Object get chatRevision => _chatRevision;
+
   bool get any => savedMessages || chats.isNotEmpty;
 
   bool relays(TgChat chat) =>
@@ -22,11 +27,11 @@ class TelegramBridgeSettings {
   /// Adds or removes [chatId]; false when the limit is reached.
   bool setChat(int chatId, bool on) {
     if (!on) {
-      chats.remove(chatId);
+      if (chats.remove(chatId)) _chatRevision = Object();
       return true;
     }
     if (chats.length >= maxChats && !chats.contains(chatId)) return false;
-    chats.add(chatId);
+    if (chats.add(chatId)) _chatRevision = Object();
     return true;
   }
 
