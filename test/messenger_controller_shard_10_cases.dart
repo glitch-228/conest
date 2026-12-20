@@ -1895,6 +1895,272 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      for (final change in [
+        'edit',
+        'delete',
+        'unchanged',
+        'waveform',
+        'voice',
+      ]) {
+        test('queued history page at carrier handoff after $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+          );
+          final carrier = _FakeCarrierNetwork();
+          const address = 'npub-alice|wss://relay.one';
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          await carrier.join(alice, address);
+          await carrier.join(phone, 'npub-phone|wss://relay.two');
+          await _waitForIroh(
+            () =>
+                alice.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null &&
+                phone.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null,
+          );
+          final me = alice.identity!.deviceId;
+          final target = alice.savedMessagesContact!;
+          final waveform = [2, 3];
+          if (change == 'waveform' || change == 'voice') {
+            await alice.sendAttachmentSource(
+              contact: target,
+              source: StagedAttachment(
+                id: 'voice',
+                fileName: 'voice.ogg',
+                mimeType: 'audio/ogg',
+                sizeBytes: 3,
+                bytes: Uint8List.fromList([1, 2, 3]),
+              ),
+              caption: 'held page',
+              voiceMetadata: VoiceMessageMetadata(
+                durationMs: 200,
+                waveform: waveform,
+              ),
+            );
+          } else {
+            await alice.sendMessage(contact: target, body: 'held page');
+          }
+          final message = alice
+              .messagesFor(me)
+              .singleWhere((m) => m.body == 'held page');
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          final channel = _DelayedSyncChannel(carrier, address);
+          addTearDown(() {
+            if (!channel.release.isCompleted) channel.release.complete();
+          });
+          alice.carrierTransport(TransportKind.nostr)!.attach(channel);
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {
+              'type': 'history_req',
+              'chats': [
+                {'chat': 'saved'},
+              ],
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.queuedSyncForTesting('history_page', device) == 1 &&
+                channel.waiting.isNotEmpty;
+          });
+          await alice.flushPendingChanges();
+          final entry = (await vault.load()).pendingAckDeliveries.singleWhere(
+            (e) =>
+                e.targetDeviceId == device &&
+                (e.payload?.plaintext.contains('"type":"history_page"') ??
+                    false),
+          );
+          List<ChatMessage> source() => vault._snapshot.conversations
+              .singleWhere((c) => c.peerDeviceId == me)
+              .messages;
+          final original = source();
+          final id = carrierSendId(device, entry.payload!.messageId);
+          await _waitForIroh(() => channel.waiting.contains(id));
+          if (change == 'edit') {
+            await alice.editMessage(
+              contact: target,
+              messageId: message.id,
+              body: 'new text',
+            );
+          } else if (change == 'delete') {
+            await alice.deleteMessage(contact: target, messageId: message.id);
+          } else if (change == 'waveform') {
+            waveform[0]++;
+            expect(message.attachment!.voiceMetadata!.waveform.first, 3);
+          }
+          await alice.flushPendingChanges();
+          expect(
+            identical(original, source()),
+            change != 'delete' && change != 'edit',
+          );
+          channel.release.complete();
+          await _waitForIroh(
+            () => channel.cancelled.contains(id) || channel.sent.contains(id),
+          );
+          final valid = change == 'unchanged' || change == 'voice';
+          expect(channel.sent.contains(id), valid);
+          expect(channel.cancelled.contains(id), !valid);
+          if (!valid) {
+            expect(alice.queuedSyncForTesting('history_page', device), 1);
+          }
+        });
+      }
+
+      for (final change in [
+        'current',
+        'edit',
+        'delete',
+        'restore edit',
+        'restore receipt',
+        'restore full queue',
+      ]) {
+        test('queued history page after pause and $change', () async {
+          final vault = _MemoryVaultStore();
+          var stopped = false;
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final device = phone.identity!.deviceId;
+          final direct = change == 'edit';
+          final chat = direct ? bob.identity!.deviceId : 'saved';
+          final target = direct
+              ? alice.contacts.single
+              : alice.savedMessagesContact!;
+          final me = alice.identity!.deviceId;
+          await alice.sendMessage(contact: target, body: 'before the hold');
+          final message = alice
+              .messagesFor(target.deviceId)
+              .singleWhere((m) => m.body == 'before the hold');
+          final route = (
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          );
+          network.blockedPairs.add(route);
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {
+              'type': 'history_req',
+              'chats': [
+                {'chat': chat},
+              ],
+            },
+          ]);
+          bool matches(Map<String, dynamic>? event) =>
+              event?['type'] == 'history_page' &&
+              event?['chat'] == chat &&
+              (event!['messages'] as List).any(
+                (row) => jsonDecode(row)['id'] == message.id,
+              );
+          bool pending(MessengerController c) =>
+              c.queuedSyncEventsForTesting('history_page', device).any(matches);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return pending(alice);
+          }, reason: 'initial page never queued');
+          await alice.retryUnacknowledgedMessagesNow();
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          final valid = change == 'current' || change == 'restore receipt';
+          if (change == 'delete') {
+            await alice.deleteMessage(contact: target, messageId: message.id);
+          } else if (!valid) {
+            await alice.editMessage(
+              contact: target,
+              messageId: message.id,
+              body: 'replacement',
+            );
+          }
+          var sender = alice;
+          if (change.startsWith('restore')) {
+            await alice.flushPendingChanges();
+            alice.dispose();
+            stopped = true;
+            await alice.flushPendingChanges();
+            if (change == 'restore full queue') {
+              final page = vault._snapshot.pendingAckDeliveries.firstWhere(
+                (e) =>
+                    e.targetDeviceId == device &&
+                    (e.payload?.plaintext.contains('"type":"history_page"') ??
+                        false),
+              );
+              final payload = page.payload!;
+              vault._snapshot = vault._snapshot.copyWith(
+                pendingAckDeliveries: [
+                  for (var i = 0; i < 500; i++)
+                    PendingAckDelivery(
+                      targetDeviceId: device,
+                      acknowledgedMessageId: 'old-$i',
+                      conversationId: page.conversationId,
+                      kind: page.kind,
+                      lastAttemptedAt: page.lastAttemptedAt,
+                      attempts: page.attempts,
+                      payload: QueuedEnvelopePayload(
+                        kind: payload.kind,
+                        messageId: 'old-$i',
+                        conversationId: payload.conversationId,
+                        plaintext: payload.plaintext,
+                        createdAt: payload.createdAt,
+                      ),
+                    ),
+                ],
+              );
+            } else if (change == 'restore receipt') {
+              vault._snapshot = vault._snapshot.copyWith(
+                conversations: [
+                  for (final conversation in vault._snapshot.conversations)
+                    conversation.copyWith(
+                      messages: [
+                        for (final row in conversation.messages)
+                          if (row.id == message.id)
+                            row.copyWith(state: DeliveryState.read)
+                          else
+                            row,
+                      ],
+                    ),
+                ],
+              );
+            }
+            vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+            sender = await _createController(
+              relayClient: relay,
+              displayName: 'Alice',
+              vaultStore: vault,
+              createIdentity: false,
+              transportRegistryFactory: network.registry,
+            );
+            addTearDown(() async {
+              sender.dispose();
+              await sender.flushPendingChanges();
+            });
+          }
+          expect(pending(sender), isTrue);
+          final attempts = <String>[];
+          sender.onOwnSyncRetrySendForTesting = (event) {
+            if (matches(event)) attempts.add('page');
+            if (event?['type'] == 'read' && event?['chat'] == 'barrier') {
+              attempts.add('control');
+            }
+          };
+          sender.queueOwnSyncForTesting(device, {
+            'type': 'read',
+            'chat': 'barrier',
+            'at': message.createdAt.toIso8601String(),
+          });
+          network.blockedPairs.remove(route);
+          relay.shouldFailStore = null;
+          await sender.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await sender.retryUnacknowledgedMessagesNow();
+          expect(attempts.contains('page'), valid);
+          expect(pending(sender), !valid);
+          expect(attempts, contains('control'));
+        });
+      }
+
       test(
         'outbound opt-out before retry holds only direct history content',
         () async {
@@ -1907,20 +2173,17 @@ void registerMessengerControllerShard10() {
           network.blockedPairs.add(blocked);
           relay.shouldFailStore = (_, _, _, to, _) => to == device;
           final chat = bob.identity!.deviceId;
-          final message = ChatMessage(
-            id: 'queued-history',
-            conversationId: 'history',
-            senderDeviceId: alice.identity!.deviceId,
-            recipientDeviceId: chat,
+          await alice.sendMessage(
+            contact: alice.contacts.single,
             body: 'held history',
-            outbound: true,
-            state: DeliveryState.relayed,
-            createdAt: DateTime.now().toUtc(),
           );
+          final message = alice
+              .messagesFor(chat)
+              .singleWhere((m) => m.body == 'held history');
           alice.queueOwnSyncForTesting(device, {
             'type': 'history_page',
             'chat': chat,
-            'messages': [jsonEncode(message.toJson())],
+            'messages': [jsonEncode(message.toJson(forSync: true))],
             'more': false,
           });
           await _waitForIroh(
