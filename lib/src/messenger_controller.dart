@@ -41654,6 +41654,7 @@ class MessengerController extends ChangeNotifier {
   // of the same identity keep the batch for the remaining linked devices.
   void _retireInboxAndSyncBatches() {
     _directInboxOwner = Object();
+    _earlySyncStates.clear();
     final timer = _seenTimer;
     _seenTimer = null;
     _seenToTell.clear();
@@ -43188,6 +43189,15 @@ class MessengerController extends ChangeNotifier {
       _noteOwnDeviceInTouch(sender, requireCurrent: true);
     }
     if (events is! List) return;
+    // A revoke and restore can leave the very same certificate installed.
+    // Require its original link lifetime, including after clock callbacks.
+    bool currentLink() {
+      final snapshot = _snapshot;
+      return _historyDispatchCurrent(me, sender, cert) &&
+          identical(snapshot, _snapshot) &&
+          _historyPeerCurrent(sender.deviceId, epoch);
+    }
+
     // Only consecutive history events run synchronously. Discard the
     // validated lookup before any other handler can await or mutate state.
     IdentityRecord? verifiedIdentity;
@@ -43213,14 +43223,7 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (event['type'] == 'settings') {
-        await _takeSharedSettings(sender, event, () {
-          // A revoke and restore can leave the very same certificate installed.
-          // Require its original link lifetime, including after clock callbacks.
-          final snapshot = _snapshot;
-          return _historyDispatchCurrent(me, sender, cert) &&
-              identical(snapshot, _snapshot) &&
-              _historyPeerCurrent(sender.deviceId, epoch);
-        });
+        await _takeSharedSettings(sender, event, currentLink);
         continue;
       }
       if (event['type'] == 'reach') {
@@ -43342,7 +43345,11 @@ class MessengerController extends ChangeNotifier {
             await _fetchFileFromOwnDevice(sender, chat, sentMessage);
           }
           changed = true;
-          switch (_earlySyncStates.remove('$chat|$id')) {
+          // Attachment preparation can outlive this link. Never take a
+          // matching receipt from a replacement account after that wait.
+          final earlyKey = '$chat|$id';
+          if (!_earlySyncStates.containsKey(earlyKey) || !currentLink()) continue;
+          switch (_earlySyncStates.remove(earlyKey)) {
             case 'read':
               _markMessagesReadThroughMessage(chat, id);
             case 'delivered':
@@ -43428,6 +43435,7 @@ class MessengerController extends ChangeNotifier {
         case 'state':
           if (id is! String || id.isEmpty || id.length > 160) continue;
           final message = _messageById(chat, id);
+          if (!currentLink()) continue;
           if (message == null) {
             // The message itself may still be on its way.
             final state = event['state'];
