@@ -55,6 +55,10 @@ class MatrixTimelineItem {
   /// (history loads newest first) never overrides it.
   int _editedAtMs = -1;
 
+  /// Changes whenever visible message content is replaced or redacted.
+  int get contentRevision => _contentRevision;
+  int _contentRevision = 0;
+
   /// Reaction key → senders.
   final Map<String, Set<String>> reactions = {};
 }
@@ -185,6 +189,7 @@ class MatrixTimeline {
           _reactions[reactionId] = (item.eventId, key, sender);
         }
       case 'm.room.redaction':
+        item._contentRevision++;
         item
           ..kind = MatrixItemKind.redacted
           ..body = ''
@@ -257,6 +262,7 @@ class MatrixTimeline {
     Map<String, dynamic> content, {
     bool sticker = false,
   }) {
+    item._contentRevision++;
     final body = content['body'];
     // Only a reply carries the quoted fallback; a message that merely
     // starts with a quote keeps it.

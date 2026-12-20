@@ -101,6 +101,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
   final _scroll = ScrollController();
   MatrixTimelineItem? _replyTo;
   MatrixTimelineItem? _editing;
+  int? _editingRevision;
+  int? _replyRevision;
+  Object? _targetRoom;
   bool _loadingOlder = false;
   bool _sending = false;
   String? _lastRead;
@@ -222,13 +225,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     if (body.isEmpty || _sending) return;
     final editing = _editing;
     final reply = _replyTo;
-    if ((editing != null && !_actionsFor(editing).contains(MessageAction.edit)) ||
-        (reply != null && !_actionsFor(reply).contains(MessageAction.reply))) {
+    if (((editing != null || reply != null) &&
+            !identical(_targetRoom, _client.roomIncarnation(widget.roomId))) ||
+        (editing != null && (!_actionsFor(editing).contains(MessageAction.edit) ||
+            editing.contentRevision != _editingRevision)) ||
+        (reply != null && (!_actionsFor(reply).contains(MessageAction.reply) ||
+            reply.contentRevision != _replyRevision))) {
       _show(l10nOf(context).uiUnavailable2C9C1F);
       return;
     }
     final draft = _composer.value;
-    final room = _client.room(widget.roomId);
+    final roomIncarnation = _client.roomIncarnation(widget.roomId);
     final timeline = _client.loadedTimeline(widget.roomId);
     final userId = _client.userId;
     setState(() => _sending = true);
@@ -239,7 +246,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         await _client.sendText(widget.roomId, body, replyTo: reply?.eventId);
       }
       if (mounted && identical(_composer.value, draft) &&
-          identical(_client.room(widget.roomId), room) &&
+          roomIncarnation != null &&
+          identical(_client.roomIncarnation(widget.roomId), roomIncarnation) &&
+          _client.room(widget.roomId) != null &&
+          !_client.room(widget.roomId)!.invited &&
           identical(_client.loadedTimeline(widget.roomId), timeline) &&
           _client.userId == userId && _client.signedIn &&
           identical(_editing, editing) && identical(_replyTo, reply)) {
@@ -247,6 +257,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         setState(() {
           _replyTo = null;
           _editing = null;
+          _editingRevision = null;
+          _replyRevision = null;
+          _targetRoom = null;
         });
       }
     } catch (error) {
@@ -285,7 +298,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     if (available.isEmpty) return;
     final bodyAtOpen = item.body;
     final kindAtOpen = item.kind;
-    final roomAtOpen = _client.room(widget.roomId);
+    final revisionAtOpen = item.contentRevision;
+    final roomAtOpen = _client.roomIncarnation(widget.roomId);
+    final timelineAtOpen = _client.loadedTimeline(widget.roomId);
+    final userAtOpen = _client.userId;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -352,8 +368,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       _ when choice.startsWith('react:') => MessageAction.react,
       _ => null,
     };
-    if (action == null || !identical(roomAtOpen, _client.room(widget.roomId)) ||
+    if (action == null || roomAtOpen == null ||
+        !identical(roomAtOpen, _client.roomIncarnation(widget.roomId)) ||
+        !identical(timelineAtOpen, _client.loadedTimeline(widget.roomId)) ||
+        _client.userId != userAtOpen ||
         item.body != bodyAtOpen || item.kind != kindAtOpen ||
+        item.contentRevision != revisionAtOpen ||
         !_actionsFor(item).contains(action)) {
       return;
     }
@@ -363,10 +383,16 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
           setState(() {
             _replyTo = item;
             _editing = null;
+            _editingRevision = null;
+            _replyRevision = item.contentRevision;
+            _targetRoom = _client.roomIncarnation(widget.roomId);
           });
         case 'edit':
           setState(() {
             _editing = item;
+            _editingRevision = item.contentRevision;
+            _replyRevision = null;
+            _targetRoom = _client.roomIncarnation(widget.roomId);
             _replyTo = null;
             _composer.text = item.body;
           });
@@ -560,6 +586,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
                       if (_editing != null) _composer.clear();
                       _replyTo = null;
                       _editing = null;
+                      _editingRevision = null;
+                      _replyRevision = null;
+                      _targetRoom = null;
                     }),
                     icon: const Icon(Icons.close),
                   ),

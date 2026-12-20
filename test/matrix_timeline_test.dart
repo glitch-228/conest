@@ -238,6 +238,15 @@ void main() {
     expect(timeline.items.single.timestamp.millisecondsSinceEpoch, -limit);
   });
 
+  test('missing message and edit dates do not consume later valid IDs', () {
+    final missingMessage = message('m', 'bad')..remove('origin_server_ts');
+    final missingEdit = edit('e', 'm', 'bad')..remove('origin_server_ts');
+    final timeline = MatrixTimeline()
+      ..appendAll([missingMessage, missingEdit, message('m', 'good')])
+      ..prependPage([edit('e', 'm', 'updated')]);
+    expect(timeline['m']!.body, 'updated');
+  });
+
   test('invalid edit clocks cannot block valid edits or redactions', () {
     final timeline = MatrixTimeline()
       ..appendAll([
