@@ -212,12 +212,14 @@ class VoiceCallService {
   int _outboundMediaFailures = 0;
   int _outgoingCallSequence = 0;
   int _pendingMediaOperations = 0;
+  bool _reopeningMedia = false;
   bool _disposed = false;
 
   /// Includes cleanup after a timed-out/ended prepare or open. Other call
   /// services must not acquire the same hardware before this becomes false.
   bool get mediaBusy =>
       _terminalTransition != null ||
+      _reopeningMedia ||
       _pendingMediaOperations > 0 ||
       (_active != null && _active!.state != VoiceCallState.ended);
   VoiceCallSession? get active => _active;
@@ -230,7 +232,7 @@ class VoiceCallService {
     if (_active != null && _active!.state != VoiceCallState.ended) {
       throw StateError('Only one voice call can be active on this device.');
     }
-    if (!media.available || canOpenMedia?.call() == false) {
+    if (_reopeningMedia || !media.available || canOpenMedia?.call() == false) {
       throw StateError('Voice calls are not available on this build yet.');
     }
     final callId =
@@ -307,7 +309,7 @@ class VoiceCallService {
         _terminalCallIds.contains(signal.callId)) {
       return false;
     }
-    if (!media.available || canOpenMedia?.call() == false) {
+    if (_reopeningMedia || !media.available || canOpenMedia?.call() == false) {
       await transport.send(
         VoiceCallSignal(
           callId: signal.callId,
@@ -422,18 +424,53 @@ class VoiceCallService {
   /// its mute and its noise suppression.
   Future<void> reopenMedia() async {
     final session = _active;
-    if (session == null ||
+    if (_disposed ||
+        _reopeningMedia ||
+        session == null ||
         session.state != VoiceCallState.connected ||
         _mediaOwnerCallId != session.callId) {
       throw StateError('No connected call to move.');
     }
-    await media.close();
-    await media.open(
-      peerDeviceId: session.peerDeviceId,
-      outgoing: session.outgoing,
-    );
-    await media.setNoiseSuppression(noiseSuppressionEnabled);
-    if (session.muted) await media.setMuted(true);
+
+    bool current() {
+      final live = _active;
+      // Waiting for fresh network audio does not retire the microphone.
+      return !_disposed &&
+          _mediaOwnerCallId == session.callId &&
+          live != null &&
+          live.callId == session.callId &&
+          live.peerDeviceId == session.peerDeviceId &&
+          live.outgoing == session.outgoing &&
+          live.startedAt == session.startedAt &&
+          (live.state == VoiceCallState.connected ||
+              live.state == VoiceCallState.reconnecting);
+    }
+
+    void requireCurrent() {
+      if (!current()) throw StateError('The call ended during audio recovery.');
+    }
+
+    _reopeningMedia = true;
+    var issuedOpen = false;
+    try {
+      await media.close();
+      requireCurrent();
+      issuedOpen = true;
+      await media.open(
+        peerDeviceId: session.peerDeviceId,
+        outgoing: session.outgoing,
+      );
+      requireCurrent();
+      await media.setNoiseSuppression(noiseSuppressionEnabled);
+      requireCurrent();
+      if (_active!.muted) await media.setMuted(true);
+      requireCurrent();
+    } finally {
+      // Hangup may have closed the device before this open finished.
+      // No new owner is safe until that late acquisition is closed too.
+      if (issuedOpen && !current()) await media.close();
+      _reopeningMedia = false;
+    }
   }
 
   Future<void> setNoiseSuppression(bool enabled) async {
