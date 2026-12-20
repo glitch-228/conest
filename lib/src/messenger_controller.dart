@@ -37893,6 +37893,11 @@ class MessengerController extends ChangeNotifier {
     _matrixTransport = MatrixTransportAdapter(
       sealer: _ControllerMatrixSealer(this),
       channel: client == null ? null : _MatrixClientCarrierChannel(client),
+      sessionOwner: client == null
+          ? null
+          : (user, device, server) => _disposed || !identical(client, _matrixClient)
+                ? null
+                : client.sessionIncarnationFor(user, device, server),
       clientFactory: (session) =>
           MatrixClient(session, http: _matrixHttpFactory?.call()),
       now: _now,

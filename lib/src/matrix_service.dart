@@ -126,6 +126,20 @@ class MatrixClientService extends ChangeNotifier {
   /// Opaque identity for one locally active session, never credentials.
   Object? get sessionIncarnation => signedIn ? _sessionIncarnation : null;
 
+  /// A carrier attachment may outlive the account behind the native client.
+  /// Only a live matching sign-in can own new sends, even during revocation.
+  Object? sessionIncarnationFor(String user, String device, Uri homeserver) {
+    final current = _session;
+    final server = current?['homeserver'];
+    if (server is! String ||
+        current?['userId'] != user ||
+        current?['deviceId'] != device ||
+        (server != homeserver.toString() && Uri.tryParse(server) != homeserver)) {
+      return null;
+    }
+    return sessionIncarnation;
+  }
+
   /// Joined rooms first by unread count, then invites.
   List<MatrixRoom> get rooms {
     final list = _rooms.values.toList()
