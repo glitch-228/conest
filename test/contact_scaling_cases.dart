@@ -309,6 +309,20 @@ void _registerContactScaling() {
           expect(controller.unreadGroupCountFor('g0'), 1);
           expect(ChatListIndex(controller).unreadGroupCount('g0'), 1);
           expect(statusReads, 0);
+          // Keep the original frame benchmark above. Exercise the header
+          // at a phone width with the larger text used in simple mode.
+          tester.view.physicalSize = const Size(360, 740);
+          tester.platformDispatcher.textScaleFactorTestValue = 1.15;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          await tester.pump();
+          expect(find.text('Direct messages'), findsOneWidget);
+          for (final icon in [
+            Icons.center_focus_strong,
+            Icons.qr_code_2,
+            Icons.settings_outlined,
+          ]) {
+            expect(find.byIcon(icon).hitTestable(), findsOneWidget);
+          }
           await tester.tap(find.byTooltip('Team 0'));
           await tester.pump();
           expect(find.text('Team 0'), findsOneWidget);

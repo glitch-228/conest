@@ -6188,13 +6188,16 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
           padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
           child: Row(
             children: [
-              Text(
-                l10nOf(context).uiDirectMessagesE7596A,
-                style: Theme.of(
-                  context,
-                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              Expanded(
+                child: Text(
+                  l10nOf(context).uiDirectMessagesE7596A,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
-              const Spacer(),
               IconButton(
                 tooltip: l10nOf(context).uiConestBeamE98B77,
                 onPressed: () => unawaited(widget.onShowBeam()),
