@@ -26,6 +26,90 @@ class _ListTheme extends ConestThemeController {
 }
 
 void _registerContactScaling() {
+  test('History digest selects newest rows before deduplicating IDs', () async {
+    final vault = _MemoryVaultStore();
+    final relay = _FakeRelayClient();
+    var now = DateTime.utc(2026, 12, 1);
+    final owner = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      nowProvider: () => now,
+    );
+    await owner.flushPendingChanges();
+    owner.dispose();
+    final me = vault._snapshot.identity!.deviceId;
+    final rows = <ChatMessage>[];
+    vault._snapshot = vault._snapshot.copyWith(
+      conversations: [
+        ConversationRecord(
+          id: 'notes',
+          peerDeviceId: me,
+          kind: ConversationKind.direct,
+          messages: rows,
+        ),
+      ],
+    );
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      createIdentity: false,
+      nowProvider: () => now,
+    );
+    addTearDown(controller.dispose);
+    ChatMessage row(String id, {DateTime? at, GroupFileManifest? file}) =>
+        ChatMessage(
+          id: id,
+          conversationId: 'notes',
+          senderDeviceId: me,
+          recipientDeviceId: me,
+          body: id,
+          outbound: true,
+          state: DeliveryState.delivered,
+          createdAt: at ?? now,
+          groupFile: file,
+        );
+    for (final n in [199, 200, 201]) {
+      now = now.add(const Duration(seconds: 21));
+      final ids = [for (var i = 1; i < n; i++) i.toString().padLeft(3, '0')];
+      rows
+        ..clear()
+        ..addAll(ids.map(row))
+        ..add(row(ids.last))
+        ..add(row('z-deleted').copyWith(deleted: true))
+        ..add(row('z-old', at: now.subtract(const Duration(days: 7))))
+        ..add(
+          row('z-poll').copyWith(
+            poll: PollDefinition(
+              id: 'poll',
+              question: 'Choose',
+              options: const ['A', 'B'],
+              mode: PollChoiceMode.single,
+              creatorDeviceId: me,
+              createdAt: now,
+            ),
+          ),
+        )
+        ..add(
+          row(
+            'z-file',
+            file: GroupFileManifest(
+              fileName: 'a.bin',
+              mimeType: 'application/octet-stream',
+              sizeBytes: 1,
+              fileHash: 'a' * 64,
+              pieceHashes: ['a' * 64],
+            ),
+          ),
+        );
+      // At 201 the duplicate newest row uses a slot before deduplication.
+      expect(controller.chatDigestsForTesting(), {
+        'saved': ChatDigest.of(ids.skip(n == 201 ? 1 : 0)),
+      });
+    }
+  });
+
   for (final n in [12, 1000]) {
     test(
       'History digest uses bounded first-record lookups for $n chats',
