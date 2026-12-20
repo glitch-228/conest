@@ -2793,7 +2793,8 @@ void registerMessengerControllerShard10() {
           aliceStopped: () => stopped,
         );
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
-        final bytes = await fileBytes();
+        final haveBefore = alice.queuedSyncForTesting('have_q', phone.identity!.deviceId);
+        final bytes = Uint8List(512 * 1024);
         await phone.sendAttachment(
           contact: phone.contacts.single,
           bytes: bytes,
@@ -2814,6 +2815,7 @@ void registerMessengerControllerShard10() {
         expect(alice.recentDebugLog.any((line) =>
             line.contains('chunk_req tx') && line.contains(id!)), isFalse);
         await alice.pollNow();
+        expect(alice.queuedSyncForTesting('have_q', phone.identity!.deviceId), haveBefore);
         await alice.flushPendingChanges();
         alice.dispose();
         stopped = true;

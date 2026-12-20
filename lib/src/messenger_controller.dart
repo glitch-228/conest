@@ -41134,7 +41134,6 @@ class MessengerController extends ChangeNotifier {
     }
     _ownAttachmentPreparations[key] = token;
     bool allowed() => current() && _ownSyncAllowsChat(chat) &&
-        _fileSyncPermission.allowed &&
         (descriptor.sizeBytes <= maxAttachmentSizeBytes ||
             _hasUsableLargeDirectTransport(_contactByDeviceId(source.deviceId)!)) &&
         (identity!.connectivity.autoDownloadPreset).allows(
