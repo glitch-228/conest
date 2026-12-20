@@ -142,6 +142,47 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
+  // The caller already excluded every ID in [held]. A deferred inbound
+  // batch needs only one copy and mutation notice for these new rows.
+  bool _appendDirectHistoryBatch(
+    String chat,
+    IdentityRecord me,
+    List<ChatMessage> held,
+    List<ChatMessage> imported,
+  ) {
+    if (_notificationsDeferredDepth <= 0 ||
+        imported.length < 2 ||
+        held.isEmpty ||
+        chat.startsWith('group:')) {
+      return false;
+    }
+    final ids = <String>{};
+    for (final message in imported) {
+      // Preserve the per-row file handoff, arrival and replacement paths.
+      if (message.attachment != null ||
+          message.receivedAt == null ||
+          !ids.add(message.id)) {
+        return false;
+      }
+    }
+    final peer = chat == 'saved' ? me.deviceId : chat;
+    final conversations = _snapshot.conversations;
+    // Match the exact slot used by _upsertMessage, even for malformed
+    // histories where a different kind also has this peer ID.
+    final index = conversations.indexWhere((c) => c.peerDeviceId == peer);
+    if (index < 0 ||
+        conversations[index].kind != ConversationKind.direct ||
+        !identical(conversations[index].messages, held)) {
+      return false;
+    }
+    final updated = List<ConversationRecord>.of(conversations);
+    updated[index] = updated[index].copyWith(messages: [...held, ...imported]);
+    _digestCache = null;
+    _snapshot = _snapshot.copyWith(conversations: updated);
+    _markConversationMutationForBatch();
+    return true;
+  }
+
   _HistoryLink? _captureHistoryPeer(DeviceCert cert) {
     if (_historyInactive) return null;
     final active = _historyPeerEpochs[cert.deviceId];

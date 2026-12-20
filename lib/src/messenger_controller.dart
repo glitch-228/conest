@@ -42817,7 +42817,8 @@ class MessengerController extends ChangeNotifier {
         message.copyWith(receivedAt: arrived.isAfter(now) ? now : arrived),
       );
     }
-    for (final message in imported) {
+    final appended = _appendDirectHistoryBatch(chat, me, held, imported);
+    for (final message in appended ? const <ChatMessage>[] : imported) {
       if (chat.startsWith('group:')) {
         _upsertGroupMessage(chat.substring(6), message);
       } else {
