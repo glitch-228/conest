@@ -2233,6 +2233,171 @@ void registerMessengerControllerShard10() {
         expect(alice.queuedSyncEventsForTesting('history_page', id).where((e) => e['chat'] == chat), isEmpty);
       });
 
+      for (final change in [
+        'finish', 'advance', 'new run', 'expiry', 'pause', 'category',
+        'revoke', 'reset', 'dispose',
+      ]) {
+        test('owned history wait respects $change', () async {
+          var stopped = false;
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(
+            aliceStopped: () => stopped,
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final direct = bob.identity!.deviceId;
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          alice.forgetHistoryAsksForTesting();
+          alice.askHistoryForTesting(peer);
+          final next = <void Function()>[];
+          alice.historyWaitTimerForTesting = (delay, callback) {
+            expect(delay, const Duration(hours: 1));
+            final timer = Timer(delay, callback);
+            next.add(() {
+              timer.cancel();
+              // Even a retired callback must not consume a newer owner.
+              callback();
+            });
+            return timer;
+          };
+          final at = alice.identity!.createdAt.toUtc().toIso8601String();
+          Map<String, String> cursor(String chat) => {'at': at, 'id': 'probe-$chat'};
+          Map<String, Object?> page(String chat) => {
+            'type': 'history_page', 'chat': chat, 'messages': [],
+            'more': true, 'cursor': cursor(chat),
+          };
+          final wait = {
+            'type': 'history_wait', 'seconds': 3600, 'chats': [
+              for (final chat in ['saved', direct])
+                {'chat': chat, 'cursor': cursor(chat)},
+            ],
+          };
+          await phone.sendAccountSyncBatchForTesting(me, [
+            page('saved'), page(direct),
+            // Neither a mismatched echo nor a duplicate can own another timer.
+            {'type': 'history_wait', 'seconds': 10, 'chats': [
+              {'chat': direct, 'cursor': cursor('wrong')},
+            ]},
+            wait, {...wait, 'seconds': 12},
+            if (change == 'finish')
+              {'type': 'history_page', 'chat': 'saved', 'messages': [], 'more': false},
+            if (change == 'advance')
+              {...page('saved'), 'cursor': {'at': at, 'id': 'older'}},
+            {'type': 'reach', 'heard': {'wait-ready': 123}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['wait-ready'] == 123;
+          }, reason: 'wait bundle not processed');
+          expect(next, hasLength(1));
+          final superseded = change == 'finish' || change == 'advance';
+          expect(alice.pendingHistoryWaitsForTesting, superseded ? 1 : 2);
+          int requests(String chat) => alice.queuedSyncEventsForTesting('history_req', peer)
+              .expand((e) => e['chats'] as List)
+              .where((item) => item['chat'] == chat && item['cursor']?['at'] == at &&
+                  item['cursor']?['id'] == cursor(chat)['id']).length;
+          await _waitForIroh(() => requests('saved') == 1 && requests(direct) == 1,
+              reason: 'missing cursor control');
+          if (change == 'expiry') {
+            final initial = alice.historyAsksForTesting;
+            for (var i = 0; i < 3; i++) {
+              advance(const Duration(minutes: 3));
+              alice.expireHistoryAsksForTesting(peer);
+            }
+            expect(alice.historyAsksForTesting - initial, 4);
+            expect(alice.ownSyncStatus().peers.single.asked, 0);
+            expect(alice.pendingHistoryWaitsForTesting, 2);
+            await _waitForIroh(() => requests('saved') == 3 && requests(direct) == 3,
+                reason: 'ordinary attempts must remain bounded at three');
+            advance(const Duration(minutes: 51));
+          } else if (change == 'new run') {
+            alice.askHistoryForTesting(peer);
+          } else if (change == 'pause') {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          } else if (change == 'category') {
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off));
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          } else if (change == 'revoke') {
+            final cert = alice.accountDevices!.deviceFor(peer)!;
+            await alice.revokeAccountDevice(peer);
+            await expectLater(alice.addAccountDevice(
+              deviceId: peer,
+              encryptionKeyBase64: cert.encryptionKeyBase64,
+              signingKeyBase64: cert.signingKeyBase64,
+              irohEndpointId: cert.irohEndpointId,
+              name: cert.name,
+              proofSignatureBase64: cert.proofSignatureBase64,
+            ), throwsStateError);
+          } else if (change == 'reset') {
+            await alice.resetIdentity();
+          } else if (change == 'dispose') {
+            alice.dispose();
+            stopped = true;
+          }
+          final retired = ['new run', 'revoke', 'reset', 'dispose'].contains(change);
+          if (retired) expect(alice.pendingHistoryWaitsForTesting, 0);
+          final savedBefore = requests('saved');
+          final directBefore = requests(direct);
+          next.single();
+          next.single();
+          expect(alice.pendingHistoryWaitsForTesting, 0);
+          if (!retired) {
+            await _waitForIroh(() => requests(direct) > directBefore,
+                reason: 'active cursor was not retried');
+          }
+          if (change == 'new run' || !retired) await queueBarrier(alice, peer);
+          expect(requests(direct), directBefore + (retired ? 0 : 1));
+          expect(requests('saved'), savedBefore + (retired || superseded || change == 'category' ? 0 : 1));
+          if (change == 'pause') {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+            expect(requests(direct), directBefore + 1);
+          }
+        });
+      }
+
+      test('owned history wait cap preserves ordinary progress', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final me = alice.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        final chats = ['saved', bob.identity!.deviceId];
+        for (var i = 0; i < 7; i++) {
+          final group = await alice.createGroup(
+            title: 'Group $i',
+            members: [alice.contacts.single],
+          );
+          chats.add('group:${group.groupId}');
+        }
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        alice.forgetHistoryAsksForTesting();
+        alice.askHistoryForTesting(peer);
+        for (var turn = 1; turn <= 3; turn++) {
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {'type': 'history_wait', 'seconds': 3600, 'chats': [
+              for (final chat in chats) {'chat': chat},
+            ]},
+            {'type': 'reach', 'heard': {'cap': turn}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['cap'] == turn;
+          }, reason: 'cap request not processed');
+          expect(alice.pendingHistoryWaitsForTesting, min(8, turn * 4));
+          final initial = alice.historyAsksForTesting;
+          final active = turn == 3 ? 1 : 4;
+          expect(alice.ownSyncStatus().peers.single.asked, active);
+          for (var i = 0; i < 3; i++) {
+            advance(const Duration(minutes: 3));
+            alice.expireHistoryAsksForTesting(peer);
+            if (i == 0) expect(alice.historyAsksForTesting - initial, active);
+          }
+        }
+        expect(alice.pendingHistoryWaitsForTesting, 8);
+        expect(alice.ownSyncStatus().peers.single.asked, 0);
+        alice.askHistoryForTesting(peer);
+        expect(alice.pendingHistoryWaitsForTesting, 0);
+      });
+
       test('paced history page preserves cursor on bounded pause refusal', () async {
         final (alice, _, phone, network, relay, _) = await linkedPair();
         final aliceId = alice.identity!.deviceId;

@@ -12241,6 +12241,7 @@ class MessengerController extends ChangeNotifier {
       _withdrawQueuedSettings();
     }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
+    _cancelHistoryWaits(disallowedOnly: true);
     _refreshOwnInboundPolicy();
     if (tellSettings) _tellSharedSettings(prefs);
     if (resumed) _resumeOwnDeviceSync();
@@ -12895,6 +12896,7 @@ class MessengerController extends ChangeNotifier {
     _parkedOwnSync.clear();
     _clearOwnServing();
     _cancelHistoryPages();
+    _cancelHistoryWaits();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
     _recentControls.clear();
@@ -39923,6 +39925,7 @@ class MessengerController extends ChangeNotifier {
           list.revoked.containsKey(device.deviceId)) {
         _clearOwnServing(deviceId: device.deviceId);
         _cancelHistoryPages(deviceId: device.deviceId);
+        _cancelHistoryWaits(deviceId: device.deviceId);
       }
     }
     final contacts = <ContactRecord>[
@@ -40871,6 +40874,7 @@ class MessengerController extends ChangeNotifier {
   /// Forgets what history was asked for, as a restart does.
   @visibleForTesting
   void forgetHistoryAsksForTesting() {
+    _cancelHistoryWaits();
     _historyQueue.clear();
     _historyAsked.clear();
     _historyAskedAt.clear();
@@ -41672,6 +41676,20 @@ class MessengerController extends ChangeNotifier {
   /// chat that never answers is given up, so the others go on.
   final Map<String, Map<String, (DateTime, Object?, int)>> _historyAskedAt = {};
   final Map<String, Timer> _historyTimers = {};
+  final Map<(String, String), Timer> _historyWaits = {};
+
+  @visibleForTesting
+  int get pendingHistoryWaitsForTesting => _historyWaits.length;
+
+  @visibleForTesting
+  Timer Function(Duration, void Function())? historyWaitTimerForTesting;
+
+  @visibleForTesting
+  void expireHistoryAsksForTesting(String deviceId) {
+    _historyTimers.remove(deviceId)?.cancel();
+    _checkHistoryAsks(deviceId);
+  }
+
   @visibleForTesting
   static Duration historyAskTimeout = const Duration(minutes: 3);
   @visibleForTesting
@@ -41703,6 +41721,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Asks [deviceId] for the recent history of every chat shown here.
   void _requestHistoryFrom(String deviceId) {
+    _cancelHistoryWaits(deviceId: deviceId);
     _historyQueue[deviceId] = _historyChats;
     _historyAsked[deviceId] = {};
     _pumpHistory(deviceId);
@@ -41719,6 +41738,7 @@ class MessengerController extends ChangeNotifier {
         queue.removeWhere((pending) => !_ownSyncAllowsHistory(pending));
         continue;
       }
+      _cancelHistoryWait(deviceId, chat);
       asked.add(chat);
       _askHistory(deviceId, chat);
     }
@@ -41912,37 +41932,6 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  /// [deviceId] serves no more pages this hour: these are asked again
-  /// when it says.
-  void _historyWait(String deviceId, Map<String, dynamic> event) {
-    final chats = event['chats'];
-    final seconds = event['seconds'];
-    if (chats is! List || seconds is! int) return;
-    final asked = _historyAsked[deviceId];
-    if (asked == null) return;
-    final again = [
-      for (final item in chats.take(32))
-        if (item is Map &&
-            item['chat'] is String &&
-            _ownSyncAllowsHistory(item['chat'] as String) &&
-            asked.contains(item['chat']))
-          item,
-    ];
-    if (again.isEmpty) return;
-    Timer(Duration(seconds: seconds.clamp(10, 3600)), () {
-      if (_disposed) return;
-      final stillAllowed = [
-        for (final item in again)
-          if (_ownSyncAllowsHistory(item['chat'] as String)) item,
-      ];
-      if (stillAllowed.isEmpty) return;
-      _syncToOwnDevices({
-        'type': 'history_req',
-        'chats': stillAllowed,
-      }, only: deviceId);
-    });
-  }
-
   @visibleForTesting
   bool importHistoryPageForTesting(
     String fromDeviceId,
@@ -41997,6 +41986,7 @@ class MessengerController extends ChangeNotifier {
     final chat = event['chat'];
     final raw = event['messages'];
     if (chat is String && !_ownSyncAllowsHistory(chat)) {
+      _cancelHistoryWait(sender.deviceId, chat);
       _historyAsked[sender.deviceId]?.remove(chat);
       _historyAskedAt[sender.deviceId]?.remove(chat);
       _historyQueue[sender.deviceId]?.removeWhere((item) => item == chat);
@@ -42022,6 +42012,7 @@ class MessengerController extends ChangeNotifier {
     }
     final held = _historyMessages(chat);
     if (held == null) {
+      _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
       _pumpHistory(sender.deviceId);
       return false;
@@ -42090,8 +42081,13 @@ class MessengerController extends ChangeNotifier {
     final limit = chat == 'saved' ? _historyMaxSaved : _historyMaxPerChat;
     final cursor = event['cursor'];
     if (event['more'] == true && cursor is Map && taken < limit) {
+      final previous = _historyAskedAt[sender.deviceId]?[chat]?.$2;
+      if (!_sameHistoryCursor(previous, cursor)) {
+        _cancelHistoryWait(sender.deviceId, chat);
+      }
       _askHistory(sender.deviceId, chat, cursor: cursor);
     } else {
+      _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
       _historyAskedAt[sender.deviceId]?.remove(chat);
       _pumpHistory(sender.deviceId);
@@ -42208,7 +42204,7 @@ class MessengerController extends ChangeNotifier {
             if (_importHistoryPage(sender, event)) changed = true;
             continue;
           case 'history_wait':
-            _historyWait(sender.deviceId, event);
+            _historyWait(sender, event);
             continue;
           case 'group_state':
             if (_applyMirroredGroupState(sender, event['group'])) {
@@ -45087,6 +45083,7 @@ class MessengerController extends ChangeNotifier {
     _clearGroupAccountState();
     _clearOwnServing();
     _cancelHistoryPages();
+    _cancelHistoryWaits();
     _sendingSync.clear();
     _recentControls.clear();
     final receipts = _receiptDiagnostics;
