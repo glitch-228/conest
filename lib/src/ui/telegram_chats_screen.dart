@@ -236,6 +236,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool _busy = false;
   final _scroll = ScrollController();
   final _viewportKey = GlobalKey();
+  final _stoppingDownloads = <int>{};
+  final _stopCount = ValueNotifier<int>(0);
   final _newestKey = GlobalKey();
   late final _service = widget.controller.telegram;
   late final TelegramClient? _opened;
@@ -319,6 +321,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final client = _client;
     _retired = true;
     if (client != null) unawaited(client.closeChat(widget.chatId));
+    _stopCount.dispose();
     _scroll.dispose();
     _text.dispose();
     super.dispose();
@@ -702,6 +705,37 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
   }
 
+  Future<void> _stopDownload(
+    TelegramClient client,
+    TgChat chat,
+    TgMessage message,
+    TgFile transfer,
+  ) async {
+    bool current() =>
+        mounted &&
+        widget.canaryFeatures &&
+        identical(_client, client) &&
+        _visible &&
+        identical(client.chats[widget.chatId], chat) &&
+        identical(client.visibleMessage(widget.chatId, message.id), message) &&
+        identical(client.files[transfer.id], transfer) &&
+        message.content.file?.id == transfer.id &&
+        transfer.downloading &&
+        !transfer.downloaded;
+    if (!current() || !_stoppingDownloads.add(transfer.id)) return;
+    _stopCount.value = _stoppingDownloads.length;
+    try {
+      // TDLib cancels by file ID. Wait for updateFile to change the display
+      // on every message that references this same transfer.
+      await client.cancelDownload(transfer);
+    } catch (error) {
+      if (current()) _toast(error);
+    } finally {
+      _stoppingDownloads.remove(transfer.id);
+      if (mounted) _stopCount.value = _stoppingDownloads.length;
+    }
+  }
+
   Widget _content(TgMessage message, ThemeData theme) {
     final l10n = l10nOf(context);
     final content = message.content;
@@ -718,6 +752,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
       );
     }
     final file = content.file;
+    final transfer =
+        widget.canaryFeatures &&
+            file != null &&
+            file.id > 0 &&
+            file.downloading &&
+            !file.downloaded
+        ? client.files[file.id]
+        : null;
+    final chat = transfer == null ? null : client.chats[widget.chatId];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -763,6 +806,20 @@ class _TelegramChatScreenState extends State<_ChatSession>
         else if (content.kind != TgContentKind.text &&
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
+        if (chat != null &&
+            transfer != null &&
+            transfer.downloading &&
+            !transfer.downloaded)
+          ValueListenableBuilder<int>(
+            valueListenable: _stopCount,
+            builder: (context, _, _) => TextButton(
+              key: ValueKey('telegram-stop-${message.id}'),
+              onPressed: _stoppingDownloads.contains(transfer.id)
+                  ? null
+                  : () => _stopDownload(client, chat, message, transfer),
+              child: Text(l10n.telegramStopDownload),
+            ),
+          ),
         if (content.text.isNotEmpty) SelectableText(content.text),
         if (_translated[content] case final translation?
             when translation.editedAt == message.editedAt)

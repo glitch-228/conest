@@ -6171,6 +6171,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramDeleteForMe => 'Delete for me';
 
   @override
+  String get telegramStopDownload => 'Stop this download in all chats';
+
+  @override
   String get telegramDownload => 'Download';
 
   @override

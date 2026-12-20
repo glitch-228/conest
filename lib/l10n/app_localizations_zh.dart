@@ -5907,6 +5907,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramDeleteForMe => '仅为我删除';
 
   @override
+  String get telegramStopDownload => '停止在所有聊天中下载此文件';
+
+  @override
   String get telegramDownload => '下载';
 
   @override

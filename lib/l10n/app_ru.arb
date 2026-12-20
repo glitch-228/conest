@@ -1625,6 +1625,7 @@
   "telegramExport": "Экспортировать загруженные сообщения",
   "telegramDeleteForAll": "Удалить у всех",
   "telegramDeleteForMe": "Удалить у меня",
+  "telegramStopDownload": "Остановить загрузку этого файла во всех чатах",
   "telegramDownload": "Скачать",
   "telegramOpenSponsored": "Открыть ссылку",
   "telegramHiddenWords": "Скрывать сообщения с этими словами (по одному в строке)",

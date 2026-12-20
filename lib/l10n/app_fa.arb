@@ -1625,6 +1625,7 @@
   "telegramExport": "صادر کردن پیام‌های بارگذاری‌شده",
   "telegramDeleteForAll": "حذف برای همه",
   "telegramDeleteForMe": "حذف برای من",
+  "telegramStopDownload": "توقف دانلود این فایل در همهٔ گفتگوها",
   "telegramDownload": "دانلود",
   "telegramOpenSponsored": "باز کردن پیوند",
   "telegramHiddenWords": "پنهان کردن پیام‌های دارای این واژه‌ها (هر خط یکی)",

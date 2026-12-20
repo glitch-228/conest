@@ -17,6 +17,7 @@ class _HeldChatEngine extends FakeTdEngine {
   String? hold;
   bool malformedHistory = false;
   bool refuseReads = false;
+  bool refuseStop = false;
   bool refuseAttachments = false;
   final entered = Completer<void>();
   final released = Completer<void>();
@@ -35,6 +36,9 @@ class _HeldChatEngine extends FakeTdEngine {
     if (request['@type'] == hold && !entered.isCompleted) {
       entered.complete();
       await released.future;
+    }
+    if (refuseStop && request['@type'] == 'cancelDownloadFile') {
+      throw StateError('download stop refused');
     }
     if (refuseReads && request['@type'] == 'viewMessages') {
       throw StateError('read refused');
@@ -744,6 +748,182 @@ void _telegramControllerTests() {
       await tester.pumpAndSettle();
       return (controller, engine);
     }
+
+    Future<_HeldChatEngine> openDownload(
+      WidgetTester tester, {
+      required bool canary,
+    }) async {
+      final (_, engine) = await openFixture(
+        tester,
+        canary: canary,
+        rows: [
+          for (final id in [101, 102])
+            FakeTdEngine.message(
+              id: id,
+              chatId: 10,
+              text: '',
+              content: {
+                '@type': 'messageDocument',
+                'document': {
+                  'file_name': 'example.pdf',
+                  'document': {'id': 77, 'size': 100, 'local': {}},
+                },
+              },
+            ),
+        ],
+      );
+      engine.downloadsFinish = Completer<void>();
+      await tester.tap(find.byKey(const ValueKey('telegram-download-102')));
+      await tester.pumpAndSettle();
+      expect(engine.count('downloadFile'), 1);
+      expect(engine.count('cancelDownloadFile'), 0);
+      return engine;
+    }
+
+    testWidgets('Telegram stable offers no canary download stop action', (
+      tester,
+    ) async {
+      final engine = await openDownload(tester, canary: false);
+      expect(find.byKey(const ValueKey('telegram-stop-102')), findsNothing);
+      engine.downloadsFinish.complete();
+      await tester.pumpAndSettle();
+      expect(engine.count('cancelDownloadFile'), 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+      'Telegram canary stops one shared download and waits for TDLib',
+      (tester) async {
+        final engine = await openDownload(tester, canary: true);
+        final stop = find.byKey(const ValueKey('telegram-stop-102'));
+        final duplicate = find.byKey(const ValueKey('telegram-stop-101'));
+        expect(stop, findsOneWidget);
+        expect(duplicate, findsOneWidget);
+        expect(find.text('Stop this download in all chats'), findsNWidgets(2));
+        engine.hold = 'cancelDownloadFile';
+        final prior = tester.widget<TextButton>(duplicate).onPressed!;
+        await tester.tap(stop);
+        await tester.pump();
+        expect(tester.widget<TextButton>(stop).onPressed, isNull);
+        expect(tester.widget<TextButton>(duplicate).onPressed, isNull);
+        prior();
+        await tester.pump();
+        final request = engine.requests.singleWhere(
+          (r) => r['@type'] == 'cancelDownloadFile',
+        );
+        expect(request['file_id'], 77);
+        expect(request['only_if_pending'], isFalse);
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(stop, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('telegram-download-102')),
+          findsNothing,
+        );
+        engine.emit({
+          '@type': 'updateFile',
+          'file': {
+            'id': 77,
+            'size': 100,
+            'local': {'is_downloading_active': false},
+          },
+        });
+        await tester.pumpAndSettle();
+        expect(stop, findsNothing);
+        expect(duplicate, findsNothing);
+        expect(
+          find.byKey(const ValueKey('telegram-download-102')),
+          findsOneWidget,
+        );
+        expect(engine.count('cancelDownloadFile'), 1);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Telegram canary ignores stale download stop after completion',
+      (tester) async {
+        final engine = await openDownload(tester, canary: true);
+        final stop = find.byKey(const ValueKey('telegram-stop-102'));
+        final stale = tester.widget<TextButton>(stop).onPressed!;
+        engine.downloadsFinish.complete();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('telegram-open-102')), findsOneWidget);
+        stale();
+        await tester.pump();
+        expect(engine.count('cancelDownloadFile'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    for (final scenario in [
+      'closed',
+      'covered',
+      'chat',
+      'deleted',
+      'disposed',
+    ]) {
+      testWidgets('Telegram canary rejects stale download stop ($scenario)', (
+        tester,
+      ) async {
+        final engine = await openDownload(tester, canary: true);
+        final stop = find.byKey(const ValueKey('telegram-stop-102'));
+        final stale = tester.widget<TextButton>(stop).onPressed!;
+        switch (scenario) {
+          case 'closed':
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateClosed'},
+            });
+          case 'covered':
+            unawaited(
+              showDialog<void>(
+                context: tester.element(stop),
+                builder: (_) => const AlertDialog(title: Text('Dialog')),
+              ),
+            );
+          case 'chat':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'Replacement'),
+            });
+          case 'deleted':
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': 10,
+              'message_ids': [102],
+              'is_permanent': true,
+              'from_cache': false,
+            });
+          case 'disposed':
+            await tester.pumpWidget(const SizedBox.shrink());
+        }
+        await tester.pumpAndSettle();
+        stale();
+        await tester.pump();
+        expect(engine.count('cancelDownloadFile'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets(
+      'Telegram canary keeps the download active after cancellation fails',
+      (tester) async {
+        final engine = await openDownload(tester, canary: true);
+        final stop = find.byKey(const ValueKey('telegram-stop-102'));
+        engine.refuseStop = true;
+        await tester.tap(stop);
+        await tester.pumpAndSettle();
+        expect(engine.count('cancelDownloadFile'), 1);
+        expect(stop, findsOneWidget);
+        expect(find.byType(SnackBar), findsOneWidget);
+        engine.refuseStop = false;
+        await tester.tap(stop);
+        await tester.pumpAndSettle();
+        expect(engine.count('cancelDownloadFile'), 2);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     for (final held in [
       'openChat',

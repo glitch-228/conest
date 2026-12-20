@@ -6299,6 +6299,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramDeleteForMe => 'Удалить у меня';
 
   @override
+  String get telegramStopDownload =>
+      'Остановить загрузку этого файла во всех чатах';
+
+  @override
   String get telegramDownload => 'Скачать';
 
   @override

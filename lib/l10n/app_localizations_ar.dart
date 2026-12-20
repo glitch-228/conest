@@ -6297,6 +6297,9 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramDeleteForMe => 'حذف لدي فقط';
 
   @override
+  String get telegramStopDownload => 'إيقاف تنزيل هذا الملف في كل المحادثات';
+
+  @override
   String get telegramDownload => 'تنزيل';
 
   @override

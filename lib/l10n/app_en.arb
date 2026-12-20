@@ -9137,6 +9137,10 @@
   "@telegramDeleteForMe": {
     "description": "Telegram client: delete a message only here."
   },
+  "telegramStopDownload": "Stop this download in all chats",
+  "@telegramStopDownload": {
+    "description": "Stops one Telegram file download shared across chats on this device."
+  },
   "telegramDownload": "Download",
   "@telegramDownload": {
     "description": "Telegram client: download a file."

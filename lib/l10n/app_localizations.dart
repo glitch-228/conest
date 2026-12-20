@@ -9929,6 +9929,12 @@ abstract class AppLocalizations {
   /// **'Delete for me'**
   String get telegramDeleteForMe;
 
+  /// Stops one Telegram file download shared across chats on this device.
+  ///
+  /// In en, this message translates to:
+  /// **'Stop this download in all chats'**
+  String get telegramStopDownload;
+
   /// Telegram client: download a file.
   ///
   /// In en, this message translates to:

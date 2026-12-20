@@ -6162,6 +6162,9 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramDeleteForMe => 'Hapus untuk saya';
 
   @override
+  String get telegramStopDownload => 'Hentikan unduhan ini di semua obrolan';
+
+  @override
   String get telegramDownload => 'Unduh';
 
   @override

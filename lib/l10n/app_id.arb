@@ -1625,6 +1625,7 @@
   "telegramExport": "Ekspor pesan yang dimuat",
   "telegramDeleteForAll": "Hapus untuk semua",
   "telegramDeleteForMe": "Hapus untuk saya",
+  "telegramStopDownload": "Hentikan unduhan ini di semua obrolan",
   "telegramDownload": "Unduh",
   "telegramOpenSponsored": "Buka tautan",
   "telegramHiddenWords": "Sembunyikan pesan yang berisi kata ini (satu per baris)",

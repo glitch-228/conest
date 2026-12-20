@@ -1625,6 +1625,7 @@
   "telegramExport": "导出已加载的消息",
   "telegramDeleteForAll": "为所有人删除",
   "telegramDeleteForMe": "仅为我删除",
+  "telegramStopDownload": "停止在所有聊天中下载此文件",
   "telegramDownload": "下载",
   "telegramOpenSponsored": "打开链接",
   "telegramHiddenWords": "隐藏包含这些词的消息（每行一个）",

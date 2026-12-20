@@ -1625,6 +1625,7 @@
   "telegramExport": "تصدير الرسائل المحمّلة",
   "telegramDeleteForAll": "حذف للجميع",
   "telegramDeleteForMe": "حذف لدي فقط",
+  "telegramStopDownload": "إيقاف تنزيل هذا الملف في كل المحادثات",
   "telegramDownload": "تنزيل",
   "telegramOpenSponsored": "فتح الرابط",
   "telegramHiddenWords": "إخفاء الرسائل التي تحتوي هذه الكلمات (كلمة في كل سطر)",
