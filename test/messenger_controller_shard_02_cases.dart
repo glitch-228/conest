@@ -1,12 +1,47 @@
 part of 'messenger_controller_test.dart';
 
+class _HeldResetBridge extends _RecordingPlatformBridge {
+  Completer<void>? started;
+  Completer<void>? release;
+
+  @override
+  Future<void> setAndroidBackgroundRuntimeEnabled(
+    bool enabled, {
+    bool callsEnabled = false,
+    bool persist = true,
+  }) async {
+    if (!enabled && release != null) {
+      if (started?.isCompleted == false) started!.complete();
+      await release!.future;
+    }
+  }
+}
+
+class _HeldLoadVault extends _DelayedVaultStore {
+  Completer<void>? loadStarted;
+  Completer<void>? loadRelease;
+
+  @override
+  Future<VaultSnapshot> load() async {
+    final old = await super.load();
+    final release = loadRelease;
+    if (release != null) {
+      loadRelease = null;
+      loadStarted?.complete();
+      await release.future;
+    }
+    return old;
+  }
+}
+
 void registerMessengerControllerShard02() {
   _cableLinkControllerTests();
   group('contact recovery', () {
     late _FakeRelayClient relay;
     late MessengerController alice;
     late MessengerController bob;
-    late _DelayedVaultStore bobVault;
+    late _HeldLoadVault bobVault;
+    late _HeldResetBridge bobBridge;
     // Envelopes from Bob to Alice vanish while this says so.
     var dropBobToAlice = (RelayEnvelope envelope) => false;
     var dropAliceToBob = (RelayEnvelope envelope) => false;
@@ -28,11 +63,13 @@ void registerMessengerControllerShard02() {
         },
       );
       alice = await _createController(relayClient: relay, displayName: 'Alice');
-      bobVault = _DelayedVaultStore();
+      bobVault = _HeldLoadVault();
+      bobBridge = _HeldResetBridge();
       bob = await _createController(
         relayClient: relay,
         displayName: 'Bob',
         vaultStore: bobVault,
+        platformBridge: bobBridge,
       );
     });
     tearDown(() {
@@ -89,6 +126,85 @@ void registerMessengerControllerShard02() {
         bob.pendingContactRequests.where((entry) => entry.id == request.id),
         isEmpty,
       );
+    });
+
+    test(
+      'reset retires approvals before the old identity is cleared',
+      () async {
+        await add(alice, bob);
+        final request = await requestAt(bob, alice);
+        final started = bobBridge.started = Completer<void>();
+        final release = bobBridge.release = Completer<void>();
+        final reset = bob.resetIdentity();
+        await started.future.timeout(const Duration(seconds: 1));
+        expect(bob.identity, isNotNull);
+      await bob.initialize();
+      await expectLater(bob.createIdentity(displayName: 'too early'), throwsStateError);
+        await expectLater(
+          bob.approvePendingContactRequest(request.id),
+          throwsStateError,
+        );
+        expect(contactOf(bob, alice), isNull);
+        release.complete();
+        await reset;
+      },
+    );
+
+    test('reset retires an approval already verifying', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      final started = bobBridge.started = Completer<void>();
+      final release = bobBridge.release = Completer<void>();
+      final approval = expectLater(
+        bob.approvePendingContactRequest(request.id),
+        throwsStateError,
+      );
+      final reset = bob.resetIdentity();
+      await started.future.timeout(const Duration(seconds: 1));
+      await approval;
+      expect(contactOf(bob, alice), isNull);
+      release.complete();
+      await reset;
+    });
+
+    test('a held old vault load cannot restore an erased identity', () async {
+      final started = bobVault.loadStarted = Completer<void>();
+      final release = bobVault.loadRelease = Completer<void>();
+      final loading = bob.initialize();
+      await started.future.timeout(const Duration(seconds: 1));
+      await bob.resetIdentity();
+      expect(bob.identity, isNull);
+      release.complete();
+      await loading;
+      expect(bob.identity, isNull);
+    });
+
+    test('a restored profile can approve its current request', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      bob.dispose();
+      await bobVault.closeGroupHistory();
+      bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        vaultStore: bobVault,
+        platformBridge: bobBridge,
+        createIdentity: false,
+      );
+      await bob.approvePendingContactRequest(request.id);
+      expect(contactOf(bob, alice), isNotNull);
+    });
+
+    test('a new profile can approve after reset', () async {
+      await bob.resetIdentity();
+      await bob.createIdentity(
+        displayName: 'Bob new',
+        internetRelayHost: 'relay.test',
+      );
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      await bob.approvePendingContactRequest(request.id);
+      expect(contactOf(bob, alice), isNotNull);
     });
 
     test(

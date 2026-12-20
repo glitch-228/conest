@@ -1057,6 +1057,9 @@ class MessengerController extends ChangeNotifier {
   Object? _relayOwner;
   Object _listenerIntent = Object();
   Object? _portPreference;
+  Object? _contactApprovalOwner;
+  Object _contactApprovalGeneration = Object();
+  int _contactApprovalResets = 0;
   GroupCallService? _groupCallService;
   StreamSubscription<void>? _groupCallChanges;
   Future<void>? _groupCallTeardown;
@@ -5163,8 +5166,14 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
+    if (_disposed || _contactApprovalResets != 0) return;
+    final approvalGeneration = _contactApprovalGeneration = Object();
+    _contactApprovalOwner = null;
+    var initialized = false;
     try {
-      _snapshot = await _vaultStore.load();
+      final restored = await _vaultStore.load();
+      if (_disposed || !identical(approvalGeneration, _contactApprovalGeneration)) return;
+      _snapshot = restored;
       _relayOwner = identity == null ? null : Object();
       _loadGroupAccountState();
       _networkHistory = NetworkHistory.fromJson(_snapshot.networkHistory);
@@ -5266,12 +5275,18 @@ class MessengerController extends ChangeNotifier {
       if (_snapshot.identity != null && conestActive) {
         await _startConestRuntime();
       }
+      initialized = true;
     } catch (error) {
-      _statusMessage = 'Vault unlock failed: $error';
+      if (!_disposed && identical(approvalGeneration, _contactApprovalGeneration)) {
+        _statusMessage = 'Vault unlock failed: $error';
+      }
     } finally {
-      _ready = true;
-      notifyListeners();
-      unawaited(_runNotificationActionsFromBeforeStart());
+      if (!_disposed && identical(approvalGeneration, _contactApprovalGeneration)) {
+        _contactApprovalOwner = initialized && identity != null ? Object() : null;
+        _ready = true;
+        notifyListeners();
+        unawaited(_runNotificationActionsFromBeforeStart());
+      }
     }
   }
 
@@ -13089,6 +13104,9 @@ class MessengerController extends ChangeNotifier {
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
     _relayOwner = null;
     _portPreference = null;
+    _contactApprovalGeneration = Object();
+    _contactApprovalResets++;
+    _contactApprovalOwner = null;
     _ownAttachmentPreparations.clear();
     _debugFileTimings.clear();
     envelopeStageTimings.clear();
@@ -13165,6 +13183,7 @@ class MessengerController extends ChangeNotifier {
     }
     await _vaultStore.clear();
     _snapshot = VaultSnapshot.empty();
+    _contactApprovalResets--;
     unawaited(_voiceCallChanges?.cancel());
     _voiceCallChanges = null;
     _voiceCallSoundCues.reset();
@@ -13249,6 +13268,11 @@ class MessengerController extends ChangeNotifier {
     int localRelayPort = defaultRelayPort,
     bool detectRelayProtocols = false,
   }) async {
+    if (_disposed || _contactApprovalResets != 0) {
+      throw StateError('Identity creation was superseded.');
+    }
+    final approvalGeneration = _contactApprovalGeneration = Object();
+    _contactApprovalOwner = null;
     final algorithm = X25519();
     final keyPair = await algorithm.newKeyPair();
     final keyPairData = await keyPair.extract();
@@ -13306,6 +13330,12 @@ class MessengerController extends ChangeNotifier {
         : created.copyWith(
             connectivity: created.connectivity.copyWith(energyBudget: power),
           );
+    if (_disposed || _contactApprovalResets != 0 ||
+        !identical(approvalGeneration, _contactApprovalGeneration)) {
+      throw StateError('Identity creation was superseded.');
+    }
+    _contactApprovalGeneration = Object();
+    _contactApprovalOwner = Object();
     _relayOwner = Object();
     _snapshot = _snapshot.copyWith(identity: withPower, userModeChosen: false);
     // A new device has told nobody anything yet; every later exchange
@@ -14107,6 +14137,10 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Contact request is no longer available.');
     }
     final owner = _requireIdentity();
+    final approvalOwner = _contactApprovalOwner;
+    if (_disposed || approvalOwner == null) {
+      throw StateError('Contact request is no longer available.');
+    }
     final invite = ContactInvite.decodePayload(request.invitePayload);
     if (invite.deviceId != request.senderDeviceId ||
         invite.accountId != request.senderAccountId) {
@@ -14131,16 +14165,18 @@ class MessengerController extends ChangeNotifier {
       // reading it, and their answer accepts them here).
       _dropPendingRequestsFrom(invite.deviceId);
       await _saveSnapshotSilently(notify: true);
-      if (!_disposed && identical(identity, owner) &&
+      if (!_disposed &&
+          identical(_contactApprovalOwner, approvalOwner) &&
+          identical(identity, owner) &&
           identical(_contactByDeviceId(invite.deviceId), asked) &&
           !_snapshot.pendingContactRequests.any((item) => item.id == request.id)) {
         unawaited(
-        _sendReciprocalContactExchange(
-          asked,
-          recipientKnowsIdentity: true,
-          pairingRequestId: request.id,
-          pairingResponse: 'accepted',
-        ).catchError((Object _) => false),
+          _sendReciprocalContactExchange(
+            asked,
+            recipientKnowsIdentity: true,
+            pairingRequestId: request.id,
+            pairingResponse: 'accepted',
+          ).catchError((Object _) => false),
         );
       }
       return ContactAdditionResult(
@@ -14153,20 +14189,30 @@ class MessengerController extends ChangeNotifier {
       recipientKnowsIdentity: true,
       approvalGranted: true,
       pairingRequestId: request.id,
-      approvalCurrent: () => !_disposed && identical(identity, owner) &&
+      approvalCurrent: () => !_disposed &&
+          identical(_contactApprovalOwner, approvalOwner) &&
+          identical(identity, owner) &&
           identical(_contactByDeviceId(invite.deviceId), asked) &&
           requestCurrent(),
-      approvalCommitted: (contact) => !_disposed && identical(identity, owner) &&
+      approvalCommitted: (contact) => !_disposed &&
+          identical(_contactApprovalOwner, approvalOwner) &&
+          identical(identity, owner) &&
           identical(_contactByDeviceId(invite.deviceId), contact) &&
           requestCurrent(),
-      approvalRevived: (contact) => !_disposed && identical(identity, owner) &&
+      approvalRevived: (contact) => !_disposed &&
+          identical(_contactApprovalOwner, approvalOwner) &&
+          identical(identity, owner) &&
           identical(_contactByDeviceId(invite.deviceId), contact) &&
           !_snapshot.pendingContactRequests.any((item) => item.id == request.id),
       alias: alias?.trim().isNotEmpty == true
           ? alias!.trim()
           : invite.displayName,
     );
-    if (_disposed || !identical(identity, owner)) return result;
+    if (_disposed ||
+        !identical(_contactApprovalOwner, approvalOwner) ||
+        !identical(identity, owner)) {
+      return result;
+    }
     _snapshot = _snapshot.copyWith(
       pendingContactRequests: _snapshot.pendingContactRequests
           .where((entry) => !identical(entry, request))
@@ -45354,6 +45400,8 @@ class MessengerController extends ChangeNotifier {
   void dispose() {
     _relayOwner = null;
     _portPreference = null;
+    _contactApprovalGeneration = Object();
+    _contactApprovalOwner = null;
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
