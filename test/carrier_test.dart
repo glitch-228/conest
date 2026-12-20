@@ -620,6 +620,118 @@ void main() {
       expect(channel.sent.length, lessThan(5));
     });
 
+    for (final scenario in [
+      'replace',
+      'early',
+      'detach',
+      'held cancel',
+      'same',
+      'restart',
+    ]) {
+      test('radio ACK ownership across $scenario', () async {
+        final first = scenario == 'held cancel'
+            ? _DelayedCancelRadio(channel.localAddress)
+            : _AckingChannel(channel.localAddress);
+        final second = _AckingChannel(channel.localAddress);
+        adapter.attach(first);
+        await adapter.start();
+        final receipts = <CarrierDeliveryReceipt>[];
+        final subscription = adapter.deliveryReceipts.listen(receipts.add);
+        addTearDown(subscription.cancel);
+        Future<void> send(String id) async {
+          final result = await adapter.sendEnvelope(
+            peer: peer,
+            route: (await adapter.discoverRoutes(peer)).single,
+            envelope: TransportEnvelope(
+              id: id,
+              recipientDeviceId: peer.deviceId,
+              bytes: pattern(100),
+              createdAt: DateTime.utc(2026),
+            ),
+          );
+          expect(result.accepted, isTrue);
+        }
+
+        if (scenario == 'same' || scenario == 'restart') {
+          await send('original');
+          if (scenario == 'same') {
+            first.ack(first.sentIds.single);
+            adapter.attach(first);
+          } else {
+            await adapter.stop();
+            await adapter.start();
+            first.ack(first.sentIds.single);
+          }
+          await Future<void>.delayed(Duration.zero);
+          expect(receipts.single.envelopeId, 'original');
+          return;
+        }
+
+        if (scenario == 'replace') {
+          await send('original');
+          adapter.attach(second);
+          second.ack(first.sentIds.single);
+          await Future<void>.delayed(Duration.zero);
+          expect(receipts, isEmpty);
+          return;
+        }
+
+        if (first is _DelayedCancelRadio) {
+          final retiring = adapter.detach();
+          await first.entered.future;
+          adapter.attach(second);
+          await send('current');
+          first.release.complete();
+          await retiring;
+        } else {
+          first.ack(100); // Old radio confirms before its send returns.
+          await Future<void>.delayed(Duration.zero);
+          if (scenario == 'detach') await adapter.detach();
+          adapter.attach(second);
+          await send('current');
+          first.ack(second.sentIds.single);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(receipts, isEmpty);
+        second.ack(second.sentIds.single);
+        await Future<void>.delayed(Duration.zero);
+        expect(receipts.single.envelopeId, 'current');
+        await adapter.detach();
+        expect(second.hasListener, isFalse);
+      });
+    }
+
+    test('radio ACK ownership survives reentrant cancellation', () async {
+      final first = _DelayedCancelRadio(channel.localAddress);
+      final interim = _AckingChannel(channel.localAddress);
+      final current = _AckingChannel(channel.localAddress);
+      adapter.attach(first);
+      await adapter.start();
+      first.onCancel = () => adapter.attach(current);
+      adapter.attach(interim);
+      await first.entered.future;
+      first.release.complete();
+      expect(interim.hasListener, isFalse);
+      expect(current.hasListener, isTrue);
+      await adapter.detach();
+      expect(current.hasListener, isFalse);
+    });
+
+    test('radio ACK ownership reentrant same radio starts once', () async {
+      final first = _DelayedCancelRadio(channel.localAddress);
+      final current = _ManagedRadio(channel.localAddress);
+      adapter.attach(first);
+      await adapter.start();
+      first.onCancel = () => adapter.attach(current);
+      adapter.attach(current);
+      await first.entered.future;
+      first.release.complete();
+      expect(current.starts, 1);
+      expect(current.hasListener, isTrue);
+      await adapter.detach();
+      expect(current.hasListener, isFalse);
+    });
+
     test('a radio receipt comes once every frame is confirmed', () async {
       final radio = _AckingChannel('npub-me|wss://relay.one');
       final tracked = CarrierTransportAdapter(
@@ -1676,7 +1788,37 @@ class _AckingChannel implements AcknowledgingCarrierChannel {
   @override
   Stream<({int frameId, bool ok})> get frameAcks => _acks.stream;
 
+  bool get hasListener => _acks.hasListener;
+
   void ack(int id, {bool ok = true}) => _acks.add((frameId: id, ok: ok));
+}
+
+class _ManagedRadio extends _AckingChannel implements ManagedCarrierChannel {
+  _ManagedRadio(super.localAddress);
+
+  int starts = 0;
+  @override
+  void start() => starts++;
+  @override
+  Future<void> stop() async {}
+}
+
+class _DelayedCancelRadio extends _AckingChannel {
+  _DelayedCancelRadio(super.localAddress);
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  void Function()? onCancel;
+  late final _stream = StreamController<({int frameId, bool ok})>(
+    onCancel: () {
+      onCancel?.call();
+      entered.complete();
+      return release.future;
+    },
+  );
+
+  @override
+  Stream<({int frameId, bool ok})> get frameAcks => _stream.stream;
 }
 
 class _HeldRadio extends _AckingChannel {
