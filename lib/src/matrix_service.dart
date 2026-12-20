@@ -98,6 +98,7 @@ class MatrixClientService extends ChangeNotifier {
   Map<String, dynamic>? _session;
   String? _lastError;
   final Map<String, MatrixRoom> _rooms = {};
+  final Map<String, Object> _roomIncarnations = {};
   final Map<String, MatrixTimeline> _timelines = {};
   final Map<String, String?> _olderFrom = {};
   final Set<String> _exhausted = {};
@@ -130,6 +131,12 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   MatrixRoom? room(String roomId) => _rooms[roomId];
+
+  /// Stable across summary refreshes, retired on observed removal or invite change.
+  Object? roomIncarnation(String roomId) => _roomIncarnations[roomId];
+
+  /// Read an already loaded timeline without creating one as a side effect.
+  MatrixTimeline? loadedTimeline(String roomId) => _timelines[roomId];
 
   MatrixTimeline timeline(String roomId) =>
       _timelines.putIfAbsent(roomId, MatrixTimeline.new);
@@ -284,6 +291,7 @@ class MatrixClientService extends ChangeNotifier {
     _previewed.clear();
     _session = null;
     _rooms.clear();
+    _roomIncarnations.clear();
     _timelines.clear();
     _olderFrom.clear();
     _exhausted.clear();
@@ -307,14 +315,19 @@ class MatrixClientService extends ChangeNotifier {
 
   Future<void> refreshRooms() async {
     final result = await _api.request('rooms');
-    _rooms
-      ..clear()
-      ..addEntries(
-        (result['rooms'] as List? ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .map(MatrixRoom.fromJson)
-            .map((room) => MapEntry(room.roomId, room)),
-      );
+    final next = {
+      for (final room in (result['rooms'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>().map(MatrixRoom.fromJson))
+        room.roomId: room,
+    };
+    final incarnations = <String, Object>{
+      for (final entry in next.entries)
+        entry.key: _rooms[entry.key]?.invited == entry.value.invited
+            ? (_roomIncarnations[entry.key] ?? Object())
+            : Object(),
+    };
+    _rooms..clear()..addAll(next);
+    _roomIncarnations..clear()..addAll(incarnations);
     _notify();
     unawaited(_prefetchPreviews());
   }

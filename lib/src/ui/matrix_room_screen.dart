@@ -12,6 +12,8 @@ import 'package:path_provider/path_provider.dart';
 import '../conest_theme.dart';
 import '../matrix_service.dart';
 import '../matrix_timeline.dart';
+import '../chat/matrix_message_actions.dart';
+import '../chat/message_action.dart';
 import 'matrix_verification_dialog.dart';
 import 'composer_keys.dart';
 import '../platform_bridge.dart';
@@ -99,6 +101,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
   final _scroll = ScrollController();
   MatrixTimelineItem? _replyTo;
   MatrixTimelineItem? _editing;
+  int? _editingRevision;
+  int? _replyRevision;
+  Object? _targetRoom;
   bool _loadingOlder = false;
   bool _sending = false;
   String? _lastRead;
@@ -218,19 +223,43 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     finishComposerLinks(_composer);
     final body = _composer.text.trim();
     if (body.isEmpty || _sending) return;
+    final editing = _editing;
+    final reply = _replyTo;
+    if (((editing != null || reply != null) &&
+            !identical(_targetRoom, _client.roomIncarnation(widget.roomId))) ||
+        (editing != null && (!_actionsFor(editing).contains(MessageAction.edit) ||
+            editing.contentRevision != _editingRevision)) ||
+        (reply != null && (!_actionsFor(reply).contains(MessageAction.reply) ||
+            reply.contentRevision != _replyRevision))) {
+      _show(l10nOf(context).uiUnavailable2C9C1F);
+      return;
+    }
+    final draft = _composer.value;
+    final roomIncarnation = _client.roomIncarnation(widget.roomId);
+    final timeline = _client.loadedTimeline(widget.roomId);
+    final userId = _client.userId;
     setState(() => _sending = true);
     try {
-      final editing = _editing;
       if (editing != null) {
         await _client.edit(widget.roomId, editing.eventId, body);
       } else {
-        await _client.sendText(widget.roomId, body, replyTo: _replyTo?.eventId);
+        await _client.sendText(widget.roomId, body, replyTo: reply?.eventId);
       }
-      _composer.clear();
-      if (mounted) {
+      if (mounted && identical(_composer.value, draft) &&
+          roomIncarnation != null &&
+          identical(_client.roomIncarnation(widget.roomId), roomIncarnation) &&
+          _client.room(widget.roomId) != null &&
+          !_client.room(widget.roomId)!.invited &&
+          identical(_client.loadedTimeline(widget.roomId), timeline) &&
+          _client.userId == userId && _client.signedIn &&
+          identical(_editing, editing) && identical(_replyTo, reply)) {
+        _composer.clear();
         setState(() {
           _replyTo = null;
           _editing = null;
+          _editingRevision = null;
+          _replyRevision = null;
+          _targetRoom = null;
         });
       }
     } catch (error) {
@@ -239,6 +268,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       if (mounted) setState(() => _sending = false);
     }
   }
+
+  Set<MessageAction> _actionsFor(MatrixTimelineItem item) => matrixMessageActions(
+    _client, widget.roomId, item, canForwardToConest: forwardTextToConest != null,
+  );
 
   Future<void> _attach() async {
     final picked = await FilePicker.pickFiles();
@@ -261,10 +294,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
   }
 
   Future<void> _actions(MatrixTimelineItem item) async {
-    final mine = item.sender == _client.userId;
-    final readable =
-        item.kind != MatrixItemKind.redacted &&
-        item.kind != MatrixItemKind.undecryptable;
+    final available = _actionsFor(item);
+    if (available.isEmpty) return;
+    final bodyAtOpen = item.body;
+    final kindAtOpen = item.kind;
+    final revisionAtOpen = item.contentRevision;
+    final roomAtOpen = _client.roomIncarnation(widget.roomId);
+    final timelineAtOpen = _client.loadedTimeline(widget.roomId);
+    final userAtOpen = _client.userId;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -272,7 +309,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (readable)
+            if (available.contains(MessageAction.react))
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
@@ -286,32 +323,32 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
                   ],
                 ),
               ),
-            if (readable)
+            if (available.contains(MessageAction.reply))
               ListTile(
                 leading: const Icon(Icons.reply),
                 title: Text(l10nOf(context).menuReply),
                 onTap: () => Navigator.pop(context, 'reply'),
               ),
-            if (readable && item.body.isNotEmpty)
+            if (available.contains(MessageAction.copyText))
               ListTile(
                 leading: const Icon(Icons.copy),
                 title: Text(l10nOf(context).uiCopyText06A76C),
                 onTap: () => Navigator.pop(context, 'copy'),
               ),
-            if (readable && item.body.isNotEmpty && forwardTextToConest != null)
+            if (available.contains(MessageAction.forwardTextToConest))
               ListTile(
                 key: const ValueKey('matrix-forward'),
                 leading: const Icon(Icons.forward_outlined),
                 title: Text(l10nOf(context).menuForward),
                 onTap: () => Navigator.pop(context, 'forward'),
               ),
-            if (mine && item.kind == MatrixItemKind.text)
+            if (available.contains(MessageAction.edit))
               ListTile(
                 leading: const Icon(Icons.edit_outlined),
                 title: Text(l10nOf(context).menuEdit),
                 onTap: () => Navigator.pop(context, 'edit'),
               ),
-            if (mine && item.kind != MatrixItemKind.redacted)
+            if (available.contains(MessageAction.deleteForEveryone))
               ListTile(
                 leading: const Icon(Icons.delete_outline),
                 title: Text(l10nOf(context).uiDeleteForEveryoneE055A8),
@@ -322,16 +359,40 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       ),
     );
     if (choice == null || !mounted) return;
+    final action = switch (choice) {
+      'reply' => MessageAction.reply,
+      'edit' => MessageAction.edit,
+      'copy' => MessageAction.copyText,
+      'forward' => MessageAction.forwardTextToConest,
+      'delete' => MessageAction.deleteForEveryone,
+      _ when choice.startsWith('react:') => MessageAction.react,
+      _ => null,
+    };
+    if (action == null || roomAtOpen == null ||
+        !identical(roomAtOpen, _client.roomIncarnation(widget.roomId)) ||
+        !identical(timelineAtOpen, _client.loadedTimeline(widget.roomId)) ||
+        _client.userId != userAtOpen ||
+        item.body != bodyAtOpen || item.kind != kindAtOpen ||
+        item.contentRevision != revisionAtOpen ||
+        !_actionsFor(item).contains(action)) {
+      return;
+    }
     try {
       switch (choice) {
         case 'reply':
           setState(() {
             _replyTo = item;
             _editing = null;
+            _editingRevision = null;
+            _replyRevision = item.contentRevision;
+            _targetRoom = _client.roomIncarnation(widget.roomId);
           });
         case 'edit':
           setState(() {
             _editing = item;
+            _editingRevision = item.contentRevision;
+            _replyRevision = null;
+            _targetRoom = _client.roomIncarnation(widget.roomId);
             _replyTo = null;
             _composer.text = item.body;
           });
@@ -525,6 +586,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
                       if (_editing != null) _composer.clear();
                       _replyTo = null;
                       _editing = null;
+                      _editingRevision = null;
+                      _replyRevision = null;
+                      _targetRoom = null;
                     }),
                     icon: const Icon(Icons.close),
                   ),
