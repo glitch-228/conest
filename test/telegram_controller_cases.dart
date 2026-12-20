@@ -937,6 +937,65 @@ void _telegramControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('Telegram quotes stay in the source chat and follow filters', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, writable: true);
+      void quote(int id, Object chatId) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': {
+            ...FakeTdEngine.message(id: id, chatId: 10, text: 'reply $id'),
+            'reply_to': {
+              '@type': 'messageReplyToMessage',
+              'chat_id': chatId,
+              'message_id': 100,
+            },
+          },
+        });
+      }
+
+      Finder preview(int id, String text) => find.descendant(
+        of: find.byKey(ValueKey('telegram-message-$id')),
+        matching: find.text(text),
+      );
+      quote(102, 11);
+      quote(103, '10');
+      quote(104, 'oops');
+      await tester.pumpAndSettle();
+      expect(preview(103, 'first'), findsOneWidget);
+      expect(preview(102, 'first'), findsNothing);
+      expect(preview(104, 'first'), findsNothing);
+      owner.telegram.client!.mods.hiddenWords = ['first'];
+      quote(105, 0);
+      await tester.pumpAndSettle();
+      expect(preview(103, 'first'), findsNothing);
+      expect(preview(105, 'first'), findsNothing);
+      owner.telegram.client!.mods.hiddenWords = [];
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 100,
+        'new_content': {
+          '@type': 'messageText',
+          'text': {'text': 'updated'},
+        },
+      });
+      await tester.pumpAndSettle();
+      expect(preview(103, 'updated'), findsOneWidget);
+      expect(preview(105, 'updated'), findsOneWidget);
+      engine.emit({
+        '@type': 'updateDeleteMessages',
+        'chat_id': 10,
+        'message_ids': [100],
+        'is_permanent': true,
+      });
+      await tester.pumpAndSettle();
+      expect(preview(103, 'updated'), findsNothing);
+      expect(preview(105, 'updated'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     final draftField = find.byKey(const ValueKey('telegram-composer'));
     final sendButton = find.byKey(const ValueKey('telegram-send'));
     String draft(WidgetTester tester) =>
