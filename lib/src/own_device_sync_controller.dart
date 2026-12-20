@@ -2,6 +2,40 @@ part of 'messenger_controller.dart';
 
 /// The speed controls for the existing own-device event queue.
 extension OwnDeviceSyncController on MessengerController {
+  /// Sample only on request. The transport queue is not a delivery ledger.
+  /// Count metadata once without opening queued payloads or scanning chats.
+  OwnSyncStatus ownSyncStatus() {
+    final list = accountDevices;
+    final devices = list?.devices ?? const <DeviceCert>[];
+    final me = identity?.deviceId;
+    final queued = <String, int>{
+      for (final device in devices)
+        if (device.deviceId != me && !list!.revoked.containsKey(device.deviceId))
+          device.deviceId: 0,
+    };
+    for (final entry in _snapshot.pendingAckDeliveries) {
+      if (entry.kind != PendingAckKind.accountSync) continue;
+      final id = entry.targetDeviceId;
+      final count = queued[id];
+      if (count != null) queued[id] = count + 1;
+    }
+    final policy = ownDeviceSyncPolicy;
+    final conditions = _syncConditions;
+    return OwnSyncStatus(
+      policy.permitFor(SyncTraffic.bulk, conditions),
+      policy.permitFor(SyncTraffic.files, conditions),
+      [
+        for (final device in devices)
+          if (queued.containsKey(device.deviceId))
+            (
+              name: device.name,
+              queued: queued[device.deviceId]!,
+              asked: _historyAsked[device.deviceId]?.length ?? 0,
+            ),
+      ],
+    );
+  }
+
   void _cancelHistoryPages({String? deviceId}) {
     _historyPageTimers.removeWhere((timer, owner) {
       if (deviceId != null && owner != deviceId) return false;
@@ -297,4 +331,13 @@ class _OwnServeTurn {
       gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
     }
   }
+}
+
+/// Local counters at the time the Devices screen requested them.
+class OwnSyncStatus {
+  const OwnSyncStatus(this.history, this.files, this.peers);
+
+  final SyncPermission history;
+  final SyncPermission files;
+  final List<({String name, int queued, int asked})> peers;
 }

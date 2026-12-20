@@ -8,11 +8,19 @@ import '../link/link_choice.dart';
 import '../messenger_controller.dart';
 import '../transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'link_archive_screen.dart';
+import 'own_sync_status.dart';
 
 /// Settings → Devices: this account's devices, linking a new one, and
 /// revoking a lost one.
 class DevicesPanel extends StatelessWidget {
-  const DevicesPanel({super.key, required this.controller, this.onScan});
+  const DevicesPanel({
+    super.key,
+    required this.controller,
+    this.onScan,
+    this.canaryFeatures = false,
+  });
+
+  final bool canaryFeatures;
 
   final MessengerController controller;
 
@@ -229,6 +237,13 @@ class DevicesPanel extends StatelessWidget {
             onSelectionChanged: (picked) =>
                 _setSyncSpeed(context, picked.single),
           ),
+          if (canaryFeatures)
+            TextButton.icon(
+              key: const ValueKey('check-sync-status'),
+              icon: const Icon(Icons.sync_outlined),
+              label: Text(l10nOf(context).devicesCheckSync),
+              onPressed: () => showOwnSyncStatus(context, controller.ownSyncStatus()),
+            ),
           SwitchListTile(
             key: const ValueKey('share-settings'),
             contentPadding: EdgeInsets.zero,

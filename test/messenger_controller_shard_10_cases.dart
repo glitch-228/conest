@@ -3316,6 +3316,30 @@ void registerMessengerControllerShard10() {
         expect(again.ownDeviceSyncPermission.speed, SyncSpeed.steady);
       });
 
+      test('sync status counts only sibling updates without opening payloads', () async {
+        final (alice, _, phone, _, _, advance) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final id = phone.identity!.deviceId;
+        final before = alice.ownSyncStatus().peers.single.queued;
+        alice.queueOwnSyncForTesting(id, {'type': 'history_req', 'chats': []});
+        final status = alice.ownSyncStatus();
+        expect(status.peers.single.queued, before + 1);
+        expect(status.history.limit, SyncLimit.paused);
+        expect(alice.ownSyncStatus().peers.single.queued, before + 1);
+        alice.forgetHistoryAsksForTesting();
+        expect(alice.ownSyncStatus().peers.single.asked, 0);
+        alice.askHistoryForTesting(id);
+        expect(alice.ownSyncStatus().peers.single.asked, 2);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        expect(alice.ownSyncStatus().history.speed, SyncSpeed.fast);
+        advance(const Duration(hours: 6));
+        expect(alice.ownSyncStatus().history.limit, SyncLimit.fastUnconfirmed);
+        alice.onConnectivityChanged(interfaceLabel: 'mobile');
+        expect(alice.ownSyncStatus().files.limit, SyncLimit.filesMetered);
+        await alice.revokeAccountDevice(id);
+        expect(alice.ownSyncStatus().peers, isEmpty);
+      });
+
       test('fast sync confirmation expires and ends on mobile data', () async {
         final (alice, _, _, _, _, advance) = await linkedPair();
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
@@ -4582,18 +4606,25 @@ void registerMessengerControllerShard10() {
         return (alice, phone);
       }))!;
       expect(phone.identity, isNotNull);
-      await tester.pumpWidget(
+      Future<void> panel(bool canary) => tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: SingleChildScrollView(
               child: ListenableBuilder(
                 listenable: alice,
-                builder: (context, _) => DevicesPanel(controller: alice),
+                builder: (context, _) => DevicesPanel(
+                  controller: alice,
+                  canaryFeatures: canary,
+                ),
               ),
             ),
           ),
         ),
       );
+      await panel(false);
+      expect(find.text('Check sync status'), findsNothing);
+      await panel(true);
+      expect(find.text('Check sync status'), findsOneWidget);
       SyncSpeed speed() => alice.identity!.connectivity.syncSpeed;
       expect(speed(), SyncSpeed.steady);
       await tester.tap(find.text('Paused'));
@@ -4604,6 +4635,13 @@ void registerMessengerControllerShard10() {
       await tester.pump();
       expect(speed(), SyncSpeed.paused);
       expect(alice.ownDeviceSyncPermission.allowed, isFalse);
+      await tester.tap(find.text('Check sync status'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sync is paused on this device.'), findsOneWidget);
+      expect(find.textContaining('Queued updates'), findsOneWidget);
+      expect(find.text('An empty queue does not confirm delivery.'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
       // Fast asks first.
       await tester.tap(find.text('Fast'));
       await tester.pump();

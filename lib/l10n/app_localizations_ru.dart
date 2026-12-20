@@ -6519,6 +6519,49 @@ class AppLocalizationsRu extends AppLocalizations {
   String get linkLeaveAndContinue => 'Выйти из того аккаунта и продолжить';
 
   @override
+  String get devicesCheckSync => 'Проверить синхронизацию';
+
+  @override
+  String get devicesSyncSnapshot => 'Состояние при последней проверке';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'В очереди обновлений $queued · Ждут историю чатов $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => 'Пустая очередь не подтверждает доставку.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'История · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint =>
+      'На этом устройстве синхронизация приостановлена.';
+
+  @override
+  String get devicesSyncCold =>
+      'В холодном режиме откройте приложение для синхронизации истории и файлов.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'Для синхронизации истории и файлов зарядите устройство.';
+
+  @override
+  String get devicesSyncSaver =>
+      'Экономия заряда приостановила синхронизацию истории и файлов.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Для передачи файлов и быстрой синхронизации нужна безлимитная сеть.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'Подтвердите быструю синхронизацию ещё раз.';
+
+  @override
   String get devicesSyncSpeed => 'Синхронизация с моими устройствами';
 
   @override

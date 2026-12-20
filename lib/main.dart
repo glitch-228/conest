@@ -16028,6 +16028,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         palette: widget.palette,
                         child: DevicesPanel(
                           controller: widget.controller,
+                          canaryFeatures: widget.updateService.buildInfo.canaryFeatures,
                           onScan: widget.controller.supportsScanner
                               ? () => Navigator.of(context).push<String>(
                                   MaterialPageRoute(

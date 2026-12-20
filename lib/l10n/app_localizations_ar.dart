@@ -6512,6 +6512,48 @@ class AppLocalizationsAr extends AppLocalizations {
   String get linkLeaveAndContinue => 'مغادرة ذلك الحساب والمتابعة';
 
   @override
+  String get devicesCheckSync => 'التحقق من حالة المزامنة';
+
+  @override
+  String get devicesSyncSnapshot => 'حالة المزامنة عند آخر تحقق';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'تحديثات في الانتظار $queued · محادثات تنتظر السجل $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => 'خلو قائمة الانتظار لا يؤكد التسليم.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'مزامنة السجل · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'المزامنة متوقفة مؤقتًا على هذا الجهاز.';
+
+  @override
+  String get devicesSyncCold =>
+      'افتح التطبيق لاستئناف مزامنة السجل والملفات في الوضع البارد.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'تنتظر مزامنة السجل والملفات شحن البطارية.';
+
+  @override
+  String get devicesSyncSaver =>
+      'أوقف توفير البطارية مزامنة السجل والملفات مؤقتًا.';
+
+  @override
+  String get devicesSyncMetered =>
+      'تحتاج الملفات والمزامنة السريعة إلى شبكة غير محدودة.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'تتطلب المزامنة السريعة تأكيدًا جديدًا.';
+
+  @override
   String get devicesSyncSpeed => 'المزامنة مع أجهزتي';
 
   @override

@@ -6108,6 +6108,43 @@ class AppLocalizationsZh extends AppLocalizations {
   String get linkLeaveAndContinue => '退出该账号并继续';
 
   @override
+  String get devicesCheckSync => '查看同步状态';
+
+  @override
+  String get devicesSyncSnapshot => '上次检查时的同步状态';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return '排队中的更新 $queued · 等待历史记录的聊天 $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => '队列为空并不代表已送达。';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return '历史记录同步 · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => '此设备已暂停同步。';
+
+  @override
+  String get devicesSyncCold => '在冷模式下打开应用即可恢复历史记录和文件同步。';
+
+  @override
+  String get devicesSyncLowBattery => '电量低，历史记录和文件同步已暂停。';
+
+  @override
+  String get devicesSyncSaver => '省电模式已暂停历史记录和文件同步。';
+
+  @override
+  String get devicesSyncMetered => '文件和快速同步需要非计费网络。';
+
+  @override
+  String get devicesSyncConfirmAgain => '需再次确认快速同步。';
+
+  @override
   String get devicesSyncSpeed => '与我的设备同步';
 
   @override
