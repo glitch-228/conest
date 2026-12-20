@@ -5,6 +5,7 @@ class _HeldChatEngine extends FakeTdEngine {
 
   String? hold;
   bool refuseReads = false;
+  bool refuseAttachments = false;
   final entered = Completer<void>();
   final released = Completer<void>();
   int count(String type) => requests.where((r) => r['@type'] == type).length;
@@ -14,6 +15,10 @@ class _HeldChatEngine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (refuseAttachments && request['@type'] == 'sendMessage') {
+      requests.add(request);
+      throw StateError('attachment refused');
+    }
     final answer = await super.send(request, timeout: timeout);
     if (request['@type'] == hold && !entered.isCompleted) {
       entered.complete();
@@ -1224,6 +1229,126 @@ void _telegramControllerTests() {
         await tester.tap(translate);
         await tester.pumpAndSettle();
         expect(find.text('[es] replacement'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    for (final scenario in [
+      'actor',
+      'dismissed',
+      'covered',
+      'cancelled',
+      'restored caption',
+      'chat',
+      'permission',
+      'reply',
+      'editing',
+      'caption',
+      'failure',
+      'late draft',
+      'success',
+    ]) {
+      testWidgets('Telegram attachment picker isolates $scenario', (
+        tester,
+      ) async {
+        final (owner, engine) = await openFixture(
+          tester,
+          hold: scenario == 'late draft' ? 'sendMessage' : null,
+          writable: true,
+        );
+        final client = owner.telegram.client!;
+        final picked = Completer<void>();
+        var launches = 0;
+        const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            launches++;
+            await picked.future;
+            if (scenario == 'cancelled') return null;
+            return [
+              {'path': '/synthetic/demo.txt', 'name': 'demo.txt', 'size': 1},
+            ];
+          },
+        );
+        if (scenario == 'reply' ||
+            scenario == 'success' ||
+            scenario == 'editing') {
+          final edit = scenario == 'editing';
+          await openActions(tester, edit ? 101 : 100);
+          await tester.tap(
+            find.byKey(ValueKey(edit ? 'telegram-edit' : 'telegram-reply')),
+          );
+          await tester.pumpAndSettle();
+        }
+        await tester.enterText(draftField, 'caption');
+        await tester.tap(find.byIcon(Icons.attach_file));
+        await tester.pump();
+        switch (scenario) {
+          case 'dismissed':
+            await tester.pumpWidget(const SizedBox.shrink());
+          case 'covered':
+            unawaited(
+              showDialog<void>(
+                context: tester.element(draftField),
+                builder: (_) => const AlertDialog(title: Text('Dialog')),
+              ),
+            );
+            await tester.pumpAndSettle();
+          case 'restored caption':
+            await tester.enterText(draftField, 'intermediate');
+            await tester.enterText(draftField, 'caption');
+          case 'actor':
+            client.selfUserId++;
+            client.refresh();
+          case 'chat':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'Replacement'),
+            });
+          case 'permission':
+            client.chats[10]!.canPost = false;
+            client.refresh();
+          case 'reply':
+            replaceFirst(engine);
+          case 'caption':
+            await tester.enterText(draftField, 'replacement');
+          case 'failure':
+            engine.refuseAttachments = true;
+        }
+        await tester.pump();
+        picked.complete();
+        await tester.pumpAndSettle();
+        if (scenario == 'late draft') {
+          expect(engine.entered.isCompleted, isTrue);
+          await tester.enterText(draftField, 'replacement');
+          engine.released.complete();
+          await tester.pumpAndSettle();
+        }
+        final dispatched = const [
+          'success',
+          'late draft',
+          'failure',
+        ].contains(scenario);
+        expect(engine.count('sendMessage'), dispatched ? 1 : 0);
+        expect(launches, scenario == 'editing' ? 0 : 1);
+        if (scenario == 'success') {
+          final request = engine.requests.singleWhere(
+            (r) => r['@type'] == 'sendMessage',
+          );
+          expect((request['reply_to'] as Map)['message_id'], 100);
+          final input = request['input_message_content'] as Map;
+          expect((input['caption'] as Map)['text'], 'caption');
+          expect(draft(tester), isEmpty);
+        } else if (scenario == 'caption' || scenario == 'late draft') {
+          expect(draft(tester), 'replacement');
+        } else if (!const [
+          'actor',
+          'permission',
+          'dismissed',
+        ].contains(scenario)) {
+          expect(draft(tester), 'caption');
+        }
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }

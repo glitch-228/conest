@@ -369,7 +369,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     try {
       await action();
     } catch (error) {
-      _toast(error);
+      if (_current()) _toast(error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -441,19 +441,63 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   Future<void> _attach() async {
     final client = _client;
-    if (client == null) return;
-    final picked = await FilePicker.pickFiles();
-    final path = picked?.files.single.path;
-    if (path == null) return;
-    await _run(
-      () => client.sendFile(
-        widget.chatId,
-        path,
-        caption: _text.text.trim(),
-        replyTo: _replyTo?.id,
-      ),
-    );
-    _text.clear();
+    final id = widget.chatId;
+    final chat = client?.chats[id];
+    if (client == null ||
+        chat == null ||
+        !chat.canPost ||
+        _busy ||
+        _editing != null ||
+        !_visible) {
+      return;
+    }
+    final reply = _replyTo;
+    if (reply != null && !client.hasCurrentTarget(reply)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
+    final caption = _text.text;
+    // The system picker may change focus and selection without editing text.
+    var changed = false;
+    void trackCaption() {
+      if (_text.text != caption) changed = true;
+    }
+
+    bool sameDraft() =>
+        _current() &&
+        identical(chat, client.chats[id]) &&
+        chat.canPost &&
+        !changed &&
+        _editing == null &&
+        identical(reply, _replyTo);
+
+    _text.addListener(trackCaption);
+    try {
+      await _run(() async {
+        final picked = await FilePicker.pickFiles();
+        if (!mounted || !_current() || picked == null) return;
+        final path = picked.files.single.path;
+        if (path == null || path.isEmpty) return;
+        // A platform result can precede the app's resumed notification.
+        if (ModalRoute.isCurrentOf(context) != true) return;
+        if (!sameDraft() ||
+            (reply != null && !client.hasCurrentTarget(reply))) {
+          _toast(StateError(l10nOf(context).uiNotSentBE2B9D));
+          return;
+        }
+        await client.sendFile(
+          id,
+          path,
+          caption: caption.trim(),
+          replyTo: reply?.id,
+        );
+        if (!sameDraft()) return;
+        _text.clear();
+        setState(() => _replyTo = null);
+      });
+    } finally {
+      _text.removeListener(trackCaption);
+    }
   }
 
   Future<void> _export() async {
@@ -888,7 +932,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 children: [
                   IconButton(
                     tooltip: l10n.xmppAttach,
-                    onPressed: _busy ? null : _attach,
+                    onPressed: _busy || _editing != null ? null : _attach,
                     icon: const Icon(Icons.attach_file),
                   ),
                   Expanded(
