@@ -1,6 +1,76 @@
 part of 'messenger_controller_test.dart';
 
+class _ReadCountList<T> extends ListBase<T> {
+  _ReadCountList(this.items);
+  final List<T> items;
+  int reads = 0;
+  @override
+  int get length => items.length;
+  @override
+  set length(int value) => items.length = value;
+  @override
+  T operator [](int index) {
+    reads++;
+    return items[index];
+  }
+
+  @override
+  void operator []=(int index, T value) => items[index] = value;
+}
+
 void registerMessengerControllerShard13() {
+  test('connection map indexes only first visible reachability records', () async {
+    final vault = _MemoryVaultStore();
+    var now = DateTime.utc(2026, 1, 1);
+    final owner = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', vaultStore: vault, nowProvider: () => now);
+    await owner.flushPendingChanges();
+    owner.dispose();
+    const n = 300;
+    final contacts = [for (var i = 0; i < n; i++) ContactRecord(
+      accountId: 'a$i', deviceId: 'd$i', alias: 'Peer $i',
+      displayName: 'Peer $i', bio: '', relayCapable: false,
+      publicKeyBase64: _bobInvite().publicKeyBase64, routeHints: const [],
+      safetyNumber: '', trustedAt: now,
+    )];
+    final records = _ReadCountList<ContactReachabilityRecord>([
+      for (var i = 0; i < n; i++) ContactReachabilityRecord(
+        deviceId: 'd$i',
+        lastAnySignalAt: i == 2 ? null : now.subtract(Duration(minutes: i % 45)),
+        lastTwoWaySuccessAt: i == 1 ? now : null,
+        lastFailureAt: i == 2 || i == 3 ? now : null),
+      const ContactReachabilityRecord(deviceId: 'd0'),
+    ]);
+    vault._snapshot = vault._snapshot.copyWith(contacts: contacts, reachabilityRecords: records);
+    final controller = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', createIdentity: false, vaultStore: vault,
+        nowProvider: () => now);
+    addTearDown(controller.dispose);
+    final expected = {for (final contact in contacts) contact.deviceId: controller.linkStatusFor(contact.deviceId)};
+    records.reads = 0;
+    final actual = controller.connectionMap.mine;
+    expect(actual, expected);
+    expect(actual['d0'], LinkStatus.inboundOnly);
+    expect(actual['d1'], LinkStatus.twoWay);
+    expect(actual['d2'], LinkStatus.failing);
+    expect(actual['d3'], LinkStatus.inboundOnly);
+    expect(records.reads, lessThanOrEqualTo(n + 1));
+    now = now.add(const Duration(minutes: 31));
+    expect(controller.connectionMap.mine['d0'], LinkStatus.unknown);
+    final smallVault = _MemoryVaultStore();
+    smallVault._snapshot = vault._snapshot.copyWith(
+      contacts: contacts.take(5).toList(), reachabilityRecords: records);
+    final small = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', createIdentity: false, vaultStore: smallVault,
+        nowProvider: () => now);
+    addTearDown(small.dispose);
+    final smallExpected = {for (final contact in contacts.take(5))
+      contact.deviceId: small.linkStatusFor(contact.deviceId)};
+    records.reads = 0;
+    expect(small.connectionMap.mine, smallExpected);
+    expect(records.reads, lessThanOrEqualTo(15));
+  });
+
   group('lab devices link into one account through files', () {
     Future<(Map, Map, MessengerController, MessengerController)> link({
       required bool sameCode,
