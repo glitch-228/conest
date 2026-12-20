@@ -300,6 +300,16 @@ class ReleaseManifest {
   }
 }
 
+/// A signature-verified manifest bound to one updater's trust configuration.
+/// It is metadata only; it does not certify local installer bytes.
+final class VerifiedRelease {
+  VerifiedRelease._(this._owner, this._epoch, this._line, this.manifest);
+  final Object _owner;
+  final int _epoch;
+  final ReleaseLine _line;
+  final ReleaseManifest manifest;
+}
+
 @visibleForTesting
 Map<String, String> parseSha256Sums(String content) {
   final values = <String, String>{};
@@ -352,12 +362,14 @@ String? resolveReleaseNotes({
 class _CheckOutcome {
   const _CheckOutcome({
     this.available,
+    this.proof,
     this.status,
     this.error,
     this.waiting = false,
   });
 
   final UpdateAvailability? available;
+  final VerifiedRelease? proof;
   final String? status;
   final String? error;
   final bool waiting;
@@ -402,6 +414,7 @@ class UpdateService extends ChangeNotifier {
        _exitCallback = exitCallback ?? exit,
        _automaticStartupChecksEnabled = automaticStartupChecksEnabled;
 
+  final Object _verificationOwner = Object();
   final ConestBuildInfo buildInfo;
   final PlatformBridge _platformBridge;
   final HttpClient Function() _httpClientFactory;
@@ -440,6 +453,7 @@ class UpdateService extends ChangeNotifier {
   bool _downloading = false;
   double? _downloadProgress;
   UpdateAvailability? _availableUpdate;
+  VerifiedRelease? _selectedProof;
   DateTime? _lastCheckedAt;
   String? _statusMessage;
   String? _lastError;
@@ -547,6 +561,7 @@ class UpdateService extends ChangeNotifier {
     _followed = channel;
     _epoch++;
     _availableUpdate = null;
+    _selectedProof = null;
     _waitingForNewer = false;
     _statusMessage = null;
     _lastError = null;
@@ -635,6 +650,12 @@ class UpdateService extends ChangeNotifier {
   bool get isDownloading => _downloading;
   double? get downloadProgress => _downloadProgress;
   UpdateAvailability? get availableUpdate => _availableUpdate;
+
+  /// Current updater-selected signed metadata, unavailable during refresh.
+  VerifiedRelease? get currentVerifiedRelease =>
+      !_disposed && !_checking && _availableUpdate != null
+      ? _selectedProof
+      : null;
   DateTime? get lastCheckedAt => _lastCheckedAt;
   String? get statusMessage => _statusMessage;
   String? get lastError => _lastError;
@@ -667,6 +688,7 @@ class UpdateService extends ChangeNotifier {
       return _availableUpdate != null;
     }
     _checking = true;
+    _selectedProof = null;
     _recheckUserInitiated = false;
     var stale = false;
     try {
@@ -684,6 +706,7 @@ class UpdateService extends ChangeNotifier {
       stale = _disposed || epoch != _epoch;
       if (stale) return false;
       _availableUpdate = outcome.available;
+      _selectedProof = outcome.proof;
       _waitingForNewer = outcome.waiting;
       if (outcome.error != null) {
         _lastError = outcome.error;
@@ -758,10 +781,11 @@ class UpdateService extends ChangeNotifier {
               'Latest $label release has no ${_targetPlatform.label} app asset.',
         );
       }
-      final manifest = await _fetchVerifiedReleaseManifest(
+      final proof = await _fetchVerifiedReleaseManifest(
         selected,
         picked.$2.line,
       );
+      final manifest = proof.manifest;
       final manifestAsset = manifest.assetFor(asset);
       // Android refuses an APK with a lower versionCode than the installed
       // one: wait for a release that has a higher one.
@@ -779,6 +803,7 @@ class UpdateService extends ChangeNotifier {
         );
       }
       return _CheckOutcome(
+        proof: proof,
         available: UpdateAvailability(
           release: selected,
           asset: asset,
@@ -1025,7 +1050,7 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
-  Future<ReleaseManifest> _fetchVerifiedReleaseManifest(
+  Future<VerifiedRelease> _fetchVerifiedReleaseManifest(
     GithubReleaseInfo release,
     ReleaseLine line,
   ) async {
@@ -1073,7 +1098,7 @@ class UpdateService extends ChangeNotifier {
       signatureAsset.downloadUri,
       maxBytes: _maxManifestSignatureBytes,
     );
-    return verifyReleaseManifestBytes(
+    return verifyReleaseProof(
       manifestBytes: manifestBytes,
       signatureBytes: signatureBytes,
       expectedTag: release.tagName,
@@ -1090,7 +1115,21 @@ class UpdateService extends ChangeNotifier {
     required List<int> signatureBytes,
     required String expectedTag,
     required ReleaseLine expectedLine,
+  }) async => (await verifyReleaseProof(
+    manifestBytes: manifestBytes,
+    signatureBytes: signatureBytes,
+    expectedTag: expectedTag,
+    expectedLine: expectedLine,
+  )).manifest;
+
+  /// Returns an owner-bound immutable proof for metadata-only selection.
+  Future<VerifiedRelease> verifyReleaseProof({
+    required List<int> manifestBytes,
+    required List<int> signatureBytes,
+    required String expectedTag,
+    required ReleaseLine expectedLine,
   }) async {
+    final epoch = _epoch;
     final publicKeyText = _releaseManifestPublicKeyBase64.trim();
     if (publicKeyText.isEmpty) {
       throw StateError(
@@ -1106,7 +1145,9 @@ class UpdateService extends ChangeNotifier {
       throw const FormatException('Release trust metadata is not byte data.');
     }
     final manifestCopy = Uint8List.fromList(manifestBytes).asUnmodifiableView();
-    final signatureCopy = Uint8List.fromList(signatureBytes).asUnmodifiableView();
+    final signatureCopy = Uint8List.fromList(
+      signatureBytes,
+    ).asUnmodifiableView();
     final signatureText = utf8.decode(signatureCopy);
     final publicKeyBytes = _decodeBase64Flexible(publicKeyText);
     final decodedSignature = _decodeBase64Flexible(signatureText.trim());
@@ -1155,7 +1196,77 @@ class UpdateService extends ChangeNotifier {
         '${expectedLine.name} release $expectedTag.',
       );
     }
-    return manifest;
+    final frozen = ReleaseManifest(
+      version: manifest.version,
+      tagName: manifest.tagName,
+      assets: Map.unmodifiable(manifest.assets),
+      releaseNotes: manifest.releaseNotes,
+      releaseVersion: manifest.releaseVersion,
+      channel: manifest.channel,
+      minimumSupervisorVersion: manifest.minimumSupervisorVersion,
+      androidVersionCode: manifest.androidVersionCode,
+    );
+    return VerifiedRelease._(_verificationOwner, epoch, expectedLine, frozen);
+  }
+
+  /// Checks only signed metadata and matching release asset metadata. A
+  /// returned candidate is not a verified file and cannot be shared until a
+  /// separately owned immutable snapshot has passed size and digest checks.
+  ReleaseManifestAsset? eligibleInstallerMetadata(
+    VerifiedRelease proof,
+    GithubReleaseAsset asset, {
+    required UpdateTargetPlatform platform,
+    required String architecture,
+  }) {
+    final offer = _availableUpdate;
+    if (_disposed ||
+        _checking ||
+        offer == null ||
+        !identical(proof, _selectedProof) ||
+        !identical(asset, offer.asset) ||
+        offer.epoch != _epoch ||
+        offer.line != proof._line ||
+        offer.release.tagName != proof.manifest.tagName ||
+        platform != _targetPlatform ||
+        !identical(proof._owner, _verificationOwner) ||
+        proof._epoch != _epoch ||
+        !_followedLine.offered.contains(proof._line) ||
+        platform == UpdateTargetPlatform.unsupported) {
+      return null;
+    }
+    final supported = switch (platform) {
+      UpdateTargetPlatform.android => architecture == 'arm64',
+      UpdateTargetPlatform.linux ||
+      UpdateTargetPlatform.windows => architecture == 'x86_64',
+      UpdateTargetPlatform.unsupported => false,
+    };
+    if (!supported) return null;
+    final signed = proof.manifest.assets[asset.name];
+    if (signed == null ||
+        signed.role != 'app' ||
+        signed.platform != platform.label ||
+        signed.architecture != architecture ||
+        signed.sizeBytes != asset.sizeBytes ||
+        signed.sha256Hex != offer.sha256Hex ||
+        asset.sizeBytes <= 0 ||
+        asset.sizeBytes > 1024 * 1024 * 1024) {
+      return null;
+    }
+    final name = signed.name.toLowerCase();
+    final validName =
+        !name.contains('relay') &&
+        switch (platform) {
+          UpdateTargetPlatform.android =>
+            name.contains('android') && name.endsWith('.apk'),
+          UpdateTargetPlatform.linux =>
+            name.contains('linux') && name.endsWith('.zip'),
+          UpdateTargetPlatform.windows =>
+            name.contains('windows') &&
+                name.contains('portable') &&
+                name.endsWith('.zip'),
+          UpdateTargetPlatform.unsupported => false,
+        };
+    return validName ? signed : null;
   }
 
   GithubReleaseAsset _requiredReleaseAsset(
