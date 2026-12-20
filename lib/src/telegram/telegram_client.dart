@@ -165,6 +165,18 @@ class TelegramClient extends ChangeNotifier {
     _unreadAnchors.remove(chatId);
   }
 
+  /// A preview can exist without a loaded history. Apply the same filters
+  /// at display time, while the exact chat and message are still current.
+  bool showsPreview(TelegramBridgeLogin? login, TgChat chat, TgMessage? message) =>
+      login != null &&
+      identical(login, bridgeLogin) &&
+      identical(chats[chat.id], chat) &&
+      identical(chat.lastMessage, message) &&
+      (message == null ||
+          (message.chatId == chat.id &&
+              ((mods.hiddenWords.isEmpty && mods.plugins.isEmpty) ||
+                  !mods.hidden(message))));
+
   /// Messages of [chatId], oldest first, without those mods hide.
   List<TgMessage> messagesOf(int chatId) => [
     for (final message in _messages[chatId] ?? const <TgMessage>[])

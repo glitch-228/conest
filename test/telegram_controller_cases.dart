@@ -2053,6 +2053,120 @@ void _telegramControllerTests() {
       },
     );
 
+    for (final courier in [false, true]) {
+      testWidgets(
+        'Telegram preview filtering is lazy and current courier=$courier',
+        (tester) async {
+          final (owner, engine) = await start(
+            tester,
+            loggedIn: true,
+            seed: (fake) {
+              for (var i = 1; i <= 300; i++) {
+                fake.addChat(i, 'Thread $i', unread: 2, order: i, messages: [
+                  FakeTdEngine.message(
+                    id: i,
+                    chatId: i,
+                    text: 'Spoiler $i',
+                    outgoing: i == 299,
+                    date: 1790000000 + i,
+                  ),
+                ]);
+              }
+            },
+          );
+          await tester.runAsync(() async {
+            await owner.telegram.enable();
+            await _waitForIroh(() => owner.telegram.client?.selfUserId == 1 &&
+                owner.telegram.client?.chats.length == 300);
+          });
+          final client = owner.telegram.client!;
+          final requests = engine.requests.length;
+          final words = _ReadCountList<String>(['spOILER']);
+          client.mods.hiddenWords = words;
+          final source = TelegramChatSource(owner);
+          final snapshot = source.chats();
+          expect(words.reads, 0);
+          final row = snapshot.firstWhere((row) => row.id == '300');
+          final theme = app.ConestThemeController.memory();
+          final updates = _createUpdateService();
+          addTearDown(theme.dispose);
+          addTearDown(updates.dispose);
+          await tester.pumpWidget(MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: courier
+                ? app.HomeScreen(
+                    controller: owner,
+                    updateService: updates,
+                    buildInfo: _createBuildInfo(),
+                    themeController: theme,
+                    palette: app.ConestPalette(),
+                  )
+                : Scaffold(body: TelegramChatList(
+                    client: client,
+                    open: (_) => fail('Preview should not open chat'),
+                  )),
+          ));
+          expect(find.text('Thread 300'), findsOneWidget);
+          expect(find.text('Spoiler 300'), findsNothing);
+          expect(find.text('Spoiler 299'), findsOneWidget);
+          expect(words.reads, lessThan(40), reason: 'Limit work to built rows');
+          expect(row.preview, isEmpty);
+          expect(row.unread, 2);
+          client.mods.hiddenWords = [];
+          client.refresh();
+          await tester.pump();
+          expect(find.text('Spoiler 300'), findsOneWidget);
+          expect(row.preview, 'Spoiler 300');
+          expect(client.mods.install(
+            '{"id":"calm","name":"Calm","permissions":["readMessages"],'
+            '"rules":[{"do":"hide","contains":"Spoiler"}]}',
+          ), isTrue);
+          client.refresh();
+          await tester.pump();
+          expect(find.text('Spoiler 300'), findsNothing);
+          expect(find.text('Spoiler 299'), findsOneWidget);
+          expect(row.preview, isEmpty);
+          expect(engine.requests, hasLength(requests));
+          client.mods.plugins = [];
+          expect(row.preview, 'Spoiler 300');
+          engine.emit({
+            '@type': 'updateMessageContent',
+            'chat_id': 300,
+            'message_id': 300,
+            'new_content': FakeTdEngine.message(
+              id: 300, chatId: 300, text: 'Updated preview',
+            )['content'],
+          });
+          await tester.pumpAndSettle();
+          expect(row.preview, isEmpty);
+          expect(find.text('Updated preview'), findsOneWidget);
+          final next = source.chats().firstWhere((row) => row.id == '300');
+          expect(next.preview, 'Updated preview');
+          client.selfUserId++;
+          expect(next.preview, isEmpty);
+          client.selfUserId--;
+          final login = client.bridgeLogin;
+          await tester.runAsync(() async {
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'},
+            });
+            await _waitForIroh(() => client.auth == TgAuth.waitPhone);
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateReady'},
+            });
+            await _waitForIroh(() => client.bridgeLogin != null);
+          });
+          expect(client.selfUserId, 1);
+          expect(client.bridgeLogin, isNot(same(login)));
+          expect(next.preview, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
     testWidgets('Telegram list refreshes an unopened edited and deleted preview', (tester) async {
       final (owner, engine) = await start(
         tester,

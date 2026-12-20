@@ -26,14 +26,16 @@ class NetworkChat {
     required this.network,
     required this.id,
     required this.title,
-    required this.preview,
+    required String preview,
+    bool Function()? previewVisible,
     required this.open,
     this.at,
     this.unread = 0,
     this.isGroup = false,
     this.memberCount = 0,
     this.searchText,
-  });
+  }) : _preview = preview,
+       _previewVisible = previewVisible;
 
   /// The [NetworkChatSource.id] it comes from.
   final String network;
@@ -41,7 +43,9 @@ class NetworkChat {
   /// Unique within its network.
   final String id;
   final String title;
-  final String preview;
+  final String _preview;
+  final bool Function()? _previewVisible;
+  String get preview => (_previewVisible?.call() ?? true) ? _preview : '';
   final DateTime? at;
   final int unread;
   final bool isGroup;
@@ -345,11 +349,21 @@ class TelegramChatSource extends NetworkChatSource {
   @override
   bool get active => controller.telegram.client?.auth == TgAuth.ready;
 
+  bool Function() _previewCheck(
+    TelegramClient client,
+    TelegramBridgeLogin? login,
+    TgChat chat,
+    TgMessage? last,
+  ) => () =>
+      identical(controller.telegram.client, client) &&
+      client.showsPreview(login, chat, last);
+
   @override
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.telegram.client;
     if (client == null || !active) return const [];
     final actor = client.selfUserId;
+    final login = client.bridgeLogin;
     return [
       for (final chat in client.chatList())
         NetworkChat(
@@ -357,6 +371,7 @@ class TelegramChatSource extends NetworkChatSource {
           id: '${chat.id}',
           title: telegramChatTitle(context, chat),
           preview: telegramPreview(context, chat.lastMessage),
+          previewVisible: _previewCheck(client, login, chat, chat.lastMessage),
           at: chat.lastMessage?.date.toLocal(),
           unread: chat.unread,
           isGroup:
