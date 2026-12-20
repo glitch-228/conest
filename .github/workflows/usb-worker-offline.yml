@@ -15,3 +15,6 @@ jobs:
       - name: Check exclusive files in a synthetic workspace
         shell: powershell
         run: ./tool/device_lab/test_exclusive_files.ps1
+      - name: Check synthetic route and control files
+        shell: powershell
+        run: ./tool/device_lab/test_probe_scope.ps1

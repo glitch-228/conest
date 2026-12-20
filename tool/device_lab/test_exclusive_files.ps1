@@ -31,6 +31,8 @@ public sealed class Owned {
     static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder name,uint size,uint flags);
     [DllImport("kernel32.dll")]
     static extern bool SetFileInformationByHandle(SafeFileHandle h,uint kind,ref byte value,uint size);
+    [DllImport("kernel32.dll",EntryPoint="SetFileInformationByHandle",SetLastError=true)]
+    static extern bool Rename(SafeFileHandle h,uint kind,IntPtr data,uint size);
     readonly string path;
     readonly bool folder;
     SafeFileHandle lease;
@@ -98,7 +100,20 @@ public sealed class Owned {
         Check(!folder && Path.GetDirectoryName(destination)==Path.GetDirectoryName(path));
         Check(Same(Inspect(lease,path,false),proof));
         lease.Close();
-        File.Move(path,destination);
+        using(var handle=CreateFileW(path,0x10080,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
+            Check(Same(Inspect(handle,path,false),proof));
+            // FILE_RENAME_INFO with ReplaceIfExists=false and no RootDirectory.
+            var bytes=Encoding.Unicode.GetBytes(destination);
+            var lengthOffset=IntPtr.Size*2;
+            var data=new byte[lengthOffset+4+bytes.Length+2];
+            Buffer.BlockCopy(BitConverter.GetBytes(bytes.Length),0,data,lengthOffset,4);
+            Buffer.BlockCopy(bytes,0,data,lengthOffset+4,bytes.Length);
+            var pinned=GCHandle.Alloc(data,GCHandleType.Pinned);
+            try {
+                Check(Rename(handle,3,pinned.AddrOfPinnedObject(),(uint)data.Length));
+                Check(Same(Inspect(handle,destination,false),proof));
+            } finally {pinned.Free();}
+        }
         var published=new Owned(destination,false);
         Check(Same(published.proof,proof));
         return published;
