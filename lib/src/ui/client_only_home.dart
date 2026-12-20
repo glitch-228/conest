@@ -245,6 +245,7 @@ class TelegramHomeScreen extends StatelessWidget {
           body: ready
               ? TelegramChatList(
                   client: client!,
+                  canaryFeatures: canaryFeatures,
                   open: (id) => openTelegramChat(
                     context,
                     controller,

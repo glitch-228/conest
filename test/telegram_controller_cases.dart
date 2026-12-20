@@ -2021,6 +2021,261 @@ void _telegramControllerTests() {
       },
     );
 
+    for (final rtl in [false, true]) {
+      testWidgets(
+        'Telegram canary search filters only the selected folder rtl=$rtl',
+        (tester) async {
+          tester.view.physicalSize = const Size(320, 700);
+          tester.view.devicePixelRatio = 1;
+          tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+          tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+          tester.platformDispatcher.localesTestValue = [
+            Locale(rtl ? 'ar' : 'en'),
+          ];
+          addTearDown(tester.view.reset);
+          addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          final (owner, engine) = await start(
+            tester,
+            loggedIn: true,
+            seed: (fake) {
+              for (var i = 1; i <= 3000; i++) {
+                fake.addChat(
+                  i,
+                  i == 1
+                      ? 'Kite red'
+                      : i == 2
+                      ? 'Kite blue'
+                      : 'Thread $i',
+                  order: i,
+                );
+              }
+            },
+          );
+          await tester.runAsync(() async {
+            await owner.telegram.enable();
+            await _waitForIroh(
+              () => owner.telegram.client?.chats.length == 3000,
+            );
+          });
+          final client = owner.telegram.client!;
+          final opened = <int>[];
+          Future<void> show(bool canary) => tester.pumpWidget(
+            MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Scaffold(
+                body: TelegramChatList(
+                  canaryFeatures: canary,
+                  client: client,
+                  open: opened.add,
+                ),
+              ),
+            ),
+          );
+          final search = find.byKey(const ValueKey('telegram-search'));
+          await show(false);
+          expect(search, findsNothing);
+          await show(true);
+          await tester.pumpAndSettle();
+          expect(
+            Directionality.of(tester.element(search)),
+            rtl ? TextDirection.rtl : TextDirection.ltr,
+          );
+          final before = engine.requests.length;
+          final stale = tester
+              .widget<ListTile>(
+                find.byKey(const ValueKey('telegram-chat-3000')),
+              )
+              .onTap!;
+          await tester.enterText(search, ' kiTe ');
+          await tester.pumpAndSettle();
+          stale();
+          expect(opened, isEmpty);
+          expect(
+            tester.getTopLeft(find.text('Kite blue')).dy,
+            lessThan(tester.getTopLeft(find.text('Kite red')).dy),
+          );
+          await tester.tap(find.text('Kite red'));
+          expect(opened, [1]);
+          final old = tester
+              .widget<ListTile>(find.byKey(const ValueKey('telegram-chat-1')))
+              .onTap!;
+          await tester.enterText(search, 'blue');
+          await tester.pumpAndSettle();
+          old();
+          expect(opened, [1]);
+          expect(find.text('Kite red'), findsNothing);
+          expect(find.text('Kite blue'), findsOneWidget);
+          engine.emit({
+            '@type': 'updateChatTitle',
+            'chat_id': 2,
+            'title': 'Changed',
+          });
+          await tester.pumpAndSettle();
+          expect(find.byType(ListTile), findsNothing);
+          await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+          await tester.pumpAndSettle();
+          expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+          engine.emit({
+            '@type': 'updateChatPosition',
+            'chat_id': 1,
+            'position': {
+              'list': {'@type': 'chatListFolder', 'chat_folder_id': 7},
+              'order': '10',
+            },
+          });
+          await tester.enterText(search, 'thread');
+          await tester.pumpAndSettle();
+          final work = find.byKey(const ValueKey('telegram-tab-folder:7'));
+          await tester.ensureVisible(work);
+          await tester.pumpAndSettle();
+          await tester.tap(work);
+          await tester.pumpAndSettle();
+          expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+          expect(find.text('Kite red'), findsOneWidget);
+          await tester.enterText(search, 'Thread 3000');
+          await tester.pumpAndSettle();
+          expect(find.byType(ListTile), findsNothing);
+          expect(engine.requests.length, before);
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    testWidgets(
+      'Telegram canary search resets on actor and client replacement',
+      (tester) async {
+        Future<TelegramClient> ready(String title) async {
+          final (owner, _) = await start(
+            tester,
+            loggedIn: true,
+            seed: (fake) => fake.addChat(10, title),
+          );
+          await tester.runAsync(() async {
+            await owner.telegram.enable();
+            await _waitForIroh(
+              () => owner.telegram.client?.chats.containsKey(10) == true,
+            );
+          });
+          return owner.telegram.client!;
+        }
+
+        final first = await ready('Original');
+        final next = await ready('Replacement');
+        final opened = <int>[];
+        Future<void> show(TelegramClient client) => tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: TelegramChatList(
+                canaryFeatures: true,
+                client: client,
+                open: opened.add,
+              ),
+            ),
+          ),
+        );
+        final search = find.byKey(const ValueKey('telegram-search'));
+        await show(first);
+        await tester.enterText(search, 'original');
+        await tester.pumpAndSettle();
+        final stale = tester.widget<ListTile>(find.byType(ListTile)).onTap!;
+        first.selfUserId++;
+        first.refresh();
+        stale();
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        await tester.enterText(search, 'original');
+        await tester.pumpAndSettle();
+        final old = tester.widget<ListTile>(find.byType(ListTile)).onTap!;
+        await show(next);
+        await tester.pumpAndSettle();
+        old();
+        expect(opened, isEmpty);
+        expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        expect(find.text('Replacement'), findsOneWidget);
+        await tester.enterText(search, 'new session');
+        await tester.pumpAndSettle();
+        final engine = next.engine as FakeTdEngine;
+        for (final state in [
+          'authorizationStateLoggingOut',
+          'authorizationStateReady',
+        ]) {
+          engine.emit({
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': state},
+          });
+        }
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Telegram standalone home opens only the selected local title',
+      (tester) async {
+        final (owner, engine) = await start(
+          tester,
+          loggedIn: true,
+          seed: (fake) {
+            fake.addChat(10, 'One');
+            fake.addChat(
+              11,
+              'Another',
+              messages: [
+                FakeTdEngine.message(id: 101, chatId: 11, text: 'not a title'),
+              ],
+            );
+          },
+        );
+        await tester.runAsync(() async {
+          await owner.telegram.enable();
+          await _waitForIroh(() => owner.telegram.client?.chats.length == 2);
+        });
+        Future<void> show(bool canary) => tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: TelegramHomeScreen(
+              controller: owner,
+              palette: app.ConestPalette(),
+              canaryFeatures: canary,
+            ),
+          ),
+        );
+        final search = find.byKey(const ValueKey('telegram-search'));
+        await show(false);
+        expect(search, findsNothing);
+        await show(true);
+        await tester.pumpAndSettle();
+        final before = engine.requests.length;
+        await tester.enterText(search, 'not a title');
+        await tester.pumpAndSettle();
+        expect(find.byType(ListTile), findsNothing);
+        await tester.enterText(search, 'aNOth');
+        await tester.pumpAndSettle();
+        expect(find.text('One'), findsNothing);
+        expect(engine.requests.length, before);
+        await tester.tap(find.text('Another'));
+        await tester.pumpAndSettle();
+        expect(
+          engine.requests.singleWhere(
+            (r) => r['@type'] == 'openChat',
+          )['chat_id'],
+          11,
+        );
+        expect(find.text('not a title'), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(search).controller!.text, 'aNOth');
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
     testWidgets('Telegram list listens to the replacement client only', (
       tester,
     ) async {

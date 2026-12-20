@@ -78,9 +78,15 @@ Widget _chatGone(BuildContext context) => Scaffold(
 
 /// The chat list with the user's folders as tabs.
 class TelegramChatList extends StatefulWidget {
-  const TelegramChatList({super.key, required this.client, required this.open});
+  const TelegramChatList({
+    super.key,
+    required this.client,
+    required this.open,
+    this.canaryFeatures = false,
+  });
 
   final TelegramClient client;
+  final bool canaryFeatures;
   final void Function(int chatId) open;
 
   @override
@@ -89,20 +95,35 @@ class TelegramChatList extends StatefulWidget {
 
 class _TelegramChatListState extends State<TelegramChatList> {
   String _list = 'main';
+  Object _scope = Object();
+  late int _actor;
+
+  int get _currentActor =>
+      widget.client.auth == TgAuth.ready ? widget.client.selfUserId : 0;
+
+  void _select(String list) {
+    _list = list;
+    _actor = _currentActor;
+    _scope = Object();
+  }
 
   @override
   void initState() {
     super.initState();
+    _actor = _currentActor;
     widget.client.addListener(_changed);
   }
 
   @override
   void didUpdateWidget(TelegramChatList oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (identical(widget.client, oldWidget.client)) return;
-    oldWidget.client.removeListener(_changed);
-    widget.client.addListener(_changed);
-    _list = 'main';
+    if (!identical(widget.client, oldWidget.client)) {
+      oldWidget.client.removeListener(_changed);
+      widget.client.addListener(_changed);
+      _select('main');
+    } else if (widget.canaryFeatures != oldWidget.canaryFeatures) {
+      _select(_list);
+    }
   }
 
   @override
@@ -112,7 +133,9 @@ class _TelegramChatListState extends State<TelegramChatList> {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_currentActor != _actor) _select('main');
+    setState(() {});
   }
 
   @override
@@ -125,7 +148,10 @@ class _TelegramChatListState extends State<TelegramChatList> {
       if (client.chats.values.any((chat) => chat.orders.containsKey('archive')))
         ('archive', l10n.telegramArchive),
     ];
-    if (!tabs.any((tab) => tab.$1 == _list)) _list = 'main';
+    if (_currentActor != _actor || !tabs.any((tab) => tab.$1 == _list)) {
+      _select('main');
+    }
+    final scope = _scope;
     final list = _list;
     final chats = client.chatList(list);
     return Column(
@@ -141,59 +167,160 @@ class _TelegramChatListState extends State<TelegramChatList> {
                     key: ValueKey('telegram-tab-$key'),
                     label: Text(title),
                     selected: key == _list,
-                    onSelected: (_) => setState(() => _list = key),
+                    onSelected: (_) {
+                      if (mounted && identical(scope, _scope) && key != _list) {
+                        setState(() => _select(key));
+                      }
+                    },
                   ),
                 ),
             ],
           ),
         Expanded(
-          child: chats.isEmpty
-              ? Center(child: Text(l10n.telegramNoChats))
-              : ListView.builder(
-                  itemCount: chats.length,
-                  itemBuilder: (context, index) {
-                    final chat = chats[index];
-                    return ListTile(
-                      key: ValueKey('telegram-chat-${chat.id}'),
-                      leading: CircleAvatar(
-                        child: Icon(switch (chat.kind) {
-                          TgChatKind.saved => Icons.bookmark_outline,
-                          TgChatKind.channel => Icons.campaign_outlined,
-                          TgChatKind.group => Icons.group_outlined,
-                          _ => Icons.person_outline,
-                        }),
-                      ),
-                      title: Text(
-                        telegramChatTitle(context, chat),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        telegramPreview(context, chat.lastMessage),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: chat.unread > 0
-                          ? Badge(
-                              label: Text('${chat.unread}'),
-                              backgroundColor: chat.muted
-                                  ? Theme.of(context).disabledColor
-                                  : null,
-                            )
-                          : null,
-                      onTap: () {
-                        if (mounted &&
-                            list == _list &&
-                            chat.orders.containsKey(list) &&
-                            identical(client, widget.client) &&
-                            identical(client.chats[chat.id], chat)) {
-                          widget.open(chat.id);
-                        }
-                      },
-                    );
-                  },
-                ),
+          child: _TelegramChatRows(
+            key: ObjectKey(scope),
+            chats: chats,
+            search: widget.canaryFeatures && _actor > 0,
+            open: (chat) {
+              if (mounted &&
+                  identical(scope, _scope) &&
+                  _actor == _currentActor &&
+                  chat.orders.containsKey(list) &&
+                  identical(client, widget.client) &&
+                  identical(client.chats[chat.id], chat)) {
+                widget.open(chat.id);
+              }
+            },
+          ),
         ),
+      ],
+    );
+  }
+}
+
+/// The parent sorts once per list refresh. Typing filters that snapshot only.
+class _TelegramChatRows extends StatefulWidget {
+  const _TelegramChatRows({
+    super.key,
+    required this.chats,
+    required this.open,
+    required this.search,
+  });
+  final List<TgChat> chats;
+  final bool search;
+  final void Function(TgChat chat) open;
+  @override
+  State<_TelegramChatRows> createState() => _TelegramChatRowsState();
+}
+
+class _TelegramChatRowsState extends State<_TelegramChatRows> {
+  late final _text = widget.search ? TextEditingController() : null;
+  String _query = '';
+  Object _revision = Object();
+
+  @override
+  void dispose() {
+    _text?.dispose();
+    super.dispose();
+  }
+
+  void _changed(String value) {
+    if (!mounted) return;
+    final next = value.trim().toLowerCase();
+    if (next == _query) return;
+    setState(() {
+      _query = next;
+      _revision = Object();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = l10nOf(context);
+    final revision = _revision;
+    final needle = _query;
+    bool matches(TgChat chat) =>
+        telegramChatTitle(context, chat).toLowerCase().contains(needle);
+    final shown = needle.isEmpty
+        ? widget.chats
+        : widget.chats.where(matches).toList(growable: false);
+    final list = shown.isEmpty
+        ? Center(
+            child: Text(
+              needle.isEmpty ? l10n.telegramNoChats : l10n.uiNoChatsFoundC6BD82,
+            ),
+          )
+        : ListView.builder(
+            key: ObjectKey(revision),
+            itemCount: shown.length,
+            itemBuilder: (context, index) {
+              final chat = shown[index];
+              return ListTile(
+                key: ValueKey('telegram-chat-${chat.id}'),
+                leading: CircleAvatar(
+                  child: Icon(switch (chat.kind) {
+                    TgChatKind.saved => Icons.bookmark_outline,
+                    TgChatKind.channel => Icons.campaign_outlined,
+                    TgChatKind.group => Icons.group_outlined,
+                    _ => Icons.person_outline,
+                  }),
+                ),
+                title: Text(
+                  telegramChatTitle(context, chat),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  telegramPreview(context, chat.lastMessage),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: chat.unread > 0
+                    ? Badge(
+                        label: Text('${chat.unread}'),
+                        backgroundColor: chat.muted
+                            ? Theme.of(context).disabledColor
+                            : null,
+                      )
+                    : null,
+                onTap: () {
+                  if (mounted &&
+                      identical(revision, _revision) &&
+                      (needle.isEmpty || matches(chat))) {
+                    widget.open(chat);
+                  }
+                },
+              );
+            },
+          );
+    if (!widget.search) return list;
+    return Column(
+      children: [
+        TextField(
+          key: const ValueKey('telegram-search'),
+          controller: _text,
+          maxLength: maxTelegramNameChars,
+          textInputAction: TextInputAction.search,
+          onChanged: _changed,
+          decoration: InputDecoration(
+            hintText: l10n.searchChats,
+            counterText: '',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: needle.isEmpty
+                ? null
+                : IconButton(
+                    key: const ValueKey('telegram-clear-search'),
+                    tooltip: l10n.uiClearSearch67300D,
+                    onPressed: () {
+                      if (!mounted || !identical(revision, _revision)) return;
+                      _text?.clear();
+                      _changed('');
+                    },
+                    icon: const Icon(Icons.clear),
+                  ),
+          ),
+        ),
+        Expanded(child: list),
       ],
     );
   }
