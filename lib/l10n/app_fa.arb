@@ -10,6 +10,8 @@
   "groupAwaitingDevices": "برخی دستگاه‌ها در انتظار تأیید هستند.",
   "groupUnverifiedDevices": "تأیید برخی دستگاه‌ها ممکن نبود.",
   "groupAccountUnknown": "وضعیت حساب در دسترس نیست",
+  "jumpToCarrierSettings": "رفتن به تنظیمات انتقال",
+  "savedCarrierSettings": "تنظیمات ذخیره شده",
   "modeChooseTitle": "Conest چطور نمایش داده شود؟",
   "modeChangeLater": "هر زمان در تنظیمات می‌توانید این را تغییر دهید.",
   "modeSimple": "ساده",

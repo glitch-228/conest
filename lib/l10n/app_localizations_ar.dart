@@ -44,6 +44,12 @@ class AppLocalizationsAr extends AppLocalizations {
   String get groupAccountUnknown => 'حالة الحساب غير متاحة';
 
   @override
+  String get jumpToCarrierSettings => 'الانتقال إلى إعدادات النقل';
+
+  @override
+  String get savedCarrierSettings => 'الإعدادات محفوظة';
+
+  @override
   String get modeChooseTitle => 'كيف تريد أن يبدو Conest؟';
 
   @override

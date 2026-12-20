@@ -160,6 +160,18 @@ abstract class AppLocalizations {
   /// **'Account status unavailable'**
   String get groupAccountUnknown;
 
+  /// Open shortcuts to carrier panels in Connectivity.
+  ///
+  /// In en, this message translates to:
+  /// **'Jump to carrier settings'**
+  String get jumpToCarrierSettings;
+
+  /// A carrier has a locally stored configuration. No assertion about online status.
+  ///
+  /// In en, this message translates to:
+  /// **'Settings saved'**
+  String get savedCarrierSettings;
+
   /// Heading of the screen where a new user picks Simple, Standard or Advanced mode.
   ///
   /// In en, this message translates to:

@@ -59,6 +59,14 @@
   "@groupAccountUnknown": {
     "description": "Group details, account membership. Account status unavailable"
   },
+  "jumpToCarrierSettings": "Jump to carrier settings",
+  "savedCarrierSettings": "Settings saved",
+  "@jumpToCarrierSettings": {
+    "description": "Open shortcuts to carrier panels in Connectivity."
+  },
+  "@savedCarrierSettings": {
+    "description": "A carrier has a locally stored configuration. No assertion about online status."
+  },
   "modeChooseTitle": "How should Conest look?",
   "@modeChooseTitle": {
     "description": "Heading of the screen where a new user picks Simple, Standard or Advanced mode."

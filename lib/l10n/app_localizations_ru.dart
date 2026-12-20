@@ -46,6 +46,12 @@ class AppLocalizationsRu extends AppLocalizations {
   String get groupAccountUnknown => 'Статус аккаунтов недоступен';
 
   @override
+  String get jumpToCarrierSettings => 'Перейти к настройкам транспорта';
+
+  @override
+  String get savedCarrierSettings => 'Настройки сохранены';
+
+  @override
   String get modeChooseTitle => 'Как должен выглядеть Conest?';
 
   @override

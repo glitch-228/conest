@@ -10,6 +10,8 @@
   "groupAwaitingDevices": "Beberapa perangkat menunggu persetujuan.",
   "groupUnverifiedDevices": "Beberapa perangkat tidak dapat diverifikasi.",
   "groupAccountUnknown": "Status akun tidak tersedia",
+  "jumpToCarrierSettings": "Buka pengaturan jalur pengiriman",
+  "savedCarrierSettings": "Pengaturan tersimpan",
   "modeChooseTitle": "Bagaimana tampilan Conest yang kamu inginkan?",
   "modeChangeLater": "Kamu bisa mengubahnya kapan saja di Pengaturan.",
   "modeSimple": "Sederhana",
