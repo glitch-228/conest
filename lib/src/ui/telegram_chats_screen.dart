@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/services.dart';
 
 import '../app_locales.dart';
@@ -248,6 +249,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   int? _initialUnreadAnchor;
   bool _anchorPositioned = false;
   bool _blockAutoRead = false;
+  bool _requireScrollAfterHistory = false;
+  TelegramEarlierHistory? _earlier;
   bool _scrollingHistory = false;
   TgMessage? _userReached;
   bool _reportedAds = false;
@@ -316,7 +319,14 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }
 
   @override
+  void didUpdateWidget(_ChatSession oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.canaryFeatures) _earlier?.close();
+  }
+
+  @override
   void dispose() {
+    _earlier?.close();
     WidgetsBinding.instance.removeObserver(this);
     _service.removeListener(_changed);
     final client = _client;
@@ -330,7 +340,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   void _changed() {
     if (!mounted || _retired) return;
-    if (_client == null) _retired = true;
+    if (_client == null) {
+      _retired = true;
+      _earlier?.close();
+    }
     setState(() {});
   }
 
@@ -379,7 +392,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final visibleAtAnchor =
         _blockAutoRead &&
         (reached ||
-            (_initialUnreadAnchor != null &&
+            (!_requireScrollAfterHistory &&
+                _initialUnreadAnchor != null &&
                 client.firstUnreadAnchor(widget.chatId) ==
                     _initialUnreadAnchor)) &&
         _newestFullyVisible();
@@ -401,7 +415,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
         !identical(client.readTarget(chat), row)) {
       return;
     }
-    if (reached) _blockAutoRead = false;
+    if (reached) {
+      _blockAutoRead = false;
+      _requireScrollAfterHistory = false;
+    }
     _reading = true;
     unawaited(() async {
       try {
@@ -753,6 +770,35 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
   }
 
+  Future<void> _browseEarlier(TelegramClient client, TgChat chat) async {
+    bool current() =>
+        mounted &&
+        widget.canaryFeatures &&
+        identical(client, _client) &&
+        identical(chat, client.chats[widget.chatId]);
+    if (!current() || !_visible || !_ready || _busy) return;
+    final history = client.earlierHistory(chat);
+    if (history == null) return;
+    _earlier = history;
+    // Returning from an old page never grants a read of incoming rows.
+    _blockAutoRead = true;
+    _requireScrollAfterHistory = true;
+    _scrollingHistory = false;
+    _userReached = null;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) =>
+              _EarlierMessages(history: history, stillCurrent: current),
+        ),
+      );
+    } finally {
+      if (identical(_earlier, history)) _earlier = null;
+      history.onRetired = null;
+      history.close();
+    }
+  }
+
   Future<void> _stopDownload(
     TelegramClient client,
     TgChat chat,
@@ -919,9 +965,21 @@ class _TelegramChatScreenState extends State<_ChatSession>
         if (widget.canaryFeatures && client.historyWindowFull(id)) {
           return Padding(
             padding: const EdgeInsets.all(12),
-            child: Text(
-              l10n.telegramHistoryLimit(maxTelegramMessagesPerChat),
-              textAlign: TextAlign.center,
+            child: Column(
+              children: [
+                Text(
+                  l10n.telegramHistoryLimit(maxTelegramMessagesPerChat),
+                  textAlign: TextAlign.center,
+                ),
+                if (client.canBrowseEarlier(chat))
+                  TextButton(
+                    key: const ValueKey('telegram-earlier-open'),
+                    onPressed: _busy
+                        ? null
+                        : () => _browseEarlier(client, chat),
+                    child: Text(l10n.telegramEarlierMessages),
+                  ),
+              ],
             ),
           );
         }
@@ -1209,6 +1267,148 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _EarlierMessages extends StatefulWidget {
+  const _EarlierMessages({required this.history, required this.stillCurrent});
+
+  final TelegramEarlierHistory history;
+  final bool Function() stillCurrent;
+
+  @override
+  State<_EarlierMessages> createState() => _EarlierMessagesState();
+}
+
+class _EarlierMessagesState extends State<_EarlierMessages> {
+  bool _loading = false;
+  bool _failed = false;
+  int _revision = 0;
+
+  bool get _active =>
+      mounted && widget.stillCurrent() && widget.history.current;
+
+  bool _canPublish() {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return _active &&
+        (state == null || state == AppLifecycleState.resumed) &&
+        TickerMode.valuesOf(context).enabled &&
+        allContainingRoutesCurrent(context);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.history.onRetired = _retired;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_active) unawaited(_load());
+    });
+  }
+
+  void _retired() {
+    // The underlying chat can retire while its parent is rebuilding.
+    if (WidgetsBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _load() async {
+    if (_loading || !_active || !widget.history.canContinue) return;
+    setState(() => _loading = true);
+    final loaded = await widget.history.load(stillCurrent: _canPublish);
+    if (!_active) return;
+    setState(() {
+      _loading = false;
+      _failed = !loaded;
+      if (loaded && widget.history.canContinue) _revision++;
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.history.onRetired = null;
+    widget.history.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = l10nOf(context);
+    if (!_active) {
+      return Scaffold(
+        appBar: AppBar(),
+        body: Center(child: Text(l10n.uiUnavailable2C9C1F)),
+      );
+    }
+    final page = widget.history;
+    final rows = page.visibleRows;
+    final material = MaterialLocalizations.of(context);
+    return Scaffold(
+      appBar: AppBar(title: Text(l10n.telegramEarlierMessages)),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: rows.isEmpty
+                  ? Center(
+                      child: Text(
+                        _loading
+                            ? l10n.uiLoading33CE41
+                            : _failed
+                            ? l10n.uiUnavailable2C9C1F
+                            : l10n.telegramNoEarlier,
+                      ),
+                    )
+                  : ListView.builder(
+                      key: ValueKey(_revision),
+                      reverse: true,
+                      itemCount: rows.length,
+                      itemBuilder: (context, index) {
+                        final row = rows[index];
+                        final date = row.date.toLocal();
+                        final sender = row.outgoing
+                            ? l10n.uiYou905CB3
+                            : page.client.nameOf(row.senderId);
+                        return ListTile(
+                          key: ValueKey('telegram-earlier-${row.id}'),
+                          title: Text(telegramPreview(context, row)),
+                          subtitle: Text(
+                            [
+                              if (sender.isNotEmpty) sender,
+                              material.formatMediumDate(date),
+                              material.formatTimeOfDay(
+                                TimeOfDay.fromDateTime(date),
+                              ),
+                            ].join(' · '),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            if (_loading)
+              const LinearProgressIndicator()
+            else if (page.canContinue)
+              TextButton(
+                key: const ValueKey('telegram-earlier-next'),
+                onPressed: _load,
+                child: Text(
+                  _failed ? l10n.uiRetry9F5CD8 : l10n.telegramLoadOlder,
+                ),
+              )
+            else if (rows.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(l10n.telegramNoEarlier),
+              ),
+          ],
+        ),
       ),
     );
   }

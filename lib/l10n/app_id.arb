@@ -1642,6 +1642,8 @@
   "telegramPermEditOutgoing": "mengubah yang Anda kirim",
   "telegramPermCommands": "menambah perintah",
   "telegramDownloads": "Unduhan",
+  "telegramEarlierMessages": "Pesan sebelumnya",
+  "telegramNoEarlier": "Tidak ada pesan sebelumnya untuk ditampilkan.",
   "telegramHistoryLimit": "Batas {limit} pesan yang dimuat di obrolan ini telah tercapai.",
   "telegramLoadOlder": "Muat pesan lebih lama",
   "onbTelegramInstead": "Pakai sebagai klien Telegram saja",

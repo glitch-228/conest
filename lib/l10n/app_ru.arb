@@ -1642,6 +1642,8 @@
   "telegramPermEditOutgoing": "менять отправляемое",
   "telegramPermCommands": "добавлять команды",
   "telegramDownloads": "Загрузки",
+  "telegramEarlierMessages": "Более ранние сообщения",
+  "telegramNoEarlier": "Нет более ранних сообщений для показа.",
   "telegramHistoryLimit": "В этом чате уже загружен максимум сообщений ({limit}).",
   "telegramLoadOlder": "Загрузить более старые сообщения",
   "onbTelegramInstead": "Использовать как клиент Telegram",

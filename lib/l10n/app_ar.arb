@@ -1642,6 +1642,8 @@
   "telegramPermEditOutgoing": "تغيير ما ترسله",
   "telegramPermCommands": "إضافة أوامر",
   "telegramDownloads": "التنزيلات",
+  "telegramEarlierMessages": "الرسائل الأقدم",
+  "telegramNoEarlier": "لا توجد رسائل أقدم لعرضها.",
   "telegramHistoryLimit": "وصلت هذه المحادثة إلى حدّ تحميل الرسائل البالغ {limit}.",
   "telegramLoadOlder": "تحميل رسائل أقدم",
   "onbTelegramInstead": "استخدمه كعميل تيليجرام بدلًا من ذلك",

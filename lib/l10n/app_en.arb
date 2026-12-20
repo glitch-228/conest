@@ -9210,6 +9210,14 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramEarlierMessages": "Earlier messages",
+  "telegramNoEarlier": "No earlier messages to show.",
+  "@telegramEarlierMessages": {
+    "description": "Open a read-only page of older Telegram messages."
+  },
+  "@telegramNoEarlier": {
+    "description": "The response contained no older messages to show on this page."
+  },
   "telegramHistoryLimit": "This chat has reached its limit of {limit} loaded messages.",
   "@telegramHistoryLimit": {
     "description": "Telegram chat. The local message window is full.",

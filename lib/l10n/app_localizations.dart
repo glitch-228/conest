@@ -10031,6 +10031,18 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Open a read-only page of older Telegram messages.
+  ///
+  /// In en, this message translates to:
+  /// **'Earlier messages'**
+  String get telegramEarlierMessages;
+
+  /// The response contained no older messages to show on this page.
+  ///
+  /// In en, this message translates to:
+  /// **'No earlier messages to show.'**
+  String get telegramNoEarlier;
+
   /// Telegram chat. The local message window is full.
   ///
   /// In en, this message translates to:

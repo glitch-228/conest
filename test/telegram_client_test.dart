@@ -70,6 +70,29 @@ class _DelayedStartupEngine extends FakeTdEngine {
   }
 }
 
+class _EarlierEngine extends FakeTdEngine {
+  _EarlierEngine() : super(loggedIn: true);
+  List<Object?>? overrideRows;
+  bool hold = false;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == 'getChatHistory') {
+      if (hold) {
+        entered.complete();
+        await release.future;
+      }
+      if (overrideRows != null) return {...result, 'messages': overrideRows};
+    }
+    return result;
+  }
+}
+
 class _HeldUnreadEngine extends FakeTdEngine {
   _HeldUnreadEngine() : super(loggedIn: true);
   final entered = Completer<void>();
@@ -919,6 +942,255 @@ void main() {
         true,
       );
     });
+  });
+
+  group('earlier Telegram history', () {
+    Future<(TelegramClient, _EarlierEngine)> full() async {
+      final engine = _EarlierEngine();
+      engine.addChat(
+        10,
+        'History',
+        messages: [
+          for (var i = 1; i <= 500; i++)
+            FakeTdEngine.message(id: i, chatId: 10, text: 'm$i'),
+        ],
+      );
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      for (var i = 0; i < 4; i++) {
+        await client.loadOlder(10, limit: 100);
+      }
+      expect(client.messagesOf(10).first.id, 101);
+      return (client, engine);
+    }
+
+    test('only eligible chats expose the earlier-page viewer', () async {
+      final (client, engine) = await full();
+      final old = client.chats[10]!;
+      for (final type in ['channel', 'secret', 'group', 'private']) {
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': engine.addChat(10, 'Replacement', type: type, userId: 1),
+        });
+        await pump(0);
+        final chat = client.chats[10]!;
+        expect(client.canBrowseEarlier(old), isFalse);
+        expect(
+          client.canBrowseEarlier(chat),
+          type == 'group' || type == 'private',
+        );
+      }
+    });
+
+    test(
+      'strict cursor skips inclusive boundary and never writes live rows',
+      () async {
+        final (client, engine) = await full();
+        final latest = client.messagesOf(10);
+        final page = client.earlierHistory(client.chats[10]!)!;
+        expect(client.earlierHistory(client.chats[10]!), isNull);
+        engine.overrideRows = [101, 100, 99]
+            .map((id) => FakeTdEngine.message(id: id, chatId: 10, text: 'm$id'))
+            .toList();
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.visibleRows.map((row) => row.id), [100, 99]);
+        client.mods.hiddenWords = ['m'];
+        expect(page.visibleRows, isEmpty);
+        engine.overrideRows = null;
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.visibleRows, isEmpty);
+        client.mods.hiddenWords = [];
+        expect(page.visibleRows, hasLength(50));
+        expect(page.visibleRows.first.id, 98);
+        expect(page.visibleRows.last.id, 49);
+        expect(client.messagesOf(10), latest);
+        expect(client.historyComplete(10), isFalse);
+        engine.overrideRows = [];
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.canContinue, isFalse);
+        expect(page.visibleRows.last.id, 49);
+        expect(
+          engine.requests
+              .where((r) => r['@type'] == 'getChatHistory')
+              .skip(4)
+              .map((r) => r['from_message_id']),
+          [101, 99, 49],
+        );
+        expect(
+          engine.requests.where(
+            (r) =>
+                ['openChat', 'closeChat', 'viewMessages'].contains(r['@type']),
+          ),
+          isEmpty,
+        );
+        page.close();
+        expect(page.visibleRows, isEmpty);
+      },
+    );
+
+    test(
+      'malformed, overlap and oversized pages cannot advance the cursor',
+      () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        Map<String, dynamic> row(int id) =>
+            FakeTdEngine.message(id: id, chatId: 10);
+        for (final invalid in <List<Object?>>[
+          [row(100), row(100)],
+          [row(100), row(101)],
+          [row(99), row(100)],
+          [row(102)],
+          [row(100), row(0)],
+          [
+            row(100),
+            {...row(99), 'chat_id': 11},
+          ],
+          [
+            row(100),
+            {...row(99), 'id': '0x63'},
+          ],
+          [
+            row(100),
+            {...row(99), 'is_outgoing': null},
+          ],
+          [row(100), null],
+          [for (var i = 100; i >= 50; i--) row(i)],
+        ]) {
+          engine.overrideRows = invalid;
+          expect(await page.load(stillCurrent: () => true), isFalse);
+          expect(page.visibleRows, isEmpty);
+          expect(engine.requests.last['from_message_id'], 101);
+        }
+        engine.overrideRows = [row(101)];
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.canContinue, isFalse);
+        expect(page.visibleRows, isEmpty);
+      },
+    );
+
+    test(
+      'dismissing a held request cannot multiply in-flight page loads',
+      () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        engine.hold = true;
+        final request = page.load(stillCurrent: () => true);
+        await engine.entered.future;
+        page.close();
+        engine.hold = false;
+        final fresh = client.earlierHistory(client.chats[10]!)!;
+        expect(await fresh.load(stillCurrent: () => true), isFalse);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'getChatHistory'),
+          hasLength(5),
+        );
+        engine.release.complete();
+        expect(await request, isFalse);
+        expect(await fresh.load(stillCurrent: () => true), isTrue);
+        expect(fresh.visibleRows.first.id, 100);
+      },
+    );
+
+    test(
+      'retiring the owner during a callback never publishes or requests another page',
+      () async {
+        final (client, engine) = await full();
+        final first = client.earlierHistory(client.chats[10]!)!;
+        expect(
+          await first.load(
+            stillCurrent: () {
+              first.close();
+              return true;
+            },
+          ),
+          isFalse,
+        );
+        expect(
+          engine.requests.where((r) => r['@type'] == 'getChatHistory'),
+          hasLength(4),
+        );
+        final fresh = client.earlierHistory(client.chats[10]!)!;
+        expect(await fresh.load(stillCurrent: () => true), isTrue);
+        client.refresh();
+        expect(fresh.visibleRows, isEmpty);
+      },
+    );
+
+    for (final scenario in [
+      'pop',
+      'route',
+      'chat',
+      'auth',
+      'delete',
+      'edit',
+      'live',
+    ]) {
+      test('held earlier page respects $scenario', () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        var visible = true;
+        engine.hold = true;
+        final request = page.load(stillCurrent: () => visible);
+        await engine.entered.future;
+        expect(await page.load(stillCurrent: () => true), isFalse);
+        switch (scenario) {
+          case 'pop':
+            page.close();
+          case 'route':
+            visible = false;
+          case 'chat':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': {...engine.chats[10]!},
+            });
+          case 'auth':
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateClosed'},
+            });
+          case 'delete':
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': 10,
+              'message_ids': [99],
+              'is_permanent': true,
+            });
+          case 'edit':
+            engine.emit({
+              '@type': 'updateMessageContent',
+              'chat_id': 10,
+              'message_id': 99,
+              'new_content': {},
+            });
+          case 'live':
+            engine.emit({
+              '@type': 'updateNewMessage',
+              'message': FakeTdEngine.message(id: 501, chatId: 10),
+            });
+        }
+        await pump(0);
+        engine.release.complete();
+        expect(await request, scenario == 'live');
+        if (scenario == 'live') {
+          expect(client.messagesOf(10).last.id, 501);
+          expect(page.visibleRows.first.id, 100);
+          engine.emit({
+            '@type': 'updateDeleteMessages',
+            'chat_id': 10,
+            'message_ids': [99],
+            'is_permanent': true,
+          });
+          await pump(0);
+        }
+        expect(page.visibleRows, isEmpty);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+      });
+    }
   });
 
   group('files', () {

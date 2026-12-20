@@ -910,6 +910,155 @@ void _telegramControllerTests() {
       });
     }
 
+    for (final scenario in [
+      'live',
+      'account',
+      'chat',
+      'delete',
+      'dismiss',
+      'overlay',
+      'inactive',
+      'displayed edit',
+      'displayed logout',
+    ]) {
+      testWidgets('Telegram earlier viewer $scenario', (tester) async {
+        final (owner, engine) = await openFixture(
+          tester,
+          writable: true,
+          canary: true,
+          nested: true,
+          rows: [
+            for (var i = 1; i <= 500; i++)
+              FakeTdEngine.message(
+                id: i,
+                chatId: 10,
+                text: i > 100 && i < 500 ? 'filtered' : 'm$i',
+              ),
+          ],
+        );
+        final client = owner.telegram.client!;
+        client.mods.hiddenWords = ['filtered'];
+        for (var i = 0; i < 7; i++) {
+          await client.loadOlder(10);
+        }
+        await tester.pumpAndSettle();
+        final composer = find.byKey(const ValueKey('telegram-composer'));
+        await tester.enterText(composer, 'draft in progress');
+        final reads = engine.count('viewMessages');
+        final earlier = find.byKey(const ValueKey('telegram-earlier-open'));
+        expect(earlier, findsOneWidget);
+        engine.hold = 'getChatHistory';
+        await tester.tap(earlier);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(engine.entered.isCompleted, isTrue);
+        final context = tester.element(find.text('Earlier messages'));
+        final nav = Navigator.of(context);
+        switch (scenario) {
+          case 'inactive':
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+          case 'live':
+            engine.emit({
+              '@type': 'updateNewMessage',
+              'message': FakeTdEngine.message(
+                id: 501,
+                chatId: 10,
+                text: 'latest',
+              ),
+            });
+          case 'account':
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateClosed'},
+            });
+          case 'chat':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'replacement'),
+            });
+          case 'delete':
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': 10,
+              'message_ids': [99],
+              'is_permanent': true,
+            });
+          case 'dismiss':
+            nav.pop();
+          case 'overlay':
+            unawaited(
+              showDialog<void>(
+                context: context,
+                builder: (_) => const AlertDialog(title: Text('Dialog')),
+              ),
+            );
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), reads);
+        expect(engine.count('openChat'), 1);
+        expect(engine.count('closeChat'), 0);
+        if (scenario == 'inactive') {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpAndSettle();
+        }
+        if (scenario.startsWith('displayed')) {
+          expect(find.text('m100'), findsOneWidget);
+          engine.emit(
+            scenario == 'displayed edit'
+                ? {
+                    '@type': 'updateMessageContent',
+                    'chat_id': 10,
+                    'message_id': 100,
+                    'new_content': {'@type': 'messageText'},
+                  }
+                : {
+                    '@type': 'updateAuthorizationState',
+                    'authorization_state': {
+                      '@type': 'authorizationStateClosed',
+                    },
+                  },
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('telegram-earlier-next')),
+            findsNothing,
+          );
+        }
+        if (scenario == 'live') {
+          expect(find.text('m100'), findsOneWidget);
+          expect(client.messagesOf(10).last.id, 501);
+          expect(client.visibleMessage(10, 100), isNull);
+          await tester.tap(find.byKey(const ValueKey('telegram-earlier-next')));
+          await tester.pumpAndSettle();
+          expect(find.text('m50'), findsOneWidget);
+          expect(find.text('m100'), findsNothing);
+          nav.pop();
+          await tester.pumpAndSettle();
+          expect(find.text('latest'), findsOneWidget);
+          expect(
+            tester.widget<TextField>(composer).controller!.text,
+            'draft in progress',
+          );
+          expect(engine.count('viewMessages'), reads);
+        } else {
+          if (scenario == 'overlay') {
+            Navigator.of(context, rootNavigator: true).pop();
+            await tester.pumpAndSettle();
+          }
+          expect(find.text('m100'), findsNothing);
+          expect(engine.count('viewMessages'), reads);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     Future<_HeldChatEngine> openDownload(
       WidgetTester tester, {
       required bool canary,

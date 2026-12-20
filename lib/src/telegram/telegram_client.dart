@@ -148,6 +148,31 @@ class TelegramClient extends ChangeNotifier {
   bool historyWindowFull(int chatId) =>
       (_messages[chatId]?.length ?? 0) >= maxTelegramMessagesPerChat;
 
+  TelegramEarlierHistory? _earlier;
+  // Closing a route cannot cancel an already-issued TDLib request.
+  bool _earlierPending = false;
+
+  bool canBrowseEarlier(TgChat chat) =>
+      !_closed &&
+      auth == TgAuth.ready &&
+      selfUserId > 0 &&
+      chat.id != 0 &&
+      identical(chats[chat.id], chat) &&
+      historyWindowFull(chat.id) &&
+      !historyComplete(chat.id) &&
+      _messages[chat.id]!.first.id > 0 &&
+      const {
+        TgChatKind.private,
+        TgChatKind.saved,
+        TgChatKind.group,
+      }.contains(chat.kind);
+
+  TelegramEarlierHistory? earlierHistory(TgChat chat) {
+    if (_earlier != null || !canBrowseEarlier(chat)) return null;
+    final boundary = _messages[chat.id]!.first.id;
+    return _earlier = TelegramEarlierHistory._(this, chat, boundary);
+  }
+
   /// The chats of a list (`main`, `archive`, `folder:<id>`), newest first.
   List<TgChat> chatList([String list = 'main']) {
     final shown = [
@@ -182,6 +207,7 @@ class TelegramClient extends ChangeNotifier {
   Future<void> close() async {
     _fileLocations.clear();
     _closed = true;
+    _earlier?.close();
     _unreadCaptureOwners.clear();
     _unreadAnchors.clear();
     await _subscription?.cancel();
@@ -189,7 +215,10 @@ class TelegramClient extends ChangeNotifier {
   }
 
   /// Tells listeners something outside the client changed (mod settings).
-  void refresh() => notifyListeners();
+  void refresh() {
+    _earlier?.close();
+    notifyListeners();
+  }
 
   void _set(TgAuth next) {
     auth = next;
@@ -272,6 +301,7 @@ class TelegramClient extends ChangeNotifier {
   // Updates.
 
   void _onUpdate(Map<String, dynamic> update) {
+    _earlier?._observe(update);
     switch (update['@type']) {
       case 'updateAuthorizationState':
         _onAuthState(update['authorization_state']);
@@ -531,6 +561,7 @@ class TelegramClient extends ChangeNotifier {
     }
     _noteHistoryChange(chat.id);
     chats[chat.id] = chat;
+    if (_earlier?.current == false) _earlier?.close();
     notifyListeners();
   }
 
@@ -1109,9 +1140,131 @@ class TelegramClient extends ChangeNotifier {
   void dispose() {
     _fileLocations.clear();
     _closed = true;
+    _earlier?.close();
     _unreadCaptureOwners.clear();
     _unreadAnchors.clear();
     _subscription?.cancel();
     super.dispose();
+  }
+}
+
+/// One read-only history page. The live chat remains the sole owner of its
+/// message window and read state. Never publish older rows into that window.
+class TelegramEarlierHistory {
+  TelegramEarlierHistory._(this.client, this.chat, this._boundary)
+    : _actor = client.selfUserId,
+      _before = _boundary;
+
+  final TelegramClient client;
+  final TgChat chat;
+  final int _actor;
+  final int _boundary;
+  int _before;
+  List<TgMessage> _page = const [];
+  bool _busy = false;
+  bool _stopped = false;
+  VoidCallback? onRetired;
+
+  bool get current =>
+      identical(client._earlier, this) &&
+      !client._closed &&
+      client.auth == TgAuth.ready &&
+      client.selfUserId == _actor &&
+      identical(client.chats[chat.id], chat);
+
+  bool get canContinue => current && !_busy && !_stopped;
+
+  List<TgMessage> get visibleRows => [
+    if (current)
+      for (final row in _page)
+        if (!client.mods.hidden(row)) row,
+  ];
+
+  void close() {
+    if (!identical(client._earlier, this)) return;
+    client._earlier = null;
+    _page = const [];
+    final notify = onRetired;
+    onRetired = null;
+    notify?.call();
+  }
+
+  // This includes edits and removals outside the latest-message cache.
+  void _observe(Map<String, dynamic> update) {
+    switch (update['@type']) {
+      case 'updateAuthorizationState':
+        close();
+      case 'updateDeleteMessages':
+      case 'updateMessageEdited':
+      case 'updateMessageContent':
+        if (tdInt(update['chat_id']) == chat.id) close();
+      case 'updateChatLastMessage':
+      case 'updateNewMessage':
+      case 'updateMessageSendSucceeded':
+        final message = update['message'] ?? update['last_message'];
+        if (message is Map &&
+            tdInt(message['chat_id']) == chat.id &&
+            (tdInt(message['id']) ?? 0) < _boundary) {
+          close();
+        }
+    }
+  }
+
+  /// A false result means no page was accepted. An empty successful reply
+  /// stops this direction without claiming the server's history is exhausted.
+  Future<bool> load({required bool Function() stillCurrent}) async {
+    if (!canContinue || client._earlierPending) return false;
+    _busy = true;
+    client._earlierPending = true;
+    try {
+      if (!stillCurrent() || !current) return false;
+      const limit = 50;
+      final answer = await client.engine.send({
+        '@type': 'getChatHistory',
+        'chat_id': chat.id,
+        'from_message_id': _before,
+        'offset': 0,
+        'limit': limit,
+        'only_local': false,
+      });
+      if (!stillCurrent() || !current) return false;
+      final raw = answer['messages'];
+      if (answer['@type'] != 'messages' || raw is! List || raw.length > limit) {
+        return false;
+      }
+      final rows = <TgMessage>[];
+      var previous = _before;
+      for (var i = 0; i < raw.length; i++) {
+        final json = raw[i];
+        if (json is! Map ||
+            json['@type'] != 'message' ||
+            json['is_outgoing'] is! bool ||
+            tdDecimalInt(json['chat_id']) != chat.id ||
+            json['content'] is! Map) {
+          return false;
+        }
+        final id = tdDecimalInt(json['id']);
+        if (id == null || id <= 0) return false;
+        final row = TgMessage.parse(json);
+        if (row == null || row.id != id || row.chatId != chat.id) return false;
+        if (i == 0 && id == _before) continue;
+        if (id >= previous) return false;
+        previous = id;
+        rows.add(row);
+      }
+      if (!stillCurrent() || !current) return false;
+      if (rows.isEmpty) {
+        _stopped = true;
+      } else {
+        _page = rows;
+        _before = rows.last.id;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      client._earlierPending = false;
+      _busy = false;
+    }
   }
 }

@@ -1642,6 +1642,8 @@
   "telegramPermEditOutgoing": "修改你发送的内容",
   "telegramPermCommands": "添加命令",
   "telegramDownloads": "下载",
+  "telegramEarlierMessages": "更早的消息",
+  "telegramNoEarlier": "没有可显示的更早消息。",
   "telegramHistoryLimit": "此聊天已达到 {limit} 条消息的加载上限。",
   "telegramLoadOlder": "加载更早的消息",
   "onbTelegramInstead": "改用作 Telegram 客户端",

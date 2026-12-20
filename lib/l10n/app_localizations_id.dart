@@ -6222,6 +6222,13 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramDownloads => 'Unduhan';
 
   @override
+  String get telegramEarlierMessages => 'Pesan sebelumnya';
+
+  @override
+  String get telegramNoEarlier =>
+      'Tidak ada pesan sebelumnya untuk ditampilkan.';
+
+  @override
   String telegramHistoryLimit(int limit) {
     return 'Batas $limit pesan yang dimuat di obrolan ini telah tercapai.';
   }
