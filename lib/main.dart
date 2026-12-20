@@ -5082,7 +5082,7 @@ class _CourierHomeState extends State<_CourierHome> {
             int unread,
             bool selected,
             bool isGroup,
-            String? network,
+            ({String label, NetworkChat chat})? network,
             bool pinned,
             bool archived,
             bool muted,
@@ -5188,12 +5188,13 @@ class _CourierHomeState extends State<_CourierHome> {
             muted: false,
             draft: '',
             title: chat.title,
-            preview: chat.preview,
+            // Filter external previews only when their row is built.
+            preview: '',
             at: chat.at,
             unread: chat.unread,
             selected: false,
             isGroup: chat.isGroup,
-            network: source.label,
+            network: (label: source.label, chat: chat),
             memberCount: chat.memberCount,
             reachability: null,
             onTap: () => chat.open(context),
@@ -5462,7 +5463,8 @@ class _CourierHomeState extends State<_CourierHome> {
                         : entry.preview,
                     pinned: entry.pinned,
                     muted: entry.muted,
-                    badge: entry.network,
+                    badge: entry.network?.label,
+                    networkChat: entry.network?.chat,
                     onLongPress: entry.network != null
                         ? null
                         : () => unawaited(
@@ -5680,10 +5682,12 @@ class _CourierRow extends StatelessWidget {
     this.onLongPress,
     this.onSecondaryTapDown,
     this.badge,
+    this.networkChat,
   });
 
   /// A short source marker after the title, for example "Matrix".
   final String? badge;
+  final NetworkChat? networkChat;
   final bool pinned;
   final bool muted;
   final VoidCallback? onLongPress;
@@ -5835,7 +5839,7 @@ class _CourierRow extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          preview,
+                          networkChat?.preview ?? preview,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodySmall

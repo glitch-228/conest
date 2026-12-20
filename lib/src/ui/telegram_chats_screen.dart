@@ -179,6 +179,8 @@ class _TelegramChatListState extends State<TelegramChatList> {
         Expanded(
           child: _TelegramChatRows(
             key: ObjectKey(scope),
+            client: client,
+            login: client.bridgeLogin,
             chats: chats,
             search: widget.canaryFeatures && _actor > 0,
             open: (chat) {
@@ -202,10 +204,14 @@ class _TelegramChatListState extends State<TelegramChatList> {
 class _TelegramChatRows extends StatefulWidget {
   const _TelegramChatRows({
     super.key,
+    required this.client,
+    required this.login,
     required this.chats,
     required this.open,
     required this.search,
   });
+  final TelegramClient client;
+  final TelegramBridgeLogin? login;
   final List<TgChat> chats;
   final bool search;
   final void Function(TgChat chat) open;
@@ -255,6 +261,7 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
             itemCount: shown.length,
             itemBuilder: (context, index) {
               final chat = shown[index];
+              final last = chat.lastMessage;
               return ListTile(
                 key: ValueKey('telegram-chat-${chat.id}'),
                 leading: CircleAvatar(
@@ -271,7 +278,9 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 subtitle: Text(
-                  telegramPreview(context, chat.lastMessage),
+                  widget.client.showsPreview(widget.login, chat, last)
+                      ? telegramPreview(context, last)
+                      : '',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
