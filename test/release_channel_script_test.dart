@@ -238,14 +238,142 @@ void main() {
     });
 
     test(
-      'release notes compare a canary with canaries and the others never',
+      'canaries require tagged notes before builds and leave the manifest alone',
       () {
-        expect(workflow, contains("--match 'v*-canary.*'"));
+        final prepare = workflow
+            .split('      - id: meta')
+            .last
+            .split('echo "sha=')
+            .first;
+        expect(
+          prepare,
+          contains(r'bash tool/canary_release_notes.sh "$tag" "$sha"'),
+        );
+        expect(workflow, isNot(contains("--match 'v*-canary.*'")));
         expect(workflow, contains("--exclude 'v*-canary.*'"));
-        // Both ways the notes are written name the files of the channel.
-        expect(workflow, contains('RELEASE-MANIFEST.canary.json'));
+        expect(
+          workflow,
+          isNot(contains('--release-notes CANARY_RELEASE_NOTES.md')),
+        );
         expect(workflow, contains(r'covered by \`$manifest_name\`'));
       },
+    );
+
+    test(
+      'compose uses only tagged canary notes and preserves other bodies',
+      () async {
+        final script = workflow
+            .split('      - name: Compose release notes')
+            .last
+            .split('        run: |')
+            .elementAt(1)
+            .split('\n      # Two steps')
+            .first;
+        final dir = await Directory.systemTemp.createTemp(
+          'conest-release-notes-',
+        );
+        addTearDown(() => dir.delete(recursive: true));
+        final env = {
+          'HOME': dir.path,
+          'PATH': Platform.environment['PATH']!,
+          'GIT_CONFIG_NOSYSTEM': '1',
+          'GITHUB_OUTPUT': p.join(dir.path, 'output'),
+        };
+        File fixture(String name) => File(p.join(dir.path, name));
+        Future<String> git(List<String> args) async {
+          final result = await Process.run(
+            'git',
+            [
+              '-c',
+              'user.name=Fixture',
+              '-c',
+              'user.email=test@example.invalid',
+              ...args,
+            ],
+            workingDirectory: dir.path,
+            environment: env,
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: result.stderr.toString());
+          return result.stdout.toString().trim();
+        }
+
+        Future<void> compose(
+          String channel,
+          String tag,
+          String sha, {
+          bool fails = false,
+        }) async {
+          fixture('output').writeAsStringSync('');
+          final result = await Process.run(
+            'bash',
+            [
+              '-c',
+              script
+                  .replaceAll(r'${{ needs.prepare.outputs.tag }}', tag)
+                  .replaceAll(r'${{ needs.prepare.outputs.channel }}', channel)
+                  .replaceAll(r'${{ needs.prepare.outputs.sha }}', sha),
+            ],
+            workingDirectory: dir.path,
+            environment: env,
+            includeParentEnvironment: false,
+          );
+          expect(
+            result.exitCode,
+            fails ? isNot(0) : 0,
+            reason: result.stderr.toString(),
+          );
+          expect(
+            fixture('output').readAsStringSync(),
+            fails ? '' : 'path=release-notes.md\n',
+          );
+        }
+
+        await git(['init', '-q']);
+        Directory(p.join(dir.path, 'tool')).createSync();
+        const helper = 'tool/canary_release_notes.sh';
+        File(helper).copySync(fixture(helper).path);
+        const tag = 'v1.2.3-canary.20261220.1';
+        const heading = '## Conest 1.2.3-canary.20261220.1';
+        const notes = '$heading\n\n- A visible change.\n';
+        final canary = fixture('CANARY_RELEASE_NOTES.md');
+        canary.writeAsStringSync(notes);
+        fixture(
+          'NIGHTLY_RELEASE_NOTES.md',
+        ).writeAsStringSync('Nightly changes\n');
+        fixture('RELEASE_NOTES.md').writeAsStringSync('Stable changes\n');
+        await git(['add', '.']);
+        await git(['commit', '-qm', 'Internal detail']);
+        await git(['tag', '-a', tag, '-m', 'Fixture']);
+        final sha = await git(['rev-parse', 'HEAD']);
+        final body = fixture('release-notes.md');
+        canary.writeAsStringSync('Untracked local edits');
+        await compose('canary', tag, sha);
+        expect(body.readAsStringSync(), notes);
+        await compose('nightly', 'v1.2.3-nightly.20261220.1', sha);
+        expect(body.readAsStringSync(), 'Nightly changes\n');
+        await compose('stable', 'v1.2.3', sha);
+        expect(body.readAsStringSync(), contains('Stable changes'));
+        expect(body.readAsStringSync(), contains('RELEASE-MANIFEST.json'));
+        await compose('canary', tag, 'wrong', fails: true);
+        const later = 'v1.2.3-canary.20261220.2';
+        await git(['tag', later]);
+        await compose('canary', later, sha, fails: true);
+        for (final invalid in ['$heading\n\n-   \n', '', null]) {
+          if (invalid == null) {
+            canary.deleteSync();
+          } else {
+            canary.writeAsStringSync(invalid);
+          }
+          await git(['commit', '-qam', 'Invalid fixture']);
+          final head = await git(['rev-parse', 'HEAD']);
+          await compose('canary', tag, sha, fails: true);
+          await compose('canary', tag, head, fails: true);
+          await git(['tag', '-f', tag]);
+          await compose('canary', tag, head, fails: true);
+        }
+      },
+      skip: !hasBash,
     );
 
     test('pruning keeps ten canaries and every tag', () {
