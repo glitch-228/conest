@@ -125,6 +125,28 @@ void main() {
   });
 
   group('registry lifetime', () {
+    test('registration snapshots reject replacement, stop and foreign registries', () async {
+      final route = _route(TransportKind.telegram, TransportPathKind.storeForward);
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      final registry = TransportRegistry([adapter]);
+      final other = TransportRegistry([adapter]);
+      final initial = registry.registrationFor(route.instance)!;
+      expect(registry.adapterForRegistration(initial), same(adapter));
+      expect(other.adapterForRegistration(initial), isNull);
+      registry.register(_FakeAdapter(kind: TransportKind.lan,
+          route: _route(TransportKind.lan, TransportPathKind.local)));
+      expect(registry.adapterForRegistration(initial), same(adapter));
+      registry.unregister(TransportKind.telegram);
+      expect(registry.adapterForRegistration(initial), isNull);
+      registry.register(adapter);
+      expect(registry.adapterForRegistration(initial), isNull);
+      final fresh = registry.registrationFor(route.instance)!;
+      expect(registry.adapterForRegistration(fresh), same(adapter));
+      await registry.stop();
+      expect(registry.adapterForRegistration(fresh), isNull);
+      expect(registry.adapterForRegistration(registry.registrationFor(route.instance)!), same(adapter));
+    });
+
     test('default instance lookup binds the existing per-kind adapter', () async {
       for (final kind in TransportKind.values) {
         expect(defaultTransportInstance(kind), (kind, 'legacy:${kind.name}'));
