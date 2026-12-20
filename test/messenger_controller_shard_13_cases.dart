@@ -1113,6 +1113,17 @@ void registerMessengerControllerShard13() {
     expect(alice.quietlyRecheckedForTesting, isEmpty);
     await tester.pump(const Duration(seconds: 1));
     expect(alice.quietlyRecheckedForTesting, {bob.identity!.deviceId});
+    int rechecks() => alice.recentDebugLog
+        .where((line) => line.contains('network change (wifi)') && line.contains('Re-checking routes to ')).length;
+    expect(rechecks(), 1);
+    // Advancing beyond the per-peer cooldown without a new network event must
+    // not schedule another network-change recheck.
+    now = now.add(const Duration(hours: 1));
+    await tester.pump(const Duration(seconds: 30));
+    expect(rechecks(), 1);
+    expect(alice.recentDebugLog.where((line) =>
+        line.contains('Re-checking routes to ' ) &&
+        line.contains('after periodic')).length, 1);
     alice.dispose();
     bob.dispose();
     disposed = true;
