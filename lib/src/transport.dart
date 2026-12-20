@@ -237,6 +237,13 @@ abstract interface class TransportAdapter {
   Future<void> cancel(String operationId);
 }
 
+/// This account stopped or was replaced before the next frame. The
+/// attempt failed locally, but the route itself has not failed.
+class TransportRegistrationRetired extends StateError {
+  TransportRegistrationRetired(TransportKind kind)
+    : super('${kind.label} stopped while sending.');
+}
+
 /// What the registry has seen of one transport to one contact: how fast
 /// sends complete and whether it has been failing.
 /// A send stopped on purpose (its message arrived another way): not a
@@ -520,7 +527,7 @@ class TransportRegistry {
         }
         // The account's own limiter holding a send back says nothing about
         // the route: the next route goes, and this one is not marked failed.
-        if (!limiterHeld) {
+        if (!limiterHeld && error is! TransportRegistrationRetired) {
           _recordFailure(peer.deviceId, route.transport, error);
         }
         attempts.add(

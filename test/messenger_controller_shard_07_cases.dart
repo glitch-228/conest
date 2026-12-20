@@ -381,6 +381,48 @@ void registerMessengerControllerShard07() {
     }
 
     test(
+      'retired carrier keeps direct text pending until forced retry',
+      () async {
+        final (alice, bob, network, relay) = await linkedPair();
+        final contact = alice.contacts.single;
+        final adapter = alice.carrierTransport(TransportKind.nostr)!;
+        final channel = adapter.channel!;
+        final previous = adapter.limiter;
+        final held = _HeldCarrierTurn();
+        adapter.limiter = held;
+        addTearDown(held.close);
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        final before = network.frames.length;
+        final first = alice.sendMessage(
+          contact: contact,
+          body: 'retired pending',
+        );
+        await held.entered.future.timeout(const Duration(seconds: 5));
+        await adapter.stop();
+        held.release.complete();
+        await first;
+        expect(
+          alice.messagesFor(contact.deviceId).single.state,
+          DeliveryState.pending,
+        );
+        expect(network.frames, hasLength(before));
+        expect(bob.messagesFor(alice.identity!.deviceId), isEmpty);
+        adapter
+          ..limiter = previous
+          ..attach(channel);
+        await adapter.start();
+        await alice.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => bob.messagesFor(alice.identity!.deviceId).isNotEmpty,
+        );
+        expect(
+          bob.messagesFor(alice.identity!.deviceId).single.body,
+          'retired pending',
+        );
+      },
+    );
+
+    test(
       'a carrier enabled while the contact was away reaches it later',
       () async {
         final network = _FakeCarrierNetwork();
@@ -2756,4 +2798,23 @@ void registerMessengerControllerShard07() {
       expect(saved.label, '/dev/ttyACM0');
     });
   });
+}
+
+class _HeldCarrierTurn extends NetworkLimiter {
+  _HeldCarrierTurn()
+      : super(const LimiterBudget(name: 'held carrier', gap: Duration.zero));
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> acquire({
+    int cost = 1,
+    Duration? maxWait,
+    LimiterPriority priority = LimiterPriority.interactive,
+  }) async {
+    await super.acquire(cost: cost, maxWait: maxWait, priority: priority);
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+  }
 }
