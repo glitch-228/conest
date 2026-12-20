@@ -117,6 +117,21 @@ void main() {
       expect(tracker.runtimeMap, isEmpty);
     });
 
+    test('interface change discards LAN state but preserves relay history', () {
+      tracker.recordSuccess(lanRoute, fetch: true);
+      tracker.recordSuccess(relayRoute, fetch: true);
+      tracker.recordFailure(lanRoute);
+      tracker.recordFailure(relayRoute);
+      tracker.clearBackoffWindows();
+      tracker.forgetLanRoutes();
+      expect(tracker.healthFor(lanRoute), isNull);
+      expect(tracker.runtimeFor(lanRoute), isNull);
+      expect(tracker.isEligibleNow(lanRoute), isTrue);
+      expect(tracker.healthFor(relayRoute), isNotNull);
+      expect(tracker.runtimeFor(relayRoute)?.lastFetchSuccessAt, isNotNull);
+      expect(tracker.isEligibleNow(relayRoute), isTrue);
+    });
+
     test('connectivity reset clears backoff without discarding history', () {
       tracker.recordSuccess(lanRoute, fetch: true);
       tracker.recordFailure(lanRoute);

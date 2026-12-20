@@ -1124,6 +1124,7 @@ void registerMessengerControllerShard13() {
     expect(alice.recentDebugLog.where((line) =>
         line.contains('Re-checking routes to ' ) &&
         line.contains('after periodic')).length, 1);
+    debugPrint('M42_IDLE network_checks=${rechecks()} periodic_checks=1 peers=${alice.quietlyRecheckedForTesting.length}');
     alice.dispose();
     bob.dispose();
     disposed = true;
