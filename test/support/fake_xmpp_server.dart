@@ -141,6 +141,7 @@ class FakeXmppServer {
 
   /// Upload slots handed out: the get URL and the file name.
   final List<(String, String)> uploads = [];
+  bool offerUpload = true;
   int _nextArchiveId = 0;
 
   String get mucDomain => 'conference.$domain';
@@ -818,7 +819,7 @@ class _FakeConnection {
               'query',
               xmlns: XmppNs.discoInfo,
               children: [
-                if (to == server.uploadDomain)
+                if (to == server.uploadDomain && server.offerUpload)
                   XmppElement(
                     'feature',
                     attributes: {'var': XmppNs.httpUpload},
