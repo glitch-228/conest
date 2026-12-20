@@ -49,11 +49,102 @@ extension OwnDeviceSyncController on MessengerController {
       _historyPageTimers.values.where((id) => id == deviceId).length <
           MessengerController._maxHistoryPageTimersPerDevice;
 
+  /// Rebuild a delayed page from its input cursor. Only the next page and
+  /// one lookahead row are needed, even for a long Saved conversation.
+  ({Map<String, Object?> event, _PageReservation reservation})?
+  _currentHistoryPage(
+    Map<String, Object?> request,
+    List<ChatMessage> held,
+    DateTime now, {
+    _PageReservation? reserved,
+  }) {
+    final chat = request['chat'] as String;
+    final cursor = request['cursor'];
+    final before = cursor is Map ? DateTime.parse(cursor['at'] as String) : null;
+    final beforeId = cursor is Map ? cursor['id'] as String? ?? '' : '';
+    final oldest = chat == 'saved'
+        ? null
+        : now.subtract(MessengerController._historyWindow);
+    final limit = MessengerController.historyPageMessages;
+    final candidates = SplayTreeSet<ChatMessage>(MessengerController._historyOrder);
+    for (final message in held) {
+      if (message.groupFile != null ||
+          message.poll != null ||
+          message.deleted ||
+          (oldest != null && !message.createdAt.isAfter(oldest)) ||
+          (before != null &&
+              (message.createdAt.isAfter(before) ||
+                  (message.createdAt.isAtSameMomentAs(before) &&
+                      message.id.compareTo(beforeId) >= 0)))) {
+        continue;
+      }
+      candidates.add(message);
+      if (candidates.length > limit + 1) candidates.remove(candidates.last);
+    }
+
+    final page = <String>[];
+    final skipped = <(DateTime, String)>{};
+    var chars = 0;
+    var payloadBytes = 0;
+    var considered = 0;
+    ChatMessage? last;
+    Map<String, Object?> eventFor(ChatMessage? tail, bool more) => {
+      'type': 'history_page',
+      'chat': chat,
+      'messages': const <String>[],
+      'more': more,
+      if (tail != null)
+        'cursor': {
+          'at': tail.createdAt.toUtc().toIso8601String(),
+          'id': tail.id,
+        },
+    };
+
+    for (final message in candidates.take(limit)) {
+      final json = jsonEncode(message.toJson(forSync: true));
+      // Preserve the legacy oversized-row exception, but never skip a
+      // previously sendable row that grew while it was waiting.
+      final tooLarge = json.length > MessengerController._historyPageChars;
+      final key = (message.createdAt, message.id);
+      if (tooLarge) {
+        if (reserved != null && !reserved.skipped.contains(key)) break;
+        skipped.add(key);
+      } else if (chars + json.length > MessengerController._historyPageChars) {
+        break;
+      }
+      // Count escaped strings and separators exactly once. The empty
+      // array in the header already accounts for the two brackets.
+      final added = tooLarge
+          ? 0
+          : utf8.encode(jsonEncode(json)).length + (page.isEmpty ? 0 : 1);
+      if (reserved != null) {
+        final header = eventFor(message, considered + 1 < candidates.length);
+        if (utf8.encode(jsonEncode(header)).length + payloadBytes + added >
+            reserved.bytes) {
+          break;
+        }
+      }
+      if (!tooLarge) {
+        page.add(json);
+        chars += json.length;
+        payloadBytes += added;
+      }
+      last = message;
+      considered++;
+    }
+    if (reserved != null && last == null && candidates.isNotEmpty) return null;
+    final event = eventFor(last, considered < candidates.length);
+    final bytes = utf8.encode(jsonEncode(event)).length + payloadBytes;
+    if (reserved != null && bytes > reserved.bytes) return null;
+    event['messages'] = page;
+    return (event: event, reservation: (bytes: bytes, skipped: skipped));
+  }
+
   void _sendHistoryPageLater(
     ContactRecord sender,
     String chat,
     Map<String, Object?> request,
-    Map<String, Object?> event,
+    _PageReservation reservation,
     Duration wait,
   ) {
     final me = identity!;
@@ -62,7 +153,7 @@ extension OwnDeviceSyncController on MessengerController {
     final deviceId = me.deviceId;
     final accountKey = me.accountKeyPublicBase64;
     late final Timer timer;
-    timer = Timer(wait, () {
+    timer = (historyPageTimerForTesting ?? Timer.new)(wait, () {
       _historyPageTimers.remove(timer);
       final current = identity;
       final contact = _contactByDeviceId(sender.deviceId);
@@ -77,16 +168,24 @@ extension OwnDeviceSyncController on MessengerController {
           !currentCert.linkedAt.isAtSameMomentAs(cert.linkedAt) ||
           currentCert.encryptionKeyBase64 != cert.encryptionKeyBase64 ||
           currentCert.signingKeyBase64 != cert.signingKeyBase64 ||
-          !_ownSyncAllowsHistory(chat) || _historyMessages(chat) == null) return;
-      if (_historySyncPermission.allowed) {
-        _syncToOwnDevices(event, only: sender.deviceId);
-      } else {
-        _syncToOwnDevices({
+          !_ownSyncAllowsHistory(chat)) {
+        return;
+      }
+      final held = _historyMessages(chat);
+      if (held == null) return;
+      // The slot and pacer turn were charged at admission. Queue without
+      // awaiting, re-reserving or advancing the cursor on refusal.
+      final page = _historySyncPermission.allowed
+          ? _currentHistoryPage(request, held, _now().toUtc(), reserved: reservation)
+          : null;
+      _syncToOwnDevices(
+        page?.event ?? {
           'type': 'history_wait',
           'chats': [request],
           'seconds': 300,
-        }, only: sender.deviceId);
-      }
+        },
+        only: sender.deviceId,
+      );
     });
     _historyPageTimers[timer] = sender.deviceId;
   }
@@ -341,3 +440,5 @@ class OwnSyncStatus {
   final SyncPermission files;
   final List<({String name, int queued, int asked})> peers;
 }
+
+typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
