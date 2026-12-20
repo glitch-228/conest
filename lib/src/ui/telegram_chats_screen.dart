@@ -89,6 +89,15 @@ class _TelegramChatListState extends State<TelegramChatList> {
   }
 
   @override
+  void didUpdateWidget(TelegramChatList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(widget.client, oldWidget.client)) return;
+    oldWidget.client.removeListener(_changed);
+    widget.client.addListener(_changed);
+    _list = 'main';
+  }
+
+  @override
   void dispose() {
     widget.client.removeListener(_changed);
     super.dispose();

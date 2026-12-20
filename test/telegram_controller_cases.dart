@@ -886,6 +886,46 @@ void _telegramControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('Telegram list listens to the replacement client only', (
+      tester,
+    ) async {
+      Future<TelegramClient> ready(String title) async {
+        final (owner, _) = await start(
+          tester,
+          loggedIn: true,
+          seed: (engine) => engine.addChat(10, title),
+        );
+        await tester.runAsync(() async {
+          await owner.telegram.enable();
+          await _waitForIroh(() =>
+              owner.telegram.client?.chats.containsKey(10) == true);
+        });
+        return owner.telegram.client!;
+      }
+
+      final first = await ready('Original');
+      final next = await ready('Replacement');
+      Future<void> show(TelegramClient client) => tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(body: TelegramChatList(client: client, open: (_) {})),
+        ),
+      );
+      await show(first);
+      expect(find.text('Original'), findsOneWidget);
+      await show(next);
+      expect(find.text('Replacement'), findsOneWidget);
+      next.chats[10]!.title = 'Current';
+      first.refresh();
+      await tester.pump();
+      expect(find.text('Replacement'), findsOneWidget);
+      next.refresh();
+      await tester.pump();
+      expect(find.text('Current'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('a chat sends, shows deletions and sponsored messages', (
       tester,
     ) async {
