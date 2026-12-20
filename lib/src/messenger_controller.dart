@@ -4591,6 +4591,10 @@ class MessengerController extends ChangeNotifier {
   /// How this device's link to [deviceId] fares now.
   LinkStatus linkStatusFor(String deviceId) {
     final status = _reachabilityLinkStatus(deviceId);
+    return _statusWithFailureFallback(deviceId, status);
+  }
+
+  LinkStatus _statusWithFailureFallback(String deviceId, LinkStatus status) {
     // Nothing heard either way, but every send lately failed.
     return status == LinkStatus.unknown &&
             (_transportRegistry?.failingToReach(deviceId) ?? false)
@@ -4600,6 +4604,10 @@ class MessengerController extends ChangeNotifier {
 
   LinkStatus _reachabilityLinkStatus(String deviceId) {
     final record = _reachability.recordByDeviceId(deviceId);
+    return _reachabilityStatusForRecord(record);
+  }
+
+  LinkStatus _reachabilityStatusForRecord(ContactReachabilityRecord? record) {
     if (record == null) return LinkStatus.unknown;
     final now = _now().toUtc();
     bool recent(DateTime? at) =>
@@ -4759,6 +4767,23 @@ class MessengerController extends ChangeNotifier {
     for (final peer in peers) {
       names.putIfAbsent(peer, () => groupMemberLabel(peer));
     }
+    // For many visible peers, scan the current records once and retain only
+    // first matches. Small maps keep the existing direct lookup path.
+    Map<String, ContactReachabilityRecord>? reachability;
+    if (peers.length > 8) {
+      reachability = {};
+      for (final record in _snapshot.reachabilityRecords) {
+        if (peers.contains(record.deviceId)) {
+          reachability.putIfAbsent(record.deviceId, () => record);
+          if (reachability.length == peers.length) break;
+        }
+      }
+    }
+    LinkStatus status(String peer) {
+      if (reachability == null) return linkStatusFor(peer);
+      final result = _reachabilityStatusForRecord(reachability[peer]);
+      return _statusWithFailureFallback(peer, result);
+    }
     final reported = <String, Map<String, ReportedLink>>{};
     for (final MapEntry(key: reporter, value: links) in _reportedLinks.entries) {
       final current = <String, ReportedLink>{
@@ -4769,7 +4794,7 @@ class MessengerController extends ChangeNotifier {
     }
     return ConnectionMap(
       self: me.deviceId,
-      mine: {for (final peer in peers) peer: linkStatusFor(peer)},
+      mine: {for (final peer in peers) peer: status(peer)},
       reported: reported,
       names: names,
     );
