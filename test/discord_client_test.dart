@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conest/src/discord/discord_api.dart';
 import 'package:conest/src/discord/discord_client.dart';
 import 'package:conest/src/discord/discord_service.dart';
@@ -51,6 +53,35 @@ void main() {
     addTearDown(c.dispose);
     return c;
   }
+
+  test(
+    'closed channel releases held reads and refuses follow-up after reaction',
+    () async {
+      final c = client();
+      await c.start();
+      final gate = Completer<void>();
+      hub.hold = (_, _) => gate.future;
+      final stop = c.watch(general);
+      final list = c.refreshLists();
+      final channels = c.loadChannels(guildId);
+      final reaction = c.react(
+        general,
+        hub.channels[general]!.first['id']! as String,
+        '👍',
+      );
+      final before = hub.calls.length;
+      expect(hub.calls.last, contains('/reactions/'));
+      c.closeClient();
+      gate.complete();
+      await Future.wait([list, channels, reaction]);
+      await Future<void>.delayed(Duration.zero);
+      stop();
+      expect(hub.calls.length, before);
+      expect(c.messagesOf(general), isEmpty);
+      expect(c.channelsOf(guildId), isEmpty);
+      expect(me.sent.single.content, startsWith('REACT '));
+    },
+  );
 
   test('starting loads servers and direct messages, nothing is sent', () async {
     final c = client();

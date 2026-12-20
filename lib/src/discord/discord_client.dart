@@ -185,6 +185,7 @@ class DiscordClient extends ChangeNotifier {
 
   Future<void> refreshLists() async {
     final found = await api.call('GET', '/users/@me/guilds');
+    if (_closed) return;
     if (found is List) {
       guilds = [
         for (final guild in found.take(maxDiscordGuilds))
@@ -195,6 +196,7 @@ class DiscordClient extends ChangeNotifier {
       ];
     }
     final direct = await api.call('GET', '/users/@me/channels');
+    if (_closed) return;
     if (direct is List) {
       dms = [
         for (final channel in direct.take(maxDiscordChannels))
@@ -243,6 +245,7 @@ class DiscordClient extends ChangeNotifier {
   /// Loads a server's text channels when the user opens it.
   Future<void> loadChannels(String guildId) async {
     final found = await api.call('GET', '/guilds/$guildId/channels');
+    if (_closed) return;
     if (found is List) {
       _guildChannels[guildId] = [
         for (final channel in found.take(maxDiscordChannels))
@@ -268,6 +271,7 @@ class DiscordClient extends ChangeNotifier {
   }
 
   void _merge(String channelId, List found) {
+    if (_closed) return;
     final byId = {
       for (final m in _messages[channelId] ?? const <DcMessage>[]) m.id: m,
     };
@@ -314,10 +318,12 @@ class DiscordClient extends ChangeNotifier {
           '/channels/$channelId/messages',
           query: {'limit': '50'},
         );
+        if (_closed) return;
         failures = 0;
         if (found is List) _refreshWindow(channelId, found);
         await _wait(pollInterval);
       } on DiscordException catch (e) {
+        if (_closed) return;
         failures++;
         // Losing access for good is not one bad answer: give up only after
         // several in a row.
@@ -332,6 +338,7 @@ class DiscordClient extends ChangeNotifier {
               : pollInterval * (1 << (failures > 4 ? 4 : failures)),
         );
       } catch (_) {
+        if (_closed) return;
         failures++;
         await _wait(pollInterval * (1 << (failures > 4 ? 4 : failures)));
       }
@@ -411,18 +418,26 @@ class DiscordClient extends ChangeNotifier {
 
   Future<void> delete(String channelId, String messageId) async {
     await api.call('DELETE', '/channels/$channelId/messages/$messageId');
+    if (_closed) return;
     final list = _messages[channelId];
     list?.removeWhere((m) => m.id == messageId);
     notifyListeners();
   }
 
-  Future<void> react(String channelId, String messageId, String emoji) async {
+  Future<void> react(
+    String channelId,
+    String messageId,
+    String emoji, {
+    bool Function()? stillCurrent,
+  }) async {
     final encoded = Uri.encodeComponent(emoji);
     await api.call(
       'PUT',
       '/channels/$channelId/messages/$messageId/reactions/$encoded/@me',
     );
-    await loadMessages(channelId);
+    if (!_closed && (stillCurrent?.call() ?? true)) {
+      await loadMessages(channelId);
+    }
   }
 
   void closeClient() {

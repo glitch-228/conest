@@ -22,6 +22,7 @@ void openDiscordChannel(
   MessengerController controller,
   DcChannel channel, {
   required bool Function() ownerCurrent,
+  ValueNotifier<Object>? view,
 }) {
   if (!context.mounted ||
       !_foreground ||
@@ -51,7 +52,11 @@ void openDiscordChannel(
         builder: (context) =>
             (admitted ??=
                 _foreground && allContainingRoutesCurrent(context) && current())
-            ? DiscordChannelScreen(controller: controller, channel: channel)
+            ? DiscordChannelScreen(
+                controller: controller,
+                channel: channel,
+                view: view,
+              )
             : Scaffold(
                 appBar: AppBar(),
                 body: Center(child: Text(l10nOf(context).xmppChatGone)),
@@ -111,7 +116,8 @@ class _DiscordChatListState extends State<DiscordChatList> {
   final _text = TextEditingController();
   String _actor = '';
   String _query = '';
-  Object _scope = Object();
+  final _view = ValueNotifier(Object());
+  Object get _scope => _view.value;
   Object _revision = Object();
   _Rows? _rows;
   DcGuild? _searchGuild;
@@ -149,7 +155,7 @@ class _DiscordChatListState extends State<DiscordChatList> {
   }
 
   void _refresh() {
-    _scope = Object();
+    _view.value = Object();
     _actor = _currentActor;
     _query = '';
     _text.clear();
@@ -161,6 +167,8 @@ class _DiscordChatListState extends State<DiscordChatList> {
   @override
   void dispose() {
     widget.controller.discord.removeListener(_changed);
+    _view.value = Object();
+    _view.dispose();
     _text.dispose();
     super.dispose();
   }
@@ -372,6 +380,7 @@ class _DiscordChatListState extends State<DiscordChatList> {
           widget.controller,
           channel,
           ownerCurrent: () => _current(turn),
+          view: _view,
         );
       },
     );
@@ -443,7 +452,10 @@ class DiscordChannelScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.channel,
+    this.view,
   });
+
+  final ValueNotifier<Object>? view;
 
   final MessengerController controller;
   final DcChannel channel;
@@ -458,14 +470,44 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
   DcMessage? _replyTo;
   DcMessage? _editing;
 
-  DiscordClient? get _client => widget.controller.discord.client;
+  late final _service = widget.controller.discord;
+  late final _owner = _service.client;
+  late final _actor = _owner?.selfId;
+  late final _view = widget.view;
+  late final _scope = _view?.value;
+  bool _retired = false;
+  bool _sending = false;
+  Object _draft = Object();
+
+  DiscordClient? get _client =>
+      mounted &&
+          !_retired &&
+          identical(_scope, _view?.value) &&
+          identical(_service.client, _owner) &&
+          _owner?.signedIn == true &&
+          _owner?.selfId == _actor
+      ? _owner
+      : null;
+
+  bool get _active =>
+      _client != null && _foreground && allContainingRoutesCurrent(context);
 
   @override
   void initState() {
     super.initState();
-    final client = _client;
-    client?.addListener(_changed);
+    _service.addListener(_changed);
+    _view?.addListener(_changed);
     unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(DiscordChannelScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.controller, oldWidget.controller) ||
+        !identical(widget.channel, oldWidget.channel) ||
+        !identical(widget.view, oldWidget.view)) {
+      _retire();
+    }
   }
 
   Future<void> _load() async {
@@ -473,55 +515,101 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
     if (client == null) return;
     try {
       await client.loadMessages(widget.channel.id);
-      if (!mounted) return;
-      _stopWatching = client.watch(widget.channel.id);
+      if (_client != client) return;
+      final stop = client.watch(widget.channel.id);
+      if (_client != client) {
+        stop();
+      } else {
+        _stopWatching = stop;
+      }
     } catch (error) {
       _toast(error);
     }
   }
 
+  void _retire() {
+    if (_retired) return;
+    _retired = true;
+    _stopWatching?.call();
+    _stopWatching = null;
+    _service.removeListener(_changed);
+    _view?.removeListener(_changed);
+    _replyTo = _editing = null;
+  }
+
   @override
   void dispose() {
-    _stopWatching?.call();
-    _client?.removeListener(_changed);
+    _retire();
     _text.dispose();
     super.dispose();
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted || _retired) return;
+    if (_client != null) {
+      setState(() {});
+      return;
+    }
+    // A source view may retire while its parent is building.
+    _retire();
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      _text.clear();
+      setState(() {});
+    });
   }
 
   void _toast(Object error) {
-    if (!mounted) return;
+    if (!_active) return;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
   }
 
+  bool _sameRow(DcMessage message) =>
+      _client
+          ?.messagesOf(widget.channel.id)
+          .any(
+            (m) =>
+                m.id == message.id &&
+                m.authorId == message.authorId &&
+                m.text == message.text &&
+                m.edited == message.edited,
+          ) ??
+      false;
+
   Future<void> _send() async {
     final client = _client;
     final text = _text.text.trim();
-    if (client == null || text.isEmpty) return;
+    final target = _editing ?? _replyTo;
+    if (client == null ||
+        text.isEmpty ||
+        _sending ||
+        !_active ||
+        (target != null && !_sameRow(target))) {
+      return;
+    }
+    final draft = _draft;
+    setState(() => _sending = true);
     try {
       if (_editing != null) {
         await client.edit(widget.channel.id, _editing!.id, text);
       } else {
         await client.send(widget.channel.id, text, replyTo: _replyTo?.id);
       }
+      if (_client != client || !identical(draft, _draft)) return;
+      _replyTo = _editing = null;
       _text.clear();
-      setState(() {
-        _replyTo = null;
-        _editing = null;
-      });
     } catch (error) {
       _toast(error);
+    } finally {
+      if (_client == client) setState(() => _sending = false);
     }
   }
 
   Future<void> _menu(DcMessage message) async {
     final client = _client;
-    if (client == null) return;
+    if (client == null || !_active || !_sameRow(message)) return;
     final mine = message.authorId == client.selfId;
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -557,17 +645,24 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
         ),
       ),
     );
-    if (action == null || !mounted) return;
+    if (action == null || !_active || !_sameRow(message)) return;
     try {
       if (action.startsWith('react:')) {
-        await client.react(widget.channel.id, message.id, action.substring(6));
+        await client.react(
+          widget.channel.id,
+          message.id,
+          action.substring(6),
+          stillCurrent: () => _client == client && _active,
+        );
       } else if (action == 'reply') {
         setState(() {
+          _draft = Object();
           _replyTo = message;
           _editing = null;
         });
       } else if (action == 'edit') {
         setState(() {
+          _draft = Object();
           _editing = message;
           _replyTo = null;
           _text.text = message.text;
@@ -605,6 +700,7 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                   return TextButton(
                     key: const ValueKey('discord-load-older'),
                     onPressed: () async {
+                      if (!_active) return;
                       try {
                         await client.loadMessages(
                           widget.channel.id,
@@ -651,8 +747,17 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                             SelectableText(message.text),
                           for (final file in message.attachments)
                             TextButton(
-                              onPressed: () => widget.controller
-                                  .openExternalUrl(Uri.parse(file.url)),
+                              onPressed: () {
+                                if (!_active ||
+                                    !client
+                                        .messagesOf(widget.channel.id)
+                                        .contains(message)) {
+                                  return;
+                                }
+                                widget.controller.openExternalUrl(
+                                  Uri.parse(file.url),
+                                );
+                              },
                               child: Text(file.name.isEmpty ? '…' : file.name),
                             ),
                           Row(
@@ -693,6 +798,7 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
               trailing: IconButton(
                 icon: const Icon(Icons.close),
                 onPressed: () => setState(() {
+                  _draft = Object();
                   _replyTo = null;
                   _editing = null;
                   _text.clear();
@@ -707,6 +813,7 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                   child: TextField(
                     key: const ValueKey('discord-composer'),
                     controller: _text,
+                    onChanged: (_) => _draft = Object(),
                     minLines: 1,
                     maxLines: 5,
                     decoration: InputDecoration(
@@ -717,7 +824,7 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                 ),
                 IconButton(
                   key: const ValueKey('discord-send'),
-                  onPressed: _send,
+                  onPressed: _sending ? null : _send,
                   icon: const Icon(Icons.send),
                 ),
               ],

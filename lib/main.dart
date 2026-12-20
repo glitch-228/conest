@@ -4570,6 +4570,7 @@ class _CourierHome extends StatefulWidget {
 }
 
 class _CourierHomeState extends State<_CourierHome> {
+  final _discordView = ValueNotifier(Object());
   bool _showArchived = false;
   String _activeFolderId = 'all';
 
@@ -4603,6 +4604,7 @@ class _CourierHomeState extends State<_CourierHome> {
   void didUpdateWidget(covariant _CourierHome oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _discordView.value = Object();
       oldWidget.controller.localConversationRevision.removeListener(
         _refreshLocalConversations,
       );
@@ -5066,6 +5068,8 @@ class _CourierHomeState extends State<_CourierHome> {
 
   @override
   void dispose() {
+    _discordView.value = Object();
+    _discordView.dispose();
     widget.controller.localConversationRevision.removeListener(
       _refreshLocalConversations,
     );
@@ -5107,6 +5111,7 @@ class _CourierHomeState extends State<_CourierHome> {
       for (final source in networkChatSources(
         networkOwner,
         widget.palette,
+        discordView: _discordView,
         discordOwnerCurrent: () =>
             mounted && identical(widget.controller, networkOwner),
         canaryFeatures: widget.canaryFeatures,
