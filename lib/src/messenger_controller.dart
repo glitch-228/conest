@@ -39719,7 +39719,7 @@ class MessengerController extends ChangeNotifier {
     if (me.accountId != accountId || me.accountKeyPublicBase64 != accountKey) {
       _retireHistoryRequests();
     }
-    _snapshot = snapshot.copyWith(
+    final linkedSnapshot = snapshot.copyWith(
       identity: me.copyWith(
         accountId: accountId as String,
         displayName: displayName is String && displayName.length <= 128
@@ -39743,6 +39743,12 @@ class MessengerController extends ChangeNotifier {
         ),
       ),
     );
+    final prior = snapshot.identity;
+    if (prior?.accountId != accountId ||
+        prior?.accountKeyPublicBase64 != accountKey) {
+      _telegramService?.retireBridgeBatches();
+    }
+    _snapshot = linkedSnapshot;
     if (choice.settings == LinkSettingsChoice.takeAccount &&
         grant['settings'] is Map) {
       final before = identity!.connectivity;

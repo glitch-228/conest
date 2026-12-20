@@ -3231,6 +3231,86 @@ void _telegramControllerTests() {
       await tester.pump(const Duration(seconds: 2));
     });
 
+    test('Telegram bridge batches stay on the original account across a link', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      final engine = FakeTdEngine(loggedIn: true)..addChat(10, 'Bob', order: 300);
+      final dir = Directory.systemTemp.createTempSync('conest-tg-link-');
+      addTearDown(() => dir.delete(recursive: true));
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(owner.dispose);
+      final source = await _createController(
+        relayClient: relay,
+        displayName: 'Source',
+        transportRegistryFactory: network.registry,
+        telegramApiKeys: TelegramApiKeys.parse('424242', 'abcdef0123456789abcdef0123456789'),
+        telegramDirectory: () async => dir,
+        tdEngineFactory: () => engine,
+      );
+      addTearDown(source.dispose);
+      await source.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      await source.telegram.enable();
+      final client = source.telegram.client!;
+      await _waitForIroh(() => client.chats[10] != null && client.bridgeLogin != null);
+      for (final id in [1, 2]) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+        });
+      }
+      await _waitForIroh(() => client.visibleMessage(10, 2) != null);
+      source.telegram.bridge.setChat(10, true);
+      source.telegram.saveBridge();
+      void Function() pending(int id) {
+        late void Function() flush;
+        runZoned(
+          () => client.onLiveMessage!(client.visibleMessage(10, id)!, client.chats[10]!),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, delay, callback) {
+              expect(delay, const Duration(seconds: 4));
+              flush = callback;
+              return parent.createTimer(zone, delay, callback)..cancel();
+            },
+          ),
+        );
+        return flush;
+      }
+
+      final old = source.identity!.accountId;
+      final stale = pending(1);
+      final qr = await source.startLinkAsNewDevice();
+      await owner.startLinkFromQrCode(qr);
+      await _waitForIroh(() => source.linkCode != null && owner.linkCode != null);
+      await source.confirmLinkCode();
+      await owner.confirmLinkCode();
+      await _waitForIroh(() {
+        unawaited(owner.pollNow());
+        return source.linkState == LinkState.linked && source.ownDevices.isNotEmpty;
+      });
+      expect(source.identity!.accountId, isNot(old));
+      expect(source.telegram.client, same(client));
+      final target = owner.identity!.deviceId;
+      stale();
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      final fresh = pending(2);
+      stale();
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      // Starting and cancelling another link keeps the current owner. So
+      // does an ordinary temporary stop before the batch is due.
+      final current = source.identity!.accountId;
+      await source.startLinkAsNewDevice(leaveCurrentAccount: true);
+      source.cancelLink();
+      await source.telegram.stop();
+      expect(source.identity!.accountId, current);
+      fresh();
+      final batch = source.queuedSyncEventsForTesting('tgx', target).single;
+      expect((batch['items'] as List).single['text'], 'message 2');
+    });
+
     test('relays chosen chats as text to a device without Telegram', () async {
       final keys = TelegramApiKeys.parse(
         '424242',
