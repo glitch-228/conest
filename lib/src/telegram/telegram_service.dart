@@ -30,6 +30,7 @@ class TelegramService extends ChangeNotifier {
     this.readBridge,
     this.writeBridge,
     this.bridgeOut,
+    this.bridgeOwner,
     this.probe,
   }) : _engineFactory = engineFactory;
 
@@ -56,6 +57,14 @@ class TelegramService extends ChangeNotifier {
   final void Function(Map<String, Object?> settings)? writeBridge;
   final void Function(Map<String, Object?> event)? bridgeOut;
 
+  // A standalone service owns its own lifetime. The application supplies
+  // a profile generation that retires before reset, replacement or disposal.
+  final Object? Function()? bridgeOwner;
+  Object? get _owner => bridgeOwner == null ? this : bridgeOwner!();
+  Object? _ownerAtStart;
+  TelegramBridgeLogin? _pausedLogin;
+  int _disabling = 0;
+
   TelegramBridgeSettings? _bridge;
 
   late final TelegramBridgeBatcher? _batcher = bridgeOut == null
@@ -72,7 +81,17 @@ class TelegramService extends ChangeNotifier {
   }
 
   void _relay(TelegramClient client, TgMessage message, TgChat chat) {
-    if (_batcher == null || !bridge.any) return;
+    final login = client.bridgeLogin;
+    final profile = _ownerAtStart;
+    if (_batcher == null ||
+        _disabling != 0 ||
+        login == null ||
+        profile == null ||
+        !identical(client, _client) ||
+        !identical(profile, _owner) ||
+        !bridge.any) {
+      return;
+    }
     // What the user hid with mods stays hidden everywhere.
     if (mods.hidden(message)) return;
     final event = bridgeEventFor(
@@ -84,7 +103,16 @@ class TelegramService extends ChangeNotifier {
           : client.nameOf(message.senderId),
       settings: bridge,
     );
-    if (event != null) _batcher.add(event, settings: bridge);
+    if (event == null) return;
+    _batcher.add(
+      event,
+      settings: bridge,
+      ownerCurrent: () =>
+          _disabling == 0 &&
+          identical(profile, _owner) &&
+          identical(profile, _ownerAtStart) &&
+          identical(login, _client == null ? _pausedLogin : _client!.bridgeLogin),
+    );
   }
 
   TelegramClient? _client;
@@ -153,8 +181,10 @@ class TelegramService extends ChangeNotifier {
     final engine = _probe ?? _engineFactory();
     _probe = null;
     if (engine == null) return;
+    final profile = _owner;
     final root = await directory();
     final client = TelegramClient(
+      pausedBridgeLogin: identical(profile, _ownerAtStart) ? _pausedLogin : null,
       engine: engine,
       keys: keys,
       databaseDirectory: p.join(root.path, 'telegram', 'db'),
@@ -165,6 +195,8 @@ class TelegramService extends ChangeNotifier {
       log: log,
     )..addListener(notifyListeners);
     client.onLiveMessage = (message, chat) => _relay(client, message, chat);
+    _ownerAtStart = profile;
+    _pausedLogin = null;
     _client = client;
     await client.start();
     notifyListeners();
@@ -177,12 +209,14 @@ class TelegramService extends ChangeNotifier {
   Future<void> _stop() async {
     final client = _client;
     if (client == null) return;
+    _pausedLogin = _disabling == 0 ? client.bridgeLogin : null;
     _client = null;
     _engineAvailable = null;
     client.removeListener(notifyListeners);
     try {
       await client.close();
     } catch (error) {
+      _pausedLogin = null;
       log?.call('Telegram: close failed: $error');
     }
     notifyListeners();
@@ -190,7 +224,15 @@ class TelegramService extends ChangeNotifier {
 
   /// Signs out of Telegram, deletes TDLib's database and files here and
   /// forgets the key.
-  Future<void> disable() => _locked(_disable);
+  Future<void> disable() {
+    // Retire pending work before waiting behind an in-flight start or stop.
+    _disabling++;
+    _pausedLogin = null;
+    _batcher?.dispose();
+    return _locked(_disable).whenComplete(() {
+      _disabling--;
+    });
+  }
 
   Future<void> _disable() async {
     final client = _client;

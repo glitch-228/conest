@@ -1972,6 +1972,134 @@ void main() {
     });
   });
 
+  group('Telegram pending bridge owner', () {
+    for (final scenario in [
+      'stop',
+      'restart',
+      'actor change',
+      'same actor login',
+      'challenge',
+      'unknown startup',
+      'name',
+      'logout',
+      'disable',
+      'unproved restart',
+      'profile',
+      'profile restart',
+      'profile missing',
+      'login challenge same user',
+    ]) {
+      test(scenario, () async {
+        final first = FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'First')
+          ..addChat(11, 'Second');
+        final held = _DelayedStartupEngine('getMe');
+        final next = scenario == 'unproved restart'
+            ? held
+            : FakeTdEngine(
+                loggedIn: scenario != 'challenge',
+                selfId: scenario == 'actor change' ? 2 : 1,
+              );
+        next.addChat(10, 'First', userId: 55);
+        final dir = await Directory.systemTemp.createTemp('tg-turn-');
+        addTearDown(() => dir.delete(recursive: true));
+        final batches = <Map<String, Object?>>[];
+        var created = 0;
+        Object? profile = Object();
+        final service = TelegramService(
+          bridgeOwner: () => profile,
+          keys: _keys,
+          engineFactory: () => created++ == 0 ? first : next,
+          directory: () async => dir,
+          readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+          writeAccount: (_) async {},
+          readMods: () => null,
+          writeMods: (_) async {},
+          readBridge: () => {
+            'chats': [10, 11],
+          },
+          bridgeOut: batches.add,
+        );
+        await service.start();
+        await until(() => service.client?.chats.length == 2);
+        void emit(FakeTdEngine engine, int chat, int id) => engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: chat, text: 'row$id'),
+        });
+        void auth(String type) => first.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': type},
+        });
+        emit(first, 10, 1);
+        emit(first, 11, 2);
+        await pump(0);
+        expect(batches, isEmpty);
+        switch (scenario) {
+          case 'profile' || 'profile missing':
+            profile = scenario == 'profile' ? Object() : null;
+            emit(first, 10, 3);
+          case 'profile restart':
+            await service.stop();
+            profile = Object();
+            await service.start();
+            await until(() => service.client?.chats.containsKey(10) == true);
+          case 'login challenge same user':
+            auth('authorizationStateWaitPhoneNumber');
+            auth('authorizationStateReady');
+            await pump(0);
+            emit(first, 10, 3);
+          case 'logout':
+            await service.client!.logOut();
+          case 'disable':
+            await service.disable();
+          case 'same actor login':
+            auth('authorizationStateLoggingOut');
+            auth('authorizationStateReady');
+            await pump(0);
+            emit(first, 10, 3);
+          case 'unknown startup':
+            auth('authorizationStateUnknown');
+          case 'name':
+            first.emit({
+              '@type': 'updateUser',
+              'user': {'@type': 'user', 'id': 1, 'first_name': 'Renamed'},
+            });
+          default:
+            await service.stop();
+            if (scenario != 'stop') {
+              await service.start();
+              if (scenario == 'unproved restart') {
+                await held.entered.future;
+              } else if (scenario == 'challenge') {
+                await until(() => service.client?.auth == TgAuth.waitPhone);
+              } else {
+                await until(
+                  () => service.client?.chats.containsKey(10) == true,
+                );
+                emit(next, 10, 3);
+              }
+            }
+        }
+        await pump(0);
+        expect(batches, isEmpty);
+        service.dispose();
+        if (scenario == 'unproved restart') held.release.complete();
+        final texts = [
+          for (final batch in batches)
+            for (final item in batch['items'] as List) (item as Map)['text'],
+        ];
+        expect(texts, switch (scenario) {
+          'stop' || 'name' => ['row1', 'row2'],
+          'restart' => ['row1', 'row2', 'row3'],
+          'same actor login' ||
+          'actor change' ||
+          'login challenge same user' => ['row3'],
+          _ => <String>[],
+        });
+      });
+    }
+  });
+
   group('the bridge respects mods', () {
     for (final scenario in ['mixed', 'saved', 'all off', 'capacity']) {
       test('unissued Telegram relay respects $scenario changes', () async {

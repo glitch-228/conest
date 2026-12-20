@@ -298,21 +298,25 @@ class TelegramBridgeBatcher {
   final Timer Function(Duration, void Function()) _timer;
 
   final _items =
-      Queue<({Map<String, Object?> event, bool Function()? allowed})>();
+      Queue<({Map<String, Object?> event, bool Function() allowed})>();
   int _chars = 0;
   Timer? _scheduled;
 
   int get pending => _items.length;
 
-  void add(Map<String, Object?> event, {TelegramBridgeSettings? settings}) {
-    final allowed = settings?._pendingChoice(event);
-    if (settings != null && allowed == null) return;
+  void add(
+    Map<String, Object?> event, {
+    TelegramBridgeSettings? settings,
+    bool Function()? ownerCurrent,
+  }) {
+    final choice = settings?._pendingChoice(event);
+    if (settings != null && choice == null) return;
     final size = (event['text'] as String? ?? '').length + 300;
     // The production event has scalar fields. Freeze the selected chat,
     // message and text with the grant until the next handoff.
     _items.add((
       event: settings == null ? event : Map.unmodifiable(event),
-      allowed: allowed,
+      allowed: () => (ownerCurrent?.call() ?? true) && (choice?.call() ?? true),
     ));
     _chars += size;
     if (_items.length >= maxItems || _chars >= maxChars) {
@@ -337,7 +341,7 @@ class TelegramBridgeBatcher {
         // Keep the original batch boundaries and ordering even on opt-out.
         taken++;
         chars += item.event.toString().length;
-        if (item.allowed?.call() ?? true) batch.add(item.event);
+        if (item.allowed()) batch.add(item.event);
       }
       if (batch.isNotEmpty) send({'type': 'tgx', 'items': batch});
     }

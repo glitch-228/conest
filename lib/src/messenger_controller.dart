@@ -6519,6 +6519,9 @@ class MessengerController extends ChangeNotifier {
     readBridge: () => _snapshot.networkChats['telegramBridgeSettings'],
     writeBridge: _writeTelegramBridgeSettings,
     bridgeOut: _syncToOwnDevices,
+    bridgeOwner: () => _disposed || _contactApprovalResets != 0 || identity == null
+        ? null
+        : _contactApprovalGeneration,
     languageCode: Platform.localeName.split(RegExp('[_-]')).first,
     log: (line) => appendDebugLog(line),
   )..addListener(notifyListeners);

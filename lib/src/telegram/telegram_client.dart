@@ -27,6 +27,13 @@ enum TgAuth {
   closed,
 }
 
+/// Ephemeral identity of a successful getMe for the pending relay batch.
+/// Never persisted or sent to another device.
+final class TelegramBridgeLogin {
+  TelegramBridgeLogin._(this._actor);
+  final int _actor;
+}
+
 /// A Telegram client over TDLib, the way other third-party clients are
 /// built: chats, history, sending, files, reactions, folders. It signs in
 /// with a phone number (code, then the 2FA password) or a QR code, never
@@ -44,7 +51,9 @@ class TelegramClient extends ChangeNotifier {
     TelegramMods? mods,
     this.languageCode = 'en',
     this.log,
-  }) : mods = mods ?? TelegramMods();
+    TelegramBridgeLogin? pausedBridgeLogin,
+  }) : _resumingLogin = pausedBridgeLogin,
+       mods = mods ?? TelegramMods();
 
   final TdEngine engine;
   final TelegramApiKeys keys;
@@ -68,6 +77,18 @@ class TelegramClient extends ChangeNotifier {
 
   /// Why the last sign-in step failed, in Telegram's words.
   String? authError;
+  TelegramBridgeLogin? _resumingLogin;
+  TelegramBridgeLogin? _login;
+  bool _loggingOut = false;
+
+  TelegramBridgeLogin? get bridgeLogin =>
+      !_closed &&
+          !_loggingOut &&
+          auth == TgAuth.ready &&
+          _login?._actor == selfUserId
+      ? _login
+      : null;
+
   int selfUserId = 0;
   String selfName = '';
   ({int actor, String name, Object revision})? _ownName;
@@ -304,6 +325,9 @@ class TelegramClient extends ChangeNotifier {
 
   /// Ends the session on Telegram's side and clears TDLib's database here.
   Future<void> logOut() async {
+    _loggingOut = true;
+    _resumingLogin = null;
+    _login = null;
     await engine.send({'@type': 'logOut'});
   }
 
@@ -433,7 +457,20 @@ class TelegramClient extends ChangeNotifier {
       value is List ? value.take(256) : const [];
 
   void _onAuthState(Object? state) {
-    if (state is! Map) return;
+    _login = null;
+    if (state is! Map) {
+      _loggingOut = true;
+      _resumingLogin = null;
+      return;
+    }
+    // A temporary stop may resume directly into ready. Any challenge,
+    // revocation or unknown transition breaks that continuity.
+    final previous = _resumingLogin;
+    final type = state['@type'];
+    if (type != 'authorizationStateWaitTdlibParameters' &&
+        type != 'authorizationStateWaitEncryptionKey') {
+      _resumingLogin = null;
+    }
     _fileLocations.clear();
     _ownName = null;
     _historyTurns.clear();
@@ -459,8 +496,9 @@ class TelegramClient extends ChangeNotifier {
         // Log in only: a number without an account is not signed up here.
         _set(TgAuth.noAccount);
       case 'authorizationStateReady':
+        _loggingOut = false;
         _set(TgAuth.ready);
-        unawaited(_afterReady(generation));
+        unawaited(_afterReady(generation, previous));
       case 'authorizationStateLoggingOut':
         _set(TgAuth.loggedOut);
       case 'authorizationStateClosing':
@@ -484,7 +522,7 @@ class TelegramClient extends ChangeNotifier {
     selfName = '';
   }
 
-  Future<void> _afterReady(int generation) async {
+  Future<void> _afterReady(int generation, TelegramBridgeLogin? previous) async {
     bool current() =>
         !_closed && generation == _startupGeneration && auth == TgAuth.ready;
     if (!current()) return;
@@ -492,6 +530,14 @@ class TelegramClient extends ChangeNotifier {
       final me = await engine.send({'@type': 'getMe'});
       if (!current()) return;
       selfUserId = tdInt(me['id']) ?? 0;
+      if (!_loggingOut &&
+          me['@type'] == 'user' &&
+          selfUserId > 0 &&
+          tdDecimalInt(me['id']) == selfUserId) {
+        _login = previous?._actor == selfUserId
+            ? previous
+            : TelegramBridgeLogin._(selfUserId);
+      }
       selfName = '';
       _putUser(me, own: true);
       if (!current()) return;
