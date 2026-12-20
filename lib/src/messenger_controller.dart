@@ -13602,10 +13602,16 @@ class MessengerController extends ChangeNotifier {
     bool recipientKnowsIdentity = false,
     bool approvalGranted = false,
     String? pairingRequestId,
+    bool Function()? approvalCurrent,
+    bool Function(ContactRecord)? approvalCommitted,
+    bool Function(ContactRecord)? approvalRevived,
   }) async {
     final me = _requireIdentity();
     if (invite.version >= 6 && !await _crypto.verifyContactInvite(invite)) {
       throw const FormatException('Contact invite signature is invalid.');
+    }
+    if (approvalCurrent != null && !approvalCurrent()) {
+      throw StateError('Contact request is no longer available.');
     }
     if (invite.deviceId == me.deviceId) {
       throw ArgumentError('This invite belongs to the current device.');
@@ -13629,6 +13635,7 @@ class MessengerController extends ChangeNotifier {
         recipientKnowsIdentity: recipientKnowsIdentity,
         approvalGranted: approvalGranted,
         pairingRequestId: pairingRequestId,
+        approvalCommitted: approvalRevived,
       );
     }
 
@@ -13636,6 +13643,9 @@ class MessengerController extends ChangeNotifier {
       base64Decode(me.publicKeyBase64),
       base64Decode(invite.publicKeyBase64),
     ]);
+    if (approvalCurrent != null && !approvalCurrent()) {
+      throw StateError('Contact request is no longer available.');
+    }
     // Identity-reset / impersonation guardrail: if the invite carries the
     // same display name as an existing trusted contact but a different
     // public key, the new contact lands in pendingVerification state. The
@@ -13686,6 +13696,7 @@ class MessengerController extends ChangeNotifier {
       recipientKnowsIdentity: recipientKnowsIdentity,
       approvalGranted: approvalGranted,
       pairingRequestId: pairingRequestId,
+      approvalCommitted: approvalCommitted,
     );
   }
 
@@ -13697,6 +13708,7 @@ class MessengerController extends ChangeNotifier {
     bool recipientKnowsIdentity = false,
     bool approvalGranted = false,
     String? pairingRequestId,
+    bool Function(ContactRecord)? approvalCommitted,
   }) async {
     final trace = _nostrRouteDiagnostics;
     if (trace != null && !trace.closed) {
@@ -13735,7 +13747,8 @@ class MessengerController extends ChangeNotifier {
           ? 'Contact ${contact.alias} accepted. Sending approval over available routes.'
           : 'Contact ${contact.alias} saved. Waiting for the other person to approve the request.',
     );
-    if (attemptReciprocalExchange && !contact.pendingVerification) {
+    if ((approvalCommitted == null || approvalCommitted(contact)) &&
+        attemptReciprocalExchange && !contact.pendingVerification) {
       if (approvalGranted) {
         unawaited(
           _sendReciprocalContactExchange(
@@ -13841,6 +13854,7 @@ class MessengerController extends ChangeNotifier {
     required bool recipientKnowsIdentity,
     required bool approvalGranted,
     String? pairingRequestId,
+    bool Function(ContactRecord)? approvalCommitted,
   }) async {
     final retired = [
       ...contact.retiredPairingRequestIds,
@@ -13889,7 +13903,8 @@ class MessengerController extends ChangeNotifier {
           ? 'Reconnected with ${revived.alias}.'
           : 'Asking ${revived.alias} to reconnect.',
     );
-    if (attemptReciprocalExchange) {
+    final approvedStillCurrent = approvalCommitted == null || approvalCommitted(revived);
+    if (approvedStillCurrent && attemptReciprocalExchange) {
       if (approvalGranted) {
         unawaited(
           _sendReciprocalContactExchange(
@@ -14091,12 +14106,22 @@ class MessengerController extends ChangeNotifier {
     if (request == null) {
       throw ArgumentError('Contact request is no longer available.');
     }
+    final owner = _requireIdentity();
     final invite = ContactInvite.decodePayload(request.invitePayload);
     if (invite.deviceId != request.senderDeviceId ||
         invite.accountId != request.senderAccountId) {
       throw const FormatException('Contact request identity mismatch.');
     }
     final asked = _contactByDeviceId(invite.deviceId);
+    bool requestCurrent() {
+      final match = _snapshot.pendingContactRequests
+          .where((item) => item.id == request.id)
+          .singleOrNull;
+      return identical(match, request);
+    }
+    if (!requestCurrent()) {
+      throw StateError('Contact request is no longer available.');
+    }
     if (asked != null &&
         (asked.pairingState == ContactPairingState.queued ||
             asked.pairingState == ContactPairingState.sending ||
@@ -14106,14 +14131,18 @@ class MessengerController extends ChangeNotifier {
       // reading it, and their answer accepts them here).
       _dropPendingRequestsFrom(invite.deviceId);
       await _saveSnapshotSilently(notify: true);
-      unawaited(
+      if (!_disposed && identical(identity, owner) &&
+          identical(_contactByDeviceId(invite.deviceId), asked) &&
+          !_snapshot.pendingContactRequests.any((item) => item.id == request.id)) {
+        unawaited(
         _sendReciprocalContactExchange(
           asked,
           recipientKnowsIdentity: true,
           pairingRequestId: request.id,
           pairingResponse: 'accepted',
         ).catchError((Object _) => false),
-      );
+        );
+      }
       return ContactAdditionResult(
         contact: asked,
         exchangeStatus: ContactExchangeStatus.pendingApproval,
@@ -14124,13 +14153,23 @@ class MessengerController extends ChangeNotifier {
       recipientKnowsIdentity: true,
       approvalGranted: true,
       pairingRequestId: request.id,
+      approvalCurrent: () => !_disposed && identical(identity, owner) &&
+          identical(_contactByDeviceId(invite.deviceId), asked) &&
+          requestCurrent(),
+      approvalCommitted: (contact) => !_disposed && identical(identity, owner) &&
+          identical(_contactByDeviceId(invite.deviceId), contact) &&
+          requestCurrent(),
+      approvalRevived: (contact) => !_disposed && identical(identity, owner) &&
+          identical(_contactByDeviceId(invite.deviceId), contact) &&
+          !_snapshot.pendingContactRequests.any((item) => item.id == request.id),
       alias: alias?.trim().isNotEmpty == true
           ? alias!.trim()
           : invite.displayName,
     );
+    if (_disposed || !identical(identity, owner)) return result;
     _snapshot = _snapshot.copyWith(
       pendingContactRequests: _snapshot.pendingContactRequests
-          .where((entry) => entry.id != requestId)
+          .where((entry) => !identical(entry, request))
           .toList(growable: false),
     );
     await _saveSnapshotSilently(notify: true);
