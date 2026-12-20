@@ -1058,6 +1058,8 @@ class MessengerController extends ChangeNotifier {
   Object? _relayOwner;
   Object _listenerIntent = Object();
   Object? _portPreference;
+  // A loaded profile's lifetime. Also gates withdrawal of sibling copies
+  // while reset retains the old identity during asynchronous cleanup.
   Object? _contactApprovalOwner;
   Object _contactApprovalGeneration = Object();
   int _contactApprovalResets = 0;
@@ -18934,6 +18936,7 @@ class MessengerController extends ChangeNotifier {
     required ContactRecord contact,
     required String messageId,
   }) async {
+    final profile = _contactApprovalOwner;
     final owner = identity;
     final message = _messageById(contact.deviceId, messageId);
     if (message == null) {
@@ -18953,7 +18956,10 @@ class MessengerController extends ChangeNotifier {
       unawaited(_deleteAttachmentArtifacts(attachmentId));
     }
     _clearOutboundAttempt(contact.deviceId, messageId);
-    if (owner != null && identical(owner, identity)) {
+    if (profile != null &&
+        identical(profile, _contactApprovalOwner) &&
+        owner != null &&
+        identical(owner, identity)) {
       _withdrawDeletedCopy(owner, contact.deviceId, message, incoming: false);
     }
     _deleteMessage(contact.deviceId, messageId);
@@ -28079,6 +28085,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> Function()? afterDeleteDecryptionForTesting;
 
   Future<void> _handleMessageDelete(RelayEnvelope envelope) async {
+    final profile = _contactApprovalOwner;
     final owner = identity;
     final contact = _contactByDeviceId(envelope.senderDeviceId);
     if (contact == null) {
@@ -28107,7 +28114,9 @@ class MessengerController extends ChangeNotifier {
     if (existing.outbound) {
       return;
     }
-    if (owner != null &&
+    if (profile != null &&
+        identical(profile, _contactApprovalOwner) &&
+        owner != null &&
         identical(owner, identity) &&
         identical(_contactByDeviceId(contact.deviceId), contact) &&
         !contact.isHiddenDevice &&

@@ -935,6 +935,7 @@ void registerMessengerControllerShard10() {
       linkedPair({
         bool useRatchet = false,
         PlatformBridge? phoneBridge,
+        PlatformBridge? aliceBridge,
         VaultStore? aliceVault,
         Future<Directory> Function()? aliceAttachmentRoot,
         StorageCapacityProvider? aliceStorageCapacity,
@@ -978,7 +979,7 @@ void registerMessengerControllerShard10() {
           return controller;
         }
 
-        final alice = await make('Alice');
+        final alice = await make('Alice', aliceBridge);
         final bob = await make('Bob');
         final phone = await make('Phone', phoneBridge);
         await _pairControllers(alice, bob);
@@ -1866,10 +1867,13 @@ void registerMessengerControllerShard10() {
         'sender delete',
         'local delete',
         'contact replaced',
+        'reset starts',
       ]) {
         test('direct pass-on after $action', () async {
-          final (alice, bob, phone, network, relay, advance) =
-              await linkedPair();
+          final bridge = action == 'reset starts' ? _HeldResetBridge() : null;
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(
+            aliceBridge: bridge,
+          );
           final device = phone.identity!.deviceId;
           final bobId = bob.identity!.deviceId;
           final aliceId = alice.identity!.deviceId;
@@ -1910,7 +1914,22 @@ void registerMessengerControllerShard10() {
               replaced = !identical(original, alice.contacts.single);
             };
           }
-          if (action == 'sender delete' || action == 'contact replaced') {
+          Future<void>? reset;
+          if (bridge != null) {
+            final entered = bridge.started = Completer<void>();
+            final release = bridge.release = Completer<void>();
+            addTearDown(() async {
+              if (!release.isCompleted) release.complete();
+              await reset;
+            });
+            alice.afterDeleteDecryptionForTesting = () async {
+              reset = alice.resetIdentity();
+              await entered.future.timeout(const Duration(seconds: 1));
+            };
+          }
+          if (action == 'sender delete' ||
+              action == 'contact replaced' ||
+              bridge != null) {
             await bob.deleteMessage(
               contact: bob.contacts.single,
               messageId: id,
@@ -1931,6 +1950,16 @@ void registerMessengerControllerShard10() {
           );
           expect(alice.queuedSyncForTesting('sent', device), 1);
           expect(alice.messagesFor(aliceId).single.body, 'other chat');
+          if (bridge != null) {
+            expect(bridge.started!.isCompleted, isTrue);
+            expect(alice.identity!.deviceId, aliceId);
+            await alice.deleteMessage(
+              contact: alice.savedMessagesContact!,
+              messageId: id,
+            );
+            expect(alice.queuedSyncForTesting('sent', device), 1);
+            return;
+          }
           if (action == 'contact replaced') {
             // The old authority cannot cancel a different record's work.
             expect(replaced, isTrue);
