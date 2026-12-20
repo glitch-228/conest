@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ValueNotifier, listEquals, visibleForTesting;
 
 import '../models.dart';
 import 'iroh_hint_book.dart';
@@ -200,7 +201,22 @@ class CableLinks {
   static const Duration _freshFor = Duration(minutes: 10);
   static const int _maxProbes = 4;
 
+  // Independent turns: a relist supersedes an earlier listing but the same
+  // interface can continue to receive answers until its ping window closes.
+  Object _lifetime = Object();
+  Object? _listing;
   Map<int, LinkInterface> _links = {};
+
+  LinkInterface _reuseUnchangedLink(LinkInterface next) {
+    final prior = _links[next.index];
+    return prior != null &&
+            prior.name == next.name &&
+            prior.kind == next.kind &&
+            listEquals(prior.v4, next.v4)
+        ? prior
+        : next;
+  }
+
   final Map<int, String> _pingedAddresses = {};
   final Map<int, PingSocket> _openPings = {};
   final Map<int, StreamSubscription<PingDatagram>> _pingSubscriptions = {};
@@ -247,16 +263,24 @@ class CableLinks {
   /// Lists the links again: pings the new ones, forgets those that went.
   Future<void> onLinksChanged() async {
     if (_disposed || !_enabled()) return;
+    final turn = _listing = Object();
+    bool current() => !_disposed && identical(_listing, turn) && _enabled();
     final listed = await listLinkInterfaces(source: _source);
-    if (_disposed) return;
+    if (!current()) return;
     final previous = _links;
-    _links = {for (final link in listed) link.index: link};
+    _links = {for (final link in listed) link.index: _reuseUnchangedLink(link)};
+    for (final index in _openPings.keys.toList()) {
+      if (!identical(previous[index], _links[index])) _closePing(index);
+    }
     final vanished = previous.values.any(
       (link) => link.pingable && !_links.containsKey(link.index),
     );
     final removed = table.dropMissingLinks(_links.keys.toSet());
-    _pingedAddresses.removeWhere((index, _) => !_links.containsKey(index));
+    _pingedAddresses.removeWhere(
+      (index, _) => !identical(previous[index], _links[index]),
+    );
     if (removed.isNotEmpty) onDropped?.call(removed);
+    if (!current()) return;
     if (vanished || removed.isNotEmpty) {
       log?.call('A cable link went; its contacts are no longer reached there.');
       try {
@@ -265,7 +289,8 @@ class CableLinks {
         log?.call('Network change not applied: $error');
       }
     }
-    for (final link in listed.where((link) => link.pingable)) {
+    if (!current()) return;
+    for (final link in _links.values.where((link) => link.pingable)) {
       final addresses = link.v4.join(',');
       if (_pingedAddresses[link.index] == addresses) continue;
       _pingedAddresses[link.index] = addresses;
@@ -292,7 +317,13 @@ class CableLinks {
   }
 
   Future<void> _ping(LinkInterface link) async {
-    if (_disposed || _openPings.containsKey(link.index)) return;
+    final owner = _lifetime;
+    bool active() =>
+        !_disposed &&
+        identical(owner, _lifetime) &&
+        identical(link, _links[link.index]) &&
+        _enabled();
+    if (!active() || _openPings.containsKey(link.index)) return;
     final PingSocket socket;
     try {
       socket = await _pingSockets(link.v4.first);
@@ -300,13 +331,14 @@ class CableLinks {
       log?.call('Ping on ${link.name} not sent: $error');
       return;
     }
-    if (_disposed || _openPings.containsKey(link.index)) {
-      socket.close();
+    if (!active() || _openPings.containsKey(link.index)) {
+      if (!identical(_openPings[link.index], socket)) socket.close();
       return;
     }
     _openPings[link.index] = socket;
+    bool current() => active() && identical(_openPings[link.index], socket);
     _pingSubscriptions[link.index] = socket.datagrams.listen((datagram) {
-      if (_disposed) return;
+      if (!current()) return;
       try {
         _feedBeacon(
           Datagram(datagram.$1, InternetAddress(datagram.$2), datagram.$3),
@@ -316,12 +348,15 @@ class CableLinks {
         // A datagram that cannot be read is dropped like any beacon junk.
       }
     }, onError: (_) {});
-    _pingTimers[link.index] = Timer(_pingListens, () => _closePing(link.index));
+    _pingTimers[link.index] = Timer(_pingListens, () {
+      if (identical(_openPings[link.index], socket)) _closePing(link.index);
+    });
     try {
       socket.broadcastEnabled = true;
       final payloads = await _buildPing();
       for (final target in _broadcastTargets(link)) {
         for (final bytes in payloads) {
+          if (!current()) return;
           try {
             socket.send(bytes, target, _beaconPort);
           } catch (_) {
@@ -643,6 +678,8 @@ class CableLinks {
 
   /// Forgets everything learned (a vault reset), and keeps working.
   void reset() {
+    _lifetime = Object();
+    _listing = null;
     for (final index in _openPings.keys.toList()) {
       _closePing(index);
     }
@@ -661,6 +698,7 @@ class CableLinks {
 
   void dispose() {
     _disposed = true;
+    _listing = null;
     watcher.dispose();
     for (final index in _openPings.keys.toList()) {
       _closePing(index);

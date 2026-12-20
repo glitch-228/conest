@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -44,24 +45,29 @@ class Rig {
     ]);
     links = CableLinks(
       now: () => now,
-      interfaceSource: interfaces.call,
+      interfaceSource: ({required includeLinkLocal}) =>
+          heldList?.future ?? interfaces(includeLinkLocal: includeLinkLocal),
       pingSockets: (local) async {
         pingSocketsOpened++;
+        if (heldBind != null) await heldBind!.future;
         return me.bind(local);
       },
-      buildPing: () async => [
-        Uint8List.fromList(
-          utf8.encode(
-            jsonEncode({
-              'app': 'conest',
-              'kind': 'pairing_ping',
-              'version': 1,
-              'deviceId': 'dev-me',
-              'relayPort': 7667,
-            }),
+      buildPing: () async {
+        if (heldPayload != null) await heldPayload!.future;
+        return [
+          Uint8List.fromList(
+            utf8.encode(
+              jsonEncode({
+                'app': 'conest',
+                'kind': 'pairing_ping',
+                'version': 1,
+                'deviceId': 'dev-me',
+                'relayPort': 7667,
+              }),
+            ),
           ),
-        ),
-      ],
+        ];
+      },
       enabled: () => enabled,
       isKnownDevice: knownDevices.contains,
       feedBeacon: (datagram, ifIndex) {
@@ -84,7 +90,10 @@ class Rig {
       newProbeId: () => 'probe-${probes.length + 1}',
       onConfirmed: confirmed.add,
       onDropped: dropped.addAll,
-      networkChanged: () async => networkChanges++,
+      networkChanged: () async {
+        networkChanges++;
+        if (heldNetwork != null) await heldNetwork!.future;
+      },
       log: logLines.add,
     );
   }
@@ -96,6 +105,10 @@ class Rig {
   late final CableLinks links;
   final Set<String> knownDevices;
   DateTime now = DateTime.utc(2026, 11, 6, 12);
+  Completer<List<RawInterface>>? heldList;
+  Completer<void>? heldBind;
+  Completer<void>? heldPayload;
+  Completer<void>? heldNetwork;
   int pingsSeenByPeer = 0;
   int pingSocketsOpened = 0;
   int beaconsFed = 0;
@@ -119,6 +132,153 @@ void main() {
     await tester.pump(const Duration(milliseconds: 10));
   }
 
+  group('cable discovery lifetime', () {
+    testWidgets('a list arriving after reset does not publish or ping', (
+      tester,
+    ) async {
+      final hold = rig.heldList = Completer<List<RawInterface>>();
+      final old = rig.links.onLinksChanged();
+      rig.enabled = false;
+      rig.links.reset();
+      rig.enabled = true;
+      final revision = rig.links.revision.value;
+      hold.complete(rig.interfaces.interfaces);
+      await old;
+      await tester.pump();
+      expect(rig.links.revision.value, revision);
+      expect(rig.links.links, isEmpty);
+      expect(rig.pingSocketsOpened, 0);
+      rig.heldList = null;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.pingsSeenByPeer, 2);
+      rig.links.dispose();
+    });
+
+    testWidgets('the newest listing wins when an older one finishes late', (
+      tester,
+    ) async {
+      final hold = rig.heldList = Completer<List<RawInterface>>();
+      final old = rig.links.onLinksChanged();
+      rig.heldList = null;
+      final plugged = rig.interfaces.interfaces;
+      rig.interfaces.interfaces = [];
+      await rig.links.onLinksChanged();
+      hold.complete(plugged);
+      await old;
+      await settle(tester);
+      expect(rig.links.links, isEmpty);
+      expect(rig.pingsSeenByPeer, 0);
+      rig.links.dispose();
+    });
+
+    testWidgets('a late bind cannot send after a disable and reset', (
+      tester,
+    ) async {
+      final hold = rig.heldBind = Completer<void>();
+      await rig.links.onLinksChanged();
+      expect(rig.pingSocketsOpened, 1);
+      rig.enabled = false;
+      rig.links.reset();
+      rig.enabled = true;
+      hold.complete();
+      await settle(tester);
+      expect(rig.pingsSeenByPeer, 0);
+      expect(rig.me.openSockets, 0);
+      rig.heldBind = null;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.pingsSeenByPeer, 2);
+      expect(rig.me.openSockets, 1);
+      rig.links.dispose();
+    });
+
+    testWidgets(
+      'a reset during network notification retires the prior listing',
+      (tester) async {
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        final hold = rig.heldNetwork = Completer<void>();
+        rig.interfaces.interfaces = [
+          RawInterface(name: 'usb0', index: 9, addresses: [rig.me.address]),
+        ];
+        final old = rig.links.onLinksChanged();
+        await tester.pump();
+        expect(rig.networkChanges, 1);
+        rig.links.reset();
+        final rev = rig.links.revision.value;
+        hold.complete();
+        await old;
+        await settle(tester);
+        expect(rig.links.revision.value, rev);
+        expect(rig.pingSocketsOpened, 1);
+        rig.links.dispose();
+      },
+    );
+
+    testWidgets(
+      'a listing with identical links keeps its live socket, unplug retires it',
+      (tester) async {
+        final hold = rig.heldPayload = Completer<void>();
+        await rig.links.onLinksChanged();
+        await tester.pump();
+        await rig.links.onLinksChanged();
+        expect(rig.me.openSockets, 1);
+        expect(rig.pingSocketsOpened, 1);
+        final links = rig.interfaces.interfaces;
+        rig.interfaces.interfaces = [];
+        await rig.links.onLinksChanged();
+        expect(rig.me.openSockets, 0);
+        rig.interfaces.interfaces = links;
+        rig.heldPayload = null;
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        expect(rig.pingsSeenByPeer, 2);
+        hold.complete();
+        await settle(tester);
+        expect(rig.me.openSockets, 1);
+        expect(rig.pingsSeenByPeer, 2);
+        await tester.pump(const Duration(seconds: 6));
+        expect(rig.me.openSockets, 0);
+        rig.links.dispose();
+      },
+    );
+
+    testWidgets(
+      'a replacement interface sharing index and IP gets a fresh ping',
+      (tester) async {
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        expect(rig.pingsSeenByPeer, 2);
+        rig.interfaces.interfaces = [
+          RawInterface(name: 'usb0', index: 7, addresses: [rig.me.address]),
+        ];
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        expect(rig.pingsSeenByPeer, 4);
+        expect(rig.pingSocketsOpened, 2);
+        expect(rig.me.openSockets, 1);
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        expect(rig.pingsSeenByPeer, 4);
+        rig.links.dispose();
+      },
+    );
+
+    testWidgets('disabled while building a payload refuses outgoing ping', (
+      tester,
+    ) async {
+      final hold = rig.heldPayload = Completer<void>();
+      await rig.links.onLinksChanged();
+      await tester.pump();
+      expect(rig.me.openSockets, 1);
+      rig.enabled = false;
+      hold.complete();
+      await settle(tester);
+      expect(rig.pingsSeenByPeer, 0);
+      rig.links.dispose();
+    });
+  });
   group('a link appears', () {
     testWidgets('a cable link is pinged from its own address and the reply, '
         'which goes to the ping socket and not to 7668, finds the contact', (
