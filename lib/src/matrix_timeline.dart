@@ -103,7 +103,13 @@ class MatrixTimeline {
   void _add(Map<String, dynamic> event, {required bool older}) {
     final eventId = event['event_id'];
     final type = event['type'];
-    if (eventId is! String || type is! String || !_seen.add(eventId)) return;
+    if (eventId is! String || type is! String) return;
+    if (type != 'm.room.redaction' && type != 'm.reaction') {
+      const limit = 8640000000000000;
+      final ts = event['origin_server_ts'];
+      if (ts is! int || ts < -limit || ts > limit) return;
+    }
+    if (!_seen.add(eventId)) return;
     final content = event['content'];
     final relation = content is Map<String, dynamic>
         ? content['m.relates_to']
@@ -166,11 +172,17 @@ class MatrixTimeline {
         final key = (content as Map?)?['m.relates_to']?['key'];
         final sender = event['sender'];
         final reactionId = event['event_id'];
+        if (reactionId is! String) return;
+        final pending = _orphans[reactionId];
+        if (pending?.any((e) => e['type'] == 'm.room.redaction') ?? false) {
+          pending!.removeWhere((e) => e['type'] == 'm.room.redaction');
+          if (pending.isEmpty) _orphans.remove(reactionId);
+          return;
+        }
+        if (item.kind == MatrixItemKind.redacted) return;
         if (key is String && sender is String) {
           item.reactions.putIfAbsent(key, () => {}).add(sender);
-          if (reactionId is String) {
-            _reactions[reactionId] = (item.eventId, key, sender);
-          }
+          _reactions[reactionId] = (item.eventId, key, sender);
         }
       case 'm.room.redaction':
         item
@@ -237,8 +249,6 @@ class MatrixTimeline {
       return item;
     }
     _fill(item, content, sticker: type == 'm.sticker');
-    final reply = content['m.relates_to']?['m.in_reply_to']?['event_id'];
-    if (reply is String) item.replyToEventId = reply;
     return item;
   }
 
@@ -250,7 +260,11 @@ class MatrixTimeline {
     final body = content['body'];
     // Only a reply carries the quoted fallback; a message that merely
     // starts with a quote keeps it.
-    final isReply = content['m.relates_to']?['m.in_reply_to'] != null;
+    final relation = content['m.relates_to'];
+    final reply = relation is Map ? relation['m.in_reply_to'] : null;
+    final target = reply is Map ? reply['event_id'] : null;
+    final isReply = target is String && target.trim().isNotEmpty;
+    if (isReply) item.replyToEventId = target;
     item.body = body is! String
         ? ''
         : isReply

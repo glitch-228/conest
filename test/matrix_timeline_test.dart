@@ -29,7 +29,7 @@ Map<String, dynamic> edit(
   'content': {
     'msgtype': 'm.text',
     'body': '* $body',
-    'm.new_content': {'msgtype': 'm.text', 'body': body},
+    'm.new_content': <String, dynamic>{'msgtype': 'm.text', 'body': body},
     'm.relates_to': {'rel_type': 'm.replace', 'event_id': target},
   },
 };
@@ -152,6 +152,60 @@ void main() {
     expect(item.replyToEventId, '\$0');
   });
 
+  group('reply metadata', () {
+    const quote = '> <@b:x> quoted\n\nmy text';
+
+    for (final (label, relation) in <(String, Object)>[
+      ('non-map relation', 'bad'),
+      ('non-map reply', {'m.in_reply_to': true}),
+      ('missing id', {'m.in_reply_to': <String, dynamic>{}}),
+      (
+        'numeric id',
+        {
+          'm.in_reply_to': {'event_id': 1},
+        },
+      ),
+      (
+        'empty id',
+        {
+          'm.in_reply_to': {'event_id': ''},
+        },
+      ),
+      ('blank id', {'m.in_reply_to': {'event_id': '   '}}),
+    ]) {
+      test('$label keeps quoted text and allows later events', () {
+        final timeline = MatrixTimeline()
+          ..appendAll([
+            message('a', quote, extra: {'m.relates_to': relation}),
+            message('b', 'next'),
+          ]);
+        expect(timeline['a']!.body, quote);
+        expect(timeline['a']!.replyToEventId, isNull);
+        expect(timeline['b']!.body, 'next');
+      });
+    }
+
+    test('a parked edit with bad metadata keeps the original target', () {
+      final change = edit('e', 'm', quote);
+      change['content']['m.new_content']['m.relates_to'] = false;
+      final timeline = MatrixTimeline()
+        ..prependPage([
+          change,
+          message(
+            'm',
+            'before',
+            extra: {
+              'm.relates_to': {
+                'm.in_reply_to': {'event_id': 'original'},
+              },
+            },
+          ),
+        ]);
+      expect(timeline.items.single.replyToEventId, 'original');
+      expect(timeline.items.single.body, quote);
+    });
+  });
+
   test('history loaded newest first keeps the newest edit', () {
     final timeline = MatrixTimeline()
       ..prependPage([
@@ -160,6 +214,42 @@ void main() {
         message('\$1', 'original'),
       ]);
     expect(timeline.items.single.body, 'second edit');
+  });
+
+  const limit = 8640000000000000;
+
+  test('sync skips invalid dates without consuming the event id', () {
+    final timeline = MatrixTimeline()
+      ..appendAll([
+        message('bad', 'invalid', ts: limit + 1),
+        message('next', 'valid', ts: limit),
+        message('bad', 'recovered'),
+      ]);
+    expect(timeline.items.map((item) => item.body), ['valid', 'recovered']);
+    expect(timeline['next']!.timestamp.millisecondsSinceEpoch, limit);
+  });
+
+  test('history continues past dates below the DateTime range', () {
+    final timeline = MatrixTimeline()
+      ..prependPage([
+        message('bad', 'invalid', ts: -limit - 1),
+        message('first', 'valid', ts: -limit),
+      ]);
+    expect(timeline.items.single.timestamp.millisecondsSinceEpoch, -limit);
+  });
+
+  test('invalid edit clocks cannot block valid edits or redactions', () {
+    final timeline = MatrixTimeline()
+      ..appendAll([
+        edit('invalid', 'target', 'bad', ts: limit + 1),
+        message('target', 'original'),
+        edit('valid', 'target', 'updated'),
+      ]);
+    expect(timeline.items.single.body, 'updated');
+    timeline.appendAll([
+      redaction('remove', 'target')..['origin_server_ts'] = limit + 1,
+    ]);
+    expect(timeline.items.single.kind, MatrixItemKind.redacted);
   });
 
   test('reactions attach and a redacted reaction is removed', () {
@@ -331,5 +421,61 @@ void main() {
       'Nathan left',
       'Az was removed',
     ]);
+  });
+
+  group('reaction redactions across history pages', () {
+    final original = message('m', 'hello');
+    final annotation = reaction('r', 'm', 'yes');
+    final removal = redaction('d', 'r');
+
+    void expectRemoved(MatrixTimeline timeline) {
+      expect(timeline.items.single.body, 'hello');
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+    }
+
+    test('newest-first history does not restore a removed reaction', () {
+      final timeline = MatrixTimeline()
+        ..prependPage([removal, annotation, original])
+        ..appendAll([annotation]);
+      expectRemoved(timeline);
+    });
+
+    test('removal while the reaction awaits its message wins', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([annotation, removal])
+        ..prependPage([original]);
+      expectRemoved(timeline);
+    });
+
+    test('content redacts works when the message is already visible', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([
+          original,
+          {
+            'type': 'm.room.redaction',
+            'event_id': 'd',
+            'content': {'redacts': 'r'},
+          },
+        ])
+        ..prependPage([annotation]);
+      expectRemoved(timeline);
+    });
+
+    test('removing an older reaction preserves a new one by its sender', () {
+      final timeline = MatrixTimeline()
+        ..prependPage([reaction('new', 'm', 'yes'), removal])
+        ..prependPage([annotation, original]);
+      expect(timeline['m']!.reactions['yes'], {'@b:x'});
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'new');
+    });
+
+    test('reactions never attach to an already redacted message', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([original, redaction('remove-message', 'm'), annotation]);
+      expect(timeline['m']!.kind, MatrixItemKind.redacted);
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+    });
   });
 }
