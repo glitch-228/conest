@@ -1,6 +1,6 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-function Require([bool]$ok) { if (!$ok) { throw 'Precondition failed' } }
+function Require([bool]$ok) { if (!$ok) { throw ('Precondition failed at fixture line '+$MyInvocation.ScriptLineNumber) } }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -TypeDefinition @'
 using System;
@@ -51,7 +51,7 @@ public sealed class Owned {
     }
     Owned(string name,bool dir){
         path=name;folder=dir;
-        lease=CreateFileW(path,128,dir?3u:1u,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        lease=CreateFileW(path,0x80000000,dir?3u:1u,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         proof=Inspect(lease,path,dir);
         var owner=dir ? Directory.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier))
                       : File.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier));
@@ -119,11 +119,12 @@ public sealed class Owned {
 function Denied([scriptblock]$test) {
     $rejected=$false
     try { & $test } catch { $rejected=$true }
-    Require $rejected
+    if (!$rejected) {throw ('Unexpected success at fixture line '+$MyInvocation.ScriptLineNumber)}
 }
 $path=Join-Path $env:RUNNER_TEMP ('synthetic-'+[guid]::NewGuid().ToString('N'))
 $owner=[Owned]::DirectoryNew($path)
 Denied { [Owned]::DirectoryNew($path) }
+Denied { [IO.Directory]::Delete($path) }
 $staged=Join-Path $path stage
 $final=Join-Path $path ready
 $data=[byte[]](42,54,1,2)
