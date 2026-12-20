@@ -128,12 +128,18 @@ Denied { [IO.Directory]::Delete($path) }
 $staged=Join-Path $path stage
 $final=Join-Path $path ready
 $data=[byte[]](42,54,1,2)
+$expected=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($data)).Replace('-','')
 $file=[Owned]::NewFile($staged,[IO.MemoryStream]::new($data),4)
-Denied { [Owned]::NewFile($staged,[IO.MemoryStream]::new($data),4) }
+Require ((Get-FileHash -LiteralPath $staged).Hash -ceq $expected)
+Denied { [Owned]::NewFile($staged,[IO.MemoryStream]::new([byte[]](42)),1) }
+Require ((Get-FileHash -LiteralPath $staged).Hash -ceq $expected)
 $published=$file.Publish($final)
-Require ([IO.File]::ReadAllBytes($final).Length -eq 4)
+Require (!(Test-Path -LiteralPath $staged))
+Require ((Get-FileHash -LiteralPath $final).Hash -ceq $expected)
 Denied { [IO.File]::Delete($final) }
+Require ((Get-FileHash -LiteralPath $final).Hash -ceq $expected)
 $published.Delete()
+Require (!(Test-Path -LiteralPath $final))
 $start=[DateTime]::UtcNow.AddSeconds(-1)
 $stream=[IO.File]::Open($final,[IO.FileMode]::CreateNew)
 try { $stream.Write($data,0,$data.Length) } finally { $stream.Dispose() }
