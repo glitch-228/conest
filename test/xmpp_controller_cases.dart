@@ -506,5 +506,117 @@ void _xmppControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(alice.disableXmppChats);
     });
+    testWidgets('a reused XMPP screen does not carry a private draft to another chat', (tester) async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa')..addAccount('bob', 'pb')..addAccount('carol', 'pc');
+      late MessengerController alice;
+      await tester.runAsync(() async {
+        alice = await person(server, _FakeRelayClient(), 'Alice');
+        await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
+        for (var i = 0; i < 200 && !(alice.xmppChatClient?.connected ?? false); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        alice.xmppChatClient!.startChat('bob@xmpp.test');
+        alice.xmppChatClient!.startChat('carol@xmpp.test');
+      });
+      final chat = ValueNotifier<String>('bob@xmpp.test');
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: ValueListenableBuilder<String>(valueListenable: chat,
+          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+      ));
+      await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'private for Bob');
+      chat.value = 'carol@xmpp.test';
+      await tester.pump();
+      expect(find.text('private for Bob'), findsNothing);
+      await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'for Carol');
+      expect(find.text('for Carol'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(alice.disableXmppChats);
+      await tester.pump(const Duration(seconds: 1));
+    });
+    testWidgets('a held XMPP send preserves newer and replacement drafts', (tester) async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa')..addAccount('bob', 'pb')..addAccount('carol', 'pc');
+      late MessengerController alice;
+      await tester.runAsync(() async {
+        alice = await person(server, _FakeRelayClient(), 'Alice');
+        await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
+        for (var i = 0; i < 200 && !(alice.xmppChatClient?.connected ?? false); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        alice.xmppChatClient!.startChat('bob@xmpp.test');
+        alice.xmppChatClient!.setEncryption('bob@xmpp.test', XmppChatEncryption.off);
+        alice.xmppChatClient!.startChat('carol@xmpp.test');
+      });
+      final chat = ValueNotifier<String>('bob@xmpp.test');
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: ValueListenableBuilder<String>(valueListenable: chat,
+          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+      ));
+      Future<void> startHeld(String text) async {
+        server.answerAcks = false;
+        final entered = Completer<void>();
+        server.onReceived = (stanza) {
+          if (stanza.childText('body') == text && !entered.isCompleted) entered.complete();
+        };
+        await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), text);
+        await tester.tap(find.byKey(const ValueKey('xmpp-send')));
+        await tester.pump();
+        for (var i = 0; i < 100 && !entered.isCompleted; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(entered.isCompleted, isTrue);
+        server.onReceived = null;
+        expect(alice.xmppChats.chats['bob@xmpp.test']!.messages.any((m) => m.outgoing && m.text == text), isTrue);
+      }
+      Future<void> acknowledge() async {
+        server.answerAcks = true;
+        await tester.runAsync(() async {
+          await alice.xmppChatClient!.session.send(XmppElement('presence'));
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pumpAndSettle();
+      }
+      await startHeld('first message');
+      await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'newer draft');
+      await acknowledge();
+      expect(find.text('newer draft'), findsOneWidget);
+      await tester.longPress(find.text('first message').first);
+      await tester.pumpAndSettle();
+      chat.value = 'carol@xmpp.test';
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('xmpp-message-edit')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('xmpp-composer'))).controller!.text, isEmpty);
+      chat.value = 'bob@xmpp.test';
+      await tester.pump();
+      await tester.longPress(find.text('first message').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('xmpp-message-edit')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'corrected message');
+      await tester.tap(find.byKey(const ValueKey('xmpp-send')));
+      for (var i = 0; i < 100; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+        final field = tester.widget<TextField>(find.byKey(const ValueKey('xmpp-composer')));
+        if (field.controller!.text.isEmpty) break;
+      }
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('xmpp-composer'))).controller!.text, isEmpty);
+      await startHeld('second message');
+      chat.value = 'carol@xmpp.test';
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'Carol draft');
+      await acknowledge();
+      expect(find.text('Carol draft'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(alice.disableXmppChats);
+      await tester.pump(const Duration(seconds: 1));
+    });
   });
 }

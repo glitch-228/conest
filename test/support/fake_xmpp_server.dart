@@ -98,6 +98,7 @@ class FakeXmppServer {
 
   /// Every stanza clients sent, as received (for assertions).
   final List<XmppElement> received = [];
+  void Function(XmppElement)? onReceived;
 
   /// Messages stored for accounts with no available resource.
   final Map<String, List<XmppElement>> offline = {};
@@ -602,6 +603,7 @@ class _FakeConnection {
 
   void _onElement(XmppElement element) {
     server.received.add(element);
+    server.onReceived?.call(element);
     switch ((element.xmlns, element.name)) {
       case (XmppNs.tls, 'starttls'):
         _write('<proceed xmlns="${XmppNs.tls}"/>');

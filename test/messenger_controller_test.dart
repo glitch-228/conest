@@ -160,6 +160,7 @@ import 'support/fake_td_engine.dart';
 import 'package:conest/src/telegram/telegram_bot_api.dart';
 import 'package:conest/src/telegram/telegram_carrier.dart';
 import 'package:conest/src/xmpp/xmpp_carrier.dart';
+import 'package:conest/src/xmpp/xmpp_chats.dart';
 import 'package:conest/src/xmpp/xmpp_xml.dart';
 import 'package:conest/src/ui/discord_chats_screen.dart';
 import 'package:conest/src/ui/discord_client_panel.dart';
