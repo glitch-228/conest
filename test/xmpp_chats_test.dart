@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:conest/src/xmpp/xmpp_carrier.dart';
@@ -24,7 +25,7 @@ Future<void> _until(
 }
 
 class _Client {
-  _Client(this.server, String local, {String resource = 'chat'}) {
+  _Client(this.server, String local, {String resource = 'chat', XmppHttpPut? put}) {
     server.passwords.putIfAbsent(local, () => 'pw-$local');
     session = XmppSession(
       jid: '$local@${server.domain}',
@@ -39,7 +40,7 @@ class _Client {
       chats: () => chats,
       save: (next) => chats = next,
       sendReadMarkers: () => markers,
-      httpPut: (url, headers, file) async => puts.add((url, headers)),
+      httpPut: put ?? (url, headers, file) async => puts.add((url, headers)),
     );
   }
 
@@ -61,6 +62,61 @@ class _Client {
 
   XmppChat? chat(String jid) => chats.chats[jid];
   List<XmppChatMessage> messages(String jid) => chat(jid)?.messages ?? const [];
+}
+
+class _DiscoverySession extends XmppSession {
+  _DiscoverySession() : super(jid: 'alice@xmpp.test', password: 'synthetic',
+      resource: 'test', endpoints: const []);
+  void Function(bool)? connectedListener;
+  final List<Completer<XmppElement>> uploads = [];
+  XmppSessionState currentState = XmppSessionState.connected;
+  Completer<void>? stanzaGate;
+  final stanzaEntered = Completer<void>();
+
+  @override
+  XmppSessionState get state => currentState;
+
+  @override
+  void addListener({void Function(XmppElement)? onStanza, void Function(bool)? onConnected}) {
+    connectedListener = onConnected;
+  }
+
+  @override
+  void removeListener({void Function(XmppElement)? onStanza, void Function(bool)? onConnected}) {
+    connectedListener = null;
+  }
+
+  @override
+  Future<void> send(XmppElement stanza) {
+    final gate = stanzaGate;
+    if (stanza.name == 'message' && gate != null) {
+      if (!stanzaEntered.isCompleted) stanzaEntered.complete();
+      return gate.future;
+    }
+    return Future.value();
+  }
+
+  @override
+  Future<XmppElement> request(XmppElement iq, {Duration timeout = const Duration(seconds: 30)}) async {
+    if (iq.child('request', XmppNs.httpUpload) != null) {
+      return XmppElement('iq', children: [XmppElement('slot', xmlns: XmppNs.httpUpload,
+        children: [XmppElement('put', attributes: {'url': 'https://upload.xmpp.test/put'}),
+          XmppElement('get', attributes: {'url': 'https://upload.xmpp.test/get'})])]);
+    }
+    if (iq.child('query', XmppNs.discoItems) != null) {
+      return XmppElement('iq', children: [XmppElement('query', xmlns: XmppNs.discoItems,
+          children: [XmppElement('item', attributes: {'jid': 'upload.xmpp.test'})])]);
+    }
+    if (iq.child('query', XmppNs.discoInfo) != null) {
+      if (iq.attr('to') == 'upload.xmpp.test') {
+        final gate = Completer<XmppElement>();
+        uploads.add(gate);
+        return gate.future;
+      }
+      return XmppElement('iq', children: [XmppElement('query', xmlns: XmppNs.discoInfo)]);
+    }
+    return XmppElement('iq');
+  }
 }
 
 void main() {
@@ -412,6 +468,228 @@ void main() {
       bob.messages(alice.jid).single.fileUrl,
       'https://upload.xmpp.test/get/0/photo.jpg',
     );
+  });
+
+  test('upload capability is retired on stop and not inherited on reconnect', () async {
+    final alice = await person('alice');
+    await _until(() => alice.client.canSendFiles);
+    await alice.client.stop();
+    expect(alice.client.canSendFiles, isFalse);
+    server.offerUpload = false;
+    alice.client.start();
+    await _until(() => alice.session.state == XmppSessionState.connected);
+    await _until(() => server.received.where((iq) =>
+        iq.attr('to') == server.uploadDomain &&
+        iq.child('query', XmppNs.discoInfo) != null).length >= 2);
+    expect(alice.client.canSendFiles, isFalse);
+  });
+
+  test('an older upload discovery cannot replace a newer absent capability', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true);
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.length == 1);
+    session.connectedListener!(false);
+    await _until(() => session.uploads.length == 2);
+    XmppElement answer({required bool available}) => XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        if (available) XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]);
+    session.uploads[1].complete(answer(available: false));
+    await Future<void>.delayed(Duration.zero);
+    session.uploads[0].complete(answer(available: true));
+    await Future<void>.delayed(Duration.zero);
+    expect(client.canSendFiles, isFalse);
+  });
+
+  test('a retired connection callback cannot start another discovery', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true);
+    client.start();
+    await _until(() => session.uploads.length == 1);
+    final retired = session.connectedListener!;
+    await client.stop();
+    retired(false);
+    session.uploads[0].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]));
+    await Future<void>.delayed(Duration.zero);
+    expect(session.uploads, hasLength(1));
+    expect(client.canSendFiles, isFalse);
+  });
+
+  test('a resumed connection rediscovers after an interrupted upload lookup', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true);
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.length == 1);
+    session.currentState = XmppSessionState.connecting;
+    session.uploads[0].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]));
+    await Future<void>.delayed(Duration.zero);
+    session.currentState = XmppSessionState.connected;
+    session.connectedListener!(true);
+    await _until(() => session.uploads.length == 2, timeout: const Duration(seconds: 1));
+    session.uploads[1].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]));
+    await _until(() => client.canSendFiles);
+    expect(session.uploads, hasLength(2));
+  });
+
+  test('resume does not duplicate a pending or successful upload lookup', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true);
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.length == 1);
+    session.connectedListener!(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(session.uploads, hasLength(1));
+    session.uploads[0].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]));
+    await _until(() => client.canSendFiles);
+    session.connectedListener!(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(session.uploads, hasLength(1));
+  });
+
+  test('resume does not repeat a completed unsupported upload lookup', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true);
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.length == 1);
+    session.uploads[0].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo),
+    ]));
+    await Future<void>.delayed(Duration.zero);
+    session.connectedListener!(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(session.uploads, hasLength(1));
+    expect(client.canSendFiles, isFalse);
+  });
+
+  test('a held upload cannot announce a file through a replacement session', () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final alice = _Client(server, 'alice', put: (_, _, _) async {
+      entered.complete();
+      await release.future;
+    });
+    clients.add(alice);
+    await alice.start();
+    final bob = await person('bob');
+    alice.client.startChat(bob.jid);
+    await _until(() => alice.client.canSendFiles);
+    final dir = await Directory.systemTemp.createTemp('xmpp_upload_turn');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/test.bin')..writeAsBytesSync([1, 2, 3]);
+    final sending = alice.client.sendFile(bob.jid, file);
+    final failed = expectLater(sending, throwsStateError);
+    await entered.future;
+    await alice.client.stop();
+    await alice.start();
+    await _until(() => alice.client.canSendFiles);
+    release.complete();
+    await failed;
+    expect(alice.messages(bob.jid), isEmpty);
+    expect(server.received.where((stanza) =>
+        stanza.childText('body')?.contains('/get/') == true), isEmpty);
+  });
+
+  test('a late file stanza cannot update a replacement session cache', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true,
+      httpPut: (_, _, _) async {});
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.isNotEmpty);
+    XmppElement available() => XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]);
+    session.uploads[0].complete(available());
+    await _until(() => client.canSendFiles);
+    client.startChat('bob@xmpp.test');
+    final dir = await Directory.systemTemp.createTemp('xmpp_upload_stanza');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/test.bin')..writeAsBytesSync([1, 2, 3]);
+    final gate = session.stanzaGate = Completer<void>();
+    final sending = client.sendFile('bob@xmpp.test', file);
+    final failed = expectLater(sending, throwsStateError);
+    await session.stanzaEntered.future;
+    session.connectedListener!(false);
+    await _until(() => session.uploads.length == 2);
+    session.uploads[1].complete(available());
+    await _until(() => client.canSendFiles);
+    gate.complete();
+    await failed;
+    expect(chats.chats['bob@xmpp.test']!.messages, isEmpty);
+  });
+
+  test('a reentrant clock cannot publish a file into a replacement session', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    var replaceAtClock = false;
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true,
+      httpPut: (_, _, _) async {}, now: () {
+        if (replaceAtClock) {
+          replaceAtClock = false;
+          session.connectedListener!(false);
+        }
+        return DateTime.utc(2026);
+      });
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.isNotEmpty);
+    session.uploads[0].complete(XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]));
+    await _until(() => client.canSendFiles);
+    client.startChat('bob@xmpp.test');
+    final dir = await Directory.systemTemp.createTemp('xmpp_upload_clock');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/test.bin')..writeAsBytesSync([1, 2, 3]);
+    final gate = session.stanzaGate = Completer<void>();
+    final sending = client.sendFile('bob@xmpp.test', file);
+    final failed = expectLater(sending, throwsStateError);
+    await session.stanzaEntered.future;
+    replaceAtClock = true;
+    gate.complete();
+    await failed;
+    expect(chats.chats['bob@xmpp.test']!.messages, isEmpty);
+    await _until(() => session.uploads.length == 2);
+    session.uploads[1].complete(XmppElement('iq'));
   });
 
   test('xmpp: links are read', () {

@@ -67,6 +67,12 @@ class XmppClientConfig {
 typedef XmppHttpPut =
     Future<void> Function(Uri url, Map<String, String> headers, File file);
 
+final class _UploadCapability {
+  const _UploadCapability(this.service, this.maxBytes);
+  final String service;
+  final int? maxBytes;
+}
+
 /// PUTs over HTTPS only, with a timeout.
 Future<void> xmppHttpPut(
   Uri url,
@@ -149,8 +155,10 @@ class XmppChatClient {
 
   bool _started = false;
   int _clientGeneration = 0;
-  String? _uploadService;
-  int? _uploadMaxBytes;
+  Object _uploadTurn = Object();
+  _UploadCapability? _upload;
+  bool _uploadDiscovering = false;
+  bool _uploadInterrupted = false;
   final Map<String, String?> _mamQueries = {};
 
   /// Contacts with a presence subscription either way.
@@ -178,6 +186,10 @@ class XmppChatClient {
     if (!_started) return;
     _started = false;
     _clientGeneration++;
+    _uploadTurn = Object();
+    _upload = null;
+    _uploadDiscovering = false;
+    _uploadInterrupted = false;
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -188,20 +200,32 @@ class XmppChatClient {
   // Connection.
 
   void _onConnected(bool resumed) {
-    if (resumed) return;
+    if (!_started) return;
+    if (resumed) {
+      if (_upload == null && !_uploadDiscovering && _uploadInterrupted) {
+        _uploadInterrupted = false;
+        final turn = _uploadTurn = Object();
+        unawaited(_runUploadDiscovery(turn));
+      }
+      return;
+    }
+    final turn = _uploadTurn = Object();
+    _upload = null;
+    _uploadDiscovering = false;
+    _uploadInterrupted = false;
     unawaited(
-      _setUp().catchError((Object error) {
+      _setUp(turn).catchError((Object error) {
         log?.call('XMPP chats: setup after connecting failed: $error');
       }),
     );
   }
 
-  Future<void> _setUp() async {
+  Future<void> _setUp(Object uploadTurn) async {
     await Future.wait([
       _loadRoster(),
       _loadBlocklist(),
       _enableCarbons(),
-      _discoverUpload(),
+      _runUploadDiscovery(uploadTurn),
     ]);
     await _setUpOmemo();
     await _catchUp(null);
@@ -285,7 +309,24 @@ class XmppChatClient {
     }
   }
 
-  Future<void> _discoverUpload() async {
+  Future<void> _runUploadDiscovery(Object turn) async {
+    if (!_started || !identical(turn, _uploadTurn)) return;
+    _uploadDiscovering = true;
+    try {
+      await _discoverUpload(turn);
+    } finally {
+      if (identical(turn, _uploadTurn)) {
+        _uploadDiscovering = false;
+        if (_started && !connected) _uploadInterrupted = true;
+      }
+    }
+  }
+
+  Future<void> _discoverUpload(Object turn) async {
+    final generation = _clientGeneration;
+    bool current() => _started && connected && generation == _clientGeneration &&
+        identical(turn, _uploadTurn);
+    if (!current()) return;
     try {
       final items = await session.request(
         _iq(
@@ -294,6 +335,7 @@ class XmppChatClient {
           to: session.domain,
         ),
       );
+      if (!current()) return;
       final candidates = [
         session.domain,
         for (final item
@@ -310,29 +352,31 @@ class XmppChatClient {
             to: candidate,
           ),
         );
+        if (!current()) return;
         final query = info.child('query', XmppNs.discoInfo);
         if (query == null) continue;
         if (query
             .all('feature')
             .any((f) => f.attr('var') == XmppNs.httpUpload)) {
-          _uploadService = candidate;
+          int? maxBytes;
           for (final form in query.all('x', XmppNs.dataForms)) {
             for (final field in form.all('field')) {
               if (field.attr('var') == 'max-file-size') {
-                _uploadMaxBytes = int.tryParse(field.childText('value') ?? '');
+                maxBytes = int.tryParse(field.childText('value') ?? '');
               }
             }
           }
+          if (current()) _upload = _UploadCapability(candidate, maxBytes);
           return;
         }
       }
     } catch (error) {
-      log?.call('XMPP chats: no file upload service: $error');
+      if (current()) log?.call('XMPP chats: no file upload service: $error');
     }
   }
 
   /// Whether files can be sent (the server offers HTTP upload).
-  bool get canSendFiles => _uploadService != null;
+  bool get canSendFiles => _started && connected && _upload != null;
 
   /// History after the last message seen: this account's archive (null) or
   /// a room's, at most [maxCatchUp] messages.
@@ -1529,16 +1573,24 @@ class XmppChatClient {
   /// Sends the file at [path] (already a private, metadata-stripped copy)
   /// through the server's HTTP upload.
   Future<String> sendFile(String jid, File file, {String? contentType}) async {
-    final service = _uploadService;
-    if (service == null) throw StateError('This server takes no files.');
-    if (await _wouldEncrypt(_chat(jid))) {
+    final capability = canSendFiles ? _upload : null;
+    if (capability == null) throw StateError('This server takes no files.');
+    void requireCurrent() {
+      if (!canSendFiles || !identical(_upload, capability)) {
+        throw StateError('File upload is no longer available.');
+      }
+    }
+    final encrypted = await _wouldEncrypt(_chat(jid));
+    requireCurrent();
+    if (encrypted) {
       throw StateError(
         'Files are not encrypted yet. Turn encryption off for this chat to '
         'send one.',
       );
     }
     final size = await file.length();
-    if (_uploadMaxBytes case final max? when size > max) {
+    requireCurrent();
+    if (capability.maxBytes case final max? when size > max) {
       throw ArgumentError(
         'The server takes files up to ${max ~/ (1024 * 1024)} MB.',
       );
@@ -1558,9 +1610,10 @@ class XmppChatClient {
             'content-type': contentType ?? 'application/octet-stream',
           },
         ),
-        to: service,
+        to: capability.service,
       ),
     );
+    requireCurrent();
     final element = slot.child('slot', XmppNs.httpUpload);
     final put = Uri.tryParse(element?.child('put')?.attr('url') ?? '');
     final get = element?.child('get')?.attr('url');
@@ -1577,8 +1630,10 @@ class XmppChatClient {
           header.attr('name')!: header.text,
     };
     await httpPut(put, headers, file);
+    requireCurrent();
     final chat = _chat(jid);
     final id = session.newId();
+    requireCurrent();
     await session.send(
       _message(chat, id)
         ..add(XmppElement('body', text: get))
@@ -1597,20 +1652,26 @@ class XmppChatClient {
           ),
         ),
     );
+    requireCurrent();
+    final at = _now().toUtc();
+    requireCurrent();
     _update(
-      (chats) => chats.addMessage(
-        jid,
-        XmppChatMessage(
-          id: id,
-          from: chat.room ? (chat.nick ?? _defaultNick) : this.jid,
-          text: get,
-          at: _now().toUtc(),
-          outgoing: true,
-          fileUrl: get,
-        ),
-        room: chat.room,
-        countUnread: false,
-      ),
+      (chats) {
+        requireCurrent();
+        return chats.addMessage(
+          jid,
+          XmppChatMessage(
+            id: id,
+            from: chat.room ? (chat.nick ?? _defaultNick) : this.jid,
+            text: get,
+            at: at,
+            outgoing: true,
+            fileUrl: get,
+          ),
+          room: chat.room,
+          countUnread: false,
+        );
+      },
     );
     return id;
   }
