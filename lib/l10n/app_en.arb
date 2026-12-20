@@ -10118,5 +10118,25 @@
         "type": "String"
       }
     }
+  },
+  "linkedHistory": "Chat history",
+  "@linkedHistory": {
+    "description": "Devices panel. Chat history"
+  },
+  "linkedHistoryScope": "Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.",
+  "@linkedHistoryScope": {
+    "description": "Devices panel. Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected."
+  },
+  "linkedHistorySaved": "No date limit for Saved",
+  "@linkedHistorySaved": {
+    "description": "Devices panel. No date limit for Saved"
+  },
+  "linkedHistoryExpand": "Allow linked devices to exchange older messages with this device?",
+  "@linkedHistoryExpand": {
+    "description": "Devices panel. Allow linked devices to exchange older messages with this device?"
+  },
+  "linkedHistoryFailed": "Could not save history limits. Check your settings.",
+  "@linkedHistoryFailed": {
+    "description": "Devices panel. Could not save history limits. Check your settings."
   }
 }

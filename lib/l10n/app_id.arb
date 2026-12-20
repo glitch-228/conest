@@ -1852,5 +1852,10 @@
         "type": "String"
       }
     }
-  }
+  },
+  "linkedHistory": "Riwayat obrolan",
+  "linkedHistoryScope": "Batasi rentang riwayat obrolan pribadi dan pesan tersimpan yang dipertukarkan dengan perangkat tertaut. Pesan lama tetap ada. Pesan baru tidak terpengaruh.",
+  "linkedHistorySaved": "Tanpa batas waktu untuk pesan tersimpan",
+  "linkedHistoryExpand": "Izinkan pertukaran pesan yang lebih lama dengan perangkat tertaut?",
+  "linkedHistoryFailed": "Batas riwayat gagal disimpan. Periksa pengaturan."
 }

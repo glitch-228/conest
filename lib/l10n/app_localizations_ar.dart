@@ -7044,4 +7044,21 @@ class AppLocalizationsAr extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return 'السياسة بعد الحفظ: $policy';
   }
+
+  @override
+  String get linkedHistory => 'سجل المحادثات';
+
+  @override
+  String get linkedHistoryScope =>
+      'حدّد مدة سجل المحادثات الخاصة والرسائل المحفوظة الذي يتبادله هذا الجهاز مع الأجهزة المرتبطة. تبقى الرسائل الحالية ولا تتأثر الرسائل الجديدة.';
+
+  @override
+  String get linkedHistorySaved => 'بلا حد زمني للرسائل المحفوظة';
+
+  @override
+  String get linkedHistoryExpand =>
+      'هل تسمح بتبادل رسائل أقدم مع الأجهزة المرتبطة؟';
+
+  @override
+  String get linkedHistoryFailed => 'تعذر حفظ حدود السجل. تحقق من الإعدادات.';
 }
