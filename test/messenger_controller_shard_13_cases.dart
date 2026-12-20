@@ -19,6 +19,84 @@ class _ReadCountList<T> extends ListBase<T> {
 }
 
 void registerMessengerControllerShard13() {
+  test('quiet route selection reads conversations once on a large list', () async {
+    final vault = _MemoryVaultStore();
+    final now = DateTime.utc(2026, 1, 1);
+    final owner = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', vaultStore: vault, nowProvider: () => now);
+    await owner.flushPendingChanges();
+    owner.dispose();
+    const n = 300;
+    final contacts = [for (var i = 0; i < n; i++) ContactRecord(
+      accountId: 'a$i', deviceId: 'd$i', alias: 'Peer $i',
+      displayName: 'Peer $i', bio: '', relayCapable: false,
+      publicKeyBase64: _bobInvite().publicKeyBase64, routeHints: const [],
+      safetyNumber: '', trustedAt: now, pairingState: ContactPairingState.accepted,
+    )];
+    final conversations = _ReadCountList<ConversationRecord>([
+      for (var i = 0; i < n; i++) ConversationRecord(
+        id: 'c$i', kind: ConversationKind.direct, peerDeviceId: 'd$i',
+        messages: [ChatMessage(id: 'm$i', conversationId: 'c$i',
+          senderDeviceId: 'd$i', recipientDeviceId: vault._snapshot.identity!.deviceId,
+          body: 'hello', outbound: false, state: DeliveryState.delivered,
+          createdAt: now.subtract(Duration(minutes: i)))],
+      ),
+    ]);
+    vault._snapshot = vault._snapshot.copyWith(contacts: contacts, conversations: conversations);
+    final controller = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', createIdentity: false, vaultStore: vault,
+        nowProvider: () => now, energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained));
+    addTearDown(controller.dispose);
+    conversations.reads = 0;
+    expect(controller.quietRecheckCandidatesForTesting(), ['d0', 'd1', 'd2', 'd3', 'd4']);
+    expect(conversations.reads, lessThan(n * 10));
+  });
+  test('quiet route selection preserves first conversations and group activity', () async {
+    final vault = _MemoryVaultStore();
+    final now = DateTime.utc(2026, 1, 1);
+    final owner = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', vaultStore: vault, nowProvider: () => now);
+    await owner.flushPendingChanges();
+    owner.dispose();
+    final self = vault._snapshot.identity!.deviceId;
+    final contacts = [for (var i = 0; i < 10; i++) ContactRecord(
+      accountId: 'a$i', deviceId: 'd$i', alias: 'Peer $i',
+      displayName: 'Peer $i', bio: '', relayCapable: false,
+      publicKeyBase64: _bobInvite().publicKeyBase64, routeHints: const [],
+      safetyNumber: '', trustedAt: now,
+      pairingState: i == 9 ? ContactPairingState.declined : ContactPairingState.accepted,
+    )];
+    ChatMessage message(String id, String peer, DateTime at, {String body = 'hi'}) =>
+        ChatMessage(id: id, conversationId: peer, senderDeviceId: peer,
+          recipientDeviceId: self, body: body, outbound: false,
+          state: DeliveryState.delivered, createdAt: at);
+    final conversations = [
+      for (var i = 0; i < 10; i++) ConversationRecord(id: 'c$i',
+        kind: ConversationKind.direct, peerDeviceId: 'd$i', messages: [
+          message('m$i', 'd$i', now.subtract(Duration(minutes: i))),
+          if (i == 5) message('blank', 'd5', now.add(const Duration(hours: 1)), body: ''),
+        ]),
+      ConversationRecord(id: 'duplicate', kind: ConversationKind.direct,
+        peerDeviceId: 'd4', messages: [message('later', 'd4', now.add(const Duration(hours: 2)))]),
+      ConversationRecord(id: 'g', kind: ConversationKind.group, peerDeviceId: 'g',
+        messages: [message('group', 'd8', now.add(const Duration(minutes: 1)), body: '')]),
+    ];
+    final group = GroupRecord(groupId: 'g', title: 'Group', ownerDeviceId: self,
+      adminDeviceIds: const [], memberDeviceIds: [self, 'd8'],
+      removedDeviceIds: const [], membershipVersion: 1, createdAt: now, updatedAt: now);
+    vault._snapshot = vault._snapshot.copyWith(contacts: contacts, conversations: conversations, groups: [group]);
+    final controller = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', createIdentity: false, vaultStore: vault, nowProvider: () => now);
+    addTearDown(controller.dispose);
+    expect(controller.quietRecheckCandidatesForTesting(), ['d8', 'd0', 'd1', 'd2', 'd3']);
+    final smallVault = _MemoryVaultStore();
+    smallVault._snapshot = vault._snapshot.copyWith(contacts: contacts.take(5).toList());
+    final small = await _createController(relayClient: _FakeRelayClient(),
+        displayName: 'Owner', createIdentity: false, vaultStore: smallVault, nowProvider: () => now);
+    addTearDown(small.dispose);
+    expect(small.quietRecheckCandidatesForTesting(), ['d0', 'd1', 'd2', 'd3', 'd4']);
+  });
+
   test('connection map indexes only first visible reachability records', () async {
     final vault = _MemoryVaultStore();
     var now = DateTime.utc(2026, 1, 1);
@@ -1003,6 +1081,42 @@ void registerMessengerControllerShard13() {
     await Future<void>.delayed(const Duration(seconds: 7));
     expect(alice.quietlyRecheckedForTesting, {bob.identity!.deviceId});
     expect(saver.quietlyRecheckedForTesting, isEmpty);
+  });
+
+  testWidgets('quiet network recheck follows the latest offline transition', (tester) async {
+    final relay = _FakeRelayClient();
+    var now = DateTime.utc(2026, 1, 1);
+    final pair = (await tester.runAsync(() async {
+      final alice = await _createController(relayClient: relay, displayName: 'Alice',
+          nowProvider: () => now, energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained));
+      final bob = await _createController(relayClient: relay, displayName: 'Bob',
+          nowProvider: () => now, energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained));
+      await _pairControllers(alice, bob);
+      await alice.sendMessage(contact: alice.contacts.single, body: 'recent');
+      return (alice, bob);
+    }))!;
+    final (alice, bob) = pair;
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) {
+        alice.dispose();
+        bob.dispose();
+      }
+    });
+    alice.onConnectivityChanged(interfaceLabel: 'wifi');
+    alice.onConnectivityChanged(interfaceLabel: 'none');
+    await tester.pump(const Duration(seconds: 5));
+    expect(alice.quietlyRecheckedForTesting, isEmpty);
+    now = now.add(const Duration(seconds: 6));
+    alice.onConnectivityChanged(interfaceLabel: 'wifi');
+    await tester.pump(const Duration(seconds: 4));
+    expect(alice.quietlyRecheckedForTesting, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+    expect(alice.quietlyRecheckedForTesting, {bob.identity!.deviceId});
+    alice.dispose();
+    bob.dispose();
+    disposed = true;
+    await tester.pump(const Duration(seconds: 15));
   });
 
   testWidgets('the connection map shows links reported by group mates, and '
