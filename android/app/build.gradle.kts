@@ -1,4 +1,6 @@
 import java.util.Properties
+import java.nio.file.Files
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -102,6 +104,54 @@ android {
     sourceSets.getByName("main").jniLibs.srcDir(
         layout.buildDirectory.dir("lyrebirdJniLibs")
     )
+    // Explicit, debug-only use of the reviewed CI artifact. Ordinary debug,
+    // probe and release builds do not inspect or include this staging area.
+    if (System.getenv("CONEST_TDLIB_DEBUG") == "1") {
+        require(System.getenv("CON_ANDROID_TARGETS") == "arm64-v8a") {
+            "TDLib debug staging requires the arm64-only target"
+        }
+        val stage = layout.buildDirectory.dir("tdlibDebugStage").get().asFile
+        val expected = mapOf(
+            "jni/arm64-v8a/libtdjson.so" to "4130e05fcf2f4ec2e23987b7f085b19d1457c2a0e140743c36aa430be3308e8c",
+            "assets/tdlib-notices/openssl.txt" to "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+            "assets/tdlib-notices/android-ndk.txt" to "faf0dc52cf6ce9ab09a04b0c074a378dd2565ee1ed9bc1179d83793bcdba012e",
+            "assets/tdlib-notices/tdlib.txt" to "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+            "assets/tdlib-notices/manifest.json" to "2712fe4e0829e9b1dc31a9dbe2881175d9e1ecf5564bd1dbaae4514b31d63101",
+        )
+        require(stage.isDirectory && !Files.isSymbolicLink(stage.toPath())) {
+            "Reviewed TDLib debug stage is missing"
+        }
+        var stageEntries = 0
+        val actual = stage.walkTopDown().onEnter {
+            require(!Files.isSymbolicLink(it.toPath())) { "TDLib stage contains a link" }
+            true
+        }.filter {
+            stageEntries++
+            require(stageEntries <= 16) { "Too many TDLib stage entries" }
+            require(!Files.isSymbolicLink(it.toPath()) && (it.isFile || it.isDirectory)) {
+                "TDLib stage contains a nonregular entry"
+            }
+            it.isFile
+        }.associate { file ->
+            val name = file.relativeTo(stage).invariantSeparatorsPath
+            require(expected.containsKey(name) && file.length() <= 32L * 1024 * 1024) {
+                "Unexpected TDLib stage member"
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            name to digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        require(actual == expected) { "TDLib debug stage does not match the reviewed artifact" }
+        sourceSets.getByName("debug").jniLibs.srcDir(stage.resolve("jni"))
+        sourceSets.getByName("debug").assets.srcDir(stage.resolve("assets"))
+    }
     // Extract native libraries on install: Android only runs programs from
     // the native library directory, and lyrebird is one.
     packaging {
