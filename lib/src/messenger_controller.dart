@@ -6281,11 +6281,14 @@ class MessengerController extends ChangeNotifier {
   /// The running XMPP connection, for its state in settings.
   XmppCarrierChannel? get xmppChannel => _xmppChannel;
   XmppCarrierChannel? _xmppChannel;
+  Object _xmppCarrierSettingsTurn = Object();
+  /// Opaque profile lifetime for XMPP carrier settings.
+  Object get xmppCarrierSettingsOwner => _contactApprovalGeneration;
 
   /// Reaches contacts through an XMPP account: the user's own ([jid] and
   /// [password]), or one Conest creates on a public server that answers on
   /// this network. Returns the account's address.
-  Future<String> enableXmppCarrier({
+  Future<String?> enableXmppCarrier({
     String? jid,
     String? password,
     List<String>? servers,
@@ -6300,8 +6303,10 @@ class MessengerController extends ChangeNotifier {
       throw StateError('XMPP is already being set up.');
     }
     _xmppSetupRunning = true;
+    final owner = _contactApprovalGeneration;
+    final settings = _xmppCarrierSettingsTurn;
     try {
-      return await _enableXmppCarrier(jid, password, servers, captchaSolver);
+      return await _enableXmppCarrier(jid, password, servers, captchaSolver, owner, settings);
     } finally {
       _xmppSetupRunning = false;
     }
@@ -6309,12 +6314,17 @@ class MessengerController extends ChangeNotifier {
 
   bool _xmppSetupRunning = false;
 
-  Future<String> _enableXmppCarrier(
+  Future<String?> _enableXmppCarrier(
     String? jid,
     String? password,
     List<String>? servers,
     XmppCaptchaSolver? captchaSolver,
+    Object owner,
+    Object settings,
   ) async {
+    bool current(Object turn) => !_disposed && _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(turn, _xmppCarrierSettingsTurn);
     final resource = newXmppResource();
     final XmppCarrierConfig config;
     if (jid != null) {
@@ -6355,10 +6365,20 @@ class MessengerController extends ChangeNotifier {
       );
     }
     // Turned off while this ran: nothing is saved or started.
-    if (_disposed || !_carrierAllowed(TransportKind.xmpp)) {
+    if (!current(settings)) return null;
+    if (!_carrierAllowed(TransportKind.xmpp)) {
       throw StateError('XMPP was turned off during set-up.');
     }
-    await unregisterCarrierTransport(TransportKind.xmpp);
+    final registration = Object();
+    await _unregisterCarrierTransport(TransportKind.xmpp, registration);
+    if (!current(settings) ||
+        !identical(registration, _carrierRegistrationTurns[TransportKind.xmpp])) {
+      return null;
+    }
+    if (!_carrierAllowed(TransportKind.xmpp)) {
+      throw StateError('XMPP was turned off during set-up.');
+    }
+    final published = _xmppCarrierSettingsTurn = Object();
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {
         ..._snapshot.carrierAccounts,
@@ -6366,14 +6386,30 @@ class MessengerController extends ChangeNotifier {
       },
     );
     await _persist('XMPP carrier set up as ${config.jid}.');
+    if (!current(published) ||
+        !identical(registration, _carrierRegistrationTurns[TransportKind.xmpp])) {
+      return null;
+    }
+    if (!_carrierAllowed(TransportKind.xmpp)) {
+      throw StateError('XMPP was turned off during set-up.');
+    }
     await _startXmppCarrier();
-    return config.jid;
+    return current(published) ? config.jid : null;
   }
 
   /// Stops the XMPP carrier and forgets the account here (an account Conest
   /// created is left on the server); contacts stop using it.
   Future<void> disableXmppCarrier() async {
-    await unregisterCarrierTransport(TransportKind.xmpp);
+    final turn = _xmppCarrierSettingsTurn = Object();
+    final owner = _contactApprovalGeneration;
+    final registration = Object();
+    await _unregisterCarrierTransport(TransportKind.xmpp, registration);
+    if (_disposed || _contactApprovalResets != 0 ||
+        !identical(owner, _contactApprovalGeneration) ||
+        !identical(turn, _xmppCarrierSettingsTurn) ||
+        !identical(registration, _carrierRegistrationTurns[TransportKind.xmpp])) {
+      return;
+    }
     _xmppChannel = null;
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts}

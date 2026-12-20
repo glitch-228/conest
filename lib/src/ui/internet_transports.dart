@@ -138,7 +138,10 @@ class _TransportsStepState extends State<TransportsStep> {
           case TransportKind.deltaChat:
             await widget.controller.enableChatmailCarrier();
           case TransportKind.xmpp:
-            await widget.controller.enableXmppCarrier();
+            if (await controller.enableXmppCarrier() == null) {
+              if (current()) setState(() => _busy = false);
+              return;
+            }
           default:
             break;
         }
