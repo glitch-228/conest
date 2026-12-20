@@ -426,6 +426,22 @@ class CarrierStatus {
   final String? lastError;
 }
 
+/// Local discovery belongs to one attachment of one account. The token
+/// carries no account data and does not keep the channel or adapter alive.
+final class _CarrierRoute extends RouteCandidate {
+  _CarrierRoute({
+    required this.generation,
+    required super.transport,
+    required super.path,
+    required super.routeId,
+    required super.label,
+    required super.trust,
+    required super.maximumPayloadBytes,
+  });
+
+  final Object generation;
+}
+
 /// Store-and-forward route over a carrier network: envelopes are sealed,
 /// split into binary frames and sent through a [CarrierChannel]; frames the
 /// channel receives come in through [receiveFrame].
@@ -499,7 +515,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   CarrierChannel? _channel;
   bool _started = false;
-  int _generation = 0;
+  Object _generation = Object();
   String? _lastError;
 
   @override
@@ -532,7 +548,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   void attach(CarrierChannel channel) {
     _channel = channel;
     _lastError = null;
-    _generation++;
+    _generation = Object();
     unawaited(_frameAckSubscription?.cancel());
     _frameAckSubscription = channel is AcknowledgingCarrierChannel
         ? channel.frameAcks.listen(_onFrameAck)
@@ -543,7 +559,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   /// Stops using the current channel; held frames are dropped.
   Future<void> detach() async {
-    _generation++;
+    _generation = Object();
     final previous = _channel;
     _channel = null;
     await _frameAckSubscription?.cancel();
@@ -577,7 +593,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   @override
   Future<void> stop() async {
     _started = false;
-    _generation++;
+    _generation = Object();
     if (_channel case final ManagedCarrierChannel managed) {
       await managed.stop();
     }
@@ -605,6 +621,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   @override
   Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async {
+    final generation = _generation;
     final channel = _channel;
     final address = peer.transportAddresses[kind];
     if (channel == null ||
@@ -614,7 +631,8 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
       return const <RouteCandidate>[];
     }
     return [
-      RouteCandidate(
+      _CarrierRoute(
+        generation: generation,
         transport: kind,
         path: path,
         routeId: '${kind.name}:$address',
@@ -632,6 +650,9 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     required TransportEnvelope envelope,
   }) async {
     final generation = _generation;
+    if (route is! _CarrierRoute || !identical(route.generation, generation)) {
+      throw TransportRegistrationRetired(kind);
+    }
     final channel = _channel;
     final address = peer.transportAddresses[kind];
     if (channel == null || address == null || !_isValidAddress(address)) {
@@ -948,7 +969,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     );
   }
 
-  Future<void> _receive(String sender, Uint8List frame, int generation) async {
+  Future<void> _receive(String sender, Uint8List frame, Object generation) async {
     // A single-frame envelope is never buffered: it goes straight to open,
     // which keeps only what it can authenticate. Only frames that would
     // wait in the reassembly buffer need a known (or budgeted) sender, so
