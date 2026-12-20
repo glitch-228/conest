@@ -2115,11 +2115,18 @@ class GroupMembershipHistory {
     required String recipientDeviceId,
   }) async {
     final head = current;
+    // Both checks must refer to the same account view. Revoking the
+    // carrier need not change the signed membership head.
+    final accounts = view;
+    final epoch = accounts?.epoch;
     return head != null &&
         _mayReceive(groupOf(head), carrierDeviceId) &&
         await canReceive(event, recipientDeviceId: carrierDeviceId) &&
+        epoch == accounts?.epoch &&
         await canReceive(event, recipientDeviceId: recipientDeviceId) &&
-        current?.id == head.id;
+        current?.id == head.id &&
+        identical(view, accounts) &&
+        epoch == accounts?.epoch;
   }
 }
 

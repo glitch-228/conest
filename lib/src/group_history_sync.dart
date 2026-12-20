@@ -274,13 +274,25 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     }
   }
 
+  // A page may already contain rows selected before a device revocation.
+  // Never publish that partial answer under a later account view.
+  bool Function() _pageAuthority() {
+    final head = _membership.current!.id;
+    final view = _membership.view;
+    final epoch = view?.epoch;
+    return () =>
+        head == _membership.current?.id &&
+        identical(view, _membership.view) &&
+        epoch == view?.epoch;
+  }
+
   @override
   Future<GroupSyncInventory> inventory(
     String requesterDeviceId, {
     GroupSyncCursor? cursor,
   }) async {
     _requirePeer(requesterDeviceId);
-    final head = _membership.current!.id;
+    final current = _pageAuthority();
     if (cursor != null &&
         (cursor.afterSequence < 0 ||
             cursor.afterSequence > groupEventMaxCounter)) {
@@ -333,7 +345,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         );
       }
     }
-    if (head != _membership.current?.id) {
+    if (!current()) {
       throw StateError('Membership changed during inventory.');
     }
     return GroupSyncInventory(entries: entries, next: next);
@@ -350,7 +362,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         ids.toSet().length != ids.length) {
       throw const FormatException('Invalid history request size.');
     }
-    final head = _membership.current!.id;
+    final current = _pageAuthority();
     final result = <GroupHistoryEvent>[];
     for (final event in await journal.readEvents(ids)) {
       if (event.kind != GroupEventKind.membership &&
@@ -362,7 +374,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         result.add(event);
       }
     }
-    if (head != _membership.current?.id) {
+    if (!current()) {
       throw StateError('Membership changed during event request.');
     }
     return result;

@@ -1,0 +1,177 @@
+import 'dart:io';
+
+import 'package:conest/src/group_account_member.dart';
+import 'package:conest/src/group_accounts.dart';
+import 'package:conest/src/group_history_event.dart';
+import 'package:conest/src/group_history_journal.dart';
+import 'package:conest/src/group_history_sync.dart';
+import 'package:conest/src/group_membership_history.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/group_accounts_fixture.dart';
+
+// Let a real, signed list arrive between the two independent checks.
+class _History extends GroupMembershipHistory {
+  _History({
+    required super.groupId,
+    required super.trustedOwner,
+    required super.lists,
+    required super.view,
+  });
+
+  void Function()? afterCarrier;
+  @override
+  Future<bool> canReceive(
+    GroupHistoryEvent event, {
+    required String recipientDeviceId,
+  }) async {
+    final allowed = await super.canReceive(
+      event,
+      recipientDeviceId: recipientDeviceId,
+    );
+    if (allowed && recipientDeviceId == 'bob') afterCarrier?.call();
+    return allowed;
+  }
+}
+
+class _View extends DeviceListView {
+  _View({required super.groupId});
+  void Function()? onCheck;
+  @override
+  AccountFacts factsFor(GroupAccountMember entry) {
+    onCheck?.call();
+    return super.factsFor(entry);
+  }
+}
+
+void main() {
+  late GroupFixture fx;
+  late TestDevice alice, carol;
+  late _View view;
+  late GroupMembershipRecord root, joined;
+  late void Function() revoke;
+  setUp(() async {
+    fx = GroupFixture();
+    alice = await TestDevice.create('alice', 'acc-alice');
+    carol = await TestDevice.create('carol', 'acc-carol');
+    final bob = await TestDevice.create('bob', 'acc-bob');
+    final phone = await TestDevice.create('phone', 'acc-bob');
+    final account = await TestAccount.create('acc-bob');
+    final first = await account.list(1, [bob, phone]);
+    final second = await account.list(2, [phone], revoked: ['bob']);
+    final key = account.keys.publicKeyBase64;
+    view = _View(groupId: fx.groupId)..offerVerified(first, accountKey: key);
+    revoke = () => expect(view.offerVerified(second, accountKey: key), isTrue);
+    root = await fx.record(owner: alice, author: alice, deviceOnly: [carol]);
+    joined = await fx.record(
+      owner: alice,
+      author: alice,
+      parents: [root],
+      deviceOnly: [carol],
+      accounts: [
+        AccountSpec(account, first, [bob]),
+      ],
+    );
+  });
+
+  test(
+    'a revoked carrier cannot finish forwarding between recipient checks',
+    () async {
+      final history = _History(
+        groupId: fx.groupId,
+        trustedOwner: alice.profile(),
+        lists: fx.lists,
+        view: view,
+      );
+      await history.import(root);
+      await history.import(joined);
+      final event = await fx.message(joined, carol);
+      Future<bool> forward() => history.canForward(
+        event,
+        carrierDeviceId: 'bob',
+        recipientDeviceId: 'alice',
+      );
+      expect(await forward(), isTrue);
+      history.afterCarrier = revoke;
+      expect(await forward(), isFalse);
+      expect(await forward(), isFalse);
+      expect(
+        await history.canReceive(event, recipientDeviceId: 'alice'),
+        isTrue,
+      );
+    },
+  );
+
+  for (final inventory in [false, true]) {
+    test(
+      'revocation after the first row retires a history ${inventory ? "inventory" : "data"} page',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('group-authority-');
+        addTearDown(() => dir.delete(recursive: true));
+        final journal = await GroupHistoryJournal.open(
+          file: File('${dir.path}/test.journal'),
+          key: List.generate(32, (i) => i),
+          groupId: fx.groupId,
+        );
+        addTearDown(journal.close);
+        final replica = await GroupHistoryReplica.restore(
+          journal: journal,
+          groupId: fx.groupId,
+          localDeviceId: 'alice',
+          trustedOwner: alice.profile(),
+          lists: fx.lists,
+          view: view,
+        );
+        await replica.importMembership(root.proof);
+        await replica.importMembership(joined.proof);
+        expect(replica.membership.view, same(view));
+        final ids = <String>[];
+        Future<void> append() async {
+          final message = await fx.message(joined, carol);
+          await replica.importEvent(message, carrierDeviceId: 'carol');
+          ids.add(message.eventId);
+        }
+
+        Future<List<String>> page([String requester = 'bob']) async {
+          if (inventory) {
+            final result = await replica.inventory(
+              requester,
+              cursor: const GroupSyncCursor(
+                authorDeviceId: 'carol',
+                afterSequence: 0,
+              ),
+            );
+            return result.entries.map((e) => e.eventId).toList();
+          }
+          return (await replica.events(
+            requester,
+            ids,
+          )).map((e) => e.eventId).toList();
+        }
+
+        // Count the requester's checks for one row, then withdraw its
+        // certificate during the next row of a two-row request.
+        await append();
+        var checks = 0;
+        view.onCheck = () => checks++;
+        expect(await page(), ids);
+        view.onCheck = null;
+        expect(checks, greaterThan(0));
+        await append();
+        expect(await page(), ids);
+        var revoked = false;
+        view.onCheck = () {
+          if (checks-- == 0) {
+            view.onCheck = null;
+            revoke();
+            revoked = true;
+          }
+        };
+        await expectLater(page(), throwsStateError);
+        expect(revoked, isTrue);
+        await expectLater(page(), throwsStateError);
+        expect(await page('carol'), ids);
+      },
+    );
+  }
+}
