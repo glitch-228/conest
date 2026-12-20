@@ -2292,6 +2292,7 @@ void registerMessengerControllerShard10() {
           expect(next, hasLength(1));
           final superseded = change == 'finish' || change == 'advance';
           expect(alice.pendingHistoryWaitsForTesting, superseded ? 1 : 2);
+          expect(alice.ownSyncStatus().peers.single.deferred, superseded ? 1 : 2);
           int requests(String chat) => alice.queuedSyncEventsForTesting('history_req', peer)
               .expand((e) => e['chats'] as List)
               .where((item) => item['chat'] == chat && item['cursor']?['at'] == at &&
@@ -2306,6 +2307,7 @@ void registerMessengerControllerShard10() {
             }
             expect(alice.historyAsksForTesting - initial, 4);
             expect(alice.ownSyncStatus().peers.single.asked, 0);
+            expect(alice.ownSyncStatus().peers.single.deferred, 2);
             expect(alice.pendingHistoryWaitsForTesting, 2);
             await _waitForIroh(() => requests('saved') == 3 && requests(direct) == 3,
                 reason: 'ordinary attempts must remain bounded at three');
@@ -2342,6 +2344,7 @@ void registerMessengerControllerShard10() {
           next.single();
           expect(alice.pendingHistoryWaitsForTesting, 0);
           if (!retired) {
+            expect(alice.ownSyncStatus().peers.single.deferred, 0);
             await _waitForIroh(() => requests(direct) > directBefore,
                 reason: 'active cursor was not retried');
           }

@@ -6428,8 +6428,13 @@ class AppLocalizationsFa extends AppLocalizations {
   String get devicesSyncSnapshot => 'وضعیت در آخرین بررسی';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return 'گفت‌وگوهای با درخواست مجدد زمان‌بندی‌شده برای سابقه: $count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return 'به‌روزرسانی‌های در صف $queued · گفتگوهای منتظر سابقه $asked';
+    return 'به‌روزرسانی‌های در صف $queued · درخواست‌های فعال سابقه $asked';
   }
 
   @override
