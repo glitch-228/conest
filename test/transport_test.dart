@@ -360,6 +360,90 @@ void main() {
     },
   );
 
+  test('LAN policy admission is preserved across stored settings', () async {
+    final adapter = _FakeAdapter(
+      kind: TransportKind.lan,
+      route: _route(TransportKind.lan, TransportPathKind.local),
+    );
+    final registry = TransportRegistry([adapter]);
+    const global = GlobalConnectivityPreferences();
+    for (final policy in TransportPolicy.values) {
+      final before = ContactRoutingPreferences(
+        transportPolicies: {TransportKind.lan: policy},
+      );
+      final restored = ContactRoutingPreferences.fromJson(before.toJson());
+      Map<TransportKind, TransportPolicy> effective(
+        ContactRoutingPreferences p,
+      ) => {
+        for (final kind in TransportKind.values)
+          kind: p.effectivePolicy(kind, global),
+      };
+      final oldPolicies = effective(before);
+      final restoredPolicies = effective(restored);
+      expect(
+        restoredPolicies[TransportKind.lan],
+        oldPolicies[TransportKind.lan],
+      );
+      final autoBefore = await registry.routesFor(peer, policies: oldPolicies);
+      final autoAfter = await registry.routesFor(
+        peer,
+        policies: restoredPolicies,
+      );
+      final manualAfter = await registry.routesFor(
+        peer,
+        policies: restoredPolicies,
+        includeManual: true,
+      );
+      final automatic =
+          policy == TransportPolicy.automatic ||
+          policy == TransportPolicy.preferred;
+      expect(autoBefore.length, automatic ? 1 : 0);
+      expect(autoAfter.length, autoBefore.length);
+      expect(manualAfter.length, policy == TransportPolicy.disabled ? 0 : 1);
+      final sends = adapter.sendCount;
+      if (automatic) {
+        final result = await registry.deliverEnvelope(
+          peer: peer,
+          envelope: _envelope(),
+          policies: restoredPolicies,
+        );
+        expect(result.receipt.accepted, isTrue);
+        expect(adapter.sendCount, sends + 1);
+      } else {
+        await expectLater(
+          registry.deliverEnvelope(
+            peer: peer,
+            envelope: _envelope(),
+            policies: restoredPolicies,
+          ),
+          throwsStateError,
+        );
+        expect(adapter.sendCount, sends);
+      }
+    }
+    final globalOff = global.copyWith(lanEnabled: false);
+    final restored = ContactRoutingPreferences.fromJson(
+      const ContactRoutingPreferences().toJson(),
+    );
+    final onPolicies = {
+      for (final kind in TransportKind.values)
+        kind: restored.effectivePolicy(kind, global),
+    };
+    expect(await registry.routesFor(peer, policies: onPolicies), hasLength(1));
+    final offPolicies = {
+      for (final kind in TransportKind.values)
+        kind: restored.effectivePolicy(kind, globalOff),
+    };
+    expect(
+      await registry.routesFor(
+        peer,
+        policies: offPolicies,
+        includeManual: true,
+      ),
+      isEmpty,
+    );
+  });
+
   test('no other route is tried once the receipt came', () async {
     // LAN took the message but reported failure (a lost answer); its
     // receipt came while it was still trying.
