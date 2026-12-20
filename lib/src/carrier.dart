@@ -544,15 +544,40 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   Stream<CarrierStatus> get statusChanges => _status.stream;
 
+  // Frame IDs belong to one attached radio. Retire both directions of the
+  // match before cancellation can yield to another attachment.
+  Future<void>? _retireFrameAcks() {
+    final previous = _frameAckSubscription;
+    _frameAckSubscription = null;
+    _unconfirmedFrames.clear();
+    _earlyFrameAcks.clear();
+    return previous?.cancel();
+  }
+
   /// Uses [channel] from now on; a running carrier opens it.
   void attach(CarrierChannel channel) {
+    final changed = !identical(_channel, channel);
     _channel = channel;
     _lastError = null;
-    _generation = Object();
-    unawaited(_frameAckSubscription?.cancel());
-    _frameAckSubscription = channel is AcknowledgingCarrierChannel
-        ? channel.frameAcks.listen(_onFrameAck)
-        : null;
+    final generation = _generation = Object();
+    if (changed) {
+      unawaited(_retireFrameAcks());
+      // A stream's onCancel/onListen can synchronously install another radio.
+      bool replaced() =>
+          !identical(channel, _channel) || _frameAckSubscription != null;
+      if (replaced()) return;
+      if (channel is AcknowledgingCarrierChannel) {
+        final subscription = channel.frameAcks.listen(_onFrameAck);
+        if (replaced()) {
+          unawaited(subscription.cancel());
+          return;
+        }
+        _frameAckSubscription = subscription;
+      }
+    }
+    // A same-radio reattachment still needs the listener above, but has
+    // already taken responsibility for starting the channel.
+    if (!identical(generation, _generation)) return;
     if (_started && channel is ManagedCarrierChannel) channel.start();
     _emitStatus();
   }
@@ -562,9 +587,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     _generation = Object();
     final previous = _channel;
     _channel = null;
-    await _frameAckSubscription?.cancel();
-    _frameAckSubscription = null;
-    _unconfirmedFrames.clear();
+    await _retireFrameAcks();
     if (previous case final ManagedCarrierChannel managed) {
       await managed.stop();
     }
