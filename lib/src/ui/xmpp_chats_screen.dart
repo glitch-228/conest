@@ -147,6 +147,12 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   Object? _renderedRevision;
   bool _readScheduled = false;
   bool _readPending = false;
+  Object _viewToken = Object();
+  XmppChatClient? _viewClient;
+  int? _viewGeneration;
+  Object? _viewChat;
+  String _lastDraftText = '';
+  int _draftRevision = 0;
   XmppChatMessage? _replyTo;
   XmppChatMessage? _editing;
   bool _busy = false;
@@ -155,6 +161,37 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   static const _quickReactions = ['👍', '❤', '😂', '😮', '😢', '🎉'];
 
   XmppChatClient? get _client => widget.controller.xmppChatClient;
+
+  void _noteDraft() {
+    if (_text.text != _lastDraftText) {
+      _lastDraftText = _text.text;
+      _draftRevision++;
+    }
+  }
+
+  void _bindComposerScope() {
+    _viewToken = Object();
+    _viewClient = widget.controller.xmppChatClient;
+    _viewGeneration = _viewClient?.readGeneration;
+    _viewChat = widget.controller.xmppChats.chats[widget.jid]?.incarnation;
+  }
+
+  bool _currentComposer(Object token) {
+    final client = _viewClient;
+    final chat = widget.controller.xmppChats.chats[widget.jid];
+    return mounted && identical(token, _viewToken) && client != null &&
+        identical(client, widget.controller.xmppChatClient) &&
+        _viewGeneration != null && client.readGeneration == _viewGeneration &&
+        chat != null && identical(chat.incarnation, _viewChat);
+  }
+
+  void _replaceComposerScope() {
+    _text.clear();
+    _replyTo = null;
+    _editing = null;
+    _busy = false;
+    _bindComposerScope();
+  }
 
   void _bindReadScope() {
     _readClient = widget.controller.xmppChatClient;
@@ -169,6 +206,8 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   void initState() {
     super.initState();
     _bindReadScope();
+    _bindComposerScope();
+    _text.addListener(_noteDraft);
     widget.controller.addListener(_changed);
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_scheduleRead);
@@ -181,6 +220,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     if (!identical(oldWidget.controller, widget.controller) || oldWidget.jid != widget.jid) {
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
+      _replaceComposerScope();
       // A reused route does not inherit read authority for another scope.
       _readPending = false;
       _readClient = null;
@@ -198,6 +238,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     _scroll.removeListener(_scheduleRead);
     _scroll.dispose();
     widget.controller.removeListener(_changed);
+    _text.removeListener(_noteDraft);
     _text.dispose();
     super.dispose();
   }
@@ -209,6 +250,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
 
   void _changed() {
     if (!mounted) return;
+    if (!_currentComposer(_viewToken)) _replaceComposerScope();
     setState(() {});
     _requestRead();
   }
@@ -270,31 +312,56 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    final token = _viewToken;
+    if (_busy || !_currentComposer(token)) return;
     setState(() => _busy = true);
     try {
       await action();
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
+      if (mounted && _currentComposer(token)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(describeActionError(error))),
+        );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (_currentComposer(token)) setState(() => _busy = false);
     }
   }
 
   Future<void> _send() async {
-    final client = _client;
-    final text = _text.text.trim();
-    if (client == null || text.isEmpty) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    final jid = widget.jid;
+    final raw = _text.text;
+    final text = raw.trim();
+    final revision = _draftRevision;
     final editing = _editing;
     final reply = _replyTo;
+    if (client == null || text.isEmpty || !_currentComposer(token)) return;
+    final chat = widget.controller.xmppChats.chats[jid];
+    if (chat == null || chat.request) return;
+    bool targetCurrent(XmppChatMessage? target) {
+      if (target == null) return true;
+      final currentChat = widget.controller.xmppChats.chats[jid];
+      final current = currentChat?.messages.where((m) => m.id == target.id).firstOrNull;
+      return current != null && !current.retracted &&
+          identical(current.revision, target.revision);
+    }
+    if (!targetCurrent(editing) || !targetCurrent(reply)) return;
     await _run(() async {
+      if (!_currentComposer(token) || !targetCurrent(editing) ||
+          !targetCurrent(reply)) {
+        return;
+      }
       if (editing != null) {
-        await client.correct(widget.jid, editing.id, text);
+        await client.correct(jid, editing.id, text);
       } else {
-        await client.sendText(widget.jid, text, replyTo: reply?.id);
+        await client.sendText(jid, text, replyTo: reply?.id);
+      }
+      if (!_currentComposer(token) || _draftRevision != revision ||
+          _text.text != raw || !identical(_editing, editing) ||
+          !identical(_replyTo, reply)) {
+        return;
       }
       _text.clear();
       setState(() {
@@ -346,8 +413,12 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   Future<void> _actions(XmppChatMessage message, XmppChat chat) async {
-    final client = _client;
-    if (client == null || message.retracted) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    if (client == null || !_currentComposer(token) ||
+        !identical(chat.incarnation, _viewChat) || message.retracted) {
+      return;
+    }
     final l10n = l10nOf(context);
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -393,12 +464,20 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
         ),
       ),
     );
-    if (choice == null || !mounted) return;
+    if (choice == null || !_currentComposer(token)) return;
+    final currentChat = widget.controller.xmppChats.chats[widget.jid];
+    final currentMessage = currentChat?.messages.where((m) => m.id == message.id).firstOrNull;
+    if (currentChat == null || currentChat.room != chat.room || currentChat.nick != chat.nick ||
+        currentChat.request != chat.request || currentChat.encryption != chat.encryption ||
+        currentMessage == null || currentMessage.retracted ||
+        !identical(currentMessage.revision, message.revision)) {
+      return;
+    }
     if (choice.startsWith('react:')) {
       final emoji = choice.substring(6);
       final me = chat.room ? (chat.nick ?? '') : client.jid;
       final mine = {
-        for (final MapEntry(:key, :value) in message.reactions.entries)
+        for (final MapEntry(:key, :value) in currentMessage.reactions.entries)
           if (value.contains(me)) key,
       };
       // Tapping a reaction already given takes it back.
