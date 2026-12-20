@@ -12,6 +12,8 @@ import 'package:path_provider/path_provider.dart';
 import '../conest_theme.dart';
 import '../matrix_service.dart';
 import '../matrix_timeline.dart';
+import '../chat/matrix_message_actions.dart';
+import '../chat/message_action.dart';
 import 'matrix_verification_dialog.dart';
 import 'composer_keys.dart';
 import '../platform_bridge.dart';
@@ -218,16 +220,30 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     finishComposerLinks(_composer);
     final body = _composer.text.trim();
     if (body.isEmpty || _sending) return;
+    final editing = _editing;
+    final reply = _replyTo;
+    if ((editing != null && !_actionsFor(editing).contains(MessageAction.edit)) ||
+        (reply != null && !_actionsFor(reply).contains(MessageAction.reply))) {
+      _show(l10nOf(context).uiUnavailable2C9C1F);
+      return;
+    }
+    final draft = _composer.value;
+    final room = _client.room(widget.roomId);
+    final timeline = _client.loadedTimeline(widget.roomId);
+    final userId = _client.userId;
     setState(() => _sending = true);
     try {
-      final editing = _editing;
       if (editing != null) {
         await _client.edit(widget.roomId, editing.eventId, body);
       } else {
-        await _client.sendText(widget.roomId, body, replyTo: _replyTo?.eventId);
+        await _client.sendText(widget.roomId, body, replyTo: reply?.eventId);
       }
-      _composer.clear();
-      if (mounted) {
+      if (mounted && identical(_composer.value, draft) &&
+          identical(_client.room(widget.roomId), room) &&
+          identical(_client.loadedTimeline(widget.roomId), timeline) &&
+          _client.userId == userId && _client.signedIn &&
+          identical(_editing, editing) && identical(_replyTo, reply)) {
+        _composer.clear();
         setState(() {
           _replyTo = null;
           _editing = null;
@@ -239,6 +255,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       if (mounted) setState(() => _sending = false);
     }
   }
+
+  Set<MessageAction> _actionsFor(MatrixTimelineItem item) => matrixMessageActions(
+    _client, widget.roomId, item, canForwardToConest: forwardTextToConest != null,
+  );
 
   Future<void> _attach() async {
     final picked = await FilePicker.pickFiles();
@@ -261,10 +281,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
   }
 
   Future<void> _actions(MatrixTimelineItem item) async {
-    final mine = item.sender == _client.userId;
-    final readable =
-        item.kind != MatrixItemKind.redacted &&
-        item.kind != MatrixItemKind.undecryptable;
+    final available = _actionsFor(item);
+    if (available.isEmpty) return;
+    final bodyAtOpen = item.body;
+    final kindAtOpen = item.kind;
+    final roomAtOpen = _client.room(widget.roomId);
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -272,7 +293,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (readable)
+            if (available.contains(MessageAction.react))
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
@@ -286,32 +307,32 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
                   ],
                 ),
               ),
-            if (readable)
+            if (available.contains(MessageAction.reply))
               ListTile(
                 leading: const Icon(Icons.reply),
                 title: Text(l10nOf(context).menuReply),
                 onTap: () => Navigator.pop(context, 'reply'),
               ),
-            if (readable && item.body.isNotEmpty)
+            if (available.contains(MessageAction.copyText))
               ListTile(
                 leading: const Icon(Icons.copy),
                 title: Text(l10nOf(context).uiCopyText06A76C),
                 onTap: () => Navigator.pop(context, 'copy'),
               ),
-            if (readable && item.body.isNotEmpty && forwardTextToConest != null)
+            if (available.contains(MessageAction.forwardTextToConest))
               ListTile(
                 key: const ValueKey('matrix-forward'),
                 leading: const Icon(Icons.forward_outlined),
                 title: Text(l10nOf(context).menuForward),
                 onTap: () => Navigator.pop(context, 'forward'),
               ),
-            if (mine && item.kind == MatrixItemKind.text)
+            if (available.contains(MessageAction.edit))
               ListTile(
                 leading: const Icon(Icons.edit_outlined),
                 title: Text(l10nOf(context).menuEdit),
                 onTap: () => Navigator.pop(context, 'edit'),
               ),
-            if (mine && item.kind != MatrixItemKind.redacted)
+            if (available.contains(MessageAction.deleteForEveryone))
               ListTile(
                 leading: const Icon(Icons.delete_outline),
                 title: Text(l10nOf(context).uiDeleteForEveryoneE055A8),
@@ -322,6 +343,20 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       ),
     );
     if (choice == null || !mounted) return;
+    final action = switch (choice) {
+      'reply' => MessageAction.reply,
+      'edit' => MessageAction.edit,
+      'copy' => MessageAction.copyText,
+      'forward' => MessageAction.forwardTextToConest,
+      'delete' => MessageAction.deleteForEveryone,
+      _ when choice.startsWith('react:') => MessageAction.react,
+      _ => null,
+    };
+    if (action == null || !identical(roomAtOpen, _client.room(widget.roomId)) ||
+        item.body != bodyAtOpen || item.kind != kindAtOpen ||
+        !_actionsFor(item).contains(action)) {
+      return;
+    }
     try {
       switch (choice) {
         case 'reply':
