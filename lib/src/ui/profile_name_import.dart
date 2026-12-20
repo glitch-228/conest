@@ -45,6 +45,7 @@ Future<bool> confirmProfileNameImport(
   }
   final name = original.proposedName.trim();
 
+  var submitting = false;
   final accepted = await showDialog<bool>(
     context: context,
     builder: (dialog) => ValueListenableBuilder<ProfileNamePreview?>(
@@ -69,13 +70,19 @@ Future<bool> confirmProfileNameImport(
               : null,
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(dialog, false),
+              onPressed: () {
+                if (!submitting && ModalRoute.of(dialog)?.isCurrent == true) {
+                  submitting = true;
+                  Navigator.pop(dialog, false);
+                }
+              },
               child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
             ),
             if (valid)
               FilledButton(
                 onPressed: () {
-                  if (ModalRoute.of(dialog)?.isCurrent == true) {
+                  if (!submitting && ModalRoute.of(dialog)?.isCurrent == true) {
+                    submitting = true;
                     Navigator.pop(dialog, true);
                   }
                 },

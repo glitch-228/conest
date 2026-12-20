@@ -48,6 +48,20 @@ void main() {
     expect(writes, ['Ada']);
   });
 
+  testWidgets('repeated approval invokes the writer once', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final apply = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Apply'),
+    );
+    apply.onPressed!();
+    apply.onPressed!();
+    await tester.pumpAndSettle();
+    expect(await result, isTrue);
+    expect(writes, ['Ada']);
+  });
+
   testWidgets('cancel and barrier dismissal leave the profile alone', (
     tester,
   ) async {
@@ -62,6 +76,19 @@ void main() {
     await tester.tapAt(const Offset(5, 5));
     await tester.pumpAndSettle();
     expect(await dismiss, isFalse);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('repeated cancel leaves the parent route open', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final cancel = tester.widget<TextButton>(find.byType(TextButton));
+    cancel.onPressed!();
+    cancel.onPressed!();
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(find.byType(Scaffold), findsOneWidget);
     expect(writes, isEmpty);
   });
 

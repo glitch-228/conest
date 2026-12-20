@@ -15787,28 +15787,33 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                         ),
                                   child: Text(l10nOf(context).uiSaveNameE73831),
                                 ),
-                                ListenableBuilder(
-                                  listenable: Listenable.merge([
-                                    widget.controller,
-                                    widget.controller.telegram,
-                                    _displayNameController,
-                                  ]),
-                                  builder: (context, _) =>
-                                      !widget.controller.telegram.enabled
-                                      ? const SizedBox.shrink()
-                                      : OutlinedButton(
-                                          key: const ValueKey(
-                                            'import-telegram-name',
+                                if (widget
+                                    .updateService
+                                    .buildInfo
+                                    .canaryFeatures)
+                                  ListenableBuilder(
+                                    listenable: Listenable.merge([
+                                      widget.controller,
+                                      widget.controller.telegram,
+                                      _displayNameController,
+                                    ]),
+                                    builder: (context, _) =>
+                                        !widget.controller.telegram.enabled
+                                        ? const SizedBox.shrink()
+                                        : OutlinedButton(
+                                            key: const ValueKey(
+                                              'import-telegram-name',
+                                            ),
+                                            onPressed:
+                                                _busy ||
+                                                    !_telegramNameAvailable()
+                                                ? null
+                                                : _importTelegramName,
+                                            child: Text(
+                                              'Telegram · ${l10nOf(context).uiImportD6FBC9}',
+                                            ),
                                           ),
-                                          onPressed:
-                                              _busy || !_telegramNameAvailable()
-                                              ? null
-                                              : _importTelegramName,
-                                          child: Text(
-                                            'Telegram · ${l10nOf(context).uiImportD6FBC9}',
-                                          ),
-                                        ),
-                                ),
+                                  ),
                               ],
                             ),
                             const SizedBox(height: 12),

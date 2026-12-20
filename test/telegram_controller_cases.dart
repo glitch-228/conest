@@ -475,20 +475,34 @@ void _telegramControllerTests() {
         await owner.telegram.enable();
         await _waitForIroh(() => owner.telegram.client?.ownNameRevision != null);
       });
-      final updates = _createUpdateService();
+      UpdateService updates(UpdateChannel channel) => UpdateService(
+        buildInfo: ConestBuildInfo(appName: 'Conest', packageName: 'test', version: '1',
+          buildNumber: '1', channel: channel, isDebugBuild: true),
+        targetPlatform: UpdateTargetPlatform.unsupported,
+        applicationSupportDirectoryProvider: () async => Directory.systemTemp,
+        tempDirectoryProvider: () async => Directory.systemTemp,
+        exitCallback: (_) {},
+      );
+      final stable = updates(UpdateChannel.stable);
+      final canary = updates(UpdateChannel.canary);
       final theme = app.ConestThemeController.memory();
-      addTearDown(updates.dispose);
+      addTearDown(stable.dispose);
+      addTearDown(canary.dispose);
       addTearDown(theme.dispose);
-      await tester.pumpWidget(MaterialApp(
+      Widget settings(UpdateService updates) => MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(body: app.SettingsDialog(
-          controller: owner, updateService: updates, themeController: theme,
-          palette: app.ConestPalette(),
+          key: ValueKey(updates), controller: owner, updateService: updates,
+          themeController: theme, palette: app.ConestPalette(),
         )),
-      ));
+      );
+      await tester.pumpWidget(settings(stable));
       await tester.pump();
       final button = find.byKey(const ValueKey('import-telegram-name'));
+      expect(button, findsNothing);
+      await tester.pumpWidget(settings(canary));
+      await tester.pump();
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pumpAndSettle();
