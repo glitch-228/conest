@@ -57,7 +57,7 @@ void main() {
 
   setUp(() {
     session = _Session();
-    chats = const XmppChats().withChat(const XmppChat(jid: _peer));
+    chats = const XmppChats().withChat(XmppChat(jid: _peer));
     client = XmppChatClient(
       session: session,
       ownsSession: true,
