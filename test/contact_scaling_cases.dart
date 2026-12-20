@@ -123,6 +123,80 @@ void _registerContactScaling() {
   );
 
   test(
+    'Chat list reads direct history once and preserves legacy ties',
+    () async {
+      final vault = _MemoryVaultStore();
+      final now = DateTime.utc(2026, 1, 1);
+      ChatMessage row(
+        int i,
+        int offset, {
+        bool deleted = false,
+        String? body,
+        bool outbound = false,
+      }) => ChatMessage(
+        id: 'm$i',
+        conversationId: 'conversation',
+        senderDeviceId: outbound ? 'me' : 'peer',
+        recipientDeviceId: outbound ? 'peer' : 'me',
+        body: body ?? 'note $i',
+        outbound: outbound,
+        state: DeliveryState.delivered,
+        createdAt: now.add(Duration(seconds: offset)),
+        deleted: deleted,
+      );
+      final rows = _ReadCountList([
+        row(1, 2),
+        row(2, 7, outbound: true),
+        row(3, 3),
+        row(6, -1),
+      ]);
+      final conversations = <ConversationRecord>[];
+      vault._snapshot = vault._snapshot.copyWith(conversations: conversations);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      addTearDown(controller.dispose);
+      conversations.add(
+        ConversationRecord(
+          id: 'conversation',
+          kind: ConversationKind.direct,
+          peerDeviceId: 'peer',
+          messages: rows,
+          lastReadAt: now,
+        ),
+      );
+      rows.items.addAll([row(4, 8, deleted: true), row(5, 9, body: '  ')]);
+      final index = ChatListIndex(controller);
+      rows.reads = 0;
+      final initial = index.summary('peer');
+      expect(initial.last?.id, 'm2');
+      expect(initial.unread, 2);
+      expect(rows.reads, lessThanOrEqualTo(rows.length));
+      expect(index.summary('peer', query: 'note 3').match?.id, 'm3');
+      // Sorting equal latest timestamps is not stable. Match the actual
+      // timeline including large tied runs in mixed arrival order.
+      rows.items.addAll([
+        for (var i = 7; i < 95; i++) row(i, i.isEven ? 7 : 4),
+      ]);
+      final expected = controller.lastMessageFor('peer');
+      expect(index.summary('peer').last, same(expected));
+      expect(index.lastDirectMessage('peer'), same(expected));
+      expect(index.summary('peer').unread, controller.unreadCountFor('peer'));
+      rows.items.add(row(95, 10));
+      rows.reads = 0;
+      expect(index.summary('peer').last?.id, 'm95');
+      expect(rows.reads, lessThanOrEqualTo(rows.length));
+      rows.items.removeWhere((m) => !m.deleted && m.body.trim().isNotEmpty);
+      expect(index.summary('peer').last, isNull);
+      expect(index.summary('peer').unread, 0);
+    },
+  );
+
+  test(
     'Transfer badge follows first sessions, messages, Saved and dismissal',
     () async {
       final vault = _MemoryVaultStore();

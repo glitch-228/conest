@@ -48,7 +48,37 @@ class ChatListIndex {
   ChatMessage? lastDirectMessage(String id) {
     final chat = _direct[id];
     if (chat == null || chat.messages.isEmpty) return null;
-    return MessengerController._orderedMessages(chat).lastOrNull;
+    return _directPreview(chat, countUnread: false).last;
+  }
+
+  // Direct timelines sort by timestamp alone. For a unique maximum there
+  // is no need to allocate and sort the retained history just for a preview.
+  ({ChatMessage? last, int unread}) _directPreview(
+    ConversationRecord chat, {
+    required bool countUnread,
+  }) {
+    ChatMessage? last;
+    var tied = false;
+    var unread = 0;
+    for (final message in chat.messages) {
+      if (!MessengerController._isRenderableMessage(message)) continue;
+      if (countUnread &&
+          _controller._isUnreadMessageInConversation(chat, message)) {
+        unread++;
+      }
+      final order = last == null
+          ? 1
+          : message.createdAt.compareTo(last.createdAt);
+      if (order > 0) {
+        last = message;
+        tied = false;
+      } else if (order == 0) {
+        tied = true;
+      }
+    }
+    // Dart sort is unstable. Defer to the actual timeline for equal maxima.
+    if (tied) last = MessengerController._orderedMessages(chat).lastOrNull;
+    return (last: last, unread: unread);
   }
 
   ({
@@ -62,22 +92,32 @@ class ChatListIndex {
   })
   summary(String id, {bool group = false, String query = ''}) {
     final chat = group ? _groups[id] : _direct[id];
-    final messages = chat == null || chat.messages.isEmpty
-        ? const <ChatMessage>[]
-        : MessengerController._orderedMessages(chat);
+    ChatMessage? last;
     ChatMessage? match;
-    if (query.isNotEmpty) {
-      for (final message in messages.reversed) {
-        if (message.bodyPreview.toLowerCase().contains(query)) {
-          match = message;
-          break;
+    var unread = 0;
+    if (chat != null && chat.messages.isNotEmpty) {
+      if (!group && query.isEmpty) {
+        final preview = _directPreview(chat, countUnread: true);
+        last = preview.last;
+        unread = preview.unread;
+      } else {
+        final messages = MessengerController._orderedMessages(chat);
+        last = messages.lastOrNull;
+        unread = _controller._unreadCountForConversation(chat);
+        if (query.isNotEmpty) {
+          for (final message in messages.reversed) {
+            if (message.bodyPreview.toLowerCase().contains(query)) {
+              match = message;
+              break;
+            }
+          }
         }
       }
     }
     return (
-      last: messages.lastOrNull,
+      last: last,
       match: match,
-      unread: chat == null ? 0 : _controller._unreadCountForConversation(chat),
+      unread: unread,
       pinned: chat?.pinned ?? false,
       archived: chat?.archived ?? false,
       muted: chat?.mutedAt(_controller._now()) ?? false,
