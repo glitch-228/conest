@@ -406,7 +406,12 @@ void main() {
       await read(null, 0, 5);
       await read(-1, 0, 5);
       await read(102, 0, 0);
+      var markerNotifications = 0;
+      void changed() => markerNotifications++;
+      client.addListener(changed);
       await read(103, 0, 0);
+      client.removeListener(changed);
+      expect(markerNotifications, 1);
       await read(102, 2, 0);
       expect(client.chats[11]!.unread, 0);
       expect(engine.requests.where((r) => r['@type'] == 'viewMessages'), isEmpty);

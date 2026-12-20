@@ -362,13 +362,15 @@ class TgChat {
   bool applyInbox(Map update) {
     final count = _decimalInt(update['unread_count']);
     if (count == null || count < 0) return false;
+    var changed = false;
     const key = 'last_read_inbox_message_id';
     if (update.containsKey(key)) {
       final marker = _decimalInt(update[key]);
       if (marker == null || marker < (_lastInboxMarker ?? 0)) return false;
+      changed = marker != _lastInboxMarker;
       _lastInboxMarker = marker;
     }
-    if (count == unread) return false;
+    if (count == unread) return changed;
     unread = count;
     return true;
   }

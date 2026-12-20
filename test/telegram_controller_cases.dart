@@ -853,6 +853,22 @@ void _telegramControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('Telegram marker-only updates do not repeat a visible read', (tester) async {
+      final (_, engine) = await openFixture(tester);
+      final before = engine.count('viewMessages');
+      for (final marker in [100, 101]) {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': marker,
+          'unread_count': 0,
+        });
+        await tester.pumpAndSettle();
+      }
+      expect(engine.count('viewMessages'), before);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('Telegram defers background reads and avoids a retry loop', (
       tester,
     ) async {
