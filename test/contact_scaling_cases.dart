@@ -32,7 +32,7 @@ void _registerContactScaling() {
       () async {
         final vault = _MemoryVaultStore();
         final relay = _FakeRelayClient();
-        final now = DateTime.utc(2026, 1, 1);
+        var now = DateTime.utc(2026, 1, 1);
         final owner = await _createController(
           relayClient: relay,
           displayName: 'Owner',
@@ -60,6 +60,7 @@ void _registerContactScaling() {
           contact('denied'),
           contact('group:team'),
           contact('saved'),
+          contact(me),
           contact('d0'),
           for (var i = 0; i < n; i++) contact('d$i'),
         ]);
@@ -132,7 +133,8 @@ void _registerContactScaling() {
         final expected = {
           'saved': ChatDigest.of(['note']),
           'group:team': ChatDigest.of(['group-row']),
-          for (var i = 0; i < min(n, 251); i++)
+          me: ChatDigest.of(['note']),
+          for (var i = 0; i < min(n, 250); i++)
             'd$i': ChatDigest.of(['first$i']),
         };
         expect(actual.keys, orderedEquals(expected.keys));
@@ -145,6 +147,37 @@ void _registerContactScaling() {
         contacts.reads = conversations.reads = 0;
         expect(controller.chatDigestsForTesting(), same(actual));
         expect(contacts.reads + conversations.reads, 0);
+
+        // A malformed direct record can collide with either Saved name.
+        // Leave both slots empty after the original 256-entry selection.
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.saved,
+              SyncAmount.off,
+            ),
+          ),
+        );
+        final withoutSaved = {
+          'group:team': ChatDigest.of(['group-row']),
+          for (var i = 0; i < min(n, 251); i++)
+            'd$i': ChatDigest.of(['first$i']),
+        };
+        final filtered = controller.chatDigestsForTesting();
+        expect(filtered, isNot(contains('saved')));
+        expect(filtered, isNot(contains(me)));
+        expect(filtered.keys, orderedEquals(withoutSaved.keys));
+        expect(filtered, withoutSaved);
+        now = now.add(const Duration(seconds: 21));
+        final renewed = controller.chatDigestsForTesting();
+        expect(renewed, isNot(same(filtered)));
+        expect(renewed, withoutSaved);
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy,
+          ),
+        );
+        expect(controller.chatDigestsForTesting(), expected);
         await controller.updateGlobalConnectivity(
           controller.identity!.connectivity.copyWith(
             ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(
