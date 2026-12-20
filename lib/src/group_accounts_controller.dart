@@ -1887,6 +1887,10 @@ extension GroupAccountsController on MessengerController {
     for (final candidate in group.memberAccounts) {
       for (final pending in view.pendingCerts(candidate)) {
         if (pending.deviceId == deviceId) {
+          // A device ID alone cannot distinguish competing signed claims.
+          if (cert != null) {
+            throw ArgumentError('More than one pending device has this ID.');
+          }
           entry = candidate;
           cert = pending;
         }

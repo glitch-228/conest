@@ -1254,6 +1254,91 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    for (final reversed in [false, true]) {
+      for (final approve in [false, true]) {
+        test('ambiguous pending device has no decision '
+            'reversed=$reversed approve=$approve', () async {
+          final vault = _MemoryVaultStore();
+          final relay = _FakeRelayClient();
+          final original = await _createController(
+            relayClient: relay,
+            displayName: 'Owner',
+            vaultStore: vault,
+          );
+          final me = original.identity!.deviceId;
+          await original.flushPendingChanges();
+          original.dispose();
+          final lists = GroupFixture().lists;
+          final entries = <GroupAccountMember>[];
+          final profiles = <GroupMemberProfile>[];
+          for (final id in reversed ? ['b', 'a'] : ['a', 'b']) {
+            final account = await TestAccount.create(id);
+            final laptop = await TestDevice.create('laptop-$id', id);
+            final phone = await TestDevice.create('same-phone', id);
+            final list = await account.list(1, [laptop, phone]);
+            entries.add(GroupAccountMember(
+              accountId: id,
+              accountKeyBase64: account.keys.publicKeyBase64,
+              role: GroupAccountRole.member,
+              listVersion: 1,
+              listDigest: lists.put(list),
+              approvedDeviceIds: [laptop.id],
+            ));
+            profiles.add(laptop.profile());
+          }
+          // Leave out the owner profile as a tripwire. Entering history
+          // preparation would fail with a different error before signing.
+          final group = GroupRecord(
+            groupId: 'mixed',
+            title: 'Mixed',
+            ownerDeviceId: me,
+            memberDeviceIds: [me, for (final p in profiles) p.deviceId],
+            memberProfiles: profiles,
+            memberAccounts: entries,
+            adminDeviceIds: [],
+            removedDeviceIds: [],
+            confirmNewDevices: true,
+            membershipVersion: 1,
+            createdAt: fixtureEpoch,
+            updatedAt: fixtureEpoch,
+          );
+          vault._snapshot = vault._snapshot.copyWith(
+            groups: [group],
+            pinnedDeviceLists: lists.toJson(),
+          );
+          final owner = await _createController(
+            relayClient: relay,
+            displayName: 'Owner',
+            vaultStore: vault,
+            createIdentity: false,
+          );
+          addTearDown(owner.dispose);
+          await owner.pollNow(); // Finish startup notifications before counting.
+          final before = owner.groups.single;
+          expect(owner.groupAccountStatus(group.groupId)!.pendingDeviceIds,
+              ['same-phone', 'same-phone']);
+          await owner.flushPendingChanges();
+          final saved = vault.saveCount;
+          final pinned = jsonEncode(vault._snapshot.pinnedDeviceLists);
+          var changes = 0;
+          owner.addListener(() => changes++);
+          Future<void> decide(String id) => owner.decideAccountDevice(
+            groupId: group.groupId,
+            deviceId: id,
+            approve: approve,
+          );
+          await expectLater(decide('absent'), throwsA(isA<ArgumentError>()
+              .having((e) => e.message, 'message', 'That device is not waiting for approval.')));
+          await expectLater(decide('same-phone'), throwsA(isA<ArgumentError>()
+              .having((e) => e.message, 'message', 'More than one pending device has this ID.')));
+          expect(identical(owner.groups.single, before), isTrue);
+          expect(changes, 0);
+          expect(vault.saveCount, saved);
+          expect(jsonEncode(vault._snapshot.pinnedDeviceLists), pinned);
+        });
+      }
+    }
+
     testWidgets('group details distinguish accounts from devices as approval changes', (
       tester,
     ) async {
@@ -1317,6 +1402,18 @@ void _groupAccountsControllerTests() {
         expect(
           t.alice.groupAccountStatus(t.groupId)!.pendingDeviceIds,
           contains(phoneId),
+        );
+        await expectLater(
+          t.carol.decideAccountDevice(
+            groupId: t.groupId,
+            deviceId: phoneId,
+            approve: true,
+          ),
+          throwsA(isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            'Only an admin can decide on new devices.',
+          )),
         );
         await t.alice.decideAccountDevice(
           groupId: t.groupId,
