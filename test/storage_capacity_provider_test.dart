@@ -1,5 +1,7 @@
 import 'package:conest/src/storage_capacity.dart';
+import 'package:conest/src/storage_capacity_stub.dart' as unsupported;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _MemoryProbe {
@@ -55,6 +57,93 @@ void main() {
     }
     memory.samples['a'] = (freeMiB: 0.0, totalMiB: 0.0);
     expect(await readStorageCapacity('a', memory.call), isNull);
+  });
+
+  group('default storage capacity adapter', () {
+    const channel = MethodChannel('disk_space_2');
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late List<MethodCall> calls;
+    late double? free;
+    late double? total;
+    late bool failTotal;
+    setUp(() {
+      calls = [];
+      free = 2.5;
+      total = 10.0;
+      failTotal = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'getFreeDiskSpaceForPath':
+            return free;
+          case 'getTotalDiskSpace':
+            if (failTotal) throw PlatformException(code: 'unavailable');
+            return total;
+          default:
+            throw MissingPluginException();
+        }
+      });
+    });
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test('unsupported storage never invokes a native channel', () async {
+      expect(
+        await readStorageCapacity('test', unsupported.probeCapacity),
+        isNull,
+      );
+      expect(calls, isEmpty);
+    });
+
+    if (kIsWeb) return;
+    test(
+      'native adapter and memory probe agree on the path, units and refresh',
+      () async {
+        // The pinned plugin checks that the directory exists before its
+        // method call. Use only package directories and fake replies.
+        final memory = _MemoryProbe();
+        for (final (path, sample) in [
+          ('test', 2.5),
+          ('test', 1.9 / 1048576),
+          ('lib', 0.0),
+        ]) {
+          free = sample;
+          memory.samples[path] = (freeMiB: sample, totalMiB: total!);
+          final expected = (await readStorageCapacity(path, memory.call))!;
+          final actual = (await defaultStorageCapacityProvider(path))!;
+          expect(actual.freeBytes, expected.freeBytes);
+          expect(actual.totalBytes, expected.totalBytes);
+          expect(actual.canAllocate(1024), expected.canAllocate(1024));
+          expect(calls.map((e) => e.method), [
+            'getFreeDiskSpaceForPath',
+            'getTotalDiskSpace',
+          ]);
+          expect(calls.first.arguments, {'path': path});
+          calls.clear();
+        }
+      },
+    );
+    test(
+      'native partial readings and platform errors remain unknown',
+      () async {
+        free = null;
+        expect(await defaultStorageCapacityProvider('test'), isNull);
+        expect(calls.map((e) => e.method), ['getFreeDiskSpaceForPath']);
+        free = 2.0;
+        total = null;
+        expect(await defaultStorageCapacityProvider('test'), isNull);
+        total = 4.0;
+        failTotal = true;
+        expect(await defaultStorageCapacityProvider('test'), isNull);
+        failTotal = false;
+        expect(
+          (await defaultStorageCapacityProvider('test'))?.freeBytes,
+          2 * 1048576,
+        );
+        expect(calls.length, 7);
+      },
+    );
   });
 
   if (kIsWeb) {
