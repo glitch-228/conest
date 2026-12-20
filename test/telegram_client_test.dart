@@ -546,12 +546,15 @@ void main() {
         '@type': 'updateMessageSendFailed',
         'chat_id': chatId,
         'old_message_id': id,
-        'message': FakeTdEngine.message(
-          id: id,
-          chatId: chatId,
-          outgoing: true,
-          sender: 1,
-        ),
+        'message': {
+          ...FakeTdEngine.message(
+            id: id,
+            chatId: chatId,
+            outgoing: true,
+            sender: 1,
+          ),
+          'sending_state': {'@type': 'messageSendingStateFailed'},
+        },
       });
       fail(11, 9000);
       fail(10, 8999);
