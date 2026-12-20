@@ -1548,6 +1548,120 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      for (final saved in [false, true]) {
+        test('history participant lookups stay page-local saved=$saved', () async {
+          final vault = _MemoryVaultStore();
+          final relay = _FakeRelayClient();
+          final now = DateTime.utc(2026, 12, 1);
+          final owner = await _createController(
+            relayClient: relay,
+            displayName: 'Owner',
+            vaultStore: vault,
+            nowProvider: () => now,
+          );
+          await owner.flushPendingChanges();
+          owner.dispose();
+          final me = vault._snapshot.identity!.deviceId;
+          final key = _bobInvite().publicKeyBase64;
+          ContactRecord contact(String id, {
+            bool own = false, String? anchor, DateTime? revived,
+          }) => ContactRecord(
+            accountId: 'account-$id',
+            deviceId: id,
+            alias: id,
+            displayName: id,
+            bio: '',
+            relayCapable: false,
+            publicKeyBase64: key,
+            routeHints: const [],
+            safetyNumber: '',
+            trustedAt: now,
+            ownDevice: own,
+            accountAnchorDeviceId: anchor,
+            revivedAt: revived,
+          );
+          final contacts = _ReadCountList([
+            contact('source', own: true),
+            for (var i = 0; i < 500; i++) contact('c$i'),
+            contact('target', revived: now),
+            contact('target'),
+            contact('linked', anchor: 'target'),
+            contact('foreign', anchor: 'c2'),
+          ]);
+          vault._snapshot = vault._snapshot.copyWith(contacts: contacts);
+          final controller = await _createController(
+            relayClient: relay,
+            displayName: 'Owner',
+            vaultStore: vault,
+            createIdentity: false,
+            nowProvider: () => now,
+          );
+          addTearDown(controller.dispose);
+          final chat = saved ? 'saved' : 'target';
+          final peer = saved ? me : chat;
+          String encode(String id, String from, bool outbound, {bool old = false}) =>
+              jsonEncode(ChatMessage(
+                id: id,
+                conversationId: 'existing',
+                senderDeviceId: from,
+                recipientDeviceId: outbound ? peer : me,
+                body: id,
+                outbound: outbound,
+                state: DeliveryState.delivered,
+                createdAt: old ? now.subtract(const Duration(hours: 1)) : now,
+              ).toJson());
+          bool importRows(List<String> rows) =>
+              controller.importHistoryPageForTesting('source', {
+                'type': 'history_page',
+                'chat': chat,
+                'messages': rows,
+                'more': false,
+              });
+          contacts.reads = 0;
+          expect(importRows([
+            for (var i = 0; i < 10; i++) ...[
+              encode('from$i', 'target', false),
+              encode('linked$i', 'linked', false),
+              encode('own$i', 'source', true),
+              encode('local$i', me, true),
+            ],
+            encode('old', 'target', false, old: true),
+            encode('foreign', 'foreign', false),
+            encode('not-owned', 'target', true),
+          ]), isTrue);
+          final reads = contacts.reads;
+          expect(controller.messagesFor(peer).map((m) => m.id), unorderedEquals([
+            for (var i = 0; i < 10; i++) ...[
+              if (!saved) 'from$i',
+              if (!saved) 'linked$i',
+              'own$i',
+              'local$i',
+            ],
+            if (saved) 'not-owned',
+          ]));
+          if (!saved) {
+            contacts[503] = contact('linked', anchor: 'c2');
+            expect(importRows([encode('stale-linked', 'linked', false)]), isFalse);
+            // Do not truncate otherwise recognized old profile data.
+            for (var i = 0; i <= maxAccountDevices; i++) {
+              contacts.items.add(contact('own-$i', own: true));
+              contacts.items.add(contact('other-$i', anchor: 'target'));
+            }
+            expect(importRows([
+              encode('late-owner', 'own-$maxAccountDevices', true),
+              encode('late-linked', 'other-$maxAccountDevices', false),
+              encode('still-foreign', 'foreign', false),
+              encode('still-not-owned', 'target', true),
+            ]), isTrue);
+            final ids = controller.messagesFor(peer).map((m) => m.id);
+            expect(ids, containsAll(['late-owner', 'late-linked']));
+            expect(ids, isNot(contains('still-foreign')));
+            expect(ids, isNot(contains('still-not-owned')));
+          }
+          expect(reads, lessThan(contacts.length * 8));
+        });
+      }
+
       for (final scenario in ['direct', 'saved', 'duplicate']) {
         test('history append keeps order and bounds ID visits $scenario', () async {
           final vault = _MemoryVaultStore();
