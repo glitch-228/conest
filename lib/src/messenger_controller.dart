@@ -4612,17 +4612,18 @@ class MessengerController extends ChangeNotifier {
     for (final peer in peers) {
       names.putIfAbsent(peer, () => groupMemberLabel(peer));
     }
+    final reported = <String, Map<String, ReportedLink>>{};
+    for (final MapEntry(key: reporter, value: links) in _reportedLinks.entries) {
+      final current = <String, ReportedLink>{
+        for (final MapEntry(key: id, value: link) in links.entries)
+          if (now.difference(link.at) < _reportedLinksKept) id: link,
+      };
+      if (current.isNotEmpty) reported[reporter] = current;
+    }
     return ConnectionMap(
       self: me.deviceId,
       mine: {for (final peer in peers) peer: linkStatusFor(peer)},
-      reported: {
-        for (final MapEntry(key: reporter, value: links)
-            in _reportedLinks.entries)
-          reporter: {
-            for (final MapEntry(key: id, value: link) in links.entries)
-              if (now.difference(link.at) < _reportedLinksKept) id: link,
-          },
-      },
+      reported: reported,
       names: names,
     );
   }

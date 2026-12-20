@@ -939,11 +939,13 @@ void registerMessengerControllerShard13() {
       'nobody else', (tester) async {
     final network = _InProcessIrohNetwork();
     final relay = _FakeRelayClient();
+    var now = DateTime.now().toUtc();
     final (alice, bob, carol, dan, group) = (await tester.runAsync(() async {
       Future<MessengerController> device(String name) => _createController(
         relayClient: relay,
         displayName: name,
         transportRegistryFactory: network.registry,
+        nowProvider: () => now,
       );
       final alice = await device('Alice');
       final bob = await device('Bob');
@@ -1016,6 +1018,8 @@ void registerMessengerControllerShard13() {
       200,
     );
     expect(find.text('In use now'), findsOneWidget);
+    now = now.add(const Duration(days: 8));
+    expect(bob.connectionMap.reported, isNot(contains(alice.identity!.deviceId)));
   });
 
   group('Clocks that are off', () {
