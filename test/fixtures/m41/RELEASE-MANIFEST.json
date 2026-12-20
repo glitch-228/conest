@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "tagName": "v0.4.3-nightly.20261030.1",
+  "releaseVersion": "0.4.3-nightly.20261030.1",
+  "channel": "nightly",
+  "minimumSupervisorVersion": "0.1.0",
+  "releaseNotes": "## Conest 0.4.3 nightly (October 30)\n\nEverything in the October 29 nightly is included.\n\n### Your devices\n\n- Linking a device that already has chats now shows both sides first, then lets you merge or replace:\n  - **Merge:** one chat per contact. This device keeps its own names for contacts.\n  - **Replace:** this device's old chats are kept in \"This device's old chats\" (Settings > Devices). From there you can open their files, export them, or delete them.\n- A device that belongs to another account asks before leaving it.\n- A contact whose keys differ between your devices is marked \"keys differ: verify\".\n- Settings > Devices: choose how fast your devices sync, and whether they share settings.\n\n### Fixes\n\n- Received files and unfinished downloads no longer disappear after a restart when two copies of Conest run on the same computer.\n- Bluetooth no longer fails with \"No implementation found\" after Conest was opened from a notification.\n- XMPP setup tries many more public servers, also on port 443. It can show a CAPTCHA, and says what each server answered.\n- On Linux, Settings > Voice lists your real speakers and microphones.\n- The chat filters scroll with the mouse on desktop.\n- Selected text in your own messages is visible on desktop.\n- No more \"new messages\" mark with nothing new under it.\n- A reset now removes all session data.\n- On a local network where messages only got through one way, two devices could fail to start an encrypted session. They now keep trying over every route.\n- Nostr: group membership changes now reach members, and messages are paced, so public relays no longer turn them away.\n- A file that cannot arrive over the routes you have no longer asks again and again. It says so, and continues when a suitable route appears.\n\n### Please check\n\n- Link a phone that already has chats to another of your devices: try Merge, then Replace, and open an old chat's file.\n- Settings > Voice on Linux: pick a headset and call.\n- XMPP setup on a network that blocks some servers.\n",
+  "assets": [
+    {
+      "name": "conest-android-arm64-v0.4.3-nightly.20261030.1.apk",
+      "sha256": "68427dea0afe6d7d2ad584d4449dc44ebf7c8290be7adfe44e586554d5b65d1d",
+      "sizeBytes": 61252054,
+      "role": "app",
+      "platform": "android",
+      "architecture": "arm64"
+    },
+    {
+      "name": "conest-linux-x64-v0.4.3-nightly.20261030.1.zip",
+      "sha256": "6e0df81b7f94df78352a1ef72cf2a01b01e4be37fc2d4009494ec44682becd70",
+      "sizeBytes": 71895217,
+      "role": "app",
+      "platform": "linux",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest-windows-x64-portable-v0.4.3-nightly.20261030.1.zip",
+      "sha256": "1ed4e7ea90520ccaf121938be58815a7e5aa75111d121b7b14b5bf0874080ee2",
+      "sizeBytes": 77227486,
+      "role": "app",
+      "platform": "windows",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_relay-linux-arm64-v0.4.3-nightly.20261030.1",
+      "sha256": "e9d47b7e0a004243017dac3597d46f2313889d9347d55ea8e8da680e7cdba7ce",
+      "sizeBytes": 4785448,
+      "role": "relay",
+      "platform": "linux",
+      "architecture": "arm64"
+    },
+    {
+      "name": "conest_relay-linux-x64-v0.4.3-nightly.20261030.1",
+      "sha256": "dd4bc362918076c569ed25575f11a4edd5321ed2a93aedd5b56db8f5adbde3ab",
+      "sizeBytes": 5210640,
+      "role": "relay",
+      "platform": "linux",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_relay-windows-x64-v0.4.3-nightly.20261030.1.exe",
+      "sha256": "ef6a1faf4c8c0898f8d9be49126458269881d81df6904e087c8f17742ad8fa30",
+      "sizeBytes": 5400064,
+      "role": "relay",
+      "platform": "windows",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_relay_supervisor-linux-arm64-v0.4.3-nightly.20261030.1",
+      "sha256": "1bd6c38aa40b797407a6cc626bfc61d2b38fda6635303799d07b6ddd41a8d983",
+      "sizeBytes": 3461520,
+      "role": "relay-supervisor",
+      "platform": "linux",
+      "architecture": "arm64"
+    },
+    {
+      "name": "conest_relay_supervisor-linux-x64-v0.4.3-nightly.20261030.1",
+      "sha256": "0f60422635b40902fc6ce27fa424c18443ebe56f86effeace706c7879c2e72c5",
+      "sizeBytes": 3832800,
+      "role": "relay-supervisor",
+      "platform": "linux",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_relay_supervisor-windows-x64-v0.4.3-nightly.20261030.1.exe",
+      "sha256": "04cc98e8f54cf1c30ee4853e656c18cb281084df832e86c350b5a1bec75a7adc",
+      "sizeBytes": 3867648,
+      "role": "relay-supervisor",
+      "platform": "windows",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_updater-linux-x64-v0.4.3-nightly.20261030.1",
+      "sha256": "fe8449c332576ced42e71eb05c6674a3b3cb68729c730efeb22ff01bd9f6e523",
+      "sizeBytes": 485096,
+      "role": "app-updater",
+      "platform": "linux",
+      "architecture": "x86_64"
+    },
+    {
+      "name": "conest_updater-windows-x64-v0.4.3-nightly.20261030.1.exe",
+      "sha256": "b3ea783cb84044cc8199fa6d171116f8a52375f797efa6b7468506cd6f071020",
+      "sizeBytes": 297984,
+      "role": "app-updater",
+      "platform": "windows",
+      "architecture": "x86_64"
+    }
+  ]
+}
