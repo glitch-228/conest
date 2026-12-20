@@ -94,8 +94,9 @@ final class LanProbeBinding {
     }
     return ConnectionTask.fromSocket(
       task.socket.then((socket) {
+        // Dart initializes a connecting socket’s address from the destination.
+        // Bind the source above and verify it at the peer in _accept.
         if (_closed ||
-            socket.address != local ||
             socket.remoteAddress != remote ||
             socket.remotePort != _remotePort) {
           socket.destroy();

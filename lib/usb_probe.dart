@@ -13,11 +13,12 @@ import 'src/usb_probe_output.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  const head = String.fromEnvironment('CONEST_USB_HEAD');
   runApp(
     const ColoredBox(
       color: Color(0xff183c40),
       child: Center(
-        child: Text('Conest USB probe', textDirection: TextDirection.ltr),
+        child: Text('Conest USB probe $head', textDirection: TextDirection.ltr),
       ),
     ),
   );

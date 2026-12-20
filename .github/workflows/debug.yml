@@ -797,9 +797,14 @@ jobs:
           CONEST_USB_PROBE: "1"
         run: |
           flutter config --enable-windows-desktop
-          flutter build windows --profile --target lib/usb_probe.dart --dart-define=CONEST_USB_PROBE=true
+          flutter build windows --release --target lib/usb_probe.dart --dart-define=CONEST_USB_PROBE=true --dart-define=CONEST_USB_HEAD=${GITHUB_SHA}
+          bundle=build/windows/x64/runner/Release
+          test -s "$bundle/conest.exe"
+          test -s "$bundle/flutter_windows.dll"
+          test -s "$bundle/data/app.so"
+          grep -aFq "Conest USB probe ${GITHUB_SHA}" "$bundle/data/app.so"
           mkdir -p dist
-          powershell -Command "Compress-Archive -Path build/windows/x64/runner/Profile/* -DestinationPath dist/conest-usb-probe-windows-x64-${GITHUB_RUN_NUMBER}.zip"
+          powershell -Command "Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath dist/conest-usb-probe-windows-x64-${GITHUB_RUN_NUMBER}.zip"
       - name: Build Windows debug bundle
         if: ${{ !inputs.usb_probe }}
         shell: bash
