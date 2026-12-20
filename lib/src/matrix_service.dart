@@ -247,13 +247,26 @@ class MatrixClientService extends ChangeNotifier {
   Future<void> _started(Map<String, dynamic> session) async {
     // A successful new login must not expose the preceding account's rooms.
     _clearLocal();
-    _sessionIncarnation = Object();
+    final incarnation = Object();
+    _sessionIncarnation = incarnation;
     _session = session;
-    await _onSession(session);
-    await _api.request('start_sync');
+    try {
+      await _onSession(session);
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      await _api.request('start_sync');
+    } catch (_) {
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      rethrow;
+    }
+    if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
     _lastError = null;
     _setState(MatrixClientState.ready);
-    await refreshRooms();
+    try {
+      await refreshRooms();
+    } catch (_) {
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      rethrow;
+    }
   }
 
   /// Revokes this device on the server, then drops it locally. When the
@@ -358,24 +371,31 @@ class MatrixClientService extends ChangeNotifier {
   Future<void> _prefetchPreviews() async {
     if (_prefetching) return;
     _prefetching = true;
+    final session = sessionIncarnation;
     try {
       final pending = [
         for (final room in _rooms.values)
           if (!room.invited &&
               timeline(room.roomId).items.isEmpty &&
               _previewed.add(room.roomId))
-            room.roomId,
+            (room.roomId, _roomIncarnations[room.roomId]),
       ];
       const parallel = 4;
       for (var start = 0; start < pending.length; start += parallel) {
-        if (_disposed || !signedIn) return;
+        if (_disposed || session == null || !identical(sessionIncarnation, session)) return;
         await Future.wait([
-          for (final roomId in pending.skip(start).take(parallel))
-            loadOlder(roomId, limit: 10).catchError((Object _) => false),
+          for (final entry in pending.skip(start).take(parallel))
+            if (_rooms[entry.$1]?.invited == false &&
+                identical(_roomIncarnations[entry.$1], entry.$2))
+              loadOlder(entry.$1, limit: 10).catchError((Object _) => false),
         ]);
       }
     } finally {
       _prefetching = false;
+      if (!_disposed && session != null && sessionIncarnation != null &&
+          !identical(sessionIncarnation, session)) {
+        unawaited(_prefetchPreviews());
+      }
     }
   }
 
@@ -675,7 +695,7 @@ class MatrixClientService extends ChangeNotifier {
       case 'sync_error':
         final error = event['error'] as String? ?? '';
         _lastError = error;
-        if (signedIn && error.contains('M_UNKNOWN_TOKEN')) {
+        if (_sessionIncarnation != null && error.contains('M_UNKNOWN_TOKEN')) {
           // Signed out elsewhere: stop syncing and drop the session.
           unawaited(_sessionRevoked());
           return;
@@ -691,7 +711,7 @@ class MatrixClientService extends ChangeNotifier {
           unawaited(_onSession(session).catchError((Object _) {}));
         }
       case 'session_revoked':
-        if (signedIn) unawaited(_sessionRevoked());
+        if (_sessionIncarnation != null) unawaited(_sessionRevoked());
       case 'verification_request' || 'verification':
         _verification.add(event);
         if (event['state'] == 'done') resetTimelines();
