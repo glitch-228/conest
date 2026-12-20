@@ -1901,6 +1901,8 @@ void registerMessengerControllerShard10() {
         'unchanged',
         'waveform',
         'voice',
+        'preview',
+        'preview changed',
       ]) {
         test('queued history page at carrier handoff after $change', () async {
           final vault = _MemoryVaultStore();
@@ -1921,9 +1923,32 @@ void registerMessengerControllerShard10() {
                     null,
           );
           final me = alice.identity!.deviceId;
-          final target = alice.savedMessagesContact!;
+          final preview = change.startsWith('preview');
+          final target = preview
+              ? alice.contacts.single
+              : alice.savedMessagesContact!;
+          final body = preview ? 'see https://site.example/post' : 'held page';
           final waveform = [2, 3];
-          if (change == 'waveform' || change == 'voice') {
+          if (preview) {
+            network.blockedPairs.add((
+              alice.identity!.irohEndpointId!,
+              target.irohEndpointId!,
+            ));
+            relay.shouldFailStore = (_, _, _, to, _) => to == target.deviceId;
+            await alice.setLinkPreviewMode('sender');
+            await alice.sendMessage(
+              contact: target,
+              body: body,
+              linkPreview: LinkPreview(
+                url: Uri.parse('https://site.example/post'),
+                fetchedAt: DateTime.utc(2026, 10, 21),
+                title: 'Preview',
+                image: Uint8List.fromList(
+                  img.encodeJpg(img.Image(width: 40, height: 40)),
+                ),
+              ),
+            );
+          } else if (change == 'waveform' || change == 'voice') {
             await alice.sendAttachmentSource(
               contact: target,
               source: StagedAttachment(
@@ -1943,8 +1968,8 @@ void registerMessengerControllerShard10() {
             await alice.sendMessage(contact: target, body: 'held page');
           }
           final message = alice
-              .messagesFor(me)
-              .singleWhere((m) => m.body == 'held page');
+              .messagesFor(target.deviceId)
+              .singleWhere((m) => m.body == body);
           network.blockedPairs.add((
             alice.identity!.irohEndpointId!,
             phone.identity!.irohEndpointId!,
@@ -1959,7 +1984,7 @@ void registerMessengerControllerShard10() {
             {
               'type': 'history_req',
               'chats': [
-                {'chat': 'saved'},
+                {'chat': preview ? target.deviceId : 'saved'},
               ],
             },
           ]);
@@ -1976,7 +2001,7 @@ void registerMessengerControllerShard10() {
                     false),
           );
           List<ChatMessage> source() => vault._snapshot.conversations
-              .singleWhere((c) => c.peerDeviceId == me)
+              .singleWhere((c) => c.peerDeviceId == target.deviceId)
               .messages;
           final original = source();
           final id = carrierSendId(device, entry.payload!.messageId);
@@ -1989,6 +2014,8 @@ void registerMessengerControllerShard10() {
             );
           } else if (change == 'delete') {
             await alice.deleteMessage(contact: target, messageId: message.id);
+          } else if (change == 'preview changed') {
+            message.linkPreview!.image![0] ^= 1;
           } else if (change == 'waveform') {
             waveform[0]++;
             expect(message.attachment!.voiceMetadata!.waveform.first, 3);
@@ -2002,9 +2029,19 @@ void registerMessengerControllerShard10() {
           await _waitForIroh(
             () => channel.cancelled.contains(id) || channel.sent.contains(id),
           );
-          final valid = change == 'unchanged' || change == 'voice';
+          final valid =
+              change == 'unchanged' || change == 'voice' || change == 'preview';
           expect(channel.sent.contains(id), valid);
           expect(channel.cancelled.contains(id), !valid);
+          if (change == 'preview changed') {
+            var retried = false;
+            alice.onOwnSyncRetrySendForTesting = (event) {
+              if (event?['type'] == 'history_page') retried = true;
+            };
+            await alice.retryUnacknowledgedMessagesNow();
+            expect(retried, isFalse);
+            expect(channel.sent, isNot(contains(id)));
+          }
           if (!valid) {
             expect(alice.queuedSyncForTesting('history_page', device), 1);
           }
