@@ -1675,6 +1675,7 @@
   "discordTokenHelp": "ستجده في أدوات المطور لديسكورد في المتصفح (تبويب Network، ترويسة Authorization). لا تشاركه أبدًا.",
   "discordSignedInAs": "تم تسجيل الدخول باسم {name}",
   "discordDirectMessages": "الرسائل الخاصة",
+  "discordListSearch": "البحث في الرسائل الخاصة والخوادم والقنوات المحمّلة",
   "discordNoChats": "لا توجد محادثات ديسكورد بعد",
   "discordServers": "الخوادم",
   "discordLoadOlder": "تحميل رسائل أقدم",

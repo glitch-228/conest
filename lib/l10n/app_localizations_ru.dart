@@ -6476,6 +6476,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get discordDirectMessages => 'Личные сообщения';
 
   @override
+  String get discordListSearch =>
+      'Поиск по личным чатам, серверам и загруженным каналам';
+
+  @override
   String get discordNoChats => 'Чатов Discord пока нет';
 
   @override

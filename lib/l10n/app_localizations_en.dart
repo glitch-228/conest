@@ -6346,6 +6346,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get discordDirectMessages => 'Direct messages';
 
   @override
+  String get discordListSearch => 'Search DMs, servers and loaded channels';
+
+  @override
   String get discordNoChats => 'No Discord chats yet';
 
   @override

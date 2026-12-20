@@ -83,13 +83,14 @@ List<NetworkChatSource> networkChatSources(
   MessengerController controller,
   ConestPalette palette, {
   bool canaryFeatures = false,
+  bool Function()? discordOwnerCurrent,
 }) => [
   MatrixChatSource(controller, palette),
   NostrChatSource(controller),
   DeltaChatSource(controller),
   XmppChatSource(controller),
   TelegramChatSource(controller, canaryFeatures: canaryFeatures),
-  DiscordChatSource(controller),
+  DiscordChatSource(controller, ownerCurrent: discordOwnerCurrent),
   TelegramBridgeChatSource(controller),
   BitchatChatSource(controller),
   RadioChatSource(
@@ -302,7 +303,9 @@ class TelegramBridgeChatSource extends NetworkChatSource {
 
 /// The user's Discord direct messages (M31), when the opt-in client is on.
 class DiscordChatSource extends NetworkChatSource {
-  const DiscordChatSource(this.controller);
+  const DiscordChatSource(this.controller, {this.ownerCurrent});
+
+  final bool Function()? ownerCurrent;
 
   final MessengerController controller;
 
@@ -319,6 +322,7 @@ class DiscordChatSource extends NetworkChatSource {
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.discord.client;
     if (client == null || !active) return const [];
+    final actor = client.selfId;
     return [
       for (final channel in client.dms)
         NetworkChat(
@@ -327,7 +331,15 @@ class DiscordChatSource extends NetworkChatSource {
           title: discordChannelTitle(channel),
           preview: client.messagesOf(channel.id).lastOrNull?.text ?? '',
           isGroup: channel.kind == DcChannelKind.groupDm,
-          open: (context) => openDiscordChannel(context, controller, channel),
+          open: (context) => openDiscordChannel(
+            context,
+            controller,
+            channel,
+            ownerCurrent: () =>
+                identical(controller.discord.client, client) &&
+                client.selfId == actor &&
+                (ownerCurrent?.call() ?? true),
+          ),
         ),
     ];
   }

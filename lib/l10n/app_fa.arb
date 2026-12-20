@@ -1675,6 +1675,7 @@
   "discordTokenHelp": "آن را در ابزار توسعه‌دهنده دیسکورد در مرورگر پیدا کنید (زبانه Network، سرآیند Authorization). هرگز به اشتراک نگذارید.",
   "discordSignedInAs": "وارد شده با نام {name}",
   "discordDirectMessages": "پیام‌های خصوصی",
+  "discordListSearch": "جستجو در پیام‌های خصوصی، سرورها و کانال‌های بارگذاری‌شده",
   "discordNoChats": "هنوز گفتگوی دیسکوردی نیست",
   "discordServers": "سرورها",
   "discordLoadOlder": "بارگذاری پیام‌های قدیمی‌تر",

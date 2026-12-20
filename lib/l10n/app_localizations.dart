@@ -10229,6 +10229,12 @@ abstract class AppLocalizations {
   /// **'Direct messages'**
   String get discordDirectMessages;
 
+  /// Search titles already loaded by the Discord chat list.
+  ///
+  /// In en, this message translates to:
+  /// **'Search DMs, servers and loaded channels'**
+  String get discordListSearch;
+
   /// Discord client: nothing to show.
   ///
   /// In en, this message translates to:

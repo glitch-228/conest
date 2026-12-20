@@ -6346,6 +6346,10 @@ class AppLocalizationsFa extends AppLocalizations {
   String get discordDirectMessages => 'پیام‌های خصوصی';
 
   @override
+  String get discordListSearch =>
+      'جستجو در پیام‌های خصوصی، سرورها و کانال‌های بارگذاری‌شده';
+
+  @override
   String get discordNoChats => 'هنوز گفتگوی دیسکوردی نیست';
 
   @override

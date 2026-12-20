@@ -1675,6 +1675,7 @@
   "discordTokenHelp": "Его можно найти в инструментах разработчика Discord в браузере (вкладка Network, заголовок Authorization). Никому его не показывайте.",
   "discordSignedInAs": "Вход выполнен как {name}",
   "discordDirectMessages": "Личные сообщения",
+  "discordListSearch": "Поиск по личным чатам, серверам и загруженным каналам",
   "discordNoChats": "Чатов Discord пока нет",
   "discordServers": "Серверы",
   "discordLoadOlder": "Загрузить более старые сообщения",

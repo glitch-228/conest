@@ -6471,6 +6471,10 @@ class AppLocalizationsAr extends AppLocalizations {
   String get discordDirectMessages => 'الرسائل الخاصة';
 
   @override
+  String get discordListSearch =>
+      'البحث في الرسائل الخاصة والخوادم والقنوات المحمّلة';
+
+  @override
   String get discordNoChats => 'لا توجد محادثات ديسكورد بعد';
 
   @override
