@@ -66,6 +66,29 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
+  // The provider sorts newest first, breaking ties by descending ID. Its
+  // cursor may advance even on an empty page (oversized rows were skipped).
+  // Only reflect the two bounded request fields, never an arbitrary map.
+  Map<String, String>? _olderHistoryCursor(Map cursor, Object? previous) {
+    final at = cursor['at'];
+    final id = cursor['id'] ?? '';
+    if (at is! String || at.length > 64 || id is! String || id.length > 160) {
+      return null;
+    }
+    final time = DateTime.tryParse(at);
+    if (time == null) return null;
+    if (previous is Map) {
+      // Only a previously admitted local request can reach this branch.
+      final before = DateTime.parse(previous['at'] as String);
+      final beforeId = previous['id'] as String? ?? '';
+      if (time.isAfter(before) ||
+          (time.isAtSameMomentAs(before) && id.compareTo(beforeId) >= 0)) {
+        return null;
+      }
+    }
+    return {'at': at, if (id.isNotEmpty) 'id': id};
+  }
+
   bool _sameHistoryCursor(Object? first, Object? second) {
     if (first == null || second == null) return first == second;
     if (first is! Map || second is! Map) return false;

@@ -1361,6 +1361,148 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      test('history continuation advances only past the current direct or Saved cursor', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final me = alice.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        final direct = bob.identity!.deviceId;
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        alice.forgetHistoryAsksForTesting();
+        alice.askHistoryForTesting(peer);
+        final asked = alice.historyAsksForTesting;
+        const at = '2026-01-02T00:00:00Z';
+        const start = {'at': at, 'id': 'middle'};
+        Map<String, Object?> page(String chat, Map cursor) => {
+          'type': 'history_page', 'chat': chat, 'messages': [],
+          'more': true, 'cursor': cursor,
+        };
+        Future<void> round(int number, List<Map<String, Object?>> events) async {
+          await phone.sendAccountSyncBatchForTesting(me, [
+            ...events,
+            {'type': 'reach', 'heard': {'cursor-round': number}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['cursor-round'] == number;
+          }, reason: 'cursor bundle not processed');
+        }
+        await round(1, [
+          page('saved', {...start, 'extra': 'do not echo'}),
+          page(direct, start),
+        ]);
+        expect(alice.historyAsksForTesting, asked + 2);
+        await round(2, [
+          page('saved', start),
+          page('saved', {'at': '2026-01-02T01:00:00+01:00', 'id': 'middle'}),
+          page(direct, {'at': at, 'id': 'newer'}),
+          page(direct, {'at': '2026-01-03T00:00:00Z', 'id': 'a'}),
+        ]);
+        expect(alice.historyAsksForTesting, asked + 2);
+        await round(3, [
+          page('saved', {'at': 'bad'}),
+          page('saved', {'at': at, 'id': 42}),
+          page(direct, {'at': at, 'id': 'a' * 161}),
+          page(direct, {'at': 'a' * 65}),
+        ]);
+        expect(alice.historyAsksForTesting, asked + 2);
+        advance(MessengerController.historyAskTimeout);
+        alice.expireHistoryAsksForTesting(peer);
+        expect(alice.historyAsksForTesting, asked + 4);
+        await round(4, [
+          page('saved', {'at': at, 'id': 'earlier'}),
+          page(direct, {'at': '2026-01-01T00:00:00Z'}),
+        ]);
+        expect(alice.historyAsksForTesting, asked + 6);
+        await _waitForIroh(() {
+          final cursors = alice.queuedSyncEventsForTesting('history_req', peer)
+              .expand((event) => event['chats'] as List)
+              .map((item) => item['cursor']).whereType<Map>().toList();
+          return cursors.any((c) => c['id'] == 'middle') &&
+              cursors.any((c) => c['id'] == 'earlier') &&
+              cursors.every((c) => !c.containsKey('extra'));
+        }, reason: 'history cursor was not normalized');
+      });
+
+      for (final clock in [1, 2, 3]) {
+        test('history continuation retires on request change at clock $clock', () async {
+          late MessengerController owner;
+          var armed = false;
+          var calls = 0;
+          final (alice, _, phone, _, _, _) = await linkedPair(onClock: () {
+            if (armed && ++calls == clock) {
+              armed = false;
+              owner.forgetHistoryAsksForTesting();
+            }
+          });
+          owner = alice;
+          final peer = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          alice.forgetHistoryAsksForTesting();
+          final before = alice.historyAsksForTesting;
+          armed = true;
+          alice.importHistoryPageForTesting(peer, {
+            'chat': 'saved', 'messages': [], 'more': true,
+            'cursor': {'at': '2026-01-02T00:00:00Z', 'id': 'skipped'},
+          });
+          expect(armed, isFalse);
+          expect(alice.historyAsksForTesting, before);
+        });
+      }
+
+      test('history continuation preserves the direct raw cap across replays', () async {
+        final (alice, bob, phone, _, _, advance) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final chat = bob.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        alice.forgetHistoryAsksForTesting();
+        final row = jsonEncode(ChatMessage(
+          id: 'existing', conversationId: 'conv', senderDeviceId: chat,
+          recipientDeviceId: alice.identity!.deviceId, body: 'already imported',
+          outbound: false, state: DeliveryState.delivered,
+          createdAt: DateTime.now().toUtc()).toJson());
+        void page(String id, int count) {
+          alice.importHistoryPageForTesting(peer, {
+            'chat': chat, 'messages': List.filled(count, row), 'more': true,
+            'cursor': {'at': '2026-01-02T00:00:00Z', 'id': id},
+          });
+        }
+        final asks = alice.historyAsksForTesting;
+        page('b', 1);
+        for (var i = 0; i < 9; i++) {
+          page('b', 50);
+        }
+        expect(alice.historyAsksForTesting, asks + 1);
+        advance(MessengerController.historyAskTimeout);
+        alice.expireHistoryAsksForTesting(peer);
+        expect(alice.historyAsksForTesting, asks + 2);
+        page('a', 1);
+        expect(alice.historyAsksForTesting, asks + 3);
+        page('a', 48);
+        advance(MessengerController.historyAskTimeout);
+        alice.expireHistoryAsksForTesting(peer);
+        expect(alice.historyAsksForTesting, asks + 3);
+        expect(alice.messagesFor(chat).where((m) => m.id == 'existing'), hasLength(1));
+      });
+
+      test('history continuation preserves a useful row and legacy no-cursor completion', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final peer = phone.identity!.deviceId;
+        final chat = bob.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        alice.forgetHistoryAsksForTesting();
+        final asks = alice.historyAsksForTesting;
+        final row = jsonEncode(ChatMessage(
+          id: 'legacy-row', conversationId: 'conv', senderDeviceId: chat,
+          recipientDeviceId: alice.identity!.deviceId, body: 'legacy', outbound: false,
+          state: DeliveryState.delivered, createdAt: DateTime.now().toUtc()).toJson());
+        expect(alice.importHistoryPageForTesting(peer, {
+          'chat': chat, 'messages': [row], 'more': true,
+        }), isTrue);
+        expect(alice.historyAsksForTesting, asks);
+        expect(alice.messagesFor(chat).where((m) => m.id == 'legacy-row'), hasLength(1));
+      });
+
       test('ordinary history retry preserves another linked peer', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
         final tablet = await _createController(

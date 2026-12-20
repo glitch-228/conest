@@ -42545,7 +42545,15 @@ class MessengerController extends ChangeNotifier {
       _historyAskedAt[deviceId]?.remove(chat);
       return;
     }
-    (_historyAskedAt[deviceId] ??= {})[chat] = (_now(), cursor, tries);
+    final asks = _historyAsked[deviceId];
+    final now = _now();
+    if (cursor != null && !chat.startsWith('group:') &&
+        (_historyInactive || asks == null || !asks.contains(chat) ||
+            !identical(asks, _historyAsked[deviceId]) ||
+            !_ownSyncAllowsHistory(chat))) {
+      return;
+    }
+    (_historyAskedAt[deviceId] ??= {})[chat] = (now, cursor, tries);
     historyAsksForTesting++;
     _historyTimers[deviceId] ??= Timer(
       historyAskTimeout,
@@ -42825,8 +42833,8 @@ class MessengerController extends ChangeNotifier {
         !asked.contains(chat)) {
       return false;
     }
-    final held = _historyMessages(chat);
     final historyOwner = _contactApprovalOwner;
+    final held = _historyMessages(chat);
     if (held == null) {
       _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
@@ -42880,9 +42888,11 @@ class MessengerController extends ChangeNotifier {
     }
     // Descriptor validation can consult external state. Recheck the current
     // preference after parsing the entire page, immediately before admission.
-    if (imported.isNotEmpty && !chat.startsWith('group:')) {
-      final admissionTime = _now().toUtc();
-      final currentHeld = _historyMessages(chat);
+    if (!chat.startsWith('group:')) {
+      // Even an empty page can change the pending request or ask again.
+      // No rows means no current history scan is needed for an append.
+      final admissionTime = imported.isEmpty ? now : _now().toUtc();
+      final currentHeld = imported.isEmpty ? held : _historyMessages(chat);
       final current = identity;
       if (_historyInactive || historyOwner == null ||
           !identical(historyOwner, _contactApprovalOwner) || current == null ||
@@ -42920,18 +42930,28 @@ class MessengerController extends ChangeNotifier {
     _historyTaken[chat] = taken;
     final limit = chat == 'saved' ? _historyMaxSaved : _historyMaxPerChat;
     final cursor = event['cursor'];
+    // The existing raw lifetime cap still wins, including for duplicate rows.
     if (event['more'] == true && cursor is Map && taken < limit) {
-      final previous = _historyAskedAt[sender.deviceId]?[chat]?.$2;
-      if (!_sameHistoryCursor(previous, cursor)) {
-        _cancelHistoryWait(sender.deviceId, chat);
+      final active = _historyAskedAt[sender.deviceId]?[chat];
+      final previous = active?.$2;
+      final next = chat.startsWith('group:')
+          ? cursor
+          : _olderHistoryCursor(cursor, previous);
+      if (next != null) {
+        if (!_sameHistoryCursor(previous, next)) {
+          _cancelHistoryWait(sender.deviceId, chat);
+        }
+        _askHistory(sender.deviceId, chat, cursor: next);
+        return imported.isNotEmpty;
       }
-      _askHistory(sender.deviceId, chat, cursor: cursor);
-    } else {
-      _cancelHistoryWait(sender.deviceId, chat);
-      asked.remove(chat);
-      _historyAskedAt[sender.deviceId]?.remove(chat);
-      _pumpHistory(sender.deviceId);
+      // A stale page does not finish a newer request or reset its timeout.
+      // After restart there may be no real request to keep alive.
+      if (active != null) return imported.isNotEmpty;
     }
+    _cancelHistoryWait(sender.deviceId, chat);
+    asked.remove(chat);
+    _historyAskedAt[sender.deviceId]?.remove(chat);
+    _pumpHistory(sender.deviceId);
     return imported.isNotEmpty;
   }
 
