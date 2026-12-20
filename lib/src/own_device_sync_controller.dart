@@ -458,6 +458,80 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
+  // A metadata envelope is indivisible. Hold only a recognized single
+  // category. Mixed, group and legacy requests keep their existing behavior.
+  // This is a refusal check only: ID shape never grants access.
+  static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
+  static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
+
+  bool Function()? _historyMetadataGuard(Map<String, dynamic> event) {
+    final type = event['type'];
+    if (type != 'digest' && type != 'history_req') return null;
+    final owner = identity?.deviceId;
+    if (owner == null || event.length != 2) return null;
+    final chats = event['chats'];
+    SyncCategory? category;
+    bool admit(Object? id) {
+      if (id is! String || id.length > 170) return false;
+      final saved = id == 'saved' || id == owner;
+      if (!saved && (id.length != 24 || !_directHistoryId.hasMatch(id))) {
+        return false;
+      }
+      final next = saved ? SyncCategory.saved : SyncCategory.messages;
+      category ??= next;
+      return category == next;
+    }
+
+    if (type == 'digest') {
+      if (chats is! Map ||
+          chats.isEmpty ||
+          chats.length > MessengerController._maxHistoryChats) {
+        return null;
+      }
+      for (final entry in chats.entries) {
+        final digest = ChatDigest.fromJson(entry.value);
+        if (digest == null ||
+            digest.count < 1 ||
+            digest.count > 200 ||
+            !_digestHash.hasMatch(digest.hash) ||
+            !admit(entry.key)) {
+          return null;
+        }
+      }
+    } else {
+      // Up to eight waits resume together. An ordinary ask has one chat.
+      if (chats is! List || chats.isEmpty || chats.length > 8) return null;
+      final seen = <String>{};
+      for (final request in chats) {
+        if (request is! Map || !admit(request['chat'])) return null;
+        if (!seen.add(request['chat'] as String)) return null;
+        if (request.length == 1) continue;
+        final cursor = request['cursor'];
+        if (request.length != 2 || cursor is! Map) return null;
+        final at = cursor['at'];
+        final id = cursor['id'];
+        if (at is! String ||
+            at.length > 64 ||
+            DateTime.tryParse(at) == null ||
+            cursor.length != (id == null ? 1 : 2) ||
+            (id != null && (id is! String || id.length > 160))) {
+          return null;
+        }
+      }
+    }
+    final choice = category!;
+    final profile = _contactApprovalOwner;
+    return () {
+      final current = identity;
+      return !_disposed &&
+          profile != null &&
+          identical(profile, _contactApprovalOwner) &&
+          current != null &&
+          current.deviceId == owner &&
+          current.connectivity.ownDeviceSync.allows(choice);
+    };
+  }
+
   // The queued cursor is an output cursor. It cannot safely be used to
   // regenerate the page. Hold a stale page for normal expiry instead.
   bool Function()? _queuedHistoryGuard(
