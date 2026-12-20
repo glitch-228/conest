@@ -5594,6 +5594,157 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final change in [
+        'same owner', 'replacement', 'switched back', 'reset', 'held revoke',
+      ]) {
+        test('early receipt follows local owner through $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, bob, phone, _, _, _) = await linkedPair(aliceVault: vault);
+          final receiver = alice.identity!.deviceId;
+          final sender = phone.identity!.deviceId;
+          final chat = bob.identity!.deviceId;
+          final contact = alice.contacts.singleWhere((c) => c.deviceId == chat);
+          final replacement = _MemoryVaultStore();
+          final (other, _, sibling, network, relay, _) = await linkedPair(aliceVault: replacement);
+          await other.flushPendingChanges();
+          final next = replacement._snapshot.copyWith(
+            contacts: [...replacement._snapshot.contacts, contact],
+          ).toJson();
+          await alice.flushPendingChanges();
+          final original = vault._snapshot.toJson();
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          if (change == 'held revoke') {
+            alice.afterOwnSyncDecryptionForTesting = (type) async {
+              if (type != 'state') return;
+              alice.afterOwnSyncDecryptionForTesting = null;
+              entered.complete();
+              await release.future;
+            };
+          }
+          final pending = phone.sendAccountSyncBatchForTesting(receiver, [
+            for (final state in ['read', 'delivered'])
+              {'type': 'state', 'chat': chat, 'id': 'early-$state', 'state': state},
+            {'type': 'reach', 'heard': {'state-done': 1}},
+          ]);
+          if (change == 'held revoke') {
+            try {
+              await entered.future.timeout(const Duration(seconds: 5));
+              await alice.revokeAccountDevice(sender);
+              expect(alice.accountDevices!.deviceFor(sender), isNull);
+              vault._snapshot = VaultSnapshot.fromJson(original);
+              await alice.initialize();
+            } finally {
+              release.complete();
+            }
+          }
+          await pending;
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(sender)?['state-done'] == 1;
+          }, reason: 'initial receipt bundle not processed');
+          if (change == 'reset') await alice.resetIdentity();
+          if (change == 'replacement' || change == 'switched back') {
+            vault._snapshot = VaultSnapshot.fromJson(next);
+            await alice.initialize();
+            expect(alice.identity!.deviceId, other.identity!.deviceId);
+          }
+          if (change != 'replacement' && change != 'held revoke') {
+            vault._snapshot = VaultSnapshot.fromJson(original);
+            await alice.initialize();
+            expect(alice.identity!.deviceId, receiver);
+          }
+          final events = [
+            for (final state in ['read', 'delivered', 'fresh'])
+              {'type': 'sent', 'chat': chat, 'id': 'early-$state', 'payload': state},
+            {'type': 'state', 'chat': chat, 'id': 'early-fresh', 'state': 'delivered'},
+          ];
+          if (change == 'replacement') {
+            final before = relay.storedEnvelopes.length;
+            network.blockedPairs.add((
+              sibling.identity!.irohEndpointId!,
+              other.identity!.irohEndpointId!,
+            ));
+            await sibling.sendAccountSyncBatchForTesting(other.identity!.deviceId, events);
+            final copy = relay.storedEnvelopes.skip(before).firstWhere((e) =>
+                e.kind == 'account_sync' && e.senderDeviceId == sibling.identity!.deviceId);
+            await alice.processEnvelopesForTesting([copy], failOnProcessingError: true);
+          } else {
+            await phone.sendAccountSyncBatchForTesting(receiver, events);
+          }
+          DeliveryState? status(String suffix) => alice.messagesFor(chat)
+              .where((m) => m.id == 'early-$suffix').firstOrNull?.state;
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return status('fresh') == DeliveryState.delivered;
+          }, reason: 'new owner could not accept fresh state');
+          expect((status('read'), status('delivered')), change == 'same owner'
+              ? (DeliveryState.read, DeliveryState.delivered)
+              : (DeliveryState.relayed, DeliveryState.relayed));
+        });
+      }
+
+      for (final revoke in [false, true]) {
+        test('early receipt across file preparation revoke=$revoke', () async {
+          final root = await Directory.systemTemp.createTemp('early-state-');
+          addTearDown(() => root.delete(recursive: true));
+          Future<void> Function()? interrupt;
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceAttachmentRoot: () async => root,
+            aliceStorageCapacity: (_) async {
+              final action = interrupt;
+              interrupt = null;
+              await action?.call();
+              return const StorageCapacity(
+                freeBytes: 100 * 1024 * 1024 * 1024,
+                totalBytes: 200 * 1024 * 1024 * 1024,
+              );
+            },
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final chat = bob.identity!.deviceId;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final file = AttachmentDescriptor(
+            id: 'early-file',
+            fileName: 'test.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 3,
+            chunkSize: 128 * 1024,
+            chunkCount: 1,
+            chunkHashes: const [],
+            fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+            encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+            noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+            createdAt: DateTime.now().toUtc(),
+          );
+          var waited = false;
+          interrupt = () async {
+            if (revoke) await alice.revokeAccountDevice(peer);
+            waited = true;
+          };
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {'type': 'state', 'chat': chat, 'id': 'early-file-row', 'state': 'read'},
+            {
+              'type': 'sent', 'chat': chat, 'id': 'early-file-row', 'payload': 'file',
+              'attachment': {'descriptor': file.toJson()},
+            },
+            {'type': 'reach', 'heard': {'early-file-done': 1}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['early-file-done'] == 1;
+          }, reason: 'control after file not processed');
+          expect(waited, isTrue);
+          final row = alice.messagesFor(chat).singleWhere((m) => m.id == 'early-file-row');
+          expect(row.state, revoke ? DeliveryState.relayed : DeliveryState.read);
+        });
+      }
+
       test('one that reached every device is not passed on', () async {
         final (alice, bob, phone, _, _, _) = await linkedPair();
         final bobId = bob.identity!.deviceId;
