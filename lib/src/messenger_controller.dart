@@ -872,6 +872,7 @@ class MessengerController extends ChangeNotifier {
     }
     final wasActive = conestActive;
     _snapshot = _snapshot.copyWith(appMode: mode);
+    if (wasActive != conestActive) _listenerIntent = Object();
     await _persist('App mode: ${mode.name}.');
     _syncXmppChats();
     _syncTelegramClient();
@@ -1051,6 +1052,11 @@ class MessengerController extends ChangeNotifier {
   /// between contacts doesn't lose the staged items.
   final Map<String, List<StagedAttachment>> _stagedAttachments = {};
   VaultSnapshot _snapshot = VaultSnapshot.empty();
+  // Reset awaits service shutdown while the old identity is still visible.
+  // Retire relay work synchronously and never reuse a prior profile's token.
+  Object? _relayOwner;
+  Object _listenerIntent = Object();
+  Object? _portPreference;
   GroupCallService? _groupCallService;
   StreamSubscription<void>? _groupCallChanges;
   Future<void>? _groupCallTeardown;
@@ -5159,6 +5165,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> initialize() async {
     try {
       _snapshot = await _vaultStore.load();
+      _relayOwner = identity == null ? null : Object();
       _loadGroupAccountState();
       _networkHistory = NetworkHistory.fromJson(_snapshot.networkHistory);
       _loadReportedLinks();
@@ -12297,6 +12304,9 @@ class MessengerController extends ChangeNotifier {
         !prefs.sharesOwnDeviceSettings) {
       _withdrawQueuedSettings();
     }
+    if (me.connectivity.lanEnabled != prefs.lanEnabled) {
+      _listenerIntent = Object();
+    }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
     _cancelHistoryWaits(disallowedOnly: true);
     _refreshOwnInboundPolicy();
@@ -12533,11 +12543,30 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Relay port must be between 1 and 65535.');
     }
     final me = _requireIdentity();
+    final owner = _relayOwner;
+    if (_disposed || owner == null) return;
+    final intent = _listenerIntent = Object();
+    _portPreference = intent;
+    bool currentPreference() =>
+        !_disposed &&
+        identical(owner, _relayOwner) &&
+        identical(intent, _portPreference) &&
+        identity?.deviceId == me.deviceId &&
+        identity?.accountId == me.accountId;
     _snapshot = _snapshot.copyWith(identity: me.copyWith(localRelayPort: port));
     await _ensureLocalRelayRunning();
-    await _announcePairingAvailabilityIfNeeded();
+    if (!currentPreference()) return;
+    if (identical(intent, _listenerIntent)) {
+      await _announcePairingAvailabilityIfNeeded();
+    }
+    if (!currentPreference()) return;
+    if (!identical(intent, _listenerIntent)) {
+      // A cold stop retires the listener, not this user's port preference.
+      if (identity?.localRelayPort == port) await _saveSnapshotSilently();
+      return;
+    }
     _markRuntimeActivity();
-    await _persist('Local relay port updated to $port.');
+    await _persist('Local relay port updated to ${identity!.localRelayPort}.');
   }
 
   Future<void> addRelay({required String host, required int port}) async {
@@ -12575,6 +12604,7 @@ class MessengerController extends ChangeNotifier {
     final link = RelayLink.tryParse(text);
     if (link == null) throw ArgumentError('Not a Conest relay link.');
     final me = _requireIdentity();
+    final owner = _relayOwner;
     final key = link.identityKeyBase64;
     final hidden = link.hiddenAddress == null
         ? null
@@ -12586,7 +12616,10 @@ class MessengerController extends ChangeNotifier {
 
     bool compatible(String? pin) => pin == null || pin == key;
     void requireCurrent() {
-      if (_disposed || !identical(identity, me)) {
+      if (_disposed ||
+          owner == null ||
+          !identical(owner, _relayOwner) ||
+          !identical(identity, me)) {
         throw StateError('Relay settings changed. Open the link again.');
       }
       if (!compatible(_snapshot.pinnedRelayIdentityKeys[link.relayId]) ||
@@ -12662,6 +12695,7 @@ class MessengerController extends ChangeNotifier {
       );
     }
     await _announcePairingAvailabilityIfNeeded();
+    if (_disposed || !identical(owner, _relayOwner)) return;
     _markRuntimeActivity();
     await _persist(
       'Relay ${link.host}:${link.port} added for ${_protocolSummary(routes)}.',
@@ -13053,6 +13087,8 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    _relayOwner = null;
+    _portPreference = null;
     _ownAttachmentPreparations.clear();
     _debugFileTimings.clear();
     envelopeStageTimings.clear();
@@ -13270,6 +13306,7 @@ class MessengerController extends ChangeNotifier {
         : created.copyWith(
             connectivity: created.connectivity.copyWith(energyBudget: power),
           );
+    _relayOwner = Object();
     _snapshot = _snapshot.copyWith(identity: withPower, userModeChosen: false);
     // A new device has told nobody anything yet; every later exchange
     // carries the current list.
@@ -21215,14 +21252,24 @@ class MessengerController extends ChangeNotifier {
 
   Future<void> _ensureLocalRelayRunning() async {
     final me = _snapshot.identity;
-    if (me == null || !conestActive) {
-      return;
+    final owner = _relayOwner;
+    final intent = _listenerIntent;
+    if (me == null || owner == null) return;
+    bool wanted() {
+      final current = identity;
+      return !_disposed &&
+          identical(owner, _relayOwner) &&
+          identical(intent, _listenerIntent) &&
+          current != null &&
+          current.deviceId == me.deviceId &&
+          current.accountId == me.accountId &&
+          current.localRelayPort == me.localRelayPort &&
+          current.connectivity.lanEnabled &&
+          conestActive &&
+          !_cold.isCold(TransportKind.lan.name);
     }
-    // Cold mode keeps the LAN node stopped until it wakes it.
-    if (_cold.isCold(TransportKind.lan.name)) return;
-    if (!me.connectivity.lanEnabled) {
-      return;
-    }
+
+    if (!wanted()) return;
     if (_localRelayNode.isRunning &&
         _localRelayNode.port == me.localRelayPort) {
       return;
@@ -21230,6 +21277,7 @@ class MessengerController extends ChangeNotifier {
     try {
       await _localRelayNode.start(me.localRelayPort);
     } catch (error) {
+      if (!wanted()) return;
       appendDebugLog(
         'Local relay node could not start on port ${me.localRelayPort}: '
         '$error',
@@ -21237,7 +21285,8 @@ class MessengerController extends ChangeNotifier {
       // Another app holds the port (often a second Conest on this computer).
       // Contacts would send LAN traffic to that app: a free port nearby is
       // taken instead, kept, and advertised like any port change.
-      final moved = await _startLocalRelayNearby(me.localRelayPort);
+      final moved = await _startLocalRelayNearby(me.localRelayPort, wanted);
+      if (!wanted()) return;
       final current = _snapshot.identity;
       if (moved != null && current != null) {
         _snapshot = _snapshot.copyWith(
@@ -21262,8 +21311,9 @@ class MessengerController extends ChangeNotifier {
 
   /// Starts the local relay node on the first free port after [taken] (20
   /// at most); its port, or null.
-  Future<int?> _startLocalRelayNearby(int taken) async {
+  Future<int?> _startLocalRelayNearby(int taken, bool Function() wanted) async {
     for (var port = taken + 1; port <= taken + 20 && port <= 65535; port++) {
+      if (!wanted()) return null;
       try {
         await _localRelayNode.start(port);
         return port;
@@ -31972,6 +32022,7 @@ class MessengerController extends ChangeNotifier {
         ColdHandle(
           id: TransportKind.lan.name,
           stop: () async {
+            _listenerIntent = Object();
             await _stopPairingBeacon();
             await _localRelayNode.stop();
             await _lanDirectChannel?.stop();
@@ -45262,6 +45313,8 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _relayOwner = null;
+    _portPreference = null;
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
