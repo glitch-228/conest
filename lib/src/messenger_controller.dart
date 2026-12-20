@@ -29959,6 +29959,7 @@ class MessengerController extends ChangeNotifier {
     RelayEnvelope envelope,
     int settingsEpoch, {
     bool allowPausedRefusal = false,
+    _DeferredReply? deferred,
     bool Function()? historyCurrent,
   }) async {
     _pausedSavedIntents?[entry] = null;
@@ -30009,6 +30010,9 @@ class MessengerController extends ChangeNotifier {
       // Withdrawal can race completion even after the last byte went out.
       if (_sendingSync.contains(entry) && !withdrawn()) {
         _rememberAcceptedControl(entry);
+        if (deferred != null && _deferredCurrent(contact.deviceId, deferred)) {
+          deferred.accepted = true;
+        }
       }
     } finally {
       _sendingSync.remove(entry);
@@ -30143,6 +30147,7 @@ class MessengerController extends ChangeNotifier {
     required QueuedEnvelopePayload payload,
     required PendingAckKind kind,
     bool syncSent = false,
+    _DeferredReply? deferred,
   }) async {
     assert(
       kind.carriesEnvelope,
@@ -30217,6 +30222,7 @@ class MessengerController extends ChangeNotifier {
           envelope,
           settingsEpoch,
           allowPausedRefusal: _liveSyncHeld,
+          deferred: deferred,
         );
       } else {
         await _deliverToContact(
@@ -40957,6 +40963,7 @@ class MessengerController extends ChangeNotifier {
   void _syncToOwnDevices(
     Map<String, Object?> event, {
     ChatMessage? pausedNote,
+    _DeferredReply? deferred,
     String? only,
     bool Function(ContactRecord device)? to,
   }) {
@@ -41084,6 +41091,7 @@ class MessengerController extends ChangeNotifier {
           payload: payload,
           kind: PendingAckKind.accountSync,
           syncSent: event['type'] == 'sent',
+          deferred: deferred,
         ).catchError((Object _) {}),
       );
     }
@@ -42426,6 +42434,7 @@ class MessengerController extends ChangeNotifier {
   final Map<String, Map<String, (DateTime, Object?, int)>> _historyAskedAt = {};
   final Map<String, Timer> _historyTimers = {};
   final Map<(String, String), Timer> _historyWaits = {};
+  final Map<String, _DeferredReply> _deferredReplies = {};
 
   @visibleForTesting
   int get pendingHistoryWaitsForTesting => _historyWaits.length;
@@ -42565,6 +42574,7 @@ class MessengerController extends ChangeNotifier {
       _historyAskedAt[deviceId]?.remove(chat);
       return;
     }
+    _deferredReplies.remove(deviceId);
     final asks = _historyAsked[deviceId];
     final now = _now();
     if (_historyInactive || asks == null || !asks.contains(chat) ||
@@ -42846,16 +42856,29 @@ class MessengerController extends ChangeNotifier {
       _historyQueue[sender.deviceId] = [];
     }
     final asked = _historyAsked[sender.deviceId];
-    if (me == null ||
-        chat is! String ||
-        raw is! List ||
-        asked == null ||
-        !asked.contains(chat)) {
+    if (me == null || chat is! String || raw is! List || asked == null) {
       return false;
+    }
+    _DeferredReply? deferred;
+    if (!asked.contains(chat)) {
+      deferred = _deferredReplies[sender.deviceId];
+      final limit = chat == 'saved' ? _historyMaxSaved : _historyMaxPerChat;
+      if (deferred == null || !deferred.accepted || deferred.chat != chat) {
+        return false;
+      }
+      // The first matching page uses this permission even if empty or invalid.
+      // No later page can reuse it while the initial one is being parsed.
+      deferred.accepted = false;
+      if (event['more'] != false || raw.isEmpty || raw.length > historyPageMessages ||
+          (_historyTaken[chat] ?? 0) + raw.length > limit ||
+          !_deferredCurrent(sender.deviceId, deferred)) {
+        return false;
+      }
     }
     final historyOwner = _contactApprovalOwner;
     final held = _historyMessages(chat);
     if (held == null) {
+      if (deferred != null) return false;
       _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
       _historyAskedAt[sender.deviceId]?.remove(chat);
@@ -42866,7 +42889,11 @@ class MessengerController extends ChangeNotifier {
     final now = _now().toUtc();
     var participants = _DirectHistoryParticipants(this, chat);
     final imported = <ChatMessage>[];
+    var remaining = _historyPageChars;
     for (final item in raw.take(historyPageMessages * 2)) {
+      if (deferred != null && (item is! String || (remaining -= item.length) < 0)) {
+        return false;
+      }
       if (item is! String || item.length > _historyPageChars) continue;
       final ChatMessage message;
       try {
@@ -42878,7 +42905,12 @@ class MessengerController extends ChangeNotifier {
         }
         message = ChatMessage.fromJson(json, forSync: true);
       } catch (_) {
+        if (deferred != null) return false;
         continue;
+      }
+      if (deferred != null && (message.attachment != null || message.poll != null ||
+          message.groupFile != null || message.deleted)) {
+        return false;
       }
       if (known.contains(message.id) ||
           !_historyMessageFits(chat, message, participants)) {
@@ -42919,7 +42951,9 @@ class MessengerController extends ChangeNotifier {
           !identical(historyOwner, _contactApprovalOwner) || current == null ||
           current.deviceId != me.deviceId || current.accountId != me.accountId ||
           current.accountKeyPublicBase64 != me.accountKeyPublicBase64 ||
-          !identical(_historyAsked[sender.deviceId], asked) || !asked.contains(chat) ||
+          !identical(_historyAsked[sender.deviceId], asked) ||
+          (deferred == null ? !asked.contains(chat) :
+              !_deferredCurrent(sender.deviceId, deferred)) ||
           !identical(currentHeld, held)) {
         return false;
       }
@@ -42927,6 +42961,7 @@ class MessengerController extends ChangeNotifier {
         (message) => !_withinLocalHistoryWindow(chat, message, admissionTime),
       );
     }
+    if (deferred != null) _deferredReplies.remove(sender.deviceId);
     final appended = _appendDirectHistoryBatch(chat, me, held, imported);
     for (final message in appended ? const <ChatMessage>[] : imported) {
       if (chat.startsWith('group:')) {
@@ -42949,6 +42984,7 @@ class MessengerController extends ChangeNotifier {
     _markHistoryRead(chat, imported);
     final taken = (_historyTaken[chat] ?? 0) + raw.length;
     _historyTaken[chat] = taken;
+    if (deferred != null) return imported.isNotEmpty;
     final limit = chat == 'saved' ? _historyMaxSaved : _historyMaxPerChat;
     final cursor = event['cursor'];
     // The existing raw lifetime cap still wins, including for duplicate rows.

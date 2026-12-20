@@ -52,6 +52,13 @@ extension OwnDeviceSyncController on MessengerController {
   }
 
   void _cancelHistoryWaits({String? deviceId, bool disallowedOnly = false}) {
+    // A settings change conservatively retires these short-lived permissions,
+    // even if the category is enabled again before any response arrives.
+    if (deviceId == null) {
+      _deferredReplies.clear();
+    } else {
+      _deferredReplies.remove(deviceId);
+    }
     if (_historyWaits.isEmpty) return;
     final removed = <Timer>{};
     _historyWaits.removeWhere((key, timer) {
@@ -100,6 +107,26 @@ extension OwnDeviceSyncController on MessengerController {
         id == second['id'];
   }
 
+  // Some waits outlast every ordinary retry. Retain at most one temporary
+  // permission per idle peer for its existing, single, first-page request.
+  // Legacy peers do not echo a request identity. Never persist or infer this
+  // permission from a matching page, an enqueued envelope, or a retry.
+  bool _deferredCurrent(String peer, _DeferredReply reply) {
+    final snapshot = _snapshot;
+    final age = _now().difference(reply.start);
+    final owner = _historyOwner(peer);
+    final allowed = _historySyncPermission.allowed;
+    return identical(snapshot, _snapshot) && allowed && !_historyInactive && conestActive &&
+        owner == reply.owner && identical(_contactApprovalOwner, reply.profile) &&
+        identical(_deferredReplies[peer], reply) &&
+        identical(_historyAsked[peer], reply.asks) && reply.asks.isEmpty &&
+        _historyQueue[peer]?.isEmpty == true &&
+        _ownSyncAllowsHistory(reply.chat) &&
+        (reply.chat == 'saved' ||
+            identical(_contactByDeviceId(reply.chat), reply.contact)) &&
+        !age.isNegative && age < reply.ttl && reply.clock.elapsed < reply.ttl;
+  }
+
   /// A wait may outlive all three ordinary tries. Timeout alone must not
   /// retire it. A completed page, cursor change or fresh run does.
   void _historyWait(ContactRecord sender, Map<String, dynamic> event) {
@@ -142,6 +169,11 @@ extension OwnDeviceSyncController on MessengerController {
         owner.signing != sender.signingPublicKeyBase64) {
       return;
     }
+    final profile = _contactApprovalOwner;
+    final single = requests.length == 1 && requests.values.single['cursor'] == null
+        ? requests.keys.single : null;
+    final contact = single == null || single == 'saved' || single.startsWith('group:')
+        ? null : _contactByDeviceId(single);
     late final Timer timer;
     timer = (historyWaitTimerForTesting ?? Timer.new)(
       Duration(seconds: seconds.clamp(10, 3600)),
@@ -156,8 +188,21 @@ extension OwnDeviceSyncController on MessengerController {
           }
         }
         if (due.isEmpty || _historyOwner(peer) != owner) return;
+        _DeferredReply? reply;
+        if (single != null && profile != null && (single == 'saved' || contact != null) &&
+            asked.isEmpty && _historyQueue[peer]?.isEmpty == true &&
+            _deferredReplies.length < maxAccountDevices && !_liveSyncHeld &&
+            _historySyncPermission.allowed) {
+          final start = _now();
+          if (identical(_historyAsked[peer], asked) &&
+              identical(profile, _contactApprovalOwner) && !_historyInactive) {
+            reply = _DeferredReply(single, owner, profile, contact, asked, start);
+            _deferredReplies[peer] = reply;
+          }
+        }
         // The existing sync queue retains requests during a pause.
-        _syncToOwnDevices({'type': 'history_req', 'chats': due}, only: peer);
+        _syncToOwnDevices({'type': 'history_req', 'chats': due}, only: peer,
+            deferred: reply);
       },
     );
     for (final chat in requests.keys) {
@@ -1139,6 +1184,19 @@ class _DirectHistoryParticipants {
       owner._snapshot.contacts.any(
         (d) => d.accountAnchorDeviceId == chat && d.deviceId == id,
       );
+}
+
+class _DeferredReply {
+  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks, this.start);
+  final String chat;
+  final _HistoryOwner owner;
+  final Object profile;
+  final ContactRecord? contact;
+  final Set<String> asks;
+  final DateTime start;
+  final Duration ttl = MessengerController.historyAskTimeout;
+  final Stopwatch clock = Stopwatch()..start();
+  bool accepted = false;
 }
 
 // A distinct lifetime even when a restored certificate has the same keys.
