@@ -449,6 +449,27 @@ void registerMessengerControllerShard11() {
       await tester.pump(const Duration(seconds: 1));
     });
 
+    test('contact tier policy survives controller restart', () async {
+      final relay = _FakeRelayClient();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(relayClient: relay, displayName: 'Alice', vaultStore: vault);
+      final bob = await _createController(relayClient: relay, displayName: 'Bob');
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final original = alice.contacts.single;
+      await alice.updateContactRoutingPreferences(original.deviceId, original.routing.copyWith(
+        transportPolicies: {...original.routing.transportPolicies, TransportKind.lan: TransportPolicy.preferred},
+      ));
+      alice.dispose();
+      await vault.closeGroupHistory();
+      final restored = await _createController(relayClient: relay, displayName: 'ignored',
+        vaultStore: vault, createIdentity: false);
+      addTearDown(restored.dispose);
+      expect(restored.contacts.single.routing.policyFor(TransportKind.lan), TransportPolicy.preferred);
+      expect(restored.contacts.single.routing.policyFor(TransportKind.optical), TransportPolicy.askBeforeUse);
+      expect(restored.contacts.single.routing.policyFor(TransportKind.localSend), TransportPolicy.disabled);
+    });
+
     testWidgets('simple mode shows only personal settings until asked', (
       tester,
     ) async {
