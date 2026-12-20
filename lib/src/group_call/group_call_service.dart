@@ -504,20 +504,29 @@ class GroupCallService {
     final room = active;
     final admission = room?.admission;
     return _serial(() async {
-      if (_disposed ||
-          room == null ||
-          !identical(room, active) ||
-          admission == null ||
-          room.admission != admission ||
-          !room.joined ||
-          room.leaving ||
-          room.ended) {
+      if (room == null || admission == null) {
         throw StateError('No joined call to move.');
       }
+      void requireCurrent() {
+        if (_disposed ||
+            !identical(room, active) ||
+            room.admission != admission ||
+            !room.joined ||
+            room.leaving ||
+            room.ended) {
+          throw StateError('No joined call to move.');
+        }
+      }
+
+      requireCurrent();
       await media.close();
+      requireCurrent();
       await media.open(room.groupId).timeout(const Duration(seconds: 10));
+      requireCurrent();
       await media.setNoiseSuppression(noiseSuppressionEnabled);
+      requireCurrent();
       await media.setMuted(room.microphoneMuted);
+      requireCurrent();
       _syncMedia(room, const []);
     });
   }
@@ -1064,25 +1073,37 @@ class GroupCallService {
     }
   }
 
+  Future<void> _muteForLeave() async {
+    try {
+      await media.setMuted(true);
+    } catch (_) {
+      // A removed device can no longer be muted. The room already blocks
+      // outgoing audio and we still need to close the media engine.
+    }
+  }
+
   Future<void> leave() {
     final requested = active;
     if (requested != null) {
       requested.leaving = true;
       requested.muted = true;
       requested.holdingToTalk = false;
-      unawaited(media.setMuted(true).catchError((Object _) {}));
+      unawaited(_muteForLeave());
       _notify();
     }
     return _serial(() async {
       final room = requested;
-      if (room == null || room.ended) return;
+      if (room == null || room.ended || !identical(active, room)) return;
       room.muted = true;
-      await media.setMuted(true);
-      await _fanout(room, 'leave', {'epoch': room.epoch});
+      await _muteForLeave();
       final remaining = room.participants
           .where((p) => p.deviceId != localDeviceId)
           .toList();
-      await _finish(room, terminal: remaining.isEmpty);
+      try {
+        await _fanout(room, 'leave', {'epoch': room.epoch});
+      } finally {
+        await _finish(room, terminal: remaining.isEmpty);
+      }
       if (remaining.isNotEmpty) {
         final coordinator = room.coordinator == localDeviceId
             ? (remaining.map((p) => p.deviceId).toList()..sort()).first
