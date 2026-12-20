@@ -1069,57 +1069,90 @@ class UpdateService extends ChangeNotifier {
       manifestAsset.downloadUri,
       maxBytes: _maxManifestBytes,
     );
-    final signatureText = utf8.decode(
-      await _downloadBytes(
-        signatureAsset.downloadUri,
-        maxBytes: _maxManifestSignatureBytes,
-      ),
+    final signatureBytes = await _downloadBytes(
+      signatureAsset.downloadUri,
+      maxBytes: _maxManifestSignatureBytes,
     );
+    return verifyReleaseManifestBytes(
+      manifestBytes: manifestBytes,
+      signatureBytes: signatureBytes,
+      expectedTag: release.tagName,
+      expectedLine: line,
+    );
+  }
+
+  /// Verifies local release metadata using this updater's configured trust
+  /// root. [expectedTag] and [expectedLine] must come from the trusted release
+  /// selection, not from the unverified manifest itself. This does not verify
+  /// an installer or authorize sharing it.
+  Future<ReleaseManifest> verifyReleaseManifestBytes({
+    required List<int> manifestBytes,
+    required List<int> signatureBytes,
+    required String expectedTag,
+    required ReleaseLine expectedLine,
+  }) async {
+    final publicKeyText = _releaseManifestPublicKeyBase64.trim();
+    if (publicKeyText.isEmpty) {
+      throw StateError(
+        'No release manifest public key is configured for update verification.',
+      );
+    }
+    if (manifestBytes.length > _maxManifestBytes ||
+        signatureBytes.length > _maxManifestSignatureBytes) {
+      throw StateError('Release trust metadata exceeds the allowed size.');
+    }
+    if (manifestBytes.any((byte) => byte < 0 || byte > 255) ||
+        signatureBytes.any((byte) => byte < 0 || byte > 255)) {
+      throw const FormatException('Release trust metadata is not byte data.');
+    }
+    final manifestCopy = Uint8List.fromList(manifestBytes).asUnmodifiableView();
+    final signatureCopy = Uint8List.fromList(signatureBytes).asUnmodifiableView();
+    final signatureText = utf8.decode(signatureCopy);
     final publicKeyBytes = _decodeBase64Flexible(publicKeyText);
-    final signatureBytes = _decodeBase64Flexible(signatureText.trim());
-    if (publicKeyBytes.length != 32 || signatureBytes.length != 64) {
+    final decodedSignature = _decodeBase64Flexible(signatureText.trim());
+    if (publicKeyBytes.length != 32 || decodedSignature.length != 64) {
       throw const FormatException(
         'Release signing key or signature is invalid.',
       );
     }
     final algorithm = Ed25519();
     final verified = await algorithm.verify(
-      manifestBytes,
+      manifestCopy,
       signature: Signature(
-        signatureBytes,
+        decodedSignature,
         publicKey: SimplePublicKey(publicKeyBytes, type: KeyPairType.ed25519),
       ),
     );
     if (!verified) {
       throw StateError(
-        'Release manifest signature verification failed for ${release.tagName}.',
+        'Release manifest signature verification failed for $expectedTag.',
       );
     }
-    final decoded = jsonDecode(utf8.decode(manifestBytes));
+    final decoded = jsonDecode(utf8.decode(manifestCopy));
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Release manifest must be a JSON object.');
     }
     final manifest = ReleaseManifest.fromJson(decoded);
     if (_normalizeReleaseIdentity(manifest.tagName) !=
-        _normalizeReleaseIdentity(release.tagName)) {
+        _normalizeReleaseIdentity(expectedTag)) {
       throw StateError(
-        'Release manifest tag ${manifest.tagName} does not match ${release.tagName}.',
+        'Release manifest tag ${manifest.tagName} does not match $expectedTag.',
       );
     }
     final releaseVersion = manifest.releaseVersion;
     if (releaseVersion != null &&
         _normalizeReleaseIdentity(releaseVersion) !=
-            _normalizeReleaseIdentity(release.tagName)) {
+            _normalizeReleaseIdentity(expectedTag)) {
       throw StateError(
-        'Release manifest version $releaseVersion does not match ${release.tagName}.',
+        'Release manifest version $releaseVersion does not match $expectedTag.',
       );
     }
     // The signed channel must be the release's own line: a manifest cut
     // for one channel is never accepted on another channel's release.
-    if (manifest.channel != line.name) {
+    if (manifest.channel != expectedLine.name) {
       throw StateError(
         'Release manifest channel ${manifest.channel ?? 'none'} does not match '
-        '${line.name} release ${release.tagName}.',
+        '${expectedLine.name} release $expectedTag.',
       );
     }
     return manifest;
