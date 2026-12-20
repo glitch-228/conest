@@ -1362,6 +1362,21 @@ void _telegramControllerTests() {
       });
     }
 
+    testWidgets('Telegram ordinary mixed page displays without a read', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, hold: 'getChatHistory');
+      engine.malformedHistory = true;
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('telegram-message-100')), findsOneWidget);
+      expect(find.byKey(const ValueKey('telegram-message-152')), findsNothing);
+      owner.telegram.client!.refresh();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('Telegram retired ordinary page cannot grant a read', (
       tester,
     ) async {

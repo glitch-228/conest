@@ -105,6 +105,15 @@ class TelegramClient extends ChangeNotifier {
   int _startupGeneration = 0;
   final Set<int> _fullyLoaded = {};
   final _historyTurns = <int, Object>{};
+  // Keep displayable rows from malformed replies without granting a read
+  // on this window, even if a different screen reopens it.
+  final _partialHistory = Expando<bool>();
+
+  bool _needsLatest(int id) {
+    final window = _messages[id];
+    return window != null && _partialHistory[window] == true;
+  }
+
   final _unreadAnchors =
       <int, ({TgChat chat, int actor, int marker, int id})>{};
 
@@ -744,6 +753,8 @@ class TelegramClient extends ChangeNotifier {
         marker > 0 &&
         auth == TgAuth.ready) {
       return _captureUnread(chat, actor, marker, stillCurrent);
+    } else if (_needsLatest(chatId)) {
+      return _loadOlder(chatId, 50, current, latest: true);
     } else if ((_messages[chatId] ?? const []).isEmpty) {
       return _loadOlder(chatId, 50, current);
     }
@@ -780,23 +791,12 @@ class TelegramClient extends ChangeNotifier {
       final rows = <TgMessage>[];
       var orderedPage = true;
       for (final json in page) {
-        if (json is! Map ||
-            json['is_outgoing'] is! bool ||
-            tdDecimalInt(json['chat_id']) != id) {
+        final message = _historyRow(json, id);
+        if (message == null) {
           orderedPage = false;
           continue;
         }
-        final rowId = tdDecimalInt(json['id']);
-        final message = TgMessage.parse(json);
-        if (rowId == null ||
-            rowId <= 0 ||
-            message == null ||
-            message.chatId != id ||
-            message.id != rowId) {
-          orderedPage = false;
-          continue;
-        }
-        if (rows.isNotEmpty && rowId >= rows.last.id) orderedPage = false;
+        if (rows.isNotEmpty && message.id >= rows.last.id) orderedPage = false;
         rows.add(message);
       }
       if (rows.isEmpty ||
@@ -811,8 +811,8 @@ class TelegramClient extends ChangeNotifier {
         return false;
       }
 
-      _mergeHistoryPage(chat, rows);
-      final markerIndex = orderedPage
+      _mergeHistoryPage(chat, rows, valid: orderedPage, latest: true);
+      final markerIndex = orderedPage && !_needsLatest(id)
           ? rows.indexWhere((message) => message.id == marker)
           : -1;
       for (var i = markerIndex - 1; i >= 0; i--) {
@@ -830,7 +830,9 @@ class TelegramClient extends ChangeNotifier {
         break;
       }
       notifyListeners();
-      return orderedPage && identical(_historyTurns[id], turn);
+      return orderedPage &&
+          !_needsLatest(id) &&
+          identical(_historyTurns[id], turn);
     } finally {
       if (identical(_historyTurns[id], turn)) {
         _historyTurns.remove(id);
@@ -846,7 +848,33 @@ class TelegramClient extends ChangeNotifier {
     }
   }
 
-  void _mergeHistoryPage(TgChat chat, List<TgMessage> rows) {
+  TgMessage? _historyRow(Object? json, int chatId) {
+    if (json is! Map ||
+        json['@type'] != 'message' ||
+        json['is_outgoing'] is! bool ||
+        json['content'] is! Map ||
+        tdDecimalInt(json['chat_id']) != chatId ||
+        (tdDecimalInt(json['id']) ?? 0) <= 0) {
+      return null;
+    }
+    for (final field in const ['date', 'edit_date']) {
+      if (field == 'edit_date' && json[field] == null) continue;
+      final seconds = tdDecimalInt(json[field]);
+      if (seconds == null ||
+          seconds < -8640000000000 ||
+          seconds > 8640000000000) {
+        return null;
+      }
+    }
+    return TgMessage.parse(json);
+  }
+
+  void _mergeHistoryPage(
+    TgChat chat,
+    List<TgMessage> rows, {
+    required bool valid,
+    required bool latest,
+  }) {
     final id = chat.id;
     // Publish a single non-live history batch. Do not relay any rows or
     // let observers act on a partial page. Keep the same newest-first cap.
@@ -859,6 +887,11 @@ class TelegramClient extends ChangeNotifier {
       merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
     }
     _fileLocations.clear();
+    // A live insert, trim or unrelated older page cannot validate the tail.
+    if (!valid ||
+        (_needsLatest(id) && !(latest && identical(merged.last, rows.first)))) {
+      _partialHistory[merged] = true;
+    }
     _messages[id] = merged;
     for (final row in rows) {
       if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
@@ -877,8 +910,9 @@ class TelegramClient extends ChangeNotifier {
   Future<bool> _loadOlder(
     int chatId,
     int limit,
-    bool Function()? stillCurrent,
-  ) async {
+    bool Function()? stillCurrent, {
+    bool latest = false,
+  }) async {
     final generation = _startupGeneration;
     final actor = selfUserId;
     final chat = chats[chatId];
@@ -892,8 +926,9 @@ class TelegramClient extends ChangeNotifier {
         identical(chat, chats[chatId]);
 
     if (!current()) return false;
-    if (_fullyLoaded.contains(chatId)) return true;
-    final oldest = _messages[chatId]?.firstOrNull?.id ?? 0;
+    if (!latest && _fullyLoaded.contains(chatId)) return !_needsLatest(chatId);
+    final oldest = latest ? 0 : _messages[chatId]?.firstOrNull?.id ?? 0;
+    final requested = limit.clamp(1, 100);
     final turn = Object();
     _historyTurns[chatId] = turn;
     try {
@@ -902,23 +937,39 @@ class TelegramClient extends ChangeNotifier {
         'chat_id': chatId,
         'from_message_id': oldest,
         'offset': 0,
-        'limit': limit.clamp(1, 100),
+        'limit': requested,
         'only_local': false,
       });
       if (!current() || !identical(_historyTurns[chatId], turn)) return false;
-      final rows = <TgMessage>[];
-      for (final json in _list(answer['messages'])) {
-        final message = TgMessage.parse(json);
-        if (message != null && message.chatId == chatId) rows.add(message);
+      final page = answer['messages'];
+      if (answer['@type'] != 'messages' ||
+          page is! List ||
+          page.length > requested) {
+        return false;
       }
-      if (rows.isEmpty) {
+      if (page.isEmpty) {
+        if (latest) return false;
         _fullyLoaded.add(chatId);
-      } else {
-        _unreadAnchors.remove(chatId);
-        _mergeHistoryPage(chat, rows);
-        notifyListeners();
+        return !_needsLatest(chatId);
       }
-      return current() && identical(_historyTurns[chatId], turn);
+      final rows = <TgMessage>[];
+      var valid = true;
+      for (final json in page) {
+        final message = _historyRow(json, chatId);
+        if (message == null) {
+          valid = false;
+          continue;
+        }
+        if (rows.isNotEmpty && message.id >= rows.last.id) valid = false;
+        rows.add(message);
+      }
+      if (rows.isEmpty) return false;
+      _unreadAnchors.remove(chatId);
+      _mergeHistoryPage(chat, rows, valid: valid, latest: oldest == 0);
+      notifyListeners();
+      return current() &&
+          identical(_historyTurns[chatId], turn) &&
+          !_needsLatest(chatId);
     } finally {
       if (identical(_historyTurns[chatId], turn)) _historyTurns.remove(chatId);
     }
@@ -957,7 +1008,8 @@ class TelegramClient extends ChangeNotifier {
   }
 
   /// The exact target of markRead, before any presentation filters.
-  TgMessage? readTarget(int chatId) => _messages[chatId]?.lastOrNull;
+  TgMessage? readTarget(int chatId) =>
+      _needsLatest(chatId) ? null : _messages[chatId]?.lastOrNull;
 
   /// Tells Telegram the user read [chatId] up to now. This sends a read
   /// receipt: Telegram offers no way to read without one.

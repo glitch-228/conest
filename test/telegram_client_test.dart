@@ -72,6 +72,7 @@ class _DelayedStartupEngine extends FakeTdEngine {
 
 class _EarlierEngine extends FakeTdEngine {
   _EarlierEngine() : super(loggedIn: true);
+  Map<String, dynamic>? historyAnswer;
   List<Object?>? overrideRows;
   bool hold = false;
   final entered = Completer<void>();
@@ -87,6 +88,7 @@ class _EarlierEngine extends FakeTdEngine {
         entered.complete();
         await release.future;
       }
+      if (historyAnswer != null) return historyAnswer!;
       if (overrideRows != null) return {...result, 'messages': overrideRows};
     }
     return result;
@@ -964,6 +966,112 @@ void main() {
       );
       return (client, engine);
     }
+
+    test('only an empty messages page ends history', () async {
+      final (client, engine) = await ready();
+      var live = 0;
+      client.onLiveMessage = (_, _) => live++;
+      final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+      for (final answer in <Map<String, dynamic>>[
+        {'@type': 'error', 'messages': []},
+        {'@type': 'messages'},
+        {'@type': 'messages', 'messages': false},
+        for (final bad in [
+          null,
+          {'id': 12},
+          {...row, 'chat_id': 11},
+          {...row, 'id': 0},
+          {...row, 'id': '0x14'},
+          {...row, 'date': 9999999999999},
+          {...row, 'is_outgoing': 'false'},
+        ])
+          {
+            '@type': 'messages',
+            'messages': [bad],
+          },
+        {'@type': 'messages', 'messages': List.filled(51, row)},
+      ]) {
+        engine.historyAnswer = answer;
+        expect(await client.openChat(10), isFalse);
+        expect(client.historyComplete(10), isFalse);
+        expect(client.messagesOf(10), isEmpty);
+      }
+      engine.historyAnswer = {'@type': 'messages', 'messages': []};
+      expect(await client.openChat(10), isTrue);
+      expect(client.historyComplete(10), isTrue);
+      expect(live, 0);
+    });
+
+    test(
+      'history rejects excessive pages against the actual requested limit',
+      () async {
+        final (client, engine) = await ready();
+        final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+        for (final limit in [0, 2, 200]) {
+          engine.overrideRows = List.filled(limit.clamp(1, 100) + 1, row);
+          await client.loadOlder(10, limit: limit);
+          expect(client.historyComplete(10), isFalse);
+          expect(client.messagesOf(10), isEmpty);
+        }
+      },
+    );
+
+    test('decimal strings and negative chat IDs are admitted', () async {
+      final (client, engine) = await ready();
+      engine.emit({
+        '@type': 'updateNewChat',
+        'chat': engine.addChat(-77, 'Group'),
+      });
+      await until(() => client.chats.containsKey(-77));
+      engine.overrideRows = [
+        {
+          ...FakeTdEngine.message(id: 20, chatId: -77, text: 'valid'),
+          'chat_id': '-77',
+          'id': '20',
+        },
+      ];
+      expect(await client.openChat(-77), isTrue);
+      expect(client.messagesOf(-77).single.content.text, 'valid');
+    });
+
+    test(
+      'partial display stays unread until exact latest validation',
+      () async {
+        final (client, engine) = await ready();
+        final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+        engine.overrideRows = [null, row];
+        expect(await client.openChat(10), isFalse);
+        expect(client.messagesOf(10).single.content.text, 'valid');
+        await client.markRead(10);
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: 56, chatId: 10, text: 'newer'),
+        });
+        await pump(0);
+        engine.overrideRows = [row];
+        await client.loadOlder(10);
+        await client.markRead(10);
+        expect(await client.openChat(10), isFalse);
+        expect(client.readTarget(10), isNull);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+        engine.overrideRows = [
+          FakeTdEngine.message(id: 56, chatId: 10, text: 'newer'),
+          row,
+        ];
+        expect(await client.openChat(10), isTrue);
+        expect(client.readTarget(10)?.id, 56);
+        await client.markRead(10);
+        expect(
+          engine.requests
+              .where((r) => r['@type'] == 'viewMessages')
+              .single['message_ids'],
+          [56],
+        );
+      },
+    );
 
     test('100 rows publish once and never reach the live bridge', () async {
       final (client, engine) = await ready();
