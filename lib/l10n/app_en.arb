@@ -9117,6 +9117,10 @@
   "@telegramSendSilently": {
     "description": "Telegram client: send without a sound."
   },
+  "telegramChooseFutureTime": "Choose a valid time in the future.",
+  "@telegramChooseFutureTime": {
+    "description": "Telegram composer. The selected time has passed or does not exist in local time."
+  },
   "telegramSchedule": "Send later…",
   "@telegramSchedule": {
     "description": "Telegram client: send later."

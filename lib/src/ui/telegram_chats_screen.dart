@@ -492,7 +492,40 @@ class _TelegramChatScreenState extends State<_ChatSession>
     });
   }
 
-  Future<void> _schedule() async {
+  List<PopupMenuEntry<VoidCallback>> _sendOptions(
+    TelegramClient client,
+    TgChat chat,
+  ) {
+    final l10n = l10nOf(context);
+    final draft = _text.value;
+    final reply = _replyTo;
+    bool current() =>
+        mounted &&
+        identical(client, _client) &&
+        identical(chat, client.chats[widget.chatId]) &&
+        chat.canPost &&
+        !_busy &&
+        _editing == null &&
+        identical(reply, _replyTo) &&
+        identical(draft, _text.value) &&
+        _visible;
+    return [
+      PopupMenuItem(
+        value: () {
+          if (current()) unawaited(_send(silent: true));
+        },
+        child: Text(l10n.telegramSendSilently),
+      ),
+      PopupMenuItem(
+        value: () {
+          if (current()) unawaited(_schedule(current));
+        },
+        child: Text(l10n.telegramSchedule),
+      ),
+    ];
+  }
+
+  Future<void> _schedule(bool Function() current) async {
     final now = DateTime.now();
     final date = await showDatePicker(
       context: context,
@@ -500,15 +533,28 @@ class _TelegramChatScreenState extends State<_ChatSession>
       firstDate: now,
       lastDate: now.add(const Duration(days: 365)),
     );
-    if (date == null || !mounted) return;
+    if (date == null || !mounted || !current()) return;
     final time = await showTimePicker(
       context: context,
       initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))),
     );
-    if (time == null) return;
-    await _send(
-      sendAt: DateTime(date.year, date.month, date.day, time.hour, time.minute),
+    if (time == null || !mounted || !current()) return;
+    final sendAt = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
     );
+    // A skipped local time can normalize into a different hour or day.
+    if (!DateUtils.isSameDay(sendAt, date) ||
+        sendAt.hour != time.hour ||
+        sendAt.minute != time.minute ||
+        !sendAt.isAfter(DateTime.now())) {
+      _toast(StateError(l10nOf(context).telegramChooseFutureTime));
+      return;
+    }
+    await _send(sendAt: sendAt);
   }
 
   Future<void> _attach() async {
@@ -1114,23 +1160,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       ),
                     ),
                   ),
-                  PopupMenuButton<String>(
+                  PopupMenuButton<VoidCallback>(
                     key: const ValueKey('telegram-send-options'),
                     icon: const Icon(Icons.expand_less),
-                    onSelected: (value) {
-                      if (value == 'silent') unawaited(_send(silent: true));
-                      if (value == 'later') unawaited(_schedule());
-                    },
-                    itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'silent',
-                        child: Text(l10n.telegramSendSilently),
-                      ),
-                      PopupMenuItem(
-                        value: 'later',
-                        child: Text(l10n.telegramSchedule),
-                      ),
-                    ],
+                    enabled: !_busy && _editing == null,
+                    onSelected: (action) => action(),
+                    itemBuilder: (_) => _sendOptions(client, chat),
                   ),
                   IconButton(
                     key: const ValueKey('telegram-send'),

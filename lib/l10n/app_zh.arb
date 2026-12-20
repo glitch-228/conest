@@ -1620,6 +1620,7 @@
   "telegramArchive": "归档",
   "telegramChannelReadOnly": "只有管理员可以在此发言",
   "telegramSendSilently": "静默发送",
+  "telegramChooseFutureTime": "请选择有效的未来时间。",
   "telegramSchedule": "稍后发送…",
   "telegramTranslate": "翻译",
   "telegramExport": "导出已加载的消息",

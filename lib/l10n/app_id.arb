@@ -1620,6 +1620,7 @@
   "telegramArchive": "Arsip",
   "telegramChannelReadOnly": "Hanya admin yang dapat memposting di sini",
   "telegramSendSilently": "Kirim tanpa suara",
+  "telegramChooseFutureTime": "Pilih waktu yang valid di masa mendatang.",
   "telegramSchedule": "Kirim nanti…",
   "telegramTranslate": "Terjemahkan",
   "telegramExport": "Ekspor pesan yang dimuat",

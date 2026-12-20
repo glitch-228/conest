@@ -1620,6 +1620,7 @@
   "telegramArchive": "الأرشيف",
   "telegramChannelReadOnly": "يمكن للمشرفين فقط النشر هنا",
   "telegramSendSilently": "إرسال بصمت",
+  "telegramChooseFutureTime": "اختر وقتًا صالحًا في المستقبل.",
   "telegramSchedule": "إرسال لاحقًا…",
   "telegramTranslate": "ترجمة",
   "telegramExport": "تصدير الرسائل المحمّلة",

@@ -6282,6 +6282,9 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramSendSilently => 'إرسال بصمت';
 
   @override
+  String get telegramChooseFutureTime => 'اختر وقتًا صالحًا في المستقبل.';
+
+  @override
   String get telegramSchedule => 'إرسال لاحقًا…';
 
   @override

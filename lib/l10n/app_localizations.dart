@@ -9899,6 +9899,12 @@ abstract class AppLocalizations {
   /// **'Send silently'**
   String get telegramSendSilently;
 
+  /// Telegram composer. The selected time has passed or does not exist in local time.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a valid time in the future.'**
+  String get telegramChooseFutureTime;
+
   /// Telegram client: send later.
   ///
   /// In en, this message translates to:

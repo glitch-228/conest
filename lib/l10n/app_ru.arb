@@ -1620,6 +1620,7 @@
   "telegramArchive": "Архив",
   "telegramChannelReadOnly": "Писать здесь могут только администраторы",
   "telegramSendSilently": "Отправить без звука",
+  "telegramChooseFutureTime": "Выберите допустимое время в будущем.",
   "telegramSchedule": "Отправить позже…",
   "telegramTranslate": "Перевести",
   "telegramExport": "Экспортировать загруженные сообщения",

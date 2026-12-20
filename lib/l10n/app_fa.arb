@@ -1620,6 +1620,7 @@
   "telegramArchive": "بایگانی",
   "telegramChannelReadOnly": "فقط مدیران می‌توانند اینجا پست بگذارند",
   "telegramSendSilently": "ارسال بی‌صدا",
+  "telegramChooseFutureTime": "زمان معتبری در آینده انتخاب کنید.",
   "telegramSchedule": "ارسال در زمان بعد…",
   "telegramTranslate": "ترجمه",
   "telegramExport": "صادر کردن پیام‌های بارگذاری‌شده",

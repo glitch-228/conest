@@ -1759,6 +1759,150 @@ void _telegramControllerTests() {
       });
     }
 
+    final sendOptions = find.byKey(const ValueKey('telegram-send-options'));
+
+    testWidgets('Telegram send options cannot apply an immediate edit', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(
+        tester,
+        writable: true,
+        canary: true,
+      );
+      await openActions(tester, 101);
+      await tester.tap(find.byKey(const ValueKey('telegram-edit')));
+      await tester.pumpAndSettle();
+      await tester.enterText(draftField, 'edited');
+      await tester.tap(sendOptions);
+      await tester.pumpAndSettle();
+      if (find.text('Send silently').evaluate().isNotEmpty) {
+        await tester.tap(find.text('Send silently'));
+        await tester.pumpAndSettle();
+      }
+      expect(engine.count('editMessageText'), 0);
+      expect(find.text('Send later…'), findsNothing);
+      expect(draft(tester), 'edited');
+      await tester.tap(sendButton);
+      await tester.pumpAndSettle();
+      expect(engine.count('editMessageText'), 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final scenario in [
+      'silent',
+      'changed menu',
+      'date draft',
+      'time draft',
+      'actor',
+      'closed',
+      'permission',
+      'chat',
+      'past',
+      'reply',
+      'schedule',
+    ]) {
+      testWidgets('Telegram send options $scenario', (tester) async {
+        final (owner, engine) = await openFixture(
+          tester,
+          writable: true,
+          canary: true,
+        );
+        if (scenario == 'reply') {
+          await openActions(tester);
+          await tester.tap(find.byKey(const ValueKey('telegram-reply')));
+          await tester.pumpAndSettle();
+        }
+        await tester.enterText(draftField, 'initial');
+        final composer = tester.widget<TextField>(draftField).controller!;
+        await tester.tap(sendOptions);
+        await tester.pumpAndSettle();
+        final silent = scenario == 'silent' || scenario == 'changed menu';
+        if (scenario == 'changed menu') composer.text = 'new draft';
+        await tester.tap(find.text(silent ? 'Send silently' : 'Send later…'));
+        await tester.pumpAndSettle();
+        final tomorrow = DateTime.now().add(const Duration(days: 1));
+        final later = DateTime(
+          tomorrow.year,
+          tomorrow.month,
+          tomorrow.day,
+          15,
+          20,
+        );
+        if (!silent) {
+          expect(find.byType(DatePickerDialog), findsOneWidget);
+          if (scenario == 'date draft') composer.text = 'new draft';
+          Navigator.of(
+            tester.element(find.byType(DatePickerDialog)),
+          ).pop(scenario == 'past' ? DateTime.now() : later);
+          await tester.pumpAndSettle();
+          if (scenario == 'date draft') {
+            expect(find.byType(TimePickerDialog), findsNothing);
+          } else {
+            expect(find.byType(TimePickerDialog), findsOneWidget);
+            if (scenario == 'time draft') composer.text = 'new draft';
+            if (scenario == 'actor') owner.telegram.client!.selfUserId++;
+            if (scenario == 'closed') {
+              engine.emit({
+                '@type': 'updateAuthorizationState',
+                'authorization_state': {'@type': 'authorizationStateClosed'},
+              });
+            }
+            if (scenario == 'permission') {
+              engine.emit({
+                '@type': 'updateChatPermissions',
+                'chat_id': 10,
+                'permissions': {'can_send_basic_messages': false},
+              });
+            }
+            if (scenario == 'reply') replaceFirst(engine);
+            if (scenario == 'chat') {
+              engine.emit({
+                '@type': 'updateNewChat',
+                'chat': {...engine.chats[10]!},
+              });
+            }
+            await tester.pumpAndSettle();
+            Navigator.of(tester.element(find.byType(TimePickerDialog))).pop(
+              scenario == 'past'
+                  ? const TimeOfDay(hour: 0, minute: 0)
+                  : const TimeOfDay(hour: 15, minute: 20),
+            );
+            await tester.pumpAndSettle();
+          }
+        }
+        final expected = scenario == 'schedule' || scenario == 'silent';
+        expect(engine.count('sendMessage'), expected ? 1 : 0);
+        if (expected) {
+          final sent = engine.requests.singleWhere(
+            (r) => r['@type'] == 'sendMessage',
+          );
+          final options = sent['options'] as Map;
+          expect(options['disable_notification'], silent);
+          if (!silent) {
+            expect(
+              (options['scheduling_state'] as Map)['send_date'],
+              later.millisecondsSinceEpoch ~/ 1000,
+            );
+          }
+          expect(draft(tester), isEmpty);
+        } else if (!['actor', 'closed', 'permission'].contains(scenario)) {
+          if (scenario == 'past') {
+            expect(
+              find.text('Choose a valid time in the future.'),
+              findsOneWidget,
+            );
+          }
+          expect(
+            draft(tester),
+            scenario.contains('draft') || scenario == 'changed menu'
+                ? 'new draft'
+                : 'initial',
+          );
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     testWidgets('Telegram checks a reaction target after the sheet closes', (
       tester,
     ) async {

@@ -6157,6 +6157,9 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramSendSilently => 'ارسال بی‌صدا';
 
   @override
+  String get telegramChooseFutureTime => 'زمان معتبری در آینده انتخاب کنید.';
+
+  @override
   String get telegramSchedule => 'ارسال در زمان بعد…';
 
   @override

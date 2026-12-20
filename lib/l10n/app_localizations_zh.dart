@@ -5892,6 +5892,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramSendSilently => '静默发送';
 
   @override
+  String get telegramChooseFutureTime => '请选择有效的未来时间。';
+
+  @override
   String get telegramSchedule => '稍后发送…';
 
   @override

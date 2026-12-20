@@ -6147,6 +6147,10 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramSendSilently => 'Kirim tanpa suara';
 
   @override
+  String get telegramChooseFutureTime =>
+      'Pilih waktu yang valid di masa mendatang.';
+
+  @override
   String get telegramSchedule => 'Kirim nanti…';
 
   @override

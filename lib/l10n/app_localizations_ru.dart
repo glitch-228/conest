@@ -6284,6 +6284,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramSendSilently => 'Отправить без звука';
 
   @override
+  String get telegramChooseFutureTime => 'Выберите допустимое время в будущем.';
+
+  @override
   String get telegramSchedule => 'Отправить позже…';
 
   @override
