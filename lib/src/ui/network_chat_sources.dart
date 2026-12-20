@@ -285,6 +285,7 @@ class TelegramBridgeChatSource extends NetworkChatSource {
                 builder: (_) => TelegramBridgedChatScreen(
                   controller: controller,
                   chatId: chat.id,
+                  expectedChat: chat,
                 ),
               ),
             ),

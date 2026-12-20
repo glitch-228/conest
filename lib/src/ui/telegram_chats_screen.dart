@@ -10,6 +10,7 @@ import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
 import '../telegram/telegram_client.dart';
+import '../telegram/telegram_bridge.dart';
 import '../telegram/telegram_models.dart';
 import 'horizontal_chip_row.dart';
 
@@ -782,10 +783,12 @@ class TelegramBridgedChatScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.chatId,
+    required this.expectedChat,
   });
 
   final MessengerController controller;
   final String chatId;
+  final BridgedChat expectedChat;
 
   @override
   State<TelegramBridgedChatScreen> createState() =>
@@ -796,10 +799,23 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
   @override
   void initState() {
     super.initState();
-    if (widget.controller.telegram.client?.auth != TgAuth.ready) {
-      widget.controller.markBridgedTelegramRead(widget.chatId);
-    }
     widget.controller.addListener(_changed);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _markVisibleRead();
+  }
+
+  void _markVisibleRead() {
+    if (ModalRoute.of(context)?.isCurrent != true ||
+        widget.controller.telegram.client?.auth == TgAuth.ready ||
+        !identical(widget.controller.telegramBridgeInbox.chats[widget.chatId],
+            widget.expectedChat)) {
+      return;
+    }
+    widget.controller.markBridgedTelegramRead(widget.chatId);
   }
 
   @override
@@ -810,9 +826,7 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
 
   void _changed() {
     if (!mounted) return;
-    if (widget.controller.telegram.client?.auth != TgAuth.ready) {
-      widget.controller.markBridgedTelegramRead(widget.chatId);
-    }
+    _markVisibleRead();
     setState(() {});
   }
 
@@ -821,10 +835,11 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
     final chat = widget.controller.telegramBridgeInbox.chats[widget.chatId];
-    if (chat == null || widget.controller.telegram.client?.auth == TgAuth.ready) {
+    if (chat == null || !identical(chat, widget.expectedChat) ||
+        widget.controller.telegram.client?.auth == TgAuth.ready) {
       return Scaffold(
         appBar: AppBar(),
-        body: Center(child: Text(l10n.xmppChatGone)),
+        body: Center(child: Text(l10n.uiUnavailable2C9C1F)),
       );
     }
     return Scaffold(

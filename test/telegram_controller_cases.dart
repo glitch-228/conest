@@ -710,6 +710,58 @@ void _telegramControllerTests() {
       source.chats().single.open(tester.element(find.text('Open bridge')));
       await tester.pumpAndSettle();
       expect(find.text('New copy'), findsOneWidget);
+      final screenContext = tester.element(find.byType(TelegramBridgedChatScreen));
+      unawaited(Navigator.of(screenContext).push<void>(MaterialPageRoute(
+        builder: (_) => const Scaffold(body: Text('Overlay')),
+      )));
+      await tester.pumpAndSettle();
+      expect(controller.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '3', 'title': 'New bridge', 'text': 'While hidden',
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      await tester.runAsync(() async {
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.ready);
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.waitPhone);
+      });
+      await tester.pump();
+      expect(controller.telegramBridgeInbox.chats['10']!.unread, 1);
+      Navigator.of(tester.element(find.text('Overlay'))).pop();
+      await tester.pumpAndSettle();
+      expect(controller.telegramBridgeInbox.chats['10']!.unread, 0);
+      controller.telegramBridgeInbox.chats.remove('10');
+      expect(controller.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '4', 'title': 'Replacement', 'text': 'Wrong copy',
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      await tester.runAsync(() async {
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.ready);
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.waitPhone);
+      });
+      await tester.pump();
+      expect(find.text('Wrong copy'), findsNothing);
+      expect(controller.telegramBridgeInbox.chats['10']!.unread, 1);
+      expect(find.text('Unavailable'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      final beforeBuild = source.chats().single;
+      beforeBuild.open(tester.element(find.text('Open bridge')));
+      controller.telegramBridgeInbox.chats.remove('10');
+      expect(controller.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '5', 'title': 'New account', 'text': 'Newer copy',
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('Newer copy'), findsNothing);
+      expect(find.text('Unavailable'), findsOneWidget);
+      expect(controller.telegramBridgeInbox.chats['10']!.unread, 1);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 2));
     });
