@@ -6,6 +6,7 @@ void registerMessengerControllerShard02() {
     late _FakeRelayClient relay;
     late MessengerController alice;
     late MessengerController bob;
+    late _DelayedVaultStore bobVault;
     // Envelopes from Bob to Alice vanish while this says so.
     var dropBobToAlice = (RelayEnvelope envelope) => false;
     var dropAliceToBob = (RelayEnvelope envelope) => false;
@@ -27,7 +28,12 @@ void registerMessengerControllerShard02() {
         },
       );
       alice = await _createController(relayClient: relay, displayName: 'Alice');
-      bob = await _createController(relayClient: relay, displayName: 'Bob');
+      bobVault = _DelayedVaultStore();
+      bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        vaultStore: bobVault,
+      );
     });
     tearDown(() {
       alice.dispose();
@@ -69,6 +75,46 @@ void registerMessengerControllerShard02() {
         codephrase: '',
       );
     }
+
+    test('a later rejection retires an in-flight request approval', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      final approval = bob.approvePendingContactRequest(request.id);
+      final rejectedApproval = expectLater(approval, throwsStateError);
+      final rejection = bob.rejectPendingContactRequest(request.id);
+      await rejection;
+      await rejectedApproval;
+      expect(contactOf(bob, alice), isNull);
+      expect(
+        bob.pendingContactRequests.where((entry) => entry.id == request.id),
+        isEmpty,
+      );
+    });
+
+    test(
+      'removal while approval persists does not send its stale acceptance',
+      () async {
+        await add(alice, bob);
+        final request = await requestAt(bob, alice);
+        var acceptances = 0;
+        dropBobToAlice = (envelope) {
+          if (envelope.kind == 'contact_exchange') acceptances++;
+          return false;
+        };
+        final started = bobVault.writeStarted = Completer<void>();
+        final release = bobVault.releaseWrite = Completer<void>();
+        final approval = bob.approvePendingContactRequest(request.id);
+        await started.future.timeout(const Duration(seconds: 5));
+        expect(contactOf(bob, alice), isNotNull);
+        final removal = bob.removeContact(id(alice), notifyPeer: false);
+        release.complete();
+        await removal;
+        await approval;
+        await until(() => false, rounds: 3);
+        expect(contactOf(bob, alice), isNull);
+        expect(acceptances, 0);
+      },
+    );
 
     test('a lost acceptance is given again when the request repeats', () async {
       dropBobToAlice = (_) => true;
