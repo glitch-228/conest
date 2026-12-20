@@ -3511,6 +3511,7 @@ class _HomeScreenState extends State<HomeScreen> {
         : widget.controller.contacts
               .where((contact) => contact.deviceId == visibleCall.peerDeviceId)
               .firstOrNull;
+    late final transferCount = widget.controller.transferBadgeCount;
     final shell = CallbackShortcuts(
       bindings: widget.themeController.shell != ConestShell.courier
           ? const {}
@@ -3549,14 +3550,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 tooltip: l10nOf(context).uiTransfers812412,
                 onPressed: _showTransfers,
                 child: Badge(
-                  isLabelVisible: widget.controller.transferSnapshots.any(
-                    (entry) =>
-                        entry.phase.isActive ||
-                        entry.phase == TransferPhase.paused,
-                  ),
-                  label: Text(
-                    "${(widget.controller.transferSnapshots.where((entry) => entry.phase.isActive || entry.phase == TransferPhase.paused).length)}",
-                  ),
+                  isLabelVisible: transferCount > 0,
+                  label: Text('$transferCount'),
                   child: const Icon(Icons.downloading_outlined),
                 ),
               ),
@@ -6110,6 +6105,38 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
 
   Widget _homeContent(BuildContext context, ChatListIndex chats) {
     final contacts = controller.contacts;
+    // Contact previews and unread counts need the chat history. Resolve
+    // them only for rows in or near the viewport.
+    final leading = <Widget>[
+      _savedMessagesRow(
+        controller,
+        palette,
+        context: context,
+        selectedContactId: widget.selectedContactId,
+        onSelected: widget.onContactSelected,
+      ),
+      _CourierRow(
+        palette: palette,
+        icon: Icons.forum_outlined,
+        title: l10nOf(context).uiLANLobbyC16DC8,
+        preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
+        unread: controller.unreadLanLobbyCount,
+        selected: widget.lanLobbySelected,
+        onTap: widget.onLanLobbySelected,
+      ),
+      for (final request in controller.pendingContactRequests)
+        _PendingContactRequestCard(
+          controller: controller,
+          palette: palette,
+          request: request,
+          compact: true,
+        ),
+      if (contacts.isEmpty)
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: _EmptyContactsState(palette: palette),
+        ),
+    ];
     return Column(
       children: [
         Padding(
@@ -6145,39 +6172,12 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
           ),
         ),
         Expanded(
-          child: ListView(
+          child: ListView.builder(
             padding: const EdgeInsets.only(bottom: 12),
-            children: [
-              _savedMessagesRow(
-                controller,
-                palette,
-                context: context,
-                selectedContactId: widget.selectedContactId,
-                onSelected: widget.onContactSelected,
-              ),
-              _CourierRow(
-                palette: palette,
-                icon: Icons.forum_outlined,
-                title: l10nOf(context).uiLANLobbyC16DC8,
-                preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
-                unread: controller.unreadLanLobbyCount,
-                selected: widget.lanLobbySelected,
-                onTap: widget.onLanLobbySelected,
-              ),
-              for (final request in controller.pendingContactRequests)
-                _PendingContactRequestCard(
-                  controller: controller,
-                  palette: palette,
-                  request: request,
-                  compact: true,
-                ),
-              if (contacts.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: _EmptyContactsState(palette: palette),
-                ),
-              for (final contact in contacts) _directRow(contact, chats),
-            ],
+            itemCount: leading.length + contacts.length,
+            itemBuilder: (_, index) => index < leading.length
+                ? leading[index]
+                : _directRow(contacts[index - leading.length], chats),
           ),
         ),
       ],

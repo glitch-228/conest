@@ -122,8 +122,163 @@ void _registerContactScaling() {
     },
   );
 
+  test(
+    'Transfer badge follows first sessions, messages, Saved and dismissal',
+    () async {
+      final vault = _MemoryVaultStore();
+      final now = DateTime.utc(2026, 1, 1);
+      final relay = _FakeRelayClient();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+      );
+      await owner.flushPendingChanges();
+      final me = owner.identity!.deviceId;
+      owner.dispose();
+      final sessions = <TransferSession>[];
+      final conversations = <ConversationRecord>[];
+      vault._snapshot = vault._snapshot.copyWith(
+        transferSessions: sessions,
+        conversations: conversations,
+      );
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        createIdentity: false,
+        vaultStore: vault,
+      );
+      addTearDown(controller.dispose);
+      await controller.pollNow();
+
+      AttachmentDescriptor attachment(String id) => AttachmentDescriptor(
+        id: id,
+        fileName: '$id.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 2,
+        chunkSize: 2,
+        chunkHashes: const [],
+        encryptionKeyBase64: '',
+        createdAt: now,
+      );
+      TransferSession session(String id, TransferState state) =>
+          TransferSession(
+            id: id,
+            attachment: attachment(id),
+            peerDeviceIds: const ['peer'],
+            state: state,
+            completedChunks: const [],
+            createdAt: now,
+            updatedAt: now,
+          );
+      ChatMessage row(String id, {bool delivered = false}) => ChatMessage(
+        id: 'msg-$id',
+        conversationId: 'chat',
+        senderDeviceId: me,
+        recipientDeviceId: 'peer',
+        body: '',
+        outbound: true,
+        state: delivered ? DeliveryState.delivered : DeliveryState.pending,
+        createdAt: now,
+        attachment: attachment(id),
+      );
+      final saved = [row('saved'), row('collision', delivered: true)];
+      final direct = _ReadCountList([
+        for (final state in TransferState.values) row(state.name),
+        row('collision'),
+        row('duplicate'),
+        row('duplicate', delivered: true),
+        row('finished', delivered: true),
+      ]);
+      conversations.addAll([
+        ConversationRecord(
+          id: 'saved',
+          kind: ConversationKind.direct,
+          peerDeviceId: me,
+          messages: saved,
+        ),
+        ConversationRecord(
+          id: 'chat',
+          kind: ConversationKind.direct,
+          peerDeviceId: 'peer',
+          messages: direct,
+        ),
+      ]);
+      void compare() {
+        final expected = controller.transferSnapshots
+            .where((s) => s.phase.isActive || s.phase == TransferPhase.paused)
+            .length;
+        direct.reads = 0;
+        expect(controller.transferBadgeCount, expected);
+        expect(direct.reads, lessThanOrEqualTo(direct.length));
+      }
+
+      compare();
+      expect(direct.reads, 0);
+      sessions.addAll([
+        for (final state in TransferState.values) session(state.name, state),
+        for (final id in [
+          'missing',
+          'saved',
+          'collision',
+          'duplicate',
+          'finished',
+        ])
+          session(id, TransferState.paused),
+        session('duplicate', TransferState.completed),
+        session('completed', TransferState.queued),
+      ]);
+      compare();
+      expect(controller.transferBadgeCount, greaterThan(0));
+      final initial = controller.transferBadgeCount;
+      direct[direct.length - 3] = row('duplicate', delivered: true);
+      compare();
+      expect(controller.transferBadgeCount, initial - 1);
+      controller.clearCompletedTransfers();
+      direct[direct.length - 3] = row('duplicate');
+      compare();
+      expect(controller.transferBadgeCount, initial - 1);
+      sessions.clear();
+      compare();
+      expect(direct.reads, 0);
+    },
+  );
+
+  test(
+    'Transfer badge follows a live transfer through pause and clearing',
+    () async {
+      final relay = _FakeRelayClient();
+      final sender = await _createController(
+        relayClient: relay,
+        displayName: 'Sender',
+      );
+      final receiver = await _createController(
+        relayClient: relay,
+        displayName: 'Receiver',
+      );
+      addTearDown(sender.dispose);
+      addTearDown(receiver.dispose);
+      await _pairControllers(sender, receiver);
+      await sender.sendAttachment(
+        contact: sender.contacts.single,
+        bytes: Uint8List(1024),
+        fileName: 'pause.bin',
+      );
+      final original = sender.transferSnapshots.single;
+      expect(original.phase.isActive, isTrue);
+      expect(sender.transferBadgeCount, 1);
+      await sender.pauseAttachment(original.id);
+      expect(sender.transferSnapshots.single.phase, TransferPhase.paused);
+      expect(sender.transferBadgeCount, 1);
+      await sender.cancelAndClearAllTransfers();
+      expect(sender.transferSnapshots, isEmpty);
+      expect(sender.transferBadgeCount, 0);
+    },
+  );
+
   const heartbeats = bool.fromEnvironment('CONTACT_HEARTBEATS');
   const profile = bool.fromEnvironment('CONTACT_SCALING');
+  const detail = bool.fromEnvironment('CONTACT_DETAIL');
   void registerFrame(int n, {required bool garrison}) {
     final shell = garrison ? 'Garrison' : 'Courier';
     testWidgets('$shell first frame limits contact scans n=$n', (tester) async {
@@ -168,6 +323,24 @@ void _registerContactScaling() {
           ),
         ),
       );
+      final histories = List.generate(
+        n,
+        (i) => _ReadCountList(
+          List.generate(
+            detail ? 40 : 1,
+            (j) => ChatMessage(
+              id: j == 0 ? 'm$i' : 'm$i-$j',
+              conversationId: 'c$i',
+              senderDeviceId: 'd$i',
+              recipientDeviceId: vault._snapshot.identity!.deviceId,
+              body: j == 0 ? 'Preview $i' : 'Earlier $i-$j',
+              outbound: false,
+              state: DeliveryState.delivered,
+              createdAt: now.subtract(Duration(seconds: i + j)),
+            ),
+          ),
+        ),
+      );
       final conversations = _ReadCountList(
         List.generate(
           n,
@@ -175,21 +348,23 @@ void _registerContactScaling() {
             id: 'c$i',
             kind: ConversationKind.direct,
             peerDeviceId: 'd$i',
-            messages: [
-              ChatMessage(
-                id: 'm$i',
-                conversationId: 'c$i',
-                senderDeviceId: 'd$i',
-                recipientDeviceId: vault._snapshot.identity!.deviceId,
-                body: 'Preview $i',
-                outbound: false,
-                state: DeliveryState.delivered,
-                createdAt: now.subtract(Duration(seconds: i)),
-              ),
-            ],
+            messages: histories[i],
           ),
         ),
       );
+      int touched() => histories.where((log) => log.reads > 0).length;
+      int messageReads() => histories.fold(0, (sum, log) => sum + log.reads);
+      int builds() =>
+          ActivityCounters.instance.snapshot().rebuilds['chatList'] ?? 0;
+      final wasEnabled = ActivityCounters.enabled;
+      ActivityCounters.enabled = true;
+      addTearDown(() => ActivityCounters.enabled = wasEnabled);
+      void resetHistoryReads() {
+        for (final log in histories) {
+          log.reads = 0;
+        }
+      }
+
       final records = _ReadCountList([
         ...List.generate(
           n,
@@ -269,6 +444,8 @@ void _registerContactScaling() {
         // Count only the first HomeScreen build. A change to how the list
         // is stored may legitimately reduce these reads further.
         conversations.reads = records.reads = 0;
+        resetHistoryReads();
+        final before = builds();
         clock.reset();
         await tester.pumpWidget(
           MaterialApp(
@@ -284,6 +461,9 @@ void _registerContactScaling() {
         final frame = clock.elapsedMicroseconds;
         final reads = conversations.reads;
         final statusReads = records.reads;
+        final firstTouched = touched();
+        final firstBuilds = builds() - before;
+        final firstReads = messageReads();
         clock.reset();
         // Join the automatic startup poll so its deferred work cannot
         // inflate the next trial's controller initialization.
@@ -296,7 +476,9 @@ void _registerContactScaling() {
           expect(records.reads, greaterThanOrEqualTo(n));
           expect(records.reads, lessThanOrEqualTo(20 * n));
           expect(
-            controller.reachabilityRecordFor('d${n - 1}')?.lastHeartbeatAttemptAt,
+            controller
+                .reachabilityRecordFor('d${n - 1}')
+                ?.lastHeartbeatAttemptAt,
             now.subtract(const Duration(seconds: 1)),
           );
         }
@@ -305,6 +487,29 @@ void _registerContactScaling() {
         }
         expect(find.text('Peer 0'), findsOneWidget);
         expect(find.text('Preview 0'), findsOneWidget);
+        if ((detail && profile) || (!profile && garrison)) {
+          await tester.runAsync(
+            () => controller.deleteMessage(
+              contact: contacts.first,
+              messageId: 'm0',
+            ),
+          );
+          resetHistoryReads();
+          final prior = builds();
+          clock.reset();
+          await tester.pump();
+          final update = clock.elapsedMicroseconds;
+          final changed = touched();
+          final later = builds() - prior;
+          debugPrint(
+            'lists $shell $n $trial $init $frame $firstBuilds $firstTouched $firstReads $update $later $changed ${messageReads()}',
+          );
+          expect(find.text('Preview 0'), findsNothing);
+          if (!profile && garrison) {
+            expect(firstTouched, lessThan(n ~/ 2));
+            expect(changed, lessThan(n ~/ 2));
+          }
+        }
         if (!profile && garrison) {
           expect(controller.unreadGroupCountFor('g0'), 1);
           expect(ChatListIndex(controller).unreadGroupCount('g0'), 1);
@@ -329,7 +534,13 @@ void _registerContactScaling() {
           expect(find.text('Preview 0'), findsNothing);
           await tester.tap(find.byTooltip('Direct messages'));
           await tester.pump();
-          expect(find.text('Preview 0'), findsOneWidget);
+          expect(find.text('Peer 0'), findsOneWidget);
+          await tester.scrollUntilVisible(
+            find.text('Peer ${n - 1}'),
+            500,
+            scrollable: find.byType(Scrollable).last,
+          );
+          expect(find.text('Preview ${n - 1}'), findsOneWidget);
         }
         await tester.pumpWidget(const SizedBox.shrink());
         if (!profile && !garrison) {

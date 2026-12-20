@@ -18,6 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
+import 'package:conest/src/activity_counters.dart';
 import 'package:conest/src/group_account_member.dart';
 import 'support/group_accounts_fixture.dart';
 import 'package:conest/main.dart' as app;

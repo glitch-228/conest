@@ -16157,41 +16157,9 @@ class MessengerController extends ChangeNotifier {
         message.transportDetail,
       ),
     };
-    final delivered =
-        message.state == DeliveryState.delivered ||
-        message.state == DeliveryState.read;
-    final phase = delivered && inbound == null && outbound == null
-        ? TransferPhase.completed
-        : pause != null && (pause.pausedByMe || pause.pausedByPeer)
-        ? TransferPhase.paused
-        : inbound?.finalizing == true ||
-              (outbound?.peerVerifying == true && !delivered)
-        ? TransferPhase.verifying
-        : inbound?.awaitingAcceptance == true
-        ? TransferPhase.awaitingApproval
-        : switch (session?.state) {
-            TransferState.preparing => TransferPhase.preparing,
-            TransferState.queued => TransferPhase.queued,
-            TransferState.transferring => TransferPhase.transferring,
-            TransferState.reconnecting => TransferPhase.reconnecting,
-            TransferState.paused => TransferPhase.paused,
-            TransferState.completed => TransferPhase.completed,
-            TransferState.failed => TransferPhase.failed,
-            TransferState.canceled => TransferPhase.canceled,
-            TransferState.waitingForLan ||
-            TransferState.pending => TransferPhase.waitingForPeer,
-            TransferState.waitingForStorage => TransferPhase.awaitingApproval,
-            null when attachmentAvailableLocally(attachmentId) =>
-              TransferPhase.completed,
-            null when message.state == DeliveryState.failed =>
-              TransferPhase.failed,
-            null when message.state == DeliveryState.canceled =>
-              TransferPhase.canceled,
-            null => TransferPhase.unavailable,
-          };
     return TransferSnapshot(
       id: attachmentId,
-      phase: phase,
+      phase: _transferPhase(message, session),
       direction: message.outbound
           ? TransferDirection.outbound
           : TransferDirection.inbound,
@@ -16208,6 +16176,100 @@ class MessengerController extends ChangeNotifier {
       retryAt: outbound?.nextRetryAt ?? inbound?.nextRetryAt,
       error: session?.lastError,
     );
+  }
+
+  static TransferPhase _sessionPhase(TransferState state) => switch (state) {
+    TransferState.preparing => TransferPhase.preparing,
+    TransferState.queued => TransferPhase.queued,
+    TransferState.transferring => TransferPhase.transferring,
+    TransferState.reconnecting => TransferPhase.reconnecting,
+    TransferState.paused => TransferPhase.paused,
+    TransferState.completed => TransferPhase.completed,
+    TransferState.failed => TransferPhase.failed,
+    TransferState.canceled => TransferPhase.canceled,
+    TransferState.waitingForLan ||
+    TransferState.pending => TransferPhase.waitingForPeer,
+    TransferState.waitingForStorage => TransferPhase.awaitingApproval,
+  };
+
+  TransferPhase _transferPhase(ChatMessage message, TransferSession? session) {
+    final attachmentId = message.attachment!.id;
+    final outbound = _outboundAttachments[attachmentId];
+    final inbound = _inboundAttachments[attachmentId];
+    final pause = pauseStateFor(attachmentId);
+    final delivered =
+        message.state == DeliveryState.delivered ||
+        message.state == DeliveryState.read;
+    return delivered && inbound == null && outbound == null
+        ? TransferPhase.completed
+        : pause != null && (pause.pausedByMe || pause.pausedByPeer)
+        ? TransferPhase.paused
+        : inbound?.finalizing == true ||
+              (outbound?.peerVerifying == true && !delivered)
+        ? TransferPhase.verifying
+        : inbound?.awaitingAcceptance == true
+        ? TransferPhase.awaitingApproval
+        : switch (session?.state) {
+            final TransferState state => _sessionPhase(state),
+            null when attachmentAvailableLocally(attachmentId) =>
+              TransferPhase.completed,
+            null when message.state == DeliveryState.failed =>
+              TransferPhase.failed,
+            null when message.state == DeliveryState.canceled =>
+              TransferPhase.canceled,
+            null => TransferPhase.unavailable,
+          };
+  }
+
+  /// Home only needs the badge count. Without a live transfer or a session
+  /// that can contribute, there is no reason to visit any chat history.
+  int get transferBadgeCount {
+    final snapshot = _snapshot;
+    bool counted(TransferPhase phase) =>
+        phase.isActive || phase == TransferPhase.paused;
+    if (_outboundAttachments.isEmpty &&
+        _inboundAttachments.isEmpty &&
+        snapshot.transferSessions.isEmpty) {
+      return 0;
+    }
+
+    // Traverse sessions backwards so the first state wins on duplicate IDs.
+    // Saved rows can be the first message but never add an ID on their own.
+    final candidates = <String, TransferSession?>{
+      for (final id in _outboundAttachments.keys) id: null,
+      for (final id in _inboundAttachments.keys) id: null,
+    };
+    for (final session in snapshot.transferSessions.reversed) {
+      final id = session.id;
+      if (_outboundAttachments.containsKey(id) ||
+          _inboundAttachments.containsKey(id) ||
+          counted(_sessionPhase(session.state))) {
+        candidates[id] = session;
+      } else {
+        candidates.remove(id);
+      }
+    }
+    candidates.removeWhere((id, _) => _dismissedTransferIds.contains(id));
+    if (candidates.isEmpty) return 0;
+    final firstSaved = <String, ChatMessage>{};
+    var count = 0;
+    for (final conversation in snapshot.conversations) {
+      final saved = isSavedMessages(conversation.peerDeviceId);
+      for (final message in conversation.messages) {
+        final id = message.attachment?.id;
+        if (id == null || !candidates.containsKey(id)) continue;
+        if (saved) {
+          firstSaved.putIfAbsent(id, () => message);
+          continue;
+        }
+        final session = candidates.remove(id);
+        if (counted(_transferPhase(firstSaved[id] ?? message, session))) {
+          count++;
+        }
+        if (candidates.isEmpty) return count;
+      }
+    }
+    return count;
   }
 
   List<TransferSnapshot> get transferSnapshots {
