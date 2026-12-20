@@ -937,6 +937,42 @@ void _telegramControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('Telegram inbox badge ignores an older read update', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester);
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: TelegramChatList(client: owner.telegram.client!, open: (_) {}),
+          ),
+        ),
+      );
+      void read(int marker, int unread) {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': marker,
+          'unread_count': unread,
+        });
+      }
+
+      await tester.pumpAndSettle();
+      final before = engine.count('viewMessages');
+      read(100, 3);
+      read(99, 7);
+      await tester.pumpAndSettle();
+      expect(find.text('3'), findsOneWidget);
+      expect(find.text('7'), findsNothing);
+      read(100, 0);
+      await tester.pumpAndSettle();
+      expect(find.text('3'), findsNothing);
+      expect(engine.count('viewMessages'), before);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('Telegram quotes stay in the source chat and follow filters', (
       tester,
     ) async {
@@ -962,10 +998,12 @@ void _telegramControllerTests() {
       quote(102, 11);
       quote(103, '10');
       quote(104, 'oops');
+      quote(106, '0x0');
       await tester.pumpAndSettle();
       expect(preview(103, 'first'), findsOneWidget);
       expect(preview(102, 'first'), findsNothing);
       expect(preview(104, 'first'), findsNothing);
+      expect(preview(106, 'first'), findsNothing);
       owner.telegram.client!.mods.hiddenWords = ['first'];
       quote(105, 0);
       await tester.pumpAndSettle();

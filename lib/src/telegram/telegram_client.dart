@@ -241,10 +241,7 @@ class TelegramClient extends ChangeNotifier {
         }
       case 'updateChatReadInbox':
         final chat = chats[tdInt(update['chat_id'])];
-        if (chat != null) {
-          chat.unread = tdInt(update['unread_count']) ?? chat.unread;
-          notifyListeners();
-        }
+        if (chat != null && chat.applyInbox(update)) notifyListeners();
       case 'updateChatNotificationSettings':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null) {
@@ -413,7 +410,12 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _putChat(Object? json) {
-    final chat = TgChat.parse(json, selfUserId: selfUserId);
+    if (json is! Map) return;
+    final chat = TgChat.parse(
+      json,
+      selfUserId: selfUserId,
+      previous: chats[tdInt(json['id'])],
+    );
     if (chat == null) return;
     if (chats.length >= maxTelegramChats && !chats.containsKey(chat.id)) {
       // Keep the most recently active chats.
