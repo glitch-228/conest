@@ -725,6 +725,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 }
                 final message = messages[index];
                 final mine = message.outgoing;
+                final replyId = message.replyToId;
+                final quoted = replyId == null
+                    ? null
+                    : client.visibleMessage(widget.chatId, replyId);
                 return Align(
                   alignment: mine
                       ? AlignmentDirectional.centerEnd
@@ -755,17 +759,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
                               client.nameOf(message.senderId),
                               style: theme.textTheme.labelSmall,
                             ),
-                          if (message.replyToId != null)
+                          if (quoted != null)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 4),
                               child: Text(
-                                telegramPreview(
-                                  context,
-                                  client
-                                      .messagesOf(widget.chatId)
-                                      .where((m) => m.id == message.replyToId)
-                                      .firstOrNull,
-                                ),
+                                telegramPreview(context, quoted),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.bodySmall?.copyWith(

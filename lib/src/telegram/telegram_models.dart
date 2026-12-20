@@ -281,9 +281,12 @@ class TgMessage {
         ? (tdInt(sender['user_id']) ?? tdInt(sender['chat_id']) ?? 0)
         : 0;
     final reply = json['reply_to'];
-    final replyId = reply is Map && reply['@type'] == 'messageReplyToMessage'
-        ? tdInt(reply['message_id'])
-        : null;
+    int? replyId;
+    if (reply is Map && reply['@type'] == 'messageReplyToMessage') {
+      // A foreign message ID can also identify an unrelated local message.
+      final source = reply.containsKey('chat_id') ? tdInt(reply['chat_id']) : 0;
+      if (source == 0 || source == chatId) replyId = tdInt(reply['message_id']);
+    }
     final edit = tdInt(json['edit_date']);
     final (counts, mine) = parseReactions(json['interaction_info']);
     final state = json['sending_state'];
