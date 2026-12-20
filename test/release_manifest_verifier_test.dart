@@ -10,7 +10,9 @@ void main() {
   late List<int> manifest;
   late List<int> signature;
   late UpdateService service;
+  late Directory scratch;
   setUp(() async {
+    scratch = await Directory.systemTemp.createTemp('conest-m41-proof-');
     manifest = await File(
       'test/fixtures/m41/RELEASE-MANIFEST.json',
     ).readAsBytes();
@@ -30,11 +32,15 @@ void main() {
         isDebugBuild: true,
       ),
       targetPlatform: UpdateTargetPlatform.unsupported,
+      applicationSupportDirectoryProvider: () async => scratch,
       releaseManifestPublicKeyBase64: key,
       automaticStartupChecksEnabled: false,
     );
   });
-  tearDown(() => service.dispose());
+  tearDown(() async {
+    service.dispose();
+    await scratch.delete(recursive: true);
+  });
   Future<ReleaseManifest> verify({
     List<int>? bytes,
     List<int>? sig,
@@ -76,5 +82,117 @@ void main() {
     bytes.fillRange(0, bytes.length, 0);
     sig.fillRange(0, sig.length, 0);
     expect((await pending).tagName, tag);
+  });
+  test('unselected metadata cannot authorize an installer candidate', () async {
+    final proof = await service.verifyReleaseProof(
+      manifestBytes: manifest,
+      signatureBytes: signature,
+      expectedTag: tag,
+      expectedLine: ReleaseLine.nightly,
+    );
+    final entry = proof.manifest.assets.values.firstWhere(
+      (asset) => asset.role == 'app' && asset.platform == 'linux',
+    );
+    final releaseAsset = GithubReleaseAsset(
+      name: entry.name,
+      sizeBytes: entry.sizeBytes!,
+      downloadUri: Uri.parse('https://example.test/installer'),
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.windows,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'arm64',
+      ),
+      isNull,
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.unsupported,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    final wrongSize = GithubReleaseAsset(
+      name: entry.name,
+      sizeBytes: entry.sizeBytes! + 1,
+      downloadUri: releaseAsset.downloadUri,
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        wrongSize,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    expect(() => proof.manifest.assets.clear(), throwsUnsupportedError);
+    final relay = proof.manifest.assets.values.firstWhere(
+      (asset) => asset.role == 'relay' && asset.platform == 'linux',
+    );
+    final relayAsset = GithubReleaseAsset(
+      name: relay.name,
+      sizeBytes: relay.sizeBytes!,
+      downloadUri: releaseAsset.downloadUri,
+    );
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        relayAsset,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    final other = UpdateService(
+      buildInfo: service.buildInfo,
+      targetPlatform: UpdateTargetPlatform.unsupported,
+      releaseManifestPublicKeyBase64: await File(
+        'test/fixtures/m41/release-public-key.txt',
+      ).readAsString(),
+      automaticStartupChecksEnabled: false,
+    );
+    addTearDown(other.dispose);
+    expect(
+      other.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
+    await service.setUpdateChannel(UpdateChannel.stable);
+    expect(
+      service.eligibleInstallerMetadata(
+        proof,
+        releaseAsset,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      ),
+      isNull,
+    );
   });
 }

@@ -47,13 +47,17 @@ class _Request implements HttpClientRequest {
 }
 
 class _Client implements HttpClient {
-  _Client(this.responses);
+  _Client(this.responses, this.gates);
   final Map<String, List<int>> responses;
+  final Map<String, Completer<void>> gates;
   @override
   set connectionTimeout(Duration? value) {}
   @override
-  Future<HttpClientRequest> getUrl(Uri url) async =>
-      _Request(responses[url.path]!);
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    await gates[url.path]?.future;
+    return _Request(responses[url.path]!);
+  }
+
   @override
   void close({bool force = false}) {}
   @override
@@ -115,6 +119,7 @@ void main() {
         '/manifest': manifest,
         '/signature': signature,
       };
+      final gates = <String, Completer<void>>{};
       UpdateService create() => UpdateService(
         buildInfo: ConestBuildInfo(
           appName: 'Conest',
@@ -127,13 +132,91 @@ void main() {
         targetPlatform: UpdateTargetPlatform.linux,
         releaseManifestPublicKeyBase64: key,
         applicationSupportDirectoryProvider: () async => directory,
-        httpClientFactory: () => _Client(replies),
+        httpClientFactory: () => _Client(replies, gates),
         automaticStartupChecksEnabled: false,
       );
       final positive = create();
       expect(await positive.checkForUpdate(), isTrue);
       expect(positive.availableUpdate?.release.tagName, tag);
+      final proof = positive.currentVerifiedRelease!;
+      final selected = positive.availableUpdate!.asset;
+      final metadata = positive.eligibleInstallerMetadata(
+        proof,
+        selected,
+        platform: UpdateTargetPlatform.linux,
+        architecture: 'x86_64',
+      );
+      expect(metadata?.name, selected.name);
+      expect(
+        positive.eligibleInstallerMetadata(
+          proof,
+          selected,
+          platform: UpdateTargetPlatform.linux,
+          architecture: 'arm64',
+        ),
+        isNull,
+      );
+      final clone = GithubReleaseAsset(
+        name: selected.name,
+        sizeBytes: selected.sizeBytes,
+        downloadUri: Uri.parse('https://other.invalid/file'),
+      );
+      expect(
+        positive.eligibleInstallerMetadata(
+          proof,
+          clone,
+          platform: UpdateTargetPlatform.linux,
+          architecture: 'x86_64',
+        ),
+        isNull,
+      );
+      final gate = Completer<void>();
+      gates['/repos/glitch-228/conest/releases'] = gate;
+      final refreshing = positive.checkForUpdate();
+      await Future<void>.delayed(Duration.zero);
+      expect(positive.currentVerifiedRelease, isNull);
+      expect(
+        positive.eligibleInstallerMetadata(
+          proof,
+          selected,
+          platform: UpdateTargetPlatform.linux,
+          architecture: 'x86_64',
+        ),
+        isNull,
+      );
+      gate.complete();
+      expect(await refreshing, isTrue);
+      expect(positive.currentVerifiedRelease, isNot(same(proof)));
+      final refreshedProof = positive.currentVerifiedRelease!;
+      gates.clear();
+      replies['/manifest'] = List<int>.from(manifest)..[30] ^= 1;
+      expect(await positive.checkForUpdate(), isFalse);
+      expect(positive.currentVerifiedRelease, isNull);
+      expect(
+        positive.eligibleInstallerMetadata(
+          refreshedProof,
+          selected,
+          platform: UpdateTargetPlatform.linux,
+          architecture: 'x86_64',
+        ),
+        isNull,
+      );
+      replies['/manifest'] = manifest;
+      expect(await positive.checkForUpdate(), isTrue);
+      await positive.setUpdateChannel(UpdateChannel.stable);
+      expect(positive.currentVerifiedRelease, isNull);
+      expect(
+        positive.eligibleInstallerMetadata(
+          proof,
+          selected,
+          platform: UpdateTargetPlatform.linux,
+          architecture: 'x86_64',
+        ),
+        isNull,
+      );
       positive.dispose();
+      final preferences = File('${directory.path}/update_preferences.json');
+      if (await preferences.exists()) await preferences.delete();
       replies['/manifest'] = List<int>.from(manifest)..[30] ^= 1;
       final tampered = create();
       expect(await tampered.checkForUpdate(), isFalse);
