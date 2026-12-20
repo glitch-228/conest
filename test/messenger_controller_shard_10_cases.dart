@@ -5372,6 +5372,99 @@ void registerMessengerControllerShard10() {
         );
       });
 
+      for (final change in ['same owner', 'replacement', 'held reset', 'late timer']) {
+        test('seen batch follows owner through $change', () async {
+          final vault = _MemoryVaultStore();
+          final bridge = _HeldResetBridge();
+          final (alice, bob, phone, _, _, _) = await linkedPair(
+            aliceVault: vault, aliceBridge: bridge,
+          );
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          final timers = <Timer>[];
+          final callbacks = <void Function()>[];
+          alice.seenTimerForTesting = (delay, callback) {
+            expect(delay, const Duration(seconds: 1));
+            final timer = Timer(const Duration(hours: 1), callback);
+            timers.add(timer);
+            callbacks.add(() { timer.cancel(); callback(); });
+            return timer;
+          };
+          Future<void> receive(String id) async {
+            await bob.sendMessage(contact: bob.contacts.single, body: id, outgoingMessageId: id);
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return alice.messagesFor(bob.identity!.deviceId).any((m) => m.id == id);
+            }, reason: 'message not received');
+          }
+          await receive('prior');
+          expect(callbacks, hasLength(1));
+          await alice.flushPendingChanges();
+          final prior = vault._snapshot.toJson();
+          var destination = phone.identity!.deviceId;
+          List<Object?> queued() => [
+            for (final event in alice.queuedSyncEventsForTesting('seen', destination))
+              ...event['ids'] as List,
+          ];
+          expect(queued(), isEmpty);
+          if (change == 'held reset') {
+            final entered = bridge.started = Completer<void>();
+            final release = bridge.release = Completer<void>();
+            final reset = alice.resetIdentity();
+            try {
+              await entered.future.timeout(const Duration(seconds: 5));
+              expect(alice.identity, isNotNull);
+              callbacks.single();
+              expect(queued(), isEmpty);
+            } finally {
+              release.complete();
+              await reset;
+            }
+            return;
+          }
+          if (change == 'replacement' || change == 'late timer') {
+            final replacement = _MemoryVaultStore();
+            final (other, _, sibling, _, _, _) = await linkedPair(aliceVault: replacement);
+            await other.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            await other.flushPendingChanges();
+            vault._snapshot = VaultSnapshot.fromJson(replacement._snapshot.toJson());
+            await alice.initialize();
+            destination = sibling.identity!.deviceId;
+            expect(alice.identity!.deviceId, other.identity!.deviceId);
+            expect(alice.ownDevices.single.deviceId, destination);
+            if (change == 'replacement') {
+              callbacks.single();
+              expect(queued(), isEmpty);
+              return;
+            }
+            expect(timers.first.isActive, isFalse);
+            destination = phone.identity!.deviceId;
+          }
+          vault._snapshot = VaultSnapshot.fromJson(prior);
+          await alice.initialize();
+          final bobId = bob.identity!.deviceId;
+          if (change == 'same owner') {
+            expect(timers.single.isActive, isTrue);
+            callbacks.single();
+            expect(queued(), ['$bobId|prior']);
+            await receive('later');
+            expect(callbacks, hasLength(2));
+            callbacks.first();
+            expect(queued(), ['$bobId|prior']);
+            expect(timers.last.isActive, isTrue);
+            callbacks.last();
+            expect(queued(), ['$bobId|prior', '$bobId|later']);
+          } else {
+            await receive('fresh');
+            expect(callbacks, hasLength(2));
+            callbacks.first();
+            expect(queued(), isEmpty);
+            expect(timers.last.isActive, isTrue);
+            callbacks.last();
+            expect(queued(), ['$bobId|fresh']);
+          }
+        });
+      }
+
       test('one that reached every device is not passed on', () async {
         final (alice, bob, phone, _, _, _) = await linkedPair();
         final bobId = bob.identity!.deviceId;
