@@ -31,23 +31,26 @@ class RelayLink {
     final trimmed = text.trim();
     if (trimmed.length > 512) return null;
     final Uri uri;
+    final Map<String, List<String>> fields;
     try {
       uri = Uri.parse(trimmed);
+      fields = uri.queryParametersAll;
     } on FormatException {
       return null;
     }
     if (uri.scheme != scheme || uri.host.isEmpty) return null;
     final port = uri.hasPort ? uri.port : defaultPort;
     if (port < 1 || port > 65535) return null;
-    final id = uri.queryParameters['id'];
-    final key = uri.queryParameters['key'];
+    if ((fields['wss']?.length ?? 0) > 1) return null;
+    final id = fields['id']?.singleOrNull;
+    final key = fields['key']?.singleOrNull;
     if (id == null || !_relayId.hasMatch(id) || key == null) return null;
     try {
       if (base64Decode(key).length != 32) return null;
     } on FormatException {
       return null;
     }
-    final hidden = uri.queryParameters['wss'];
+    final hidden = fields['wss']?.singleOrNull;
     String? hiddenAddress;
     if (hidden != null) {
       final parsed = Uri.tryParse(hidden);
