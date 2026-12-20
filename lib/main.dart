@@ -49,6 +49,8 @@ import 'src/iroh_ffi_bridge.dart';
 import 'src/iroh_transport.dart';
 import 'src/media_picker_sheet.dart';
 import 'src/ui/file_metadata_consent.dart';
+import 'src/ui/voice_call_output.dart';
+import 'src/ui/voice_call_status.dart';
 import 'src/ui/voice_settings_panel.dart';
 import 'src/ui/quiet_hours_settings.dart';
 import 'src/voice_settings.dart';
@@ -2402,49 +2404,6 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Future<void> _chooseCallOutput() async {
-    final service = widget.controller.voiceCallService;
-    if (service == null) return;
-    try {
-      final devices = await service.availableOutputDevices();
-      if (!mounted) return;
-      if (devices.isEmpty) {
-        widget.controller.setStatus('No audio output devices were found.');
-        return;
-      }
-      final selected = await showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10nOf(context).uiCallAudioOutput0C276F),
-          content: SizedBox(
-            width: 440,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final device in devices)
-                  ListTile(
-                    title: Text(device),
-                    onTap: () => Navigator.of(context).pop(device),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: Text(l10nOf(context).actionCancel),
-            ),
-          ],
-        ),
-      );
-      if (selected == null || !mounted) return;
-      await service.selectOutputDevice(selected);
-      widget.controller.setStatus('Call audio routed to $selected.');
-    } catch (error) {
-      widget.controller.setStatus('Could not change call audio output: $error');
-    }
-  }
-
   @override
   void dispose() {
     unawaited(_userNoticeSubscription?.cancel());
@@ -3973,7 +3932,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     call: visibleCall,
                     contact: callContact,
                     onMinimize: () => _minimizeOrDismissCall(visibleCall),
-                    onChooseOutput: _chooseCallOutput,
                   ),
                 )
               else if (visibleCall != null)
@@ -4020,7 +3978,6 @@ class _VoiceCallOverlay extends StatefulWidget {
     required this.call,
     required this.contact,
     required this.onMinimize,
-    required this.onChooseOutput,
   });
 
   final MessengerController controller;
@@ -4028,48 +3985,12 @@ class _VoiceCallOverlay extends StatefulWidget {
   final VoiceCallSession call;
   final ContactRecord? contact;
   final VoidCallback onMinimize;
-  final VoidCallback onChooseOutput;
 
   @override
   State<_VoiceCallOverlay> createState() => _VoiceCallOverlayState();
 }
 
 class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
-  Timer? _clock;
-
-  @override
-  void initState() {
-    super.initState();
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _clock?.cancel();
-    super.dispose();
-  }
-
-  String get _stateLabel => switch (widget.call.state) {
-    VoiceCallState.idle => l10nOf(context).uiPreparingCallE86D6C,
-    VoiceCallState.ringing =>
-      widget.call.outgoing
-          ? l10nOf(context).uiCallingACD4A6
-          : l10nOf(context).uiIncomingVoiceCallF68FD3,
-    VoiceCallState.connecting => l10nOf(context).uiConnectingFD3E79,
-    VoiceCallState.connected => _connectedTime(),
-    VoiceCallState.reconnecting => l10nOf(context).uiReconnecting8A8B95,
-    VoiceCallState.ended =>
-      widget.call.failureReason ?? l10nOf(context).uiCallEnded9933A4,
-  };
-
-  String _connectedTime() {
-    final elapsed = DateTime.now().difference(widget.call.startedAt);
-    final seconds = elapsed.inSeconds.clamp(0, 24 * 60 * 60);
-    return l10nOf(context).voiceConnected('${(seconds ~/ 60).toString().padLeft(2, '0')}:${(seconds % 60).toString().padLeft(2, '0')}');
-  }
-
   void _run(Future<void> Function() operation) {
     unawaited(operation().catchError((Object error) {
       widget.controller.setStatus('Voice call: $error');
@@ -4122,9 +4043,8 @@ class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 10),
-                    Text(
-                      _stateLabel,
-                      textAlign: TextAlign.center,
+                    VoiceCallStatus(
+                      call: call,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: widget.palette.inkSoft,
                       ),
@@ -4203,10 +4123,11 @@ class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
                           ),
                         if (connected &&
                             (Platform.isLinux || Platform.isWindows))
-                          OutlinedButton.icon(
-                            onPressed: widget.onChooseOutput,
-                            icon: const Icon(Icons.speaker_outlined),
-                            label: Text(l10nOf(context).uiAudioOutput2B89CC),
+                          VoiceCallOutputButton(
+                            call: call,
+                            service: widget.controller.voiceCallService,
+                            currentService: () => widget.controller.voiceCallService,
+                            report: widget.controller.setStatus,
                           ),
                         if (connected)
                           OutlinedButton.icon(
