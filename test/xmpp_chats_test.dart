@@ -71,6 +71,8 @@ class _DiscoverySession extends XmppSession {
   final List<Completer<XmppElement>> uploads = [];
   XmppSessionState currentState = XmppSessionState.connected;
   Completer<void>? stanzaGate;
+  Completer<XmppElement>? slotGate;
+  final slotEntered = Completer<void>();
   final stanzaEntered = Completer<void>();
 
   @override
@@ -99,6 +101,10 @@ class _DiscoverySession extends XmppSession {
   @override
   Future<XmppElement> request(XmppElement iq, {Duration timeout = const Duration(seconds: 30)}) async {
     if (iq.child('request', XmppNs.httpUpload) != null) {
+      if (slotGate case final gate?) {
+        if (!slotEntered.isCompleted) slotEntered.complete();
+        return gate.future;
+      }
       return XmppElement('iq', children: [XmppElement('slot', xmlns: XmppNs.httpUpload,
         children: [XmppElement('put', attributes: {'url': 'https://upload.xmpp.test/put'}),
           XmppElement('get', attributes: {'url': 'https://upload.xmpp.test/get'})])]);
@@ -619,6 +625,42 @@ void main() {
     expect(alice.messages(bob.jid), isEmpty);
     expect(server.received.where((stanza) =>
         stanza.childText('body')?.contains('/get/') == true), isEmpty);
+  });
+
+  test('a stale upload slot cannot receive a file after reconnect', () async {
+    final session = _DiscoverySession();
+    var chats = const XmppChats();
+    var puts = 0;
+    final client = XmppChatClient(session: session, ownsSession: false,
+      chats: () => chats, save: (next) => chats = next, sendReadMarkers: () => true,
+      httpPut: (_, _, _) async { puts++; });
+    addTearDown(client.stop);
+    client.start();
+    await _until(() => session.uploads.isNotEmpty);
+    XmppElement available() => XmppElement('iq', children: [
+      XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+        XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+      ]),
+    ]);
+    session.uploads[0].complete(available());
+    await _until(() => client.canSendFiles);
+    client.startChat('bob@xmpp.test');
+    final dir = await Directory.systemTemp.createTemp('xmpp_upload_slot');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/test.bin')..writeAsBytesSync([1, 2, 3]);
+    final gate = session.slotGate = Completer<XmppElement>();
+    final sending = client.sendFile('bob@xmpp.test', file);
+    final failed = expectLater(sending, throwsStateError);
+    await session.slotEntered.future;
+    session.connectedListener!(false);
+    await _until(() => session.uploads.length == 2);
+    session.uploads[1].complete(available());
+    await _until(() => client.canSendFiles);
+    gate.complete(XmppElement('iq', children: [XmppElement('slot', xmlns: XmppNs.httpUpload,
+      children: [XmppElement('put', attributes: {'url': 'https://upload.xmpp.test/put'}),
+        XmppElement('get', attributes: {'url': 'https://upload.xmpp.test/get'})])]));
+    await failed;
+    expect(puts, 0);
   });
 
   test('a late file stanza cannot update a replacement session cache', () async {
