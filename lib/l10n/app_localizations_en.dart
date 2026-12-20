@@ -6122,6 +6122,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramConnecting => 'Connecting…';
 
   @override
+  String get telegramFilterBlocked => 'A message filter blocked this draft.';
+
+  @override
+  String get telegramStaleTarget =>
+      'The original message changed or was removed. Select it again.';
+
+  @override
   String get telegramMods => 'Mod settings';
 
   @override

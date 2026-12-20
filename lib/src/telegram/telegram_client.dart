@@ -529,9 +529,12 @@ class TelegramClient extends ChangeNotifier {
 
   // Chats.
 
-  Future<void> openChat(int chatId) async {
+  Future<void> openChat(int chatId, {bool Function()? stillCurrent}) async {
     await engine.send({'@type': 'openChat', 'chat_id': chatId});
-    if ((_messages[chatId] ?? const []).isEmpty) await loadOlder(chatId);
+    if (stillCurrent != null && !stillCurrent()) return;
+    if ((_messages[chatId] ?? const []).isEmpty) {
+      await loadOlder(chatId, stillCurrent: stillCurrent);
+    }
   }
 
   Future<void> closeChat(int chatId) async {
@@ -543,7 +546,11 @@ class TelegramClient extends ChangeNotifier {
   }
 
   /// Loads a page of history before the oldest message shown.
-  Future<void> loadOlder(int chatId, {int limit = 50}) async {
+  Future<void> loadOlder(
+    int chatId, {
+    int limit = 50,
+    bool Function()? stillCurrent,
+  }) async {
     if (_fullyLoaded.contains(chatId)) return;
     final oldest = _messages[chatId]?.firstOrNull?.id ?? 0;
     final answer = await engine.send({
@@ -554,6 +561,7 @@ class TelegramClient extends ChangeNotifier {
       'limit': limit.clamp(1, 100),
       'only_local': false,
     });
+    if (stillCurrent != null && !stillCurrent()) return;
     final page = _list(answer['messages']).toList();
     var added = 0;
     for (final json in page) {
@@ -566,10 +574,28 @@ class TelegramClient extends ChangeNotifier {
     if (added == 0) _fullyLoaded.add(chatId);
   }
 
+  /// Keep reactions and other metadata updates from invalidating a draft.
+  /// Only a still-visible row with the original content can be targeted.
+  bool hasCurrentTarget(TgMessage target) {
+    final current = _messages[target.chatId]
+        ?.where((message) => message.id == target.id)
+        .firstOrNull;
+    return current != null &&
+        current.senderId == target.senderId &&
+        current.outgoing == target.outgoing &&
+        current.editedAt == target.editedAt &&
+        identical(current.content, target.content) &&
+        current.content.kind != TgContentKind.deleted &&
+        !mods.hidden(current);
+  }
+
+  /// The exact target of markRead, before any presentation filters.
+  TgMessage? readTarget(int chatId) => _messages[chatId]?.lastOrNull;
+
   /// Tells Telegram the user read [chatId] up to now. This sends a read
   /// receipt: Telegram offers no way to read without one.
   Future<void> markRead(int chatId) async {
-    final newest = _messages[chatId]?.lastOrNull;
+    final newest = readTarget(chatId);
     if (newest == null) return;
     await engine.send({
       '@type': 'viewMessages',

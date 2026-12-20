@@ -9833,6 +9833,18 @@ abstract class AppLocalizations {
   /// **'Connecting…'**
   String get telegramConnecting;
 
+  /// Telegram composer. A message filter blocked this draft.
+  ///
+  /// In en, this message translates to:
+  /// **'A message filter blocked this draft.'**
+  String get telegramFilterBlocked;
+
+  /// Telegram composer. The original message changed or was removed. Select it again.
+  ///
+  /// In en, this message translates to:
+  /// **'The original message changed or was removed. Select it again.'**
+  String get telegramStaleTarget;
+
   /// Settings: open the Telegram mod settings.
   ///
   /// In en, this message translates to:

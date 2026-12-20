@@ -6248,6 +6248,13 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramConnecting => 'جارٍ الاتصال…';
 
   @override
+  String get telegramFilterBlocked => 'منع فلتر الرسائل إرسال هذه المسودة.';
+
+  @override
+  String get telegramStaleTarget =>
+      'تغيّرت الرسالة الأصلية أو حُذفت. اخترها من جديد.';
+
+  @override
   String get telegramMods => 'إعدادات التعديلات';
 
   @override

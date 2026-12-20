@@ -41,14 +41,31 @@ String telegramPreview(BuildContext? context, TgMessage? message) {
 void openTelegramChat(
   BuildContext context,
   MessengerController controller,
-  int chatId,
-) => unawaited(
-  Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (_) =>
-          TelegramChatScreen(controller: controller, chatId: chatId),
+  int chatId, {
+  required TelegramClient client,
+  required int actor,
+}) {
+  bool current() =>
+      actor > 0 &&
+      identical(client, controller.telegram.client) &&
+      client.auth == TgAuth.ready &&
+      client.selfUserId == actor &&
+      client.chats.containsKey(chatId);
+  if (!current()) return;
+  unawaited(
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) => current()
+            ? TelegramChatScreen(controller: controller, chatId: chatId)
+            : _chatGone(context),
+      ),
     ),
-  ),
+  );
+}
+
+Widget _chatGone(BuildContext context) => Scaffold(
+  appBar: AppBar(),
+  body: Center(child: Text(l10nOf(context).xmppChatGone)),
 );
 
 /// The chat list with the user's folders as tabs.
@@ -69,6 +86,15 @@ class _TelegramChatListState extends State<TelegramChatList> {
   void initState() {
     super.initState();
     widget.client.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(TelegramChatList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(widget.client, oldWidget.client)) return;
+    oldWidget.client.removeListener(_changed);
+    widget.client.addListener(_changed);
+    _list = 'main';
   }
 
   @override
@@ -157,7 +183,7 @@ class _TelegramChatListState extends State<TelegramChatList> {
 
 /// One Telegram chat: messages, replies, reactions, edits, deletions, files,
 /// sponsored messages in channels, and the mod actions.
-class TelegramChatScreen extends StatefulWidget {
+class TelegramChatScreen extends StatelessWidget {
   const TelegramChatScreen({
     super.key,
     required this.controller,
@@ -168,69 +194,166 @@ class TelegramChatScreen extends StatefulWidget {
   final int chatId;
 
   @override
-  State<TelegramChatScreen> createState() => _TelegramChatScreenState();
+  Widget build(BuildContext context) => _ChatSession(
+    key: ValueKey((controller, chatId)),
+    controller: controller,
+    chatId: chatId,
+  );
 }
 
-class _TelegramChatScreenState extends State<TelegramChatScreen> {
+// A route belongs to the account that opened it. A new client must never
+// inherit the previous account's chat ID, draft or read permissions.
+class _ChatSession extends StatefulWidget {
+  const _ChatSession({
+    super.key,
+    required this.controller,
+    required this.chatId,
+  });
+
+  final MessengerController controller;
+  final int chatId;
+
+  @override
+  State<_ChatSession> createState() => _TelegramChatScreenState();
+}
+
+class _TelegramChatScreenState extends State<_ChatSession>
+    with WidgetsBindingObserver {
   final _text = TextEditingController();
   TgMessage? _replyTo;
   TgMessage? _editing;
   bool _busy = false;
-  int _seen = -1;
+  final _scroll = ScrollController();
+  late final _service = widget.controller.telegram;
+  late final TelegramClient? _opened;
+  late final int? _actor;
+  bool _retired = false;
+  bool _ready = false;
+  bool _reportedAds = false;
+  bool _scheduled = false;
+  bool _reading = false;
+  int? _seen;
+  TgMessage? _renderedNewest;
   List<TgSponsored> _sponsored = const [];
   final Map<int, String> _translated = {};
 
   static const _quickReactions = ['👍', '❤', '😂', '😮', '😢', '🎉'];
 
-  TelegramClient? get _client => widget.controller.telegram.client;
+  TelegramClient? get _client {
+    final client = _opened;
+    return !_retired &&
+            client != null &&
+            identical(client, _service.client) &&
+            client.auth == TgAuth.ready &&
+            client.selfUserId == _actor
+        ? client
+        : null;
+  }
+
+  bool _current() => mounted && _client != null;
 
   @override
   void initState() {
     super.initState();
-    final client = _client;
-    client?.addListener(_changed);
-    unawaited(_open());
+    final client = _service.client;
+    _opened =
+        client != null &&
+            client.auth == TgAuth.ready &&
+            client.selfUserId > 0 &&
+            client.chats.containsKey(widget.chatId)
+        ? client
+        : null;
+    _actor = _opened?.selfUserId;
+    _service.addListener(_changed);
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_scheduleVisible);
+    if (_opened case final active?) unawaited(_open(active));
   }
 
-  Future<void> _open() async {
-    final client = _client;
-    if (client == null) return;
+  Future<void> _open(TelegramClient client) async {
     try {
-      await client.openChat(widget.chatId);
+      await client.openChat(widget.chatId, stillCurrent: _current);
+      if (!_current()) return;
+      setState(() => _ready = true);
       final ads = await client.sponsoredFor(widget.chatId);
-      for (final ad in ads) {
-        unawaited(client.sponsoredShown(widget.chatId, ad));
-      }
-      if (mounted) setState(() => _sponsored = ads);
+      if (!_current() || ads.isEmpty) return;
+      setState(() => _sponsored = ads);
     } catch (error) {
-      _toast(error);
+      if (_current()) _toast(error);
     }
-    _markRead();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _service.removeListener(_changed);
     final client = _client;
-    client?.removeListener(_changed);
+    _retired = true;
     if (client != null) unawaited(client.closeChat(widget.chatId));
+    _scroll.dispose();
     _text.dispose();
     super.dispose();
   }
 
   void _changed() {
-    if (!mounted) return;
+    if (!mounted || _retired) return;
+    if (_client == null) _retired = true;
     setState(() {});
-    _markRead();
   }
 
-  void _markRead() {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleVisible();
+  }
+
+  void _scheduleVisible() {
+    if (!_ready || _scheduled || !_current()) return;
+    _scheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduled = false;
+      if (_current()) _markVisible();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool get _visible {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+        (ModalRoute.isCurrentOf(context) ?? false);
+  }
+
+  void _markVisible() {
     final client = _client;
-    final chat = client?.chats[widget.chatId];
-    if (client == null || chat == null) return;
-    final count = client.messagesOf(widget.chatId).length;
-    if (chat.unread == 0 && count == _seen) return;
-    _seen = count;
-    unawaited(client.markRead(widget.chatId).catchError((Object _) {}));
+    if (client == null || !_visible || !_scroll.hasClients) return;
+    final chat = widget.chatId;
+    if (!client.chats.containsKey(chat)) return;
+    if (!_reportedAds && _sponsored.isNotEmpty) {
+      _reportedAds = true;
+      for (final ad in _sponsored) {
+        unawaited(client.sponsoredShown(chat, ad));
+      }
+    }
+    final row = _renderedNewest;
+    if (_reading ||
+        row == null ||
+        _seen == row.id ||
+        _scroll.position.extentBefore > 0 ||
+        _scroll.position.viewportDimension <= 0 ||
+        !identical(client.readTarget(chat), row)) {
+      return;
+    }
+    _reading = true;
+    unawaited(() async {
+      try {
+        await client.markRead(chat);
+        if (_current() && _visible) _seen = row.id;
+      } catch (_) {
+        // Wait for a later view or client event. Never poll for a retry.
+      } finally {
+        _reading = false;
+        if (_current() && _renderedNewest?.id != row.id) _scheduleVisible();
+      }
+    }());
   }
 
   void _toast(Object error) {
@@ -252,30 +375,47 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   }
 
   Future<void> _send({bool silent = false, DateTime? sendAt}) async {
-    final client = _client;
-    final text = _text.text.trim();
-    if (client == null || text.isEmpty) return;
+    if (!_current() || _busy) return;
+    final client = _client!;
+    final draft = _text.value;
+    final text = draft.text.trim();
+    if (text.isEmpty || client.chats[widget.chatId]?.canPost != true) return;
     final editing = _editing;
     final reply = _replyTo;
+    final target = editing ?? reply;
+    if (target != null && !client.hasCurrentTarget(target)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
     await _run(() async {
       if (editing != null) {
         await client.edit(widget.chatId, editing.id, text);
       } else {
-        await client.sendText(
+        final accepted = await client.sendText(
           widget.chatId,
           text,
           replyTo: reply?.id,
           silent: silent,
           sendAt: sendAt,
         );
+        if (!accepted) {
+          if (mounted && _current()) {
+            _toast(StateError(l10nOf(context).telegramFilterBlocked));
+          }
+          return;
+        }
+      }
+      if (!_current() ||
+          !identical(_text.value, draft) ||
+          !identical(editing, _editing) ||
+          !identical(reply, _replyTo)) {
+        return;
       }
       _text.clear();
-      if (mounted) {
-        setState(() {
-          _replyTo = null;
-          _editing = null;
-        });
-      }
+      setState(() {
+        _replyTo = null;
+        _editing = null;
+      });
     });
   }
 
@@ -401,7 +541,12 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         ),
       ),
     );
-    if (action == null || !mounted) return;
+    if (!mounted || action == null || !_current()) return;
+    if ((action == 'reply' || action == 'edit') &&
+        !client.hasCurrentTarget(message)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
     if (action.startsWith('react:')) {
       await _run(
         () => client.react(widget.chatId, message.id, action.substring(6)),
@@ -441,7 +586,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   Widget _content(TgMessage message, ThemeData theme) {
     final l10n = l10nOf(context);
     final content = message.content;
-    final client = _client!;
+    final client = _client;
+    if (client == null) return const SizedBox.shrink();
     if (content.kind == TgContentKind.deleted) {
       return Text(
         l10n.telegramDeletedBySender,
@@ -517,12 +663,11 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     final client = _client;
     final chat = client?.chats[widget.chatId];
     if (client == null || chat == null) {
-      return Scaffold(
-        appBar: AppBar(),
-        body: Center(child: Text(l10n.xmppChatGone)),
-      );
+      return _chatGone(context);
     }
     final messages = client.messagesOf(widget.chatId).reversed.toList();
+    _renderedNewest = messages.firstOrNull;
+    if (ModalRoute.isCurrentOf(context) == true) _scheduleVisible();
     return Scaffold(
       appBar: AppBar(
         title: Text(telegramChatTitle(context, chat)),
@@ -560,6 +705,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         children: [
           Expanded(
             child: ListView.builder(
+              controller: _scroll,
               reverse: true,
               itemCount: messages.length + 1,
               itemBuilder: (context, index) {
@@ -568,8 +714,12 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                       ? const SizedBox(height: 8)
                       : TextButton(
                           key: const ValueKey('telegram-load-older'),
-                          onPressed: () =>
-                              _run(() => client.loadOlder(widget.chatId)),
+                          onPressed: () => _run(
+                            () => client.loadOlder(
+                              widget.chatId,
+                              stillCurrent: _current,
+                            ),
+                          ),
                           child: Text(l10n.telegramLoadOlder),
                         );
                 }
@@ -711,7 +861,9 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
               ListTile(
                 dense: true,
                 title: Text(
-                  telegramPreview(context, _editing ?? _replyTo),
+                  client.hasCurrentTarget((_editing ?? _replyTo)!)
+                      ? telegramPreview(context, _editing ?? _replyTo)
+                      : l10n.telegramStaleTarget,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

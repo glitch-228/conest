@@ -211,6 +211,7 @@ class TelegramHomeScreen extends StatelessWidget {
       builder: (context, _) {
         final service = controller.telegram;
         final client = service.client;
+        final actor = client?.selfUserId ?? 0;
         final ready = client?.auth == TgAuth.ready;
         return Scaffold(
           backgroundColor: palette.panel,
@@ -241,7 +242,13 @@ class TelegramHomeScreen extends StatelessWidget {
           body: ready
               ? TelegramChatList(
                   client: client!,
-                  open: (id) => openTelegramChat(context, controller, id),
+                  open: (id) => openTelegramChat(
+                    context,
+                    controller,
+                    id,
+                    client: client,
+                    actor: actor,
+                  ),
                 )
               : SingleChildScrollView(
                   padding: const EdgeInsets.all(20),

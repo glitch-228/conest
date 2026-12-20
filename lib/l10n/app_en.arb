@@ -9073,6 +9073,14 @@
   "@telegramConnecting": {
     "description": "Settings: Telegram is starting."
   },
+  "telegramFilterBlocked": "A message filter blocked this draft.",
+  "@telegramFilterBlocked": {
+    "description": "Telegram composer. A message filter blocked this draft."
+  },
+  "telegramStaleTarget": "The original message changed or was removed. Select it again.",
+  "@telegramStaleTarget": {
+    "description": "Telegram composer. The original message changed or was removed. Select it again."
+  },
   "telegramMods": "Mod settings",
   "@telegramMods": {
     "description": "Settings: open the Telegram mod settings."

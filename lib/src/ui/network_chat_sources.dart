@@ -347,6 +347,7 @@ class TelegramChatSource extends NetworkChatSource {
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.telegram.client;
     if (client == null || !active) return const [];
+    final actor = client.selfUserId;
     return [
       for (final chat in client.chatList())
         NetworkChat(
@@ -362,7 +363,13 @@ class TelegramChatSource extends NetworkChatSource {
               .messagesOf(chat.id)
               .map((message) => message.content.text)
               .join('\n'),
-          open: (context) => openTelegramChat(context, controller, chat.id),
+          open: (context) => openTelegramChat(
+            context,
+            controller,
+            chat.id,
+            client: client,
+            actor: actor,
+          ),
         ),
     ];
   }

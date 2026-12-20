@@ -1609,6 +1609,8 @@
   "telegramLogOut": "خروج و حذف",
   "telegramSignedInAs": "وارد شده با نام {name}",
   "telegramConnecting": "در حال اتصال…",
+  "telegramFilterBlocked": "فیلتر پیام از ارسال این پیش‌نویس جلوگیری کرد.",
+  "telegramStaleTarget": "پیام اصلی تغییر کرده یا حذف شده است. دوباره آن را انتخاب کنید.",
   "telegramMods": "تنظیمات افزونه‌ها",
   "telegramNoChats": "هنوز گفتگوی تلگرامی نیست",
   "telegramSaved": "پیام‌های ذخیره‌شده",

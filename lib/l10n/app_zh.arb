@@ -1609,6 +1609,8 @@
   "telegramLogOut": "退出并移除",
   "telegramSignedInAs": "已登录为 {name}",
   "telegramConnecting": "正在连接…",
+  "telegramFilterBlocked": "消息过滤器阻止了这条草稿的发送。",
+  "telegramStaleTarget": "原消息已更改或删除。请重新选择。",
   "telegramMods": "模组设置",
   "telegramNoChats": "还没有 Telegram 聊天",
   "telegramSaved": "收藏的消息",

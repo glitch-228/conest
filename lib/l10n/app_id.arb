@@ -1609,6 +1609,8 @@
   "telegramLogOut": "Keluar dan hapus",
   "telegramSignedInAs": "Masuk sebagai {name}",
   "telegramConnecting": "Menyambung…",
+  "telegramFilterBlocked": "Filter pesan memblokir pengiriman draf ini.",
+  "telegramStaleTarget": "Pesan asli berubah atau dihapus. Pilih lagi.",
   "telegramMods": "Pengaturan mod",
   "telegramNoChats": "Belum ada obrolan Telegram",
   "telegramSaved": "Pesan Tersimpan",

@@ -6249,6 +6249,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramConnecting => 'Подключение…';
 
   @override
+  String get telegramFilterBlocked => 'Фильтр сообщений заблокировал отправку.';
+
+  @override
+  String get telegramStaleTarget =>
+      'Исходное сообщение изменено или удалено. Выберите его заново.';
+
+  @override
   String get telegramMods => 'Настройки модов';
 
   @override
