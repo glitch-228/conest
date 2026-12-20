@@ -466,6 +466,69 @@ void _telegramControllerTests() {
       }
     }
 
+    testWidgets('settings imports only a confirmed current Telegram name', (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final (owner, engine) = await start(tester, loggedIn: true);
+      await tester.runAsync(() async {
+        await owner.telegram.enable();
+        await _waitForIroh(() => owner.telegram.client?.ownNameRevision != null);
+      });
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(body: app.SettingsDialog(
+          controller: owner, updateService: updates, themeController: theme,
+          palette: app.ConestPalette(),
+        )),
+      ));
+      await tester.pump();
+      final button = find.byKey(const ValueKey('import-telegram-name'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(owner.identity!.displayName, 'Alice');
+      expect(find.text('Me Self'), findsOneWidget);
+      engine.emit({'@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateLoggingOut'}});
+      await settleUi(tester);
+      expect(find.text('Me Self'), findsNothing);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pumpAndSettle();
+      expect(owner.identity!.displayName, 'Alice');
+      engine.emit({'@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'}});
+      await tester.runAsync(() => _waitForIroh(() => owner.telegram.client?.ownNameRevision != null));
+      await settleUi(tester);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => owner.updateDisplayName('Other'));
+      await settleUi(tester);
+      expect(find.text('Me Self'), findsNothing);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pumpAndSettle();
+      expect(owner.identity!.displayName, 'Other');
+      await tester.runAsync(() => owner.updateDisplayName('Alice'));
+      await settleUi(tester);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save').last);
+      await settleUi(tester);
+      expect(owner.identity!.displayName, 'Me Self');
+      final field = find.byKey(const ValueKey('settings-profile-name'));
+      await tester.ensureVisible(field);
+      await tester.enterText(field, 'Unsaved');
+      await tester.pump();
+      expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
+      expect(owner.identity!.displayName, 'Me Self');
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets(
       'a plugin is installed only after the user sees its permissions',
       (tester) async {

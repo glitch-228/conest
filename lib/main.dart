@@ -3,6 +3,7 @@ import 'src/ui/circumvention_settings.dart';
 import 'src/ui/energy_budget_setting_tile.dart';
 import 'src/ui/horizontal_chip_row.dart';
 import 'src/ui/relay_access_dialog.dart';
+import 'src/ui/profile_name_import.dart';
 import 'src/ui/localized_labels.dart';
 import 'src/ui/localized_ui_text.dart';
 import 'dart:async';
@@ -15487,6 +15488,91 @@ class _SettingsDialogState extends State<SettingsDialog> {
     super.dispose();
   }
 
+  bool _telegramNameAvailable() {
+    final identity = widget.controller.identity;
+    final service = widget.controller.telegram;
+    final client = service.client;
+    return identity != null &&
+        service.enabled &&
+        client?.ownNameRevision != null &&
+        _displayNameController.text == identity.displayName &&
+        canImportProfileName(client!.selfName, identity.displayName);
+  }
+
+  Future<void> _importTelegramName() async {
+    final controller = widget.controller;
+    final identity = controller.identity;
+    final service = controller.telegram;
+    final client = service.client;
+    final revision = client?.ownNameRevision;
+    if (identity == null ||
+        !service.enabled ||
+        client == null ||
+        revision == null)
+      return;
+    final actor = client.selfUserId;
+    final name = client.selfName;
+    final draft = _displayNameController.text;
+    if (draft != identity.displayName) return;
+    final proposal = ProfileNamePreview(
+      sourceLabel: 'Telegram',
+      targetLabel: 'Conest',
+      currentName: identity.displayName,
+      proposedName: name,
+    );
+    final preview = ValueNotifier<ProfileNamePreview?>(proposal);
+    bool current() =>
+        mounted &&
+        identical(widget.controller, controller) &&
+        service.enabled &&
+        identical(service.client, client) &&
+        identical(client.ownNameRevision, revision) &&
+        client.selfUserId == actor &&
+        client.selfName == name &&
+        identical(controller.identity, identity) &&
+        _displayNameController.text == draft;
+    void invalidate() {
+      if (!current()) preview.value = null;
+    }
+
+    controller.addListener(invalidate);
+    service.addListener(invalidate);
+    client.addListener(invalidate);
+    _displayNameController.addListener(invalidate);
+    IdentityRecord? committed;
+    try {
+      final applied = await confirmProfileNameImport(
+        context,
+        preview: preview,
+        title: l10nOf(context).onbDisplayName,
+        applyLabel: l10nOf(context).actionSave,
+        updateDisplayName: (value) async {
+          if (!current()) throw StateError('Profile changed');
+          final saving = controller.updateDisplayName(value);
+          committed = controller.identity;
+          await saving;
+        },
+      );
+      if (applied &&
+          mounted &&
+          identical(widget.controller, controller) &&
+          committed != null &&
+          identical(controller.identity, committed) &&
+          committed!.displayName == name.trim() &&
+          _displayNameController.text == draft) {
+        _displayNameController.text = name.trim();
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      controller.removeListener(invalidate);
+      service.removeListener(invalidate);
+      client.removeListener(invalidate);
+      _displayNameController.removeListener(invalidate);
+      preview.dispose();
+    }
+  }
+
   Future<void> _run(Future<void> Function() action) async {
     setState(() {
       _busy = true;
@@ -15683,6 +15769,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 SizedBox(
                                   width: 280,
                                   child: TextField(
+                                    key: const ValueKey('settings-profile-name'),
                                     controller: _displayNameController,
                                     decoration: InputDecoration(
                                       labelText: l10nOf(context).onbDisplayName,
@@ -15699,6 +15786,28 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                               ),
                                         ),
                                   child: Text(l10nOf(context).uiSaveNameE73831),
+                                ),
+                                ListenableBuilder(
+                                  listenable: Listenable.merge([
+                                    widget.controller,
+                                    widget.controller.telegram,
+                                    _displayNameController,
+                                  ]),
+                                  builder: (context, _) =>
+                                      !widget.controller.telegram.enabled
+                                      ? const SizedBox.shrink()
+                                      : OutlinedButton(
+                                          key: const ValueKey(
+                                            'import-telegram-name',
+                                          ),
+                                          onPressed:
+                                              _busy || !_telegramNameAvailable()
+                                              ? null
+                                              : _importTelegramName,
+                                          child: Text(
+                                            'Telegram · ${l10nOf(context).uiImportD6FBC9}',
+                                          ),
+                                        ),
                                 ),
                               ],
                             ),
