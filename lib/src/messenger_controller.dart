@@ -41083,6 +41083,71 @@ class MessengerController extends ChangeNotifier {
     await updateGlobalConnectivity(me.connectivity.copyWith(syncSpeed: speed));
   }
 
+  // The same first-record lookup as _historyMessages for one digest pass.
+  // Only retain keys in the capped chat window. An earlier ineligible record
+  // still vetoes a later eligible duplicate selected by _historyChats.
+  Iterable<(String, List<ChatMessage>)> _digestHistories() sync* {
+    final chats = _historyChats;
+    if (chats.isEmpty) return;
+    final direct = <String>{};
+    final groups = <String>{};
+    final allowed = <String>{};
+    for (final chat in chats) {
+      if (chat == 'saved') {
+        allowed.add(chat);
+      } else if (chat.startsWith('group:')) {
+        groups.add(chat.substring(6));
+      } else {
+        direct.add(chat);
+      }
+    }
+    if (direct.isNotEmpty) {
+      for (final contact in _snapshot.contacts) {
+        if (!direct.remove(contact.deviceId)) continue;
+        if (_historyContactEligible(contact)) allowed.add(contact.deviceId);
+        if (direct.isEmpty) break;
+      }
+    }
+    if (groups.isNotEmpty) {
+      for (final group in _snapshot.groups) {
+        if (!groups.remove(group.groupId)) continue;
+        if (isActiveInGroup(group)) allowed.add('group:${group.groupId}');
+        if (groups.isEmpty) break;
+      }
+    }
+    if (allowed.isEmpty) return;
+    final self = identity!.deviceId;
+    final peers = <String, List<ChatMessage>?>{};
+    final rooms = <String, List<ChatMessage>?>{};
+    for (final chat in allowed) {
+      if (chat.startsWith('group:')) {
+        rooms[chat.substring(6)] = null;
+      } else {
+        peers[chat == 'saved' ? self : chat] = null;
+      }
+    }
+    var remaining = peers.length + rooms.length;
+    for (final conversation in _snapshot.conversations) {
+      final kind = conversation.kind;
+      if (kind != ConversationKind.direct && kind != ConversationKind.group) {
+        continue;
+      }
+      final group = kind == ConversationKind.group;
+      final rows = group ? rooms : peers;
+      final id = group ? conversation.id : conversation.peerDeviceId;
+      if (!rows.containsKey(id) || rows[id] != null) continue;
+      rows[id] = conversation.messages;
+      if (--remaining == 0) break;
+    }
+    for (final chat in chats) {
+      if (!allowed.remove(chat)) continue;
+      final messages = chat.startsWith('group:')
+          ? rooms[chat.substring(6)]
+          : peers[chat == 'saved' ? self : chat];
+      if (messages != null) yield (chat, messages);
+    }
+  }
+
   /// The chats' ids in short, for the other devices to compare: recent
   /// messages only, the same window on every device.
   Map<String, ChatDigest> _chatDigests() {
@@ -41098,9 +41163,7 @@ class MessengerController extends ChangeNotifier {
     }
     final since = _now().toUtc().subtract(const Duration(days: 7));
     final digests = <String, ChatDigest>{};
-    for (final chat in _historyChats) {
-      final held = _historyMessages(chat);
-      if (held == null) continue;
+    for (final (chat, held) in _digestHistories()) {
       // What history carries, no more (polls and group files it does not).
       final ids = [
         for (final message in held)
@@ -42248,24 +42311,31 @@ class MessengerController extends ChangeNotifier {
   /// Messages taken per chat (bounded by the most per chat).
   final Map<String, int> _historyTaken = {};
 
+  static bool _historyContactEligible(ContactRecord contact) =>
+      !contact.ownDevice &&
+      !contact.isHiddenDevice &&
+      !contact.isLinkedDevice &&
+      !contact.isArchived &&
+      !contact.pendingVerification;
+
   /// The chats this device shows, by the names history pages use.
   List<String> get _historyChats {
     final me = identity;
     if (me == null) return const [];
-    return [
-      if (_ownSyncAllowsHistory('saved')) 'saved',
-      if (me.connectivity.ownDeviceSync.allows(SyncCategory.messages)) ...[
-        for (final contact in _snapshot.contacts)
-          if (!contact.ownDevice &&
-              !contact.isHiddenDevice &&
-              !contact.isLinkedDevice &&
-              !contact.isArchived &&
-              !contact.pendingVerification)
-            contact.deviceId,
-      ],
-      for (final group in _snapshot.groups)
-        if (isActiveInGroup(group)) 'group:${group.groupId}',
-    ].take(_maxHistoryChats).toList();
+    final chats = [if (_ownSyncAllowsHistory('saved')) 'saved'];
+    if (me.connectivity.ownDeviceSync.allows(SyncCategory.messages)) {
+      for (final contact in _snapshot.contacts) {
+        if (!_historyContactEligible(contact)) continue;
+        chats.add(contact.deviceId);
+        if (chats.length == _maxHistoryChats) return chats;
+      }
+    }
+    for (final group in _snapshot.groups) {
+      if (!isActiveInGroup(group)) continue;
+      chats.add('group:${group.groupId}');
+      if (chats.length == _maxHistoryChats) break;
+    }
+    return chats;
   }
 
   /// Asks [deviceId] for the recent history of every chat shown here.
@@ -42362,14 +42432,7 @@ class MessengerController extends ChangeNotifier {
       return _groupConversation(group.groupId).messages;
     }
     final contact = _contactByDeviceId(chat);
-    if (contact == null ||
-        contact.ownDevice ||
-        contact.isHiddenDevice ||
-        contact.isLinkedDevice ||
-        contact.isArchived ||
-        contact.pendingVerification) {
-      return null;
-    }
+    if (contact == null || !_historyContactEligible(contact)) return null;
     return _conversationFor(chat).messages;
   }
 
