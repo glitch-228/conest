@@ -36,6 +36,126 @@ extension OwnDeviceSyncController on MessengerController {
     );
   }
 
+  // The timer itself identifies one generation of a deferred request.
+  // Several chats in the same response share it. A replacement ask cannot
+  // be retired by the cancelled callback of an older run.
+  void _cancelHistoryWait(String peer, String chat) {
+    final timer = _historyWaits.remove((peer, chat));
+    if (timer != null && !_historyWaits.containsValue(timer)) timer.cancel();
+  }
+
+  void _cancelHistoryWaits({String? deviceId, bool disallowedOnly = false}) {
+    if (_historyWaits.isEmpty) return;
+    final removed = <Timer>{};
+    _historyWaits.removeWhere((key, timer) {
+      if (deviceId != null && key.$1 != deviceId) return false;
+      if (disallowedOnly && _ownSyncAllowsHistory(key.$2)) return false;
+      removed.add(timer);
+      return true;
+    });
+    removed.removeAll(_historyWaits.values);
+    for (final timer in removed) {
+      timer.cancel();
+    }
+  }
+
+  bool _sameHistoryCursor(Object? first, Object? second) {
+    if (first == null || second == null) return first == second;
+    if (first is! Map || second is! Map) return false;
+    final at = first['at'];
+    final id = first['id'];
+    return at is String && at.length <= 64 && at == second['at'] &&
+        DateTime.tryParse(at) != null &&
+        (id == null || (id is String && id.length <= 160)) &&
+        id == second['id'];
+  }
+
+  /// A wait may outlive all three ordinary tries. Timeout alone must not
+  /// retire it. A completed page, cursor change or fresh run does.
+  void _historyWait(ContactRecord sender, Map<String, dynamic> event) {
+    final peer = sender.deviceId;
+    final chats = event['chats'];
+    final seconds = event['seconds'];
+    final asked = _historyAsked[peer];
+    final at = _historyAskedAt[peer];
+    if (chats is! List || seconds is! int || asked == null || at == null) return;
+    final requests = <String, Map<String, Object?>>{};
+    // A full deferred queue leaves the ordinary timeout and attempts intact.
+    final available = min(
+      64 - _historyWaits.length,
+      8 - _historyWaits.keys.where((key) => key.$1 == peer).length,
+    );
+    for (final item in chats.take(32)) {
+      if (requests.length >= available) break;
+      if (item is! Map) continue;
+      final chat = item['chat'];
+      if (chat is! String || chat.isEmpty || chat.length > 170 ||
+          !asked.contains(chat) || _historyWaits.containsKey((peer, chat)) ||
+          !_ownSyncAllowsHistory(chat)) {
+        continue;
+      }
+      final current = at[chat];
+      if (current == null || !_sameHistoryCursor(current.$2, item['cursor'])) {
+        continue;
+      }
+      // Only retain the bounded fields from the actual local request.
+      final cursor = current.$2;
+      requests[chat] = {
+        'chat': chat,
+        if (cursor is Map)
+          'cursor': {'at': cursor['at'], if (cursor['id'] != null) 'id': cursor['id']},
+      };
+    }
+    if (requests.isEmpty) return;
+    final owner = _historyOwner(peer);
+    if (owner == null || owner.encryption != sender.publicKeyBase64 ||
+        owner.signing != sender.signingPublicKeyBase64) {
+      return;
+    }
+    late final Timer timer;
+    timer = (historyWaitTimerForTesting ?? Timer.new)(
+      Duration(seconds: seconds.clamp(10, 3600)),
+      () {
+        final due = <Map<String, Object?>>[];
+        for (final entry in requests.entries) {
+          final key = (peer, entry.key);
+          if (!identical(_historyWaits[key], timer)) continue;
+          _historyWaits.remove(key);
+          if (_ownSyncAllowsHistory(entry.key) && _historyMessages(entry.key) != null) {
+            due.add(entry.value);
+          }
+        }
+        if (due.isEmpty || _historyOwner(peer) != owner) return;
+        // The existing sync queue retains requests during a pause.
+        _syncToOwnDevices({'type': 'history_req', 'chats': due}, only: peer);
+      },
+    );
+    for (final chat in requests.keys) {
+      _historyWaits[(peer, chat)] = timer;
+    }
+  }
+
+  _HistoryOwner? _historyOwner(String peer) {
+    if (_disposed) return null;
+    final me = identity;
+    final cert = accountDevices?.deviceFor(peer);
+    final contact = _contactByDeviceId(peer);
+    if (me == null || cert == null || contact == null || !contact.ownDevice ||
+        !contact.canSendOutbound || isOwnDeviceUnconfirmed(contact) ||
+        contact.publicKeyBase64 != cert.encryptionKeyBase64 ||
+        contact.signingPublicKeyBase64 != cert.signingKeyBase64) {
+      return null;
+    }
+    return (
+      account: me.accountId,
+      device: me.deviceId,
+      accountKey: me.accountKeyPublicBase64,
+      linkedAt: cert.linkedAt.toUtc(),
+      encryption: cert.encryptionKeyBase64,
+      signing: cert.signingKeyBase64,
+    );
+  }
+
   void _cancelHistoryPages({String? deviceId}) {
     _historyPageTimers.removeWhere((timer, owner) {
       if (deviceId != null && owner != deviceId) return false;
@@ -442,3 +562,12 @@ class OwnSyncStatus {
 }
 
 typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
+
+typedef _HistoryOwner = ({
+  String account,
+  String device,
+  String? accountKey,
+  DateTime linkedAt,
+  String encryption,
+  String signing,
+});
