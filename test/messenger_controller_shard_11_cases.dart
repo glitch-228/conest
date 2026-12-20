@@ -460,10 +460,15 @@ void registerMessengerControllerShard11() {
 
       await open(UpdateChannel.stable);
       expect(find.byKey(const ValueKey('contact-tier-editor')), findsNothing);
+      expect(find.byKey(const ValueKey('effective-policy-iroh')), findsNothing);
       await tester.tap(find.text('Cancel').last);
       await tester.pump(const Duration(milliseconds: 300));
       await open(UpdateChannel.canary);
       expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const ValueKey('effective-policy-iroh'))).data,
+          'Policy after saving: Preferred');
+      expect(tester.widget<Text>(find.byKey(const ValueKey('effective-policy-optical'))).data,
+          'Policy after saving: Ask first');
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('contact-tier-editor')),
@@ -478,6 +483,8 @@ void registerMessengerControllerShard11() {
       await tester.ensureVisible(lan);
       await tester.tap(lan);
       await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const ValueKey('effective-policy-lan'))).data,
+          'Policy after saving: Preferred');
       expect(
         alice.contacts.single.routing.policyFor(TransportKind.lan),
         TransportPolicy.automatic,
@@ -486,6 +493,8 @@ void registerMessengerControllerShard11() {
       await tester.ensureVisible(lanToggle);
       await tester.tap(lanToggle);
       await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const ValueKey('effective-policy-lan'))).data,
+          'Policy after saving: Disabled');
       expect(
         tester
             .widget<FilledButton>(
@@ -502,6 +511,7 @@ void registerMessengerControllerShard11() {
       await tester.runAsync(() => alice.updateDisplayName('Alice updated'));
       save.onPressed!();
       await tester.pump();
+      expect(find.byKey(const ValueKey('effective-policy-lan')), findsNothing);
       expect(
         alice.contacts.single.routing.policyFor(TransportKind.lan),
         TransportPolicy.automatic,

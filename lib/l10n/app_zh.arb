@@ -1824,5 +1824,14 @@
   "cableLinksHelpLinux": "在没有路由器的 Linux 上，请在两端的网络设置中选择“仅本地链路”。",
   "cableLinksHelpWindows": "Windows 可能会询问是否允许 Conest 使用此网络：请选择“是”。",
   "cableLinksOff": "关闭",
-  "profileImportTelegramName": "从 Telegram 导入名称"
+  "profileImportTelegramName": "从 Telegram 导入名称",
+  "effectiveTransportPolicy": "保存后的策略：{policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  }
 }

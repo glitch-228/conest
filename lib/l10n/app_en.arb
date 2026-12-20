@@ -10054,5 +10054,14 @@
   "profileImportTelegramName": "Import name from Telegram",
   "@profileImportTelegramName": {
     "description": "Settings button to preview the current Telegram display name before importing it."
+  },
+  "effectiveTransportPolicy": "Policy after saving: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
   }
 }

@@ -1824,5 +1824,14 @@
   "cableLinksHelpLinux": "في Linux بدون راوتر، اختر «محلي الوصلة فقط» في إعدادات الشبكة على الطرفين.",
   "cableLinksHelpWindows": "قد يسأل Windows إن كان يُسمح لـ Conest باستخدام هذه الشبكة: اختر نعم.",
   "cableLinksOff": "متوقف",
-  "profileImportTelegramName": "استيراد الاسم من Telegram"
+  "profileImportTelegramName": "استيراد الاسم من Telegram",
+  "effectiveTransportPolicy": "السياسة بعد الحفظ: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  }
 }

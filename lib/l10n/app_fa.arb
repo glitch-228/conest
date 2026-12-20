@@ -1824,5 +1824,14 @@
   "cableLinksHelpLinux": "در لینوکس بدون مسیریاب، در تنظیمات شبکهٔ هر دو سر «فقط پیوند محلی» را انتخاب کنید.",
   "cableLinksHelpWindows": "ویندوز ممکن است بپرسد آیا Conest در این شبکه مجاز است: «بله» را بزنید.",
   "cableLinksOff": "خاموش",
-  "profileImportTelegramName": "وارد کردن نام از تلگرام"
+  "profileImportTelegramName": "وارد کردن نام از تلگرام",
+  "effectiveTransportPolicy": "سیاست پس از ذخیره: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  }
 }

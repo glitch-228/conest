@@ -1824,5 +1824,14 @@
   "cableLinksHelpLinux": "В Linux без роутера включите «Только локальная связь» (link-local) в сетевых настройках на обоих концах.",
   "cableLinksHelpWindows": "Windows может спросить, разрешить ли Conest в этой сети: выберите «Да».",
   "cableLinksOff": "Выключено",
-  "profileImportTelegramName": "Импортировать имя из Telegram"
+  "profileImportTelegramName": "Импортировать имя из Telegram",
+  "effectiveTransportPolicy": "Политика после сохранения: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  }
 }

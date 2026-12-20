@@ -11072,6 +11072,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Import name from Telegram'**
   String get profileImportTelegramName;
+
+  /// Effective contact transport policy after global settings are applied.
+  ///
+  /// In en, this message translates to:
+  /// **'Policy after saving: {policy}'**
+  String effectiveTransportPolicy(String policy);
 }
 
 class _AppLocalizationsDelegate

@@ -6850,4 +6850,9 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get profileImportTelegramName => 'وارد کردن نام از تلگرام';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'سیاست پس از ذخیره: $policy';
+  }
 }

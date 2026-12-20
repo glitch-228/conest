@@ -6550,4 +6550,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get profileImportTelegramName => '从 Telegram 导入名称';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return '保存后的策略：$policy';
+  }
 }

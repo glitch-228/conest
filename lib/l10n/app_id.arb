@@ -1824,5 +1824,14 @@
   "cableLinksHelpLinux": "Di Linux tanpa router, pilih \"Hanya link-local\" di pengaturan jaringan kedua ujung.",
   "cableLinksHelpWindows": "Windows mungkin menanyakan apakah Conest boleh memakai jaringan ini: pilih ya.",
   "cableLinksOff": "Mati",
-  "profileImportTelegramName": "Impor nama dari Telegram"
+  "profileImportTelegramName": "Impor nama dari Telegram",
+  "effectiveTransportPolicy": "Kebijakan setelah disimpan: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  }
 }

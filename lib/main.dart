@@ -19666,6 +19666,13 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
         sourceCurrent && _tierMoves.every((kind) => _tierEligible(kind, true));
     final canSave = (_lan || _online) &&
         (!widget.strictSnapshot || sourceCurrent) && (!_tierTouched || tierValid);
+    final preview = widget.canaryFeatures && widget.advanced && sourceCurrent
+        ? widget.initial.copyWith(
+            lanEnabled: _lan,
+            onlineEnabled: _online,
+            transportPolicies: _policies,
+          )
+        : null;
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -19698,6 +19705,7 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
             kind: kind,
             value: _policies[kind] ?? TransportPolicy.disabled,
             enabled: widget.global.policyFor(kind) != TransportPolicy.disabled,
+            effectivePolicy: preview?.effectivePolicy(kind, widget.global),
             onChanged: (value) => setState(() {
               _policies[kind] = value;
               if (value != TransportPolicy.automatic &&
@@ -19835,19 +19843,36 @@ class _TransportPolicySelector extends StatelessWidget {
     required this.value,
     required this.enabled,
     required this.onChanged,
+    this.effectivePolicy,
   });
 
   final TransportKind kind;
   final TransportPolicy value;
   final bool enabled;
   final ValueChanged<TransportPolicy> onChanged;
+  final TransportPolicy? effectivePolicy;
 
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),
     child: Row(
       children: [
-        Expanded(child: Text(transportKindLabel(context, kind))),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(transportKindLabel(context, kind)),
+              if (effectivePolicy case final policy?)
+                Text(
+                  l10nOf(context).effectiveTransportPolicy(
+                    _transportPolicyLabel(context, policy),
+                  ),
+                  key: ValueKey('effective-policy-${kind.name}'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+            ],
+          ),
+        ),
         DropdownButton<TransportPolicy>(
           value: value,
           onChanged: enabled
@@ -19859,18 +19884,7 @@ class _TransportPolicySelector extends StatelessWidget {
             for (final policy in TransportPolicy.values)
               DropdownMenuItem(
                 value: policy,
-                child: Text(switch (policy) {
-                  TransportPolicy.automatic => l10nOf(
-                    context,
-                  ).uiAutomaticAC9041,
-                  TransportPolicy.preferred => l10nOf(
-                    context,
-                  ).uiPreferred0A3E0D,
-                  TransportPolicy.disabled => l10nOf(context).uiDisabledF4F447,
-                  TransportPolicy.askBeforeUse => l10nOf(
-                    context,
-                  ).uiAskFirst1AEB84,
-                }),
+                child: Text(_transportPolicyLabel(context, policy)),
               ),
           ],
         ),
@@ -19878,6 +19892,14 @@ class _TransportPolicySelector extends StatelessWidget {
     ),
   );
 }
+
+String _transportPolicyLabel(BuildContext context, TransportPolicy policy) =>
+    switch (policy) {
+      TransportPolicy.automatic => l10nOf(context).uiAutomaticAC9041,
+      TransportPolicy.preferred => l10nOf(context).uiPreferred0A3E0D,
+      TransportPolicy.disabled => l10nOf(context).uiDisabledF4F447,
+      TransportPolicy.askBeforeUse => l10nOf(context).uiAskFirst1AEB84,
+    };
 
 /// Returns true when `messages[chronoIndex]` is the second-or-later member
 /// of an album (same sender + non-null albumId as the previous chronological

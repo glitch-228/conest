@@ -6848,4 +6848,9 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get profileImportTelegramName => 'Impor nama dari Telegram';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'Kebijakan setelah disimpan: $policy';
+  }
 }
