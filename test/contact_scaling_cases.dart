@@ -26,6 +26,141 @@ class _ListTheme extends ConestThemeController {
 }
 
 void _registerContactScaling() {
+  for (final n in [12, 1000]) {
+    test(
+      'History digest uses bounded first-record lookups for $n chats',
+      () async {
+        final vault = _MemoryVaultStore();
+        final relay = _FakeRelayClient();
+        final now = DateTime.utc(2026, 1, 1);
+        final owner = await _createController(
+          relayClient: relay,
+          displayName: 'Owner',
+          vaultStore: vault,
+          nowProvider: () => now,
+        );
+        await owner.flushPendingChanges();
+        owner.dispose();
+        final me = vault._snapshot.identity!.deviceId;
+        final key = _bobInvite().publicKeyBase64;
+        ContactRecord contact(String id) => ContactRecord(
+          accountId: 'account-$id',
+          deviceId: id,
+          alias: id,
+          displayName: id,
+          bio: '',
+          relayCapable: false,
+          publicKeyBase64: key,
+          routeHints: const [],
+          safetyNumber: '',
+          trustedAt: now,
+        );
+        final contacts = _ReadCountList([
+          contact('denied').copyWith(pendingVerification: true),
+          contact('denied'),
+          contact('group:team'),
+          contact('saved'),
+          contact('d0'),
+          for (var i = 0; i < n; i++) contact('d$i'),
+        ]);
+        ConversationRecord chat(String id, String text, {bool group = false}) {
+          ChatMessage row(String name, DateTime at, {bool deleted = false}) =>
+              ChatMessage(
+                id: name,
+                conversationId: id,
+                senderDeviceId: id,
+                recipientDeviceId: me,
+                body: name,
+                outbound: false,
+                state: DeliveryState.delivered,
+                createdAt: at,
+                deleted: deleted,
+              );
+          return ConversationRecord(
+            id: id,
+            peerDeviceId: id,
+            kind: group ? ConversationKind.group : ConversationKind.direct,
+            messages: [
+              row('old', now.subtract(const Duration(days: 7))),
+              row('deleted', now, deleted: true),
+              row(text, now),
+            ],
+          );
+        }
+
+        final shuffled = [
+          for (var i = 0; i < n; i++) chat('d$i', 'first$i'),
+          chat('denied', 'denied'),
+          chat('saved', 'fake-saved'),
+          chat('group:team', 'fake-group'),
+          chat('team', 'direct-team'),
+          chat('team', 'group-row', group: true),
+          chat(me, 'note'),
+        ]..shuffle(Random(n));
+        final conversations = _ReadCountList([
+          ...shuffled,
+          chat('team', 'other-group', group: true),
+          for (var i = 0; i < 10; i++) chat('d$i', 'other$i'),
+        ]);
+        vault._snapshot = vault._snapshot.copyWith(
+          contacts: contacts,
+          conversations: conversations,
+          groups: [
+            GroupRecord(
+              groupId: 'team',
+              title: 'Team',
+              ownerDeviceId: me,
+              adminDeviceIds: const [],
+              memberDeviceIds: const ['d0'],
+              removedDeviceIds: const [],
+              membershipVersion: 1,
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ],
+        );
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: 'Owner',
+          vaultStore: vault,
+          createIdentity: false,
+          nowProvider: () => now,
+        );
+        addTearDown(controller.dispose);
+        contacts.reads = conversations.reads = 0;
+        final actual = controller.chatDigestsForTesting();
+        final expected = {
+          'saved': ChatDigest.of(['note']),
+          'group:team': ChatDigest.of(['group-row']),
+          for (var i = 0; i < min(n, 251); i++)
+            'd$i': ChatDigest.of(['first$i']),
+        };
+        expect(actual.keys, orderedEquals(expected.keys));
+        expect(actual, expected);
+        debugPrint(
+          'digest $n contacts=${contacts.reads} conversations=${conversations.reads}',
+        );
+        expect(contacts.reads, lessThanOrEqualTo(2 * contacts.length));
+        expect(conversations.reads, lessThanOrEqualTo(conversations.length));
+        contacts.reads = conversations.reads = 0;
+        expect(controller.chatDigestsForTesting(), same(actual));
+        expect(contacts.reads + conversations.reads, 0);
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.messages,
+              SyncAmount.off,
+            ),
+          ),
+        );
+        expect(controller.chatDigestsForTesting(), {
+          'saved': ChatDigest.of(['note']),
+          'group:team': ChatDigest.of(['group-row']),
+        });
+      },
+    );
+  }
+
   test(
     'Chat list follows messages, read marks, filters and reachability',
     () async {
