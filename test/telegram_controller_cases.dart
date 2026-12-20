@@ -3089,12 +3089,14 @@ void _telegramControllerTests() {
         final bridge = owner.telegram.bridge;
         if (scenario == 'disable') bridge.setChat(10, true);
         var launches = 0;
+        Object? pickerArguments;
         const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           channel,
           (call) async {
             launches++;
-            return null;
+            pickerArguments = call.arguments;
+            return scenario == 'export' ? '/document/exported' : null;
           },
         );
         await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
@@ -3131,6 +3133,12 @@ void _telegramControllerTests() {
           await tester.pumpAndSettle();
         }
         expect(launches, scenario == 'export' ? 1 : 0);
+        if (scenario == 'export') {
+          final args = pickerArguments! as Map;
+          expect(args['fileName'], 'telegram-chat-10.json');
+          expect(utf8.decode((args['bytes'] as List).cast<int>()),
+              contains('Conest (unofficial Telegram client)'));
+        }
         expect(
           bridge.chats.contains(10),
           scenario == 'enable' || scenario == 'choice',
@@ -3139,6 +3147,49 @@ void _telegramControllerTests() {
         await tester.pump(const Duration(seconds: 2));
         await tester.pumpWidget(const SizedBox.shrink());
       });
+    }
+
+    for (final scenario in ['current', 'replacement', 'inactive']) {
+      testWidgets(
+        'Telegram export reports picker errors only to its owner $scenario',
+        (tester) async {
+          final (owner, engine) = await openFixture(tester, writable: true);
+          final result = Completer<Object?>();
+          const channel = MethodChannel(
+            'miguelruivo.flutter.plugins.filepicker',
+          );
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            (_) => result.future,
+          );
+          await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export loaded messages'));
+          await tester.pump();
+          if (scenario == 'replacement') {
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'Replacement'),
+            });
+            await tester.pump();
+          }
+          if (scenario == 'inactive') {
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          }
+          result.completeError(
+            PlatformException(code: 'export-failed', message: 'picker failed'),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.textContaining('picker failed'),
+            scenario == 'current' ? findsOneWidget : findsNothing,
+          );
+          if (scenario == 'inactive') {
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
     }
 
     testWidgets('Telegram retires an open reply sheet on login change', (
