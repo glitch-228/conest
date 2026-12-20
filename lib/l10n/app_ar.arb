@@ -1607,6 +1607,8 @@
   "telegramLogOut": "تسجيل الخروج والإزالة",
   "telegramSignedInAs": "تم تسجيل الدخول باسم {name}",
   "telegramConnecting": "جارٍ الاتصال…",
+  "telegramFilterBlocked": "منع فلتر الرسائل إرسال هذه المسودة.",
+  "telegramStaleTarget": "تغيّرت الرسالة الأصلية أو حُذفت. اخترها من جديد.",
   "telegramMods": "إعدادات التعديلات",
   "telegramNoChats": "لا توجد محادثات تيليجرام بعد",
   "telegramSaved": "الرسائل المحفوظة",

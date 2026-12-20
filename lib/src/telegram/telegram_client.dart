@@ -574,6 +574,21 @@ class TelegramClient extends ChangeNotifier {
     if (added == 0) _fullyLoaded.add(chatId);
   }
 
+  /// Keep reactions and other metadata updates from invalidating a draft.
+  /// Only a still-visible row with the original content can be targeted.
+  bool hasCurrentTarget(TgMessage target) {
+    final current = _messages[target.chatId]
+        ?.where((message) => message.id == target.id)
+        .firstOrNull;
+    return current != null &&
+        current.senderId == target.senderId &&
+        current.outgoing == target.outgoing &&
+        current.editedAt == target.editedAt &&
+        identical(current.content, target.content) &&
+        current.content.kind != TgContentKind.deleted &&
+        !mods.hidden(current);
+  }
+
   /// The exact target of markRead, before any presentation filters.
   TgMessage? readTarget(int chatId) => _messages[chatId]?.lastOrNull;
 

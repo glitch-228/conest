@@ -1607,6 +1607,8 @@
   "telegramLogOut": "Выйти и удалить",
   "telegramSignedInAs": "Вход выполнен как {name}",
   "telegramConnecting": "Подключение…",
+  "telegramFilterBlocked": "Фильтр сообщений заблокировал отправку.",
+  "telegramStaleTarget": "Исходное сообщение изменено или удалено. Выберите его заново.",
   "telegramMods": "Настройки модов",
   "telegramNoChats": "Чатов Telegram пока нет",
   "telegramSaved": "Избранное",

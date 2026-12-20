@@ -375,30 +375,47 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }
 
   Future<void> _send({bool silent = false, DateTime? sendAt}) async {
-    final client = _client;
-    final text = _text.text.trim();
-    if (client == null || text.isEmpty) return;
+    if (!_current() || _busy) return;
+    final client = _client!;
+    final draft = _text.value;
+    final text = draft.text.trim();
+    if (text.isEmpty || client.chats[widget.chatId]?.canPost != true) return;
     final editing = _editing;
     final reply = _replyTo;
+    final target = editing ?? reply;
+    if (target != null && !client.hasCurrentTarget(target)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
     await _run(() async {
       if (editing != null) {
         await client.edit(widget.chatId, editing.id, text);
       } else {
-        await client.sendText(
+        final accepted = await client.sendText(
           widget.chatId,
           text,
           replyTo: reply?.id,
           silent: silent,
           sendAt: sendAt,
         );
+        if (!accepted) {
+          if (mounted && _current()) {
+            _toast(StateError(l10nOf(context).telegramFilterBlocked));
+          }
+          return;
+        }
+      }
+      if (!_current() ||
+          !identical(_text.value, draft) ||
+          !identical(editing, _editing) ||
+          !identical(reply, _replyTo)) {
+        return;
       }
       _text.clear();
-      if (mounted) {
-        setState(() {
-          _replyTo = null;
-          _editing = null;
-        });
-      }
+      setState(() {
+        _replyTo = null;
+        _editing = null;
+      });
     });
   }
 
@@ -524,7 +541,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
         ),
       ),
     );
-    if (action == null || !mounted) return;
+    if (!mounted || action == null || !_current()) return;
+    if ((action == 'reply' || action == 'edit') &&
+        !client.hasCurrentTarget(message)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
     if (action.startsWith('react:')) {
       await _run(
         () => client.react(widget.chatId, message.id, action.substring(6)),
@@ -839,7 +861,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
               ListTile(
                 dense: true,
                 title: Text(
-                  telegramPreview(context, _editing ?? _replyTo),
+                  client.hasCurrentTarget((_editing ?? _replyTo)!)
+                      ? telegramPreview(context, _editing ?? _replyTo)
+                      : l10n.telegramStaleTarget,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

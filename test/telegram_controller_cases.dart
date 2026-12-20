@@ -560,6 +560,7 @@ void _telegramControllerTests() {
     Future<(MessengerController, _HeldChatEngine)> openFixture(
       WidgetTester tester, {
       String? hold,
+      bool writable = false,
       _HeldChatEngine? replacement,
     }) async {
       final engine = _HeldChatEngine()..hold = hold;
@@ -574,9 +575,19 @@ void _telegramControllerTests() {
       engine.addChat(
         10,
         'Channel',
-        type: 'channel',
+        type: writable ? 'private' : 'channel',
         unread: 1,
-        messages: [FakeTdEngine.message(id: 100, chatId: 10, text: 'first')],
+        messages: [
+          FakeTdEngine.message(id: 100, chatId: 10, text: 'first'),
+          if (writable)
+            FakeTdEngine.message(
+              id: 101,
+              chatId: 10,
+              text: 'mine',
+              outgoing: true,
+              sender: 1,
+            ),
+        ],
       );
       engine.sponsored.add({
         '@type': 'sponsoredMessage',
@@ -923,6 +934,154 @@ void _telegramControllerTests() {
       next.refresh();
       await tester.pump();
       expect(find.text('Current'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    final draftField = find.byKey(const ValueKey('telegram-composer'));
+    final sendButton = find.byKey(const ValueKey('telegram-send'));
+    String draft(WidgetTester tester) =>
+        tester.widget<TextField>(draftField).controller!.text;
+
+    testWidgets('Telegram blocked draft stays editable without a send', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, writable: true);
+      owner.telegram.mods.install(
+        '{"id":"test","name":"Block","permissions":["editOutgoing"],'
+        '"rules":[{"do":"block","contains":"blocked"}]}',
+      );
+      await tester.enterText(draftField, 'blocked');
+      await tester.tap(sendButton);
+      await tester.pumpAndSettle();
+      expect(engine.count('sendMessage'), 0);
+      expect(draft(tester), 'blocked');
+      expect(find.text('A message filter blocked this draft.'), findsOneWidget);
+      ScaffoldMessenger.of(tester.element(draftField)).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+      await tester.enterText(draftField, 'allowed');
+      await tester.tap(sendButton);
+      await tester.pumpAndSettle();
+      expect(engine.count('sendMessage'), 1);
+      expect(draft(tester), isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram delayed send preserves the next draft', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(
+        tester,
+        writable: true,
+        hold: 'sendMessage',
+      );
+      await tester.enterText(draftField, 'one');
+      await tester.tap(sendButton);
+      await tester.pump();
+      expect(engine.entered.isCompleted, isTrue);
+      await tester.enterText(draftField, 'two');
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(engine.count('sendMessage'), 1);
+      expect(draft(tester), 'two');
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final edit in [false, true]) {
+      testWidgets('Telegram composer rechecks a changed target edit=$edit', (
+        tester,
+      ) async {
+        final (_, engine) = await openFixture(tester, writable: true);
+        final id = edit ? 101 : 100;
+        final bubble = find.byKey(ValueKey('telegram-message-$id'));
+        await tester.longPressAt(
+          tester.getTopLeft(bubble) + const Offset(20, 10),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(ValueKey(edit ? 'telegram-edit' : 'telegram-reply')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(draftField, 'keep my changes');
+        engine.emit(
+          edit
+              ? {
+                  '@type': 'updateMessageContent',
+                  'chat_id': 10,
+                  'message_id': id,
+                  'new_content': {
+                    '@type': 'messageText',
+                    'text': {'text': 'changed elsewhere'},
+                  },
+                }
+              : {
+                  '@type': 'updateDeleteMessages',
+                  'chat_id': 10,
+                  'message_ids': [id],
+                  'is_permanent': true,
+                  'from_cache': false,
+                },
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(sendButton);
+        await tester.pumpAndSettle();
+        expect(engine.count('sendMessage'), 0);
+        expect(engine.count('editMessageText'), 0);
+        expect(draft(tester), 'keep my changes');
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    for (final edit in [false, true]) {
+      testWidgets(
+        'Telegram composer sends to the selected current target edit=$edit',
+        (tester) async {
+          final (_, engine) = await openFixture(tester, writable: true);
+          final id = edit ? 101 : 100;
+          final bubble = find.byKey(ValueKey('telegram-message-$id'));
+          await tester.longPressAt(
+            tester.getTopLeft(bubble) + const Offset(20, 10),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(ValueKey(edit ? 'telegram-edit' : 'telegram-reply')),
+          );
+          await tester.pumpAndSettle();
+          await tester.enterText(draftField, 'confirmed');
+          await tester.tap(sendButton);
+          await tester.pumpAndSettle();
+          final request = engine.requests.singleWhere(
+            (r) => r['@type'] == (edit ? 'editMessageText' : 'sendMessage'),
+          );
+          expect(
+            edit
+                ? request['message_id']
+                : (request['reply_to'] as Map)['message_id'],
+            id,
+          );
+          expect(draft(tester), isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    testWidgets('Telegram retires an open reply sheet on login change', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, writable: true);
+      final bubble = find.byKey(const ValueKey('telegram-message-100'));
+      await tester.longPressAt(
+        tester.getTopLeft(bubble) + const Offset(20, 10),
+      );
+      await tester.pumpAndSettle();
+      final client = owner.telegram.client!;
+      client.selfUserId++;
+      client.refresh();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('telegram-reply')));
+      await tester.pumpAndSettle();
+      expect(draftField, findsNothing);
+      expect(engine.count('sendMessage'), 0);
+      expect(engine.count('editMessageText'), 0);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

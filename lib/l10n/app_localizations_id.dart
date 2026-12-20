@@ -6105,6 +6105,14 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramConnecting => 'Menyambung…';
 
   @override
+  String get telegramFilterBlocked =>
+      'Filter pesan memblokir pengiriman draf ini.';
+
+  @override
+  String get telegramStaleTarget =>
+      'Pesan asli berubah atau dihapus. Pilih lagi.';
+
+  @override
   String get telegramMods => 'Pengaturan mod';
 
   @override

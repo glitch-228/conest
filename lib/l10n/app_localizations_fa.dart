@@ -6115,6 +6115,14 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramConnecting => 'در حال اتصال…';
 
   @override
+  String get telegramFilterBlocked =>
+      'فیلتر پیام از ارسال این پیش‌نویس جلوگیری کرد.';
+
+  @override
+  String get telegramStaleTarget =>
+      'پیام اصلی تغییر کرده یا حذف شده است. دوباره آن را انتخاب کنید.';
+
+  @override
   String get telegramMods => 'تنظیمات افزونه‌ها';
 
   @override

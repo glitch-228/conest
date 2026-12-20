@@ -5853,6 +5853,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramConnecting => '正在连接…';
 
   @override
+  String get telegramFilterBlocked => '消息过滤器阻止了这条草稿的发送。';
+
+  @override
+  String get telegramStaleTarget => '原消息已更改或删除。请重新选择。';
+
+  @override
   String get telegramMods => '模组设置';
 
   @override
