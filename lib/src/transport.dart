@@ -270,8 +270,9 @@ class TransportSendCancelled implements Exception {
 
 /// A short-lived registration observation; it grants no access after retirement.
 class TransportRegistration {
-  TransportRegistration._(this.instance);
+  TransportRegistration._(this.instance, [Object? binding]) : _binding = binding ?? Object();
   final TransportInstanceKey instance;
+  final Object _binding;
 }
 
 class TransportRegistry {
@@ -361,6 +362,17 @@ class TransportRegistry {
     return adapterForInstance(registration.instance);
   }
 
+  /// Remove only the observed adapter binding, even across a registry stop.
+  bool unregisterBinding(TransportRegistration registration, TransportAdapter expected) {
+    final current = _registrations[registration.instance.$1];
+    if (current == null || !identical(current._binding, registration._binding) ||
+        !identical(adapterForInstance(registration.instance), expected)) {
+      return false;
+    }
+    unregister(registration.instance.$1);
+    return true;
+  }
+
   /// Adds an adapter that becomes available after startup (for example
   /// Matrix after sign-in). The caller starts it.
   void register(TransportAdapter adapter) {
@@ -380,7 +392,9 @@ class TransportRegistry {
     final stopped = ++_generation;
     for (final kind in _adapters.keys) {
       _registeredAt[kind] = stopped;
-      _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
+      _registrations[kind] = TransportRegistration._(
+        defaultTransportInstance(kind), _registrations[kind]!._binding,
+      );
     }
     return Future.wait(
       _adapters.values.toList(growable: false).map((a) => a.stop()),
