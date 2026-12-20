@@ -55,7 +55,170 @@ class _InstallerRelay extends _FakeRelayClient {
   }
 }
 
+class _HeldLocalRelay extends _FakeLocalRelayNode {
+  final held = Completer<void>();
+  final entered = Completer<void>();
+  final attempts = <int>[];
+  static const requested = 8150;
+  bool holdNearby = false;
+
+  @override
+  Future<void> start(int port) async {
+    attempts.add(port);
+    if (port == requested && !entered.isCompleted) {
+      if (!holdNearby) {
+        if (!entered.isCompleted) entered.complete();
+        await held.future;
+      }
+      throw const SocketException('Busy');
+    }
+    await super.start(port);
+    if (holdNearby && port == requested + 1) {
+      if (!entered.isCompleted) entered.complete();
+      await held.future;
+    }
+  }
+}
+
 void registerMessengerControllerShard06() {
+  for (final failure in [false, true]) {
+    test(
+      'installer link retires at reset start when failure is $failure',
+      () async {
+        final relay = _InstallerRelay()
+          ..gate = Completer<void>()
+          ..mode = failure ? 'offline' : 'match';
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        final probe = alice.addRelayFromLink(relay.link());
+        await relay.entered.future;
+        final resetting = alice.resetIdentity();
+        expect(alice.hasIdentity, isTrue);
+        relay.gate!.complete();
+        await expectLater(probe, throwsStateError);
+        await resetting;
+        expect(relay.published, isEmpty);
+        expect(alice.hasIdentity, isFalse);
+        relay.mode = 'match';
+        await alice.createIdentity(displayName: 'Replacement');
+        await alice.addRelayFromLink(relay.link());
+        expect(relay.published, isNotEmpty);
+      },
+    );
+  }
+
+  for (final phase in ['primary', 'nearby']) {
+    for (final change in [
+      'off',
+      'mode',
+      'replace',
+      'aba',
+      'reset',
+      'dispose',
+    ]) {
+      test('local relay retires a held $phase start on $change', () async {
+        final node = _HeldLocalRelay()..holdNearby = phase == 'nearby';
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          localRelayNode: node,
+        );
+        if (change != 'dispose') addTearDown(alice.dispose);
+        final old = alice.updateLocalRelayPort(_HeldLocalRelay.requested);
+        await node.entered.future;
+        switch (change) {
+          case 'off':
+            await alice.updateGlobalConnectivity(
+              alice.identity!.connectivity.copyWith(lanEnabled: false),
+            );
+          case 'mode':
+            await alice.setAppMode(AppMode.matrixOnly);
+          case 'replace':
+            await alice.updateLocalRelayPort(8175);
+          case 'aba':
+            await alice.updateLocalRelayPort(8175);
+            await alice.updateLocalRelayPort(_HeldLocalRelay.requested);
+          case 'reset':
+            await alice.resetIdentity();
+            await alice.createIdentity(displayName: 'New');
+          case 'dispose':
+            alice.dispose();
+        }
+        final attempts = [...node.attempts];
+        final current = alice.identity;
+        final running = node.port;
+        node.held.complete();
+        await old;
+        expect(node.attempts, attempts);
+        expect(node.port, running);
+        expect(alice.identity, same(current));
+        if (change == 'off' || change == 'mode') {
+          expect(node.isRunning, isFalse);
+        }
+        if (change == 'replace') expect(alice.identity!.localRelayPort, 8175);
+      });
+    }
+  }
+
+  test(
+    'a cold stop retains the requested local port without a late retry',
+    () async {
+      final source = _MutablePower(
+        const PowerState(hasBattery: true, charging: true),
+      );
+      final policy = EnergyPolicy(source: source, isPhone: false);
+      final node = _HeldLocalRelay();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        localRelayNode: node,
+        vaultStore: vault,
+        energyPolicy: policy,
+      );
+      addTearDown(alice.dispose);
+      await alice.setUserMode(UserMode.advanced);
+      await alice.syncColdMode();
+      expect(alice.coldModeActive, isFalse);
+      final old = alice.updateLocalRelayPort(_HeldLocalRelay.requested);
+      await node.entered.future;
+      source.state = const PowerState(hasBattery: true, charging: false);
+      await policy.refresh(force: true);
+      await alice.syncColdMode();
+      expect(alice.coldModeActive, isTrue);
+      expect(node.isRunning, isFalse);
+      node.held.complete();
+      await old;
+      expect(node.isRunning, isFalse);
+      expect(node.attempts, isNot(contains(_HeldLocalRelay.requested + 1)));
+      expect(
+        (await vault.load()).identity!.localRelayPort,
+        _HeldLocalRelay.requested,
+      );
+    },
+  );
+
+  test('a harmless profile change preserves current LAN recovery', () async {
+    final node = _HeldLocalRelay();
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      localRelayNode: node,
+    );
+    addTearDown(alice.dispose);
+    final old = alice.updateLocalRelayPort(_HeldLocalRelay.requested);
+    await node.entered.future;
+    await alice.updateDisplayName('Updated');
+    node.held.complete();
+    await old;
+    expect(alice.identity!.displayName, 'Updated');
+    expect(alice.identity!.localRelayPort, _HeldLocalRelay.requested + 1);
+    expect(node.port, _HeldLocalRelay.requested + 1);
+  });
+
   for (final failure in ['id', 'key', 'conflict', 'unsigned', 'offline']) {
     test(
       'installer link refuses $failure without learning pins or health',
