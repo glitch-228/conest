@@ -1,0 +1,17 @@
+name: Offline Windows file controls
+on:
+  push:
+    branches: [maintainer/usb-worker-offline-1220]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check exclusive files in a synthetic workspace
+        shell: powershell
+        run: ./tool/device_lab/test_exclusive_files.ps1

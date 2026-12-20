@@ -1,0 +1,121 @@
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+function Require([bool]$ok) { if (!$ok) { throw 'Precondition failed' } }
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Text;
+using System.Security.Principal;
+public sealed class Owned {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Identity {
+        public uint attrs, createdLow, createdHigh, accessLow, accessHigh, writeLow, writeHigh,
+            volume, sizeHi, sizeLo, links, indexHi, indexLo;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool CreateDirectoryW(string p,IntPtr security);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string p,uint access,uint share,IntPtr security,uint action,uint flags,IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool GetFileInformationByHandle(SafeFileHandle h,out Identity info);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder name,uint size,uint flags);
+    [DllImport("kernel32.dll")]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h,uint kind,ref byte value,uint size);
+    readonly string path;
+    readonly bool folder;
+    SafeFileHandle lease;
+    Identity proof;
+    static void Check(bool ok){if(!ok) throw new IOException("Ownership check failed");}
+    static Identity Inspect(SafeFileHandle h,string p,bool dir){
+        var info=new Identity();
+        Check(!h.IsInvalid && GetFileInformationByHandle(h,out info));
+        Check((info.attrs&1024)==0 && ((info.attrs&16)!=0)==dir && (dir || info.links==1));
+        var name=new StringBuilder(1024);
+        uint n=GetFinalPathNameByHandleW(h,name,1024,0);
+        Check(n>0 && n<1024 && string.Equals(name.ToString(),@"\\?\"+p,StringComparison.OrdinalIgnoreCase));
+        return info;
+    }
+    static bool Same(Identity a,Identity b){
+        return a.volume==b.volume && a.indexHi==b.indexHi && a.indexLo==b.indexLo &&
+            a.createdHigh==b.createdHigh && a.createdLow==b.createdLow;
+    }
+    Owned(string name,bool dir){
+        path=name;folder=dir;
+        lease=CreateFileW(path,128,dir?3u:1u,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        proof=Inspect(lease,path,dir);
+        var owner=dir ? Directory.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier))
+                      : File.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier));
+        Check(owner.Equals(WindowsIdentity.GetCurrent().User));
+    }
+    public static Owned DirectoryNew(string name){
+        Check(CreateDirectoryW(name,IntPtr.Zero));
+        return new Owned(name,true);
+    }
+    public static Owned NewFile(string name,Stream data,long expected){
+        Identity id;
+        using(var output=new FileStream(name,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+            id=Inspect(output.SafeFileHandle,name,false);
+            data.CopyTo(output);
+            Check(output.Length==expected);
+            output.Flush();
+        }
+        var owned=new Owned(name,false);
+        Check(Same(id,owned.proof));
+        return owned;
+    }
+    public static Owned Control(string name,DateTime earliest){
+        var owned=new Owned(name,false);
+        var size=owned.proof;
+        Check(size.sizeHi==0 && size.sizeLo<=1024 && File.GetCreationTimeUtc(name)>=earliest);
+        return owned;
+    }
+    public Owned Publish(string destination){
+        Check(!folder && Path.GetDirectoryName(destination)==Path.GetDirectoryName(path));
+        Check(Same(Inspect(lease,path,false),proof));
+        lease.Close();
+        File.Move(path,destination);
+        var published=new Owned(destination,false);
+        Check(Same(published.proof,proof));
+        return published;
+    }
+    public void Delete(){
+        var old=Inspect(lease,path,folder);
+        Check(Same(old,proof));
+        lease.Close();
+        using(var handle=CreateFileW(path,0x10080,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
+            Check(Same(Inspect(handle,path,folder),old));
+            byte value=1;
+            Check(SetFileInformationByHandle(handle,4,ref value,1));
+        }
+        Check(!File.Exists(path) && !Directory.Exists(path));
+    }
+}
+'@
+function Denied([scriptblock]$test) {
+    $rejected=$false
+    try { & $test } catch { $rejected=$true }
+    Require $rejected
+}
+$path=Join-Path ([IO.Path]::GetTempPath()) ('synthetic-'+[guid]::NewGuid().ToString('N'))
+$owner=[Owned]::DirectoryNew($path)
+Denied { [Owned]::DirectoryNew($path) }
+$staged=Join-Path $path stage
+$final=Join-Path $path ready
+$data=[byte[]](42,54,1,2)
+$file=[Owned]::NewFile($staged,[IO.MemoryStream]::new($data),4)
+Denied { [Owned]::NewFile($staged,[IO.MemoryStream]::new($data),4) }
+$published=$file.Publish($final)
+Require ([IO.File]::ReadAllBytes($final).Length -eq 4)
+Denied { [IO.File]::Delete($final) }
+$published.Delete()
+$start=[DateTime]::UtcNow.AddSeconds(-1)
+$stream=[IO.File]::Open($final,[IO.FileMode]::CreateNew)
+try { $stream.Write($data,0,$data.Length) } finally { $stream.Dispose() }
+$captured=[Owned]::Control($final,$start)
+$captured.Delete()
+$owner.Delete()
+Require (!(Test-Path -LiteralPath $path))
+Write-Output 'Exclusive creation, collision, atomic publication and ownership checks passed'
