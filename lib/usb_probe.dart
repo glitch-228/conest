@@ -47,7 +47,11 @@ Future<void> main() async {
       final result = await _run(config, files);
       await files.publish('result', result);
     } catch (_) {
-      await files.publish('result', {'ok': false});
+      await files.publish('result', {
+        'run': config.run,
+        'side': config.side.name,
+        'ok': false,
+      });
     }
   } catch (_) {
     // No control input, no probe. Do not log paths, identifiers or payloads.
