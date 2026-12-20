@@ -29849,16 +29849,19 @@ class MessengerController extends ChangeNotifier {
   }) async {
     _pausedSavedIntents?[entry] = null;
     // Decode at most once per attempt, even on a many-frame carrier.
-    final event = _queuedSyncEvent(entry);
+    final event = _queuedSyncEvent(
+      entry,
+      onSingle: (single) => historyCurrent ??= _historyMetadataGuard(single),
+    );
     final type = event?['type'];
     if (!_syncContentAllowed(event)) {
       throw const TransportSendCancelled('Sync content is disabled.');
     }
     if (type == 'history_page') {
       historyCurrent ??= _queuedHistoryGuard(event, _HistoryRetryIndex());
-      if (historyCurrent?.call() == false) {
-        throw const TransportSendCancelled('History page changed.');
-      }
+    }
+    if (historyCurrent?.call() == false) {
+      throw const TransportSendCancelled('History no longer current.');
     }
     final mayReportPause = allowPausedRefusal && type == 'history_wait';
     bool withdrawn() =>
@@ -30195,6 +30198,7 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         Map<String, dynamic>? syncEvent;
+        bool Function()? historyCurrent;
         if (sync) {
           final hook = beforeOwnSyncRetryForTesting;
           if (hook != null) {
@@ -30202,7 +30206,10 @@ class MessengerController extends ChangeNotifier {
             if (!_activeSyncRetryEntries.contains(entry)) continue;
           }
           if (_liveSyncHeld) continue;
-          syncEvent = _queuedSyncEvent(entry);
+          syncEvent = _queuedSyncEvent(
+            entry,
+            onSingle: (single) => historyCurrent = _historyMetadataGuard(single),
+          );
           if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(entry.targetDeviceId);
           if (target != null && isOwnDeviceUnconfirmed(target)) continue;
@@ -30222,7 +30229,10 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         // A category opt-out holds existing content until its usual expiry.
-        if (sync && !_syncContentAllowed(syncEvent)) continue;
+        if (sync &&
+            (!_syncContentAllowed(syncEvent) || historyCurrent?.call() == false)) {
+          continue;
+        }
         if (!sync && entry.attempts >= maxAttempts) {
           // A receipt that never got through after this many tries is
           // given up (it only stops the sender's resends); kept, it would
@@ -30298,9 +30308,9 @@ class MessengerController extends ChangeNotifier {
         // ciphertext and are re-pushed verbatim. `delivered`/`read` kinds
         // rebuild a fresh `ack` envelope.
         RelayEnvelope envelope;
-        final historyCurrent = syncEvent?['type'] == 'history_page'
-            ? _queuedHistoryGuard(syncEvent, historyIndex)
-            : null;
+        if (syncEvent?['type'] == 'history_page') {
+          historyCurrent = _queuedHistoryGuard(syncEvent, historyIndex);
+        }
         if (historyCurrent?.call() == false) continue;
         bool stillQueued() => _activeSyncRetryEntries.contains(entry);
         final payload = entry.payload;
@@ -40783,6 +40793,7 @@ class MessengerController extends ChangeNotifier {
   static Map<String, dynamic>? _queuedSyncEvent(
     PendingAckDelivery entry, {
     bool foldableOnly = false,
+    void Function(Map<String, dynamic>)? onSingle,
   }) {
     if (entry.kind != PendingAckKind.accountSync) return null;
     final plaintext = entry.payload?.plaintext;
@@ -40793,14 +40804,21 @@ class MessengerController extends ChangeNotifier {
         if (plaintext.contains('"type":"$type"')) return {'type': type};
       }
     }
+    final Object? decoded;
     try {
-      final decoded = jsonDecode(plaintext);
-      final events = decoded is Map ? decoded['events'] : null;
-      final first = events is List && events.isNotEmpty ? events.first : null;
-      return first is Map<String, dynamic> ? first : null;
+      decoded = jsonDecode(plaintext);
     } catch (_) {
       return null;
     }
+    if (decoded is! Map) return null;
+    final events = decoded['events'];
+    if (events is! List || events.isEmpty) return null;
+    final first = events.first;
+    if (first is! Map<String, dynamic>) return null;
+    if (onSingle != null && decoded.length == 1 && events.length == 1) {
+      onSingle(first);
+    }
+    return first;
   }
 
   /// Tells this account's other devices [event] (queued until each gets

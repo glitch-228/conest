@@ -3106,6 +3106,307 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final disabled in [SyncCategory.messages, SyncCategory.saved]) {
+        test('queued metadata holds only disabled ${disabled.name}', () async {
+          final (alice, bob, phone, _, _, _) = await linkedPair();
+          final device = phone.identity!.deviceId;
+          final direct = bob.identity!.deviceId;
+          final off = disabled == SyncCategory.saved ? 'saved' : direct;
+          final on = disabled == SyncCategory.saved ? direct : 'saved';
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          final events = [
+            {
+              'type': 'digest',
+              'chats': {
+                off: [1, '0123456789abcdef'],
+              },
+            },
+            for (final chat in [off, on])
+              {
+                'type': 'history_req',
+                'chats': [
+                  {'chat': chat},
+                ],
+              },
+          ];
+          for (final event in events) {
+            alice.queueOwnSyncForTesting(device, event);
+          }
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(disabled, SyncAmount.off),
+          );
+          final attempted = <String>[];
+          alice.onOwnSyncRetrySendForTesting = (event) {
+            if (event?['type'] == 'digest' || event?['type'] == 'history_req') {
+              attempted.add(jsonEncode(event));
+            }
+          };
+          final done = Completer<void>();
+          alice.onOwnSyncRetryPassDoneForTesting = () {
+            if (!done.isCompleted) done.complete();
+          };
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await done.future.timeout(const Duration(seconds: 10));
+          alice.onOwnSyncRetryPassDoneForTesting = null;
+          await alice.retryPendingAckDeliveriesForTesting();
+          expect(attempted, contains(jsonEncode(events.last)));
+          expect(attempted, isNot(contains(jsonEncode(events.first))));
+          expect(attempted, isNot(contains(jsonEncode(events[1]))));
+          expect(alice.queuedSyncEventsForTesting('digest', device), [
+            events.first,
+          ]);
+          expect(alice.queuedSyncEventsForTesting('history_req', device), [
+            events[1],
+          ]);
+          await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          await alice.retryPendingAckDeliveriesForTesting();
+          expect(attempted, containsAll(events.map(jsonEncode)));
+          expect(alice.queuedSyncForTesting('history_req', device), 0);
+        });
+      }
+
+      test(
+        'queued metadata excludes groups mixed legacy and malformed requests',
+        () async {
+          final (alice, bob, phone, _, _, advance) = await linkedPair();
+          final device = phone.identity!.deviceId;
+          final direct = bob.identity!.deviceId;
+          final self = alice.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          final held = [
+            [
+              {'chat': 'saved'},
+            ],
+            [
+              {'chat': self},
+            ],
+            [
+              {'chat': 'dev-aaaaaaaaaaaaaaaaaaaa'},
+            ],
+            [
+              {
+                'chat': direct,
+                'cursor': {
+                  'at': '2026-01-01T00:00:00.000Z',
+                  'id': 'history-id',
+                },
+              },
+            ],
+          ];
+          final allowed = [
+            [
+              {'chat': direct},
+              {'chat': 'saved'},
+            ],
+            [
+              {'chat': 'group:example'},
+            ],
+            [
+              {'chat': 'legacy'},
+            ],
+            [
+              {'chat': 'dev-123'},
+            ],
+            [
+              {
+                'chat': direct,
+                'cursor': {'at': 'invalid'},
+              },
+            ],
+            [
+              {'chat': direct, 'other': 1},
+            ],
+            List.generate(9, (i) => {'chat': 'dev-aaaaaaaaaaaaaaaaaaa$i'}),
+          ];
+          for (final chats in [...held, ...allowed]) {
+            alice.queueOwnSyncForTesting(device, {
+              'type': 'history_req',
+              'chats': chats,
+            });
+          }
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+          );
+          final attempted = <String>[];
+          alice.onOwnSyncRetrySendForTesting = (event) {
+            if (event?['type'] == 'history_req') {
+              attempted.add(jsonEncode(event!['chats']));
+            }
+          };
+          final done = Completer<void>();
+          alice.onOwnSyncRetryPassDoneForTesting = () {
+            if (!done.isCompleted) done.complete();
+          };
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await done.future.timeout(const Duration(seconds: 10));
+          alice.onOwnSyncRetryPassDoneForTesting = null;
+          await alice.retryPendingAckDeliveriesForTesting();
+          expect(attempted, containsAll(allowed.map(jsonEncode)));
+          for (final chats in held) {
+            expect(attempted, isNot(contains(jsonEncode(chats))));
+          }
+          expect(
+            alice.queuedSyncForTesting('history_req', device),
+            held.length,
+          );
+          advance(const Duration(days: 15));
+          await alice.confirmOwnDevice(device);
+          await alice.retryPendingAckDeliveriesForTesting();
+          expect(alice.queuedSyncForTesting('history_req', device), 0);
+        },
+      );
+
+      test(
+        'queued metadata persists across restart without blocking fresh controls',
+        () async {
+          final vault = _MemoryVaultStore();
+          var stopped = false;
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final device = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          final chat = bob.identity!.deviceId;
+          for (var i = 0; i < 16; i++) {
+            alice.queueOwnSyncForTesting(device, {
+              'type': 'history_req',
+              'chats': [
+                {
+                  'chat': chat,
+                  'cursor': {'at': '2026-01-01T00:00:00.000Z', 'id': 'page$i'},
+                },
+              ],
+            });
+          }
+          alice.queueOwnSyncForTesting(device, {
+            'type': 'read',
+            'chat': chat,
+            'id': 'fresh',
+          });
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.messages,
+              SyncAmount.off,
+            ),
+          );
+          await alice.flushPendingChanges();
+          alice.dispose();
+          stopped = true;
+          await alice.flushPendingChanges();
+          vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+          final again = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: vault,
+            createIdentity: false,
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(() async {
+            again.dispose();
+            await again.flushPendingChanges();
+          });
+          expect(again.queuedSyncForTesting('history_req', device), 16);
+          final sent = <String>[];
+          again.onOwnSyncRetrySendForTesting = (event) {
+            if (event != null) sent.add(event['type'] as String);
+          };
+          await again.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await again.retryPendingAckDeliveriesForTesting();
+          expect(sent, isNot(contains('history_req')));
+          expect(sent, contains('read'));
+          expect(again.queuedSyncForTesting('history_req', device), 16);
+        },
+      );
+
+      test(
+        'queued metadata at a delayed carrier handoff observes current choices',
+        () async {
+          final (alice, bob, phone, network, relay, advance) =
+              await linkedPair();
+          final carrier = _FakeCarrierNetwork();
+          const address = 'npub-alice|wss://relay.one';
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          await carrier.join(alice, address);
+          await carrier.join(phone, 'npub-phone|wss://relay.two');
+          await _waitForIroh(
+            () =>
+                alice.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null &&
+                phone.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                    null,
+          );
+          await alice.sendMessage(
+            contact: alice.contacts.single,
+            body: 'fresh status',
+          );
+          advance(const Duration(seconds: 21));
+          final digest = {
+            'type': 'digest',
+            'chats': {
+              for (final entry in alice.chatDigestsForTesting().entries)
+                entry.key: entry.value.toJson(),
+            },
+          };
+          expect((digest['chats'] as Map).keys, [bob.identity!.deviceId]);
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          final channel = _DelayedSyncChannel(carrier, address);
+          addTearDown(() {
+            if (!channel.release.isCompleted) channel.release.complete();
+          });
+          alice.carrierTransport(TransportKind.nostr)!.attach(channel);
+          final request = {
+            'type': 'history_req',
+            'chats': [
+              {'chat': bob.identity!.deviceId},
+            ],
+          };
+          alice.queueOwnSyncForTesting(device, request);
+          alice.sendSyncStatusForTesting(device);
+          final targets = <String>{};
+          await _waitForIroh(() {
+            for (final entry in alice.pendingAckDeliveriesForTesting) {
+              final payload = entry.payload;
+              if (entry.targetDeviceId != device || payload == null) continue;
+              if (payload.plaintext.contains(jsonEncode(request)) ||
+                  payload.plaintext.contains(jsonEncode(digest))) {
+                targets.add(carrierSendId(device, payload.messageId));
+              }
+            }
+            return targets.length == 2 && channel.waiting.containsAll(targets);
+          });
+          await outboundPrefs(
+            alice,
+            OwnDeviceSyncPrefs.legacy.withCategory(
+              SyncCategory.messages,
+              SyncAmount.off,
+            ),
+          );
+          channel.release.complete();
+          await _waitForIroh(
+            () => targets.every(
+              (target) =>
+                  channel.cancelled.contains(target) ||
+                  channel.sent.contains(target),
+            ),
+          );
+          expect(channel.cancelled, containsAll(targets));
+          expect(channel.sent.intersection(targets), isEmpty);
+          expect(alice.queuedSyncEventsForTesting('digest', device), [digest]);
+          expect(alice.queuedSyncEventsForTesting('history_req', device), [
+            request,
+          ]);
+        },
+      );
+
       test(
         'outbound opt-out before retry holds only direct history content',
         () async {
