@@ -231,6 +231,73 @@ void main() {
       expect(client.chats.length, maxTelegramChats);
     });
 
+    test('Telegram inbox updates retain only valid current counts', () async {
+      final (client, engine) = await signedIn();
+      Future<void> read(Object? marker, Object count, int expected) async {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': marker,
+          'unread_count': count,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.chats[10]!.unread, expected, reason: 'marker $marker');
+      }
+
+      await read('100', 3, 3);
+      await read(99, 9, 3);
+      await read(100, 4, 4);
+      await read(101, -1, 4);
+      await read(101, 'oops', 4);
+      await read(100, 5, 5);
+      await read('0x100', 8, 5);
+      await read(null, 0, 5);
+      await read(-1, 0, 5);
+      await read(102, 0, 0);
+      await read(103, 0, 0);
+      await read(102, 2, 0);
+      expect(client.chats[11]!.unread, 0);
+      expect(engine.requests.where((r) => r['@type'] == 'viewMessages'), isEmpty);
+    });
+
+    test('Telegram inbox snapshots respect the chat lifetime', () async {
+      final (client, engine) = await signedIn();
+      Future<void> snapshot(int id, int marker, int unread, String title) async {
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': {
+            ...engine.addChat(id, title, unread: unread),
+            'last_read_inbox_message_id': marker,
+          },
+        });
+        await until(() => client.chats[id]?.title == title);
+      }
+
+      await snapshot(10, 100, 5, 'Latest');
+      await snapshot(10, 90, 8, 'New title');
+      expect(client.chats[10]!.unread, 5);
+      await snapshot(10, 101, -1, 'Invalid');
+      expect(client.chats[10]!.unread, 5);
+      await snapshot(11, 1, 7, 'Other');
+      expect(client.chats[11]!.unread, 7);
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateClosed'},
+      });
+      await until(() => client.chats.isEmpty);
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'},
+      });
+      // FakeTdEngine emits the initial list only once. Deliver the next
+      // session's snapshot explicitly after authorization and getMe.
+      await until(
+        () => client.auth == TgAuth.ready && client.selfUserId == engine.selfId,
+      );
+      await snapshot(10, 1, 2, 'New session');
+      expect(client.chats[10]!.unread, 2);
+    });
+
     test('new messages and read counts update the list', () async {
       final (client, engine) = await signedIn();
       engine.emit({
