@@ -39,6 +39,7 @@ import 'package:conest/src/bitchat_carrier.dart';
 import 'package:conest/src/bitchat_chats.dart';
 import 'package:conest/src/build_info.dart';
 import 'package:conest/src/beam_note_picker.dart';
+import 'package:conest/src/ui/beam_note_screen.dart';
 import 'package:conest/src/crash_catcher.dart';
 import 'package:conest/src/problem_report.dart';
 import 'package:conest/src/problem_report_sources.dart';

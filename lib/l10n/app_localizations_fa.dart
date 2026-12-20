@@ -9,6 +9,49 @@ class AppLocalizationsFa extends AppLocalizations {
   AppLocalizationsFa([String locale = 'fa']) : super(locale);
 
   @override
+  String get beamNoteTitle => 'فایل یادداشت رمزگذاری‌شده';
+
+  @override
+  String get beamNoteIntro =>
+      'برای ذخیره یا خواندن یادداشت مخاطبی را انتخاب کنید. فایل را دستی کپی کنید. برای USB قفل اندروید را باز کنید، انتقال فایل را انتخاب کنید و از کاوشگر فایل ویندوز استفاده کنید.';
+
+  @override
+  String get beamNotePrivacy =>
+      'فضای ذخیره‌سازی محلی را انتخاب کنید. ممکن است پوشهٔ همگام‌شده فایل را بارگذاری کند. متن رمزگذاری شده اما شناسه‌ها، زمان و اندازه قابل مشاهده هستند.';
+
+  @override
+  String get beamNoteText => 'یادداشت (حداکثر ۴۰۹۶ بایت UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'انتخاب محل ذخیره';
+
+  @override
+  String get beamNoteOpen => 'باز کردن یادداشت این مخاطب';
+
+  @override
+  String get beamNoteConfirm =>
+      'یادداشت رمزگذاری‌شده در محل انتخاب‌شده ذخیره شود؟';
+
+  @override
+  String get beamNoteSaved => 'فایل ذخیره شد. آن را به دستگاه دیگر کپی کنید.';
+
+  @override
+  String get beamNoteError =>
+      'عملیات انجام نشد. فایل، مخاطب و اندازهٔ یادداشت را بررسی کنید.';
+
+  @override
+  String get beamNoteRetired =>
+      'مخاطب یا نمایه تغییر کرده است. صفحهٔ تبادل را دوباره باز کنید.';
+
+  @override
+  String get beamNoteUncertain =>
+      'ممکن است فایل ذخیره شده باشد. پیش از تلاش دوباره پوشه را بررسی کنید.';
+
+  @override
+  String get beamNoteEmpty =>
+      'لغو یا قطع ذخیره ممکن است یک فایل خالی یا ناقص باقی بگذارد. پیش از تلاش دوباره پوشه را بررسی کنید.';
+
+  @override
   String groupAccountsHeading(int count) {
     return 'حساب‌های اعضا ($count)';
   }

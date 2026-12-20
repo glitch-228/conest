@@ -8,6 +8,7 @@ final class BeamNotePeer {
   final Object _owner;
   final IdentityRecord _identity;
   final ContactRecord contact;
+  late final Listenable changes = _controller._beamChanges;
 
   static const maxBytes = 4096;
   static const _fileName = 'note.txt';
@@ -17,6 +18,7 @@ final class BeamNotePeer {
       !peer.isHiddenDevice &&
       peer.canSendOutbound &&
       peer.hasPinnedIrohIdentity &&
+      (peer.signingPublicKeyBase64?.isNotEmpty ?? false) &&
       peer.transportIdentityVerifiedAt != null;
 
   static BeamNotePeer? bind(
@@ -128,5 +130,81 @@ final class BeamNotePeer {
     final text = utf8.decode(result.bytes);
     if (!validText(text)) throw const FormatException('Invalid note');
     return text;
+  }
+}
+
+/// A single contact-picker snapshot. Validate the whole list once per change,
+/// then require the selected peer to pass its own checks again on use.
+final class BeamNoteChoices {
+  BeamNoteChoices._(
+    this._controller,
+    this._owner,
+    this._identity,
+    this._rows,
+    this.peers,
+  );
+  final MessengerController _controller;
+  final Object _owner;
+  final IdentityRecord _identity;
+  final List<ContactRecord> _rows;
+  final List<BeamNotePeer> peers;
+  late final Listenable changes = _controller._beamChanges;
+  bool _retired = false;
+
+  static BeamNoteChoices? capture(MessengerController controller) {
+    final owner = controller._contactApprovalOwner;
+    final identity = controller.identity;
+    if (owner == null || identity == null) return null;
+    final rows = List<ContactRecord>.unmodifiable(
+      controller._snapshot.contacts,
+    );
+    final ids = <String, int>{};
+    final keys = <String?, int>{};
+    for (final row in rows) {
+      ids[row.deviceId] = (ids[row.deviceId] ?? 0) + 1;
+      keys[row.signingPublicKeyBase64] =
+          (keys[row.signingPublicKeyBase64] ?? 0) + 1;
+    }
+    final result = BeamNoteChoices._(
+      controller,
+      owner,
+      identity,
+      rows,
+      List.unmodifiable([
+        for (final row in rows)
+          if (BeamNotePeer.eligible(row) &&
+              row.deviceId != identity.deviceId &&
+              row.signingPublicKeyBase64 != identity.signingPublicKeyBase64 &&
+              ids[row.deviceId] == 1 &&
+              keys[row.signingPublicKeyBase64] == 1)
+            BeamNotePeer._(controller, owner, identity, row),
+      ]),
+    );
+    return result.current ? result : null;
+  }
+
+  bool get current {
+    if (_retired) return false;
+    final c = _controller;
+    final rows = c._snapshot.contacts;
+    if (!c.allowBeamNotes ||
+        !c.isReady ||
+        c._disposed ||
+        c._historyClosing ||
+        c._contactApprovalResets != 0 ||
+        !c.conestActive ||
+        !identical(c._contactApprovalOwner, _owner) ||
+        !identical(c.identity, _identity) ||
+        rows.length != _rows.length) {
+      _retired = true;
+      return false;
+    }
+    for (var i = 0; i < rows.length; i++) {
+      if (!identical(rows[i], _rows[i])) {
+        _retired = true;
+        return false;
+      }
+    }
+    return true;
   }
 }

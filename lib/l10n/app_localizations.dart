@@ -106,6 +106,78 @@ abstract class AppLocalizations {
     Locale('zh'),
   ];
 
+  /// Manual encrypted note exchange. Title.
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted note file'**
+  String get beamNoteTitle;
+
+  /// Manual encrypted note exchange. Intro.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a contact to save or read a note. Copy the file manually. For USB, unlock Android, choose File Transfer and use Windows Explorer.'**
+  String get beamNoteIntro;
+
+  /// Manual encrypted note exchange. Privacy.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose local storage. A synced folder can upload the file. The text is encrypted, but identifiers, time and size remain visible.'**
+  String get beamNotePrivacy;
+
+  /// Manual encrypted note exchange. Text.
+  ///
+  /// In en, this message translates to:
+  /// **'Note (up to 4,096 UTF-8 bytes)'**
+  String get beamNoteText;
+
+  /// Manual encrypted note exchange. Choose.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose where to save'**
+  String get beamNoteChoose;
+
+  /// Manual encrypted note exchange. Open.
+  ///
+  /// In en, this message translates to:
+  /// **'Open a note from this contact'**
+  String get beamNoteOpen;
+
+  /// Manual encrypted note exchange. Confirm.
+  ///
+  /// In en, this message translates to:
+  /// **'Save the encrypted note to the selected location?'**
+  String get beamNoteConfirm;
+
+  /// Manual encrypted note exchange. Saved.
+  ///
+  /// In en, this message translates to:
+  /// **'File saved. Copy it to the other device.'**
+  String get beamNoteSaved;
+
+  /// Manual encrypted note exchange. Error.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not finish. Check the file, the contact and the note size.'**
+  String get beamNoteError;
+
+  /// Manual encrypted note exchange. Retired.
+  ///
+  /// In en, this message translates to:
+  /// **'This contact or profile changed. Open the exchange again.'**
+  String get beamNoteRetired;
+
+  /// Manual note export after an interrupted write.
+  ///
+  /// In en, this message translates to:
+  /// **'The file may already be saved. Check the destination before trying again.'**
+  String get beamNoteUncertain;
+
+  /// Manual encrypted note exchange. Empty.
+  ///
+  /// In en, this message translates to:
+  /// **'A cancelled or interrupted save can leave an empty or partial file. Check the destination before trying again.'**
+  String get beamNoteEmpty;
+
   /// Group details, account membership. Member accounts ({count})
   ///
   /// In en, this message translates to:

@@ -9,6 +9,50 @@ class AppLocalizationsRu extends AppLocalizations {
   AppLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
+  String get beamNoteTitle => 'Файл с зашифрованной запиской';
+
+  @override
+  String get beamNoteIntro =>
+      'Выберите контакт, чтобы сохранить или прочитать записку. Скопируйте файл вручную. Для USB разблокируйте устройство Android, выберите «Передача файлов» и откройте Проводник Windows.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Выберите локальную папку. Из синхронизируемой папки файл может попасть в облако. Текст зашифрован, но идентификаторы, время и размер видны.';
+
+  @override
+  String get beamNoteText => 'Записка (до 4096 байт UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'Выбрать место сохранения';
+
+  @override
+  String get beamNoteOpen => 'Открыть записку от этого контакта';
+
+  @override
+  String get beamNoteConfirm =>
+      'Сохранить зашифрованную записку в выбранном месте?';
+
+  @override
+  String get beamNoteSaved =>
+      'Файл сохранён. Скопируйте его на другое устройство.';
+
+  @override
+  String get beamNoteError =>
+      'Не удалось завершить операцию. Проверьте файл, контакт и размер записки.';
+
+  @override
+  String get beamNoteRetired =>
+      'Контакт или профиль изменился. Откройте обмен заново.';
+
+  @override
+  String get beamNoteUncertain =>
+      'Возможно, файл уже сохранён. Проверьте папку перед повтором.';
+
+  @override
+  String get beamNoteEmpty =>
+      'При отмене или сбое может остаться пустой или неполный файл. Проверьте папку перед повтором.';
+
+  @override
   String groupAccountsHeading(int count) {
     return 'Аккаунты участников ($count)';
   }

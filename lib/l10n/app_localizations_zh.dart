@@ -9,6 +9,43 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
+  String get beamNoteTitle => '加密便笺文件';
+
+  @override
+  String get beamNoteIntro =>
+      '选择联系人以保存或阅读便笺。请手动复制文件。若使用 USB，请解锁 Android 设备，选择“文件传输”，然后使用 Windows 文件资源管理器。';
+
+  @override
+  String get beamNotePrivacy => '请选择本地存储。同步文件夹可能会上传文件。正文已加密，但标识符、时间和大小仍可见。';
+
+  @override
+  String get beamNoteText => '便笺（最多 4096 个 UTF-8 字节）';
+
+  @override
+  String get beamNoteChoose => '选择保存位置';
+
+  @override
+  String get beamNoteOpen => '打开来自此联系人的便笺';
+
+  @override
+  String get beamNoteConfirm => '将加密便笺保存到所选位置？';
+
+  @override
+  String get beamNoteSaved => '已保存文件。请将其复制到另一台设备。';
+
+  @override
+  String get beamNoteError => '未能完成。请检查文件、联系人和便笺大小。';
+
+  @override
+  String get beamNoteRetired => '联系人或个人资料已更改。请重新打开交换页面。';
+
+  @override
+  String get beamNoteUncertain => '文件可能已经保存。请先检查目标文件夹再重试。';
+
+  @override
+  String get beamNoteEmpty => '取消或中断保存可能会留下空文件或不完整的文件。重试前请检查目标文件夹。';
+
+  @override
   String groupAccountsHeading(int count) {
     return '成员账号（$count）';
   }
