@@ -1039,6 +1039,26 @@ void registerMessengerControllerShard09() {
       );
     });
 
+    test('paused link replacement retires the archived digest', () async {
+      final (alice, bob, phone, _) = await withData();
+      final bobId = bob.identity!.deviceId;
+      await phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      final asks = phone.historyAsksForTesting;
+      phone.linkApplyPauseForTesting = () async {
+        expect(phone.chatDigestsForTesting(), contains(bobId));
+      };
+      await link(
+        alice,
+        phone,
+        [bob],
+        choice: const LinkChoice(mode: LinkMode.replace, confirmReplace: true),
+      );
+      expect(phone.linkArchives, hasLength(1));
+      expect(phone.messagesFor(bobId), isEmpty);
+      expect(phone.chatDigestsForTesting(), isNot(contains(bobId)));
+      expect(phone.historyAsksForTesting, greaterThan(asks));
+    });
+
     test('replace archives the chats inside the vault with the full contact '
         'records, keeps what the account lacks, and the archive and its files '
         'survive a restart', () async {
