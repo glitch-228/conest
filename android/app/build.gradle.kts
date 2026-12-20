@@ -25,7 +25,15 @@ val conestReleaseSigningConfigured =
         conestReleaseKeyAlias != null &&
         conestReleaseKeyPassword != null
 
+val usbProbe = providers.environmentVariable("CONEST_USB_PROBE").orNull == "1"
+val probeTarget = providers.gradleProperty("target").orNull
+    ?.replace('\\', '/')?.substringAfterLast('/') == "usb_probe.dart"
+
 android {
+    if (usbProbe) {
+        sourceSets.getByName("main").manifest.srcFile("src/usbProbe/AndroidManifest.xml")
+        sourceSets.getByName("debug").java.srcDir("src/usbProbe/kotlin")
+    }
     namespace = "dev.conest.conest"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
@@ -86,7 +94,7 @@ android {
             // use a separate Android sandbox, identity, cache, and updater
             // state. They can therefore be installed on physical devices
             // without overwriting a user's real Conest installation.
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (usbProbe) ".debug.usbprobe" else ".debug"
             versionNameSuffix = "-debug"
             manifestPlaceholders["conestAppLabel"] = "Conest Debug"
         }
@@ -182,12 +190,21 @@ flutter {
 }
 
 gradle.taskGraph.whenReady {
+    if (usbProbe != probeTarget && allTasks.any {
+            it.path.startsWith(":app:") &&
+                (it.name.startsWith("compileFlutterBuild") || it.name == "assembleDebug")
+        }) {
+        throw GradleException("USB probe requires its isolated target and package together")
+    }
     val releaseTaskRequested = allTasks.any { task ->
         task.path.startsWith(":app:") &&
             (task.name.startsWith("assembleRelease") ||
                 task.name.startsWith("bundleRelease") ||
                 task.name.startsWith("packageRelease") ||
                 task.name.startsWith("validateSigningRelease"))
+    }
+    if (usbProbe && releaseTaskRequested) {
+        throw GradleException("The USB probe is debug-only.")
     }
     if (releaseTaskRequested && !conestReleaseSigningConfigured) {
         throw GradleException(

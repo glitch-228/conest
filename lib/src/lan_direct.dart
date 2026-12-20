@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'models.dart';
 
+part 'lan_probe_binding.dart';
+
 /// nightly.9 LocalSend-style direct PUT transport. Every chunk delivered via
 /// the relay envelope shape still has to round-trip through a third-party
 /// store-and-forward; even on a gigabit LAN that dominates wall-clock. This
@@ -93,6 +95,12 @@ class LanAttachmentBlock {
 /// Real `dart:io` implementation. Skipped on platforms that can't bind a
 /// port (web). Tests inject a fake.
 class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
+  HttpLanDirectChannel() : _probe = null;
+  HttpLanDirectChannel.isolatedProbe(LanProbeBinding binding)
+    : _probe = binding;
+
+  final LanProbeBinding? _probe;
+
   static const int _maxRequestBytes = 5 * 1024 * 1024;
   static const int _maxConcurrentHandlers = 32;
   static const int _maxConcurrentEnvelopeHandlers = 8;
@@ -151,7 +159,17 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
   Future<int?> start() async {
     if (_server != null) return _server!.port;
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+      final probe = _probe;
+      if (probe != null && !await probe._live()) return null;
+      final server = await HttpServer.bind(
+        probe?.local ?? InternetAddress.anyIPv4,
+        0,
+      );
+      if (probe != null && (probe._closed || server.address != probe.local)) {
+        await server.close(force: true);
+        return null;
+      }
+      _server = server;
       _server!.listen(_onRequest, onError: (_) {}, cancelOnError: false);
       return _server!.port;
     } catch (_) {
@@ -162,6 +180,7 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
 
   @override
   Future<void> stop() async {
+    _probe?._closed = true;
     final s = _server;
     _server = null;
     _pendingEnvelopes.clear();
@@ -183,6 +202,13 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     }
     _activeHandlers++;
     try {
+      final probe = _probe;
+      if (probe != null &&
+          (!probe._accept(req, localPort) || !await probe._live())) {
+        req.response.statusCode = HttpStatus.forbidden;
+        await req.response.close();
+        return;
+      }
       final isEnvelope = req.uri.path == '/v1/chunk';
       final isBinaryBlock = req.uri.path == '/v2/block';
       if (req.method != 'PUT' || (!isEnvelope && !isBinaryBlock)) {
@@ -224,6 +250,14 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
           await req.response.close();
           return;
         }
+        if (probe != null &&
+            (envelope.kind != 'direct_message' ||
+                envelope.protocolVersion != 2 ||
+                !await probe._live())) {
+          req.response.statusCode = HttpStatus.badRequest;
+          await req.response.close();
+          return;
+        }
         final handler = _handler;
         if (handler == null) {
           req.response.statusCode = HttpStatus.serviceUnavailable;
@@ -259,6 +293,7 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
       // A 202 means the bounded processing queue accepted the encrypted
       // envelope; protocol progress/retry confirms its eventual application.
       req.response.statusCode = HttpStatus.accepted;
+      if (probe != null) req.response.contentLength = 0;
       await req.response.close();
       _drainEnvelopeQueue();
     } on _LanRequestTooLarge {
@@ -356,6 +391,7 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     required int port,
     Duration timeout = const Duration(milliseconds: 500),
   }) async {
+    if (_probe != null) return false;
     if (!isValidLanDirectHost(host) || !isValidPeerEndpointPort(port)) {
       return false;
     }
@@ -382,6 +418,10 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     }
     final length = segments.fold<int>(0, (sum, bytes) => sum + bytes.length);
     if (length > _maxRequestBytes) return false;
+    final probe = _probe;
+    if (probe != null && (length > 4096 || !probe._reserve(host, port, path))) {
+      return false;
+    }
     final client = _outboundClient ??= HttpClient()
       // A Wi-Fi handoff can take longer than the old 1.5 s setup window even
       // while the peer's LAN listener remains healthy. Let the per-request
@@ -390,6 +430,10 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
       ..connectionTimeout = const Duration(seconds: 5)
       ..idleTimeout = const Duration(seconds: 30)
       ..maxConnectionsPerHost = 16;
+    if (probe != null) {
+      client.findProxy = (_) => 'DIRECT';
+      client.connectionFactory = probe._connect;
+    }
     HttpClientRequest? request;
     var expired = false;
     var finished = false;
@@ -399,9 +443,17 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
           Uri(scheme: 'http', host: host, port: port, path: path),
         );
         request = opened;
+        if (probe != null) {
+          opened.followRedirects = false;
+          opened.persistentConnection = false;
+          if (!await probe._live()) {
+            opened.abort();
+            return false;
+          }
+        }
         // Future.timeout does not cancel putUrl while it waits for a pooled
         // connection. Abort late arrivals as well as the current upload.
-        if (expired) {
+        if (expired || probe?._closed == true) {
           opened.abort();
           return false;
         }
@@ -411,6 +463,12 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
           opened.add(segment);
         }
         final response = await opened.close();
+        if (probe != null &&
+            (response.statusCode != HttpStatus.accepted ||
+                response.contentLength != 0)) {
+          client.close(force: true);
+          return false;
+        }
         await response.drain<void>();
         finished = true;
         final ok = response.statusCode >= 200 && response.statusCode < 300;
@@ -437,6 +495,10 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     required RelayEnvelope envelope,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    if (_probe != null &&
+        (envelope.kind != 'direct_message' || envelope.protocolVersion != 2)) {
+      return false;
+    }
     final accepted = await _put(
       host: host,
       port: port,

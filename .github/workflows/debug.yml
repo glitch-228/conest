@@ -3,6 +3,10 @@ name: Debug artifacts
 on:
   workflow_dispatch:
     inputs:
+      usb_probe:
+        description: "Only build the isolated two-text Android and Windows USB probe (requires quick_build)"
+        type: boolean
+        default: false
       quick_build:
         description: "Build interim tester artifacts without qualification tests (milestone checkpoint required)"
         type: boolean
@@ -34,6 +38,9 @@ jobs:
     name: Check debug cadence
     runs-on: ubuntu-latest
     steps:
+      - name: Require an isolated checkpoint for the USB probe
+        if: ${{ inputs.usb_probe && !inputs.quick_build }}
+        run: exit 1
       - name: Reject an unqualified quick build without a milestone checkpoint
         if: ${{ inputs.quick_build && (inputs.milestone_checkpoint == 'none' || inputs.milestone_id == '') }}
         run: |
@@ -530,8 +537,19 @@ jobs:
           done
           exit 1
       - name: Build Tor's pluggable transports
+        if: ${{ !inputs.usb_probe }}
         run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
+      - name: Build USB probe APK
+        if: ${{ inputs.usb_probe }}
+        env:
+          CONEST_USB_PROBE: "1"
+        run: |
+          flutter test --no-pub test/usb_probe_test.dart
+          flutter build apk --debug --target-platform android-arm64 --target lib/usb_probe.dart --dart-define=CONEST_USB_PROBE=true
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-debug.apk "dist/conest-usb-probe-android-arm64-${GITHUB_RUN_NUMBER}.apk"
       - name: Build isolated debug APK
+        if: ${{ !inputs.usb_probe }}
         env:
           CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
           CONEST_TELEGRAM_API_HASH: ${{ secrets.CONEST_TELEGRAM_API_HASH }}
@@ -551,7 +569,7 @@ jobs:
             "dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: conest-debug-android-arm64-${{ github.run_number }}
+          name: conest-${{ inputs.usb_probe && 'usb-probe' || 'debug' }}-android-arm64-${{ github.run_number }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -624,6 +642,7 @@ jobs:
           script: bash tool/android_bootstrap_ci.sh
 
   linux:
+    if: ${{ !inputs.usb_probe }}
     name: Linux debug battle-test bundle
     # Built alongside verify (which still decides the run's result) rather
     # than after it.
@@ -771,7 +790,18 @@ jobs:
       # under MSBuild's environment, whose compiler variables differ from
       # this shell's, so each build invalidated the other's C dependencies
       # (aws-lc, ring, zstd...) and both rebuilt them every run.
+      - name: Build USB probe Windows bundle
+        if: ${{ inputs.usb_probe }}
+        shell: bash
+        env:
+          CONEST_USB_PROBE: "1"
+        run: |
+          flutter config --enable-windows-desktop
+          flutter build windows --profile --target lib/usb_probe.dart --dart-define=CONEST_USB_PROBE=true
+          mkdir -p dist
+          powershell -Command "Compress-Archive -Path build/windows/x64/runner/Profile/* -DestinationPath dist/conest-usb-probe-windows-x64-${GITHUB_RUN_NUMBER}.zip"
       - name: Build Windows debug bundle
+        if: ${{ !inputs.usb_probe }}
         shell: bash
         env:
           CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
@@ -794,7 +824,7 @@ jobs:
           powershell -Command "Compress-Archive -Path dist-stage/conest-debug-windows-x64 -DestinationPath dist/conest-debug-windows-x64-${GITHUB_RUN_NUMBER}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: conest-debug-windows-x64-${{ github.run_number }}
+          name: conest-${{ inputs.usb_probe && 'usb-probe' || 'debug' }}-windows-x64-${{ github.run_number }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 14

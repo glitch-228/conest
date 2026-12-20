@@ -52,7 +52,9 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+#ifndef CONEST_USB_PROBE
   RegisterPlugins(flutter_controller_->engine());
+#endif
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   window_channel_ =
