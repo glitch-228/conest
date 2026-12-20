@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "تغییر آنچه می‌فرستید",
   "telegramPermCommands": "افزودن دستورها",
   "telegramDownloads": "دانلودها",
+  "telegramHistoryLimit": "تعداد پیام‌های بارگذاری‌شده در این گفتگو به سقف {limit} رسیده است.",
   "telegramLoadOlder": "بارگذاری پیام‌های قدیمی‌تر",
   "onbTelegramInstead": "استفاده به‌عنوان کلاینت تلگرام",
   "routeDiscordDescription": "از طریق ربات‌های دیسکورد منتقل می‌شود و همچنان با رمزنگاری سرتاسری Conest است؛ دیسکورد هر دو ربات و زمان را می‌بیند.",

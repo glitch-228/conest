@@ -144,6 +144,10 @@ class TelegramClient extends ChangeNotifier {
   /// Whether [chatId]'s whole history is loaded.
   bool historyComplete(int chatId) => _fullyLoaded.contains(chatId);
 
+  /// Older rows would be immediately evicted, even when filters hide rows.
+  bool historyWindowFull(int chatId) =>
+      (_messages[chatId]?.length ?? 0) >= maxTelegramMessagesPerChat;
+
   /// The chats of a list (`main`, `archive`, `folder:<id>`), newest first.
   List<TgChat> chatList([String list = 'main']) {
     final shown = [

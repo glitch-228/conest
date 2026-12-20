@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "修改你发送的内容",
   "telegramPermCommands": "添加命令",
   "telegramDownloads": "下载",
+  "telegramHistoryLimit": "此聊天已达到 {limit} 条消息的加载上限。",
   "telegramLoadOlder": "加载更早的消息",
   "onbTelegramInstead": "改用作 Telegram 客户端",
   "routeDiscordDescription": "通过 Discord 机器人传送，仍由 Conest 端到端加密；Discord 能看到两个机器人以及时间。",

@@ -6230,6 +6230,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramDownloads => 'Downloads';
 
   @override
+  String telegramHistoryLimit(int limit) {
+    return 'This chat has reached its limit of $limit loaded messages.';
+  }
+
+  @override
   String get telegramLoadOlder => 'Load older messages';
 
   @override

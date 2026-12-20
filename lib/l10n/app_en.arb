@@ -9210,6 +9210,15 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramHistoryLimit": "This chat has reached its limit of {limit} loaded messages.",
+  "@telegramHistoryLimit": {
+    "description": "Telegram chat. The local message window is full.",
+    "placeholders": {
+      "limit": {
+        "type": "int"
+      }
+    }
+  },
   "telegramLoadOlder": "Load older messages",
   "@telegramLoadOlder": {
     "description": "Telegram client: load older messages."

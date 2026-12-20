@@ -906,15 +906,34 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
     Widget messageRow(BuildContext context, int index) {
       if (index == messages.length) {
-        return client.historyComplete(widget.chatId)
-            ? const SizedBox(height: 8)
-            : TextButton(
-                key: const ValueKey('telegram-load-older'),
-                onPressed: () => _run(
-                  () => client.loadOlder(widget.chatId, stillCurrent: _current),
-                ),
-                child: Text(l10n.telegramLoadOlder),
-              );
+        final id = widget.chatId;
+        if (client.historyComplete(id)) return const SizedBox(height: 8);
+        if (widget.canaryFeatures && client.historyWindowFull(id)) {
+          return Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              l10n.telegramHistoryLimit(maxTelegramMessagesPerChat),
+              textAlign: TextAlign.center,
+            ),
+          );
+        }
+        return TextButton(
+          key: const ValueKey('telegram-load-older'),
+          onPressed: () {
+            if (!mounted) return;
+            if (widget.canaryFeatures &&
+                (!identical(client, _client) ||
+                    !identical(chat, client.chats[id]) ||
+                    _busy ||
+                    !_visible ||
+                    client.historyComplete(id) ||
+                    client.historyWindowFull(id))) {
+              return;
+            }
+            unawaited(_run(() => client.loadOlder(id, stillCurrent: _current)));
+          },
+          child: Text(l10n.telegramLoadOlder),
+        );
       }
       final message = messages[index];
       final mine = message.outgoing;

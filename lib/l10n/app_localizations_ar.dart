@@ -6356,6 +6356,11 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramDownloads => 'التنزيلات';
 
   @override
+  String telegramHistoryLimit(int limit) {
+    return 'وصلت هذه المحادثة إلى حدّ تحميل الرسائل البالغ $limit.';
+  }
+
+  @override
   String get telegramLoadOlder => 'تحميل رسائل أقدم';
 
   @override

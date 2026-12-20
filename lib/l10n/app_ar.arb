@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "تغيير ما ترسله",
   "telegramPermCommands": "إضافة أوامر",
   "telegramDownloads": "التنزيلات",
+  "telegramHistoryLimit": "وصلت هذه المحادثة إلى حدّ تحميل الرسائل البالغ {limit}.",
   "telegramLoadOlder": "تحميل رسائل أقدم",
   "onbTelegramInstead": "استخدمه كعميل تيليجرام بدلًا من ذلك",
   "routeDiscordDescription": "يُنقل عبر بوتات ديسكورد، ومشفّر من طرف إلى طرف بواسطة Conest؛ يرى ديسكورد البوتين والوقت.",

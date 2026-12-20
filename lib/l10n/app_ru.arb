@@ -1642,6 +1642,7 @@
   "telegramPermEditOutgoing": "менять отправляемое",
   "telegramPermCommands": "добавлять команды",
   "telegramDownloads": "Загрузки",
+  "telegramHistoryLimit": "В этом чате уже загружен максимум сообщений ({limit}).",
   "telegramLoadOlder": "Загрузить более старые сообщения",
   "onbTelegramInstead": "Использовать как клиент Telegram",
   "routeDiscordDescription": "Передаётся ботами Discord, по-прежнему со сквозным шифрованием Conest; Discord видит обоих ботов и время.",

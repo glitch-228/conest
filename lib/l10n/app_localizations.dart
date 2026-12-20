@@ -10031,6 +10031,12 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Telegram chat. The local message window is full.
+  ///
+  /// In en, this message translates to:
+  /// **'This chat has reached its limit of {limit} loaded messages.'**
+  String telegramHistoryLimit(int limit);
+
   /// Telegram client: load older messages.
   ///
   /// In en, this message translates to:

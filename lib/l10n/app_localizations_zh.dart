@@ -5960,6 +5960,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramDownloads => '下载';
 
   @override
+  String telegramHistoryLimit(int limit) {
+    return '此聊天已达到 $limit 条消息的加载上限。';
+  }
+
+  @override
   String get telegramLoadOlder => '加载更早的消息';
 
   @override

@@ -749,6 +749,64 @@ void _telegramControllerTests() {
       return (controller, engine);
     }
 
+    testWidgets(
+      'Telegram canary stops ineffective older-page requests at the raw cap',
+      (tester) async {
+        final (owner, engine) = await openFixture(
+          tester,
+          canary: true,
+          rows: [
+            for (var i = 1; i <= 450; i++)
+              FakeTdEngine.message(
+                id: i,
+                chatId: 10,
+                text: i == 450 ? 'visible' : 'filtered',
+              ),
+          ],
+        );
+        final client = owner.telegram.client!;
+        client.mods.hiddenWords = ['filtered'];
+        client.mods.deletedNotice = false;
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'unread_count': 0,
+        });
+        await tester.pumpAndSettle();
+        final older = find.byKey(const ValueKey('telegram-load-older'));
+        final stale = tester.widget<TextButton>(older).onPressed!;
+        for (var i = 0; i < 7; i++) {
+          await tester.tap(older);
+          await tester.pumpAndSettle();
+        }
+        expect(engine.count('getChatHistory'), 8);
+        expect(client.messagesOf(10).single.id, 450);
+        expect(client.historyComplete(10), isFalse);
+        stale();
+        await tester.pumpAndSettle();
+        expect(engine.count('getChatHistory'), 8);
+        expect(older, findsNothing);
+        expect(
+          find.text('This chat has reached its limit of 400 loaded messages.'),
+          findsOneWidget,
+        );
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 10,
+          'message_ids': [449],
+          'is_permanent': true,
+        });
+        await tester.pumpAndSettle();
+        expect(older, findsOneWidget);
+        await tester.tap(older);
+        await tester.pumpAndSettle();
+        expect(engine.count('getChatHistory'), 9);
+        expect(older, findsNothing);
+        expect(client.historyComplete(10), isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
     Future<_HeldChatEngine> openDownload(
       WidgetTester tester, {
       required bool canary,

@@ -6230,6 +6230,11 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramDownloads => 'دانلودها';
 
   @override
+  String telegramHistoryLimit(int limit) {
+    return 'تعداد پیام‌های بارگذاری‌شده در این گفتگو به سقف $limit رسیده است.';
+  }
+
+  @override
   String get telegramLoadOlder => 'بارگذاری پیام‌های قدیمی‌تر';
 
   @override

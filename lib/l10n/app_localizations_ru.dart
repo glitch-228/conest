@@ -6359,6 +6359,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramDownloads => 'Загрузки';
 
   @override
+  String telegramHistoryLimit(int limit) {
+    return 'В этом чате уже загружен максимум сообщений ($limit).';
+  }
+
+  @override
   String get telegramLoadOlder => 'Загрузить более старые сообщения';
 
   @override
