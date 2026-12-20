@@ -1676,6 +1676,124 @@ void registerMessengerControllerShard07() {
       );
     });
 
+    test('a held unregister cannot remove a newer carrier', () async {
+      final (alice, controller, network, relay) = await linkedPair();
+      const address = 'npub-bob|wss://relay.two';
+      final channel = _HeldCarrierStop(address);
+      final old = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(old, advertise: false);
+      network._byAddress[address] = old;
+      final removing = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      final replacement = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(network, address));
+      await controller.registerCarrierTransport(replacement, advertise: false);
+      network._byAddress[address] = replacement;
+      expect(controller.carrierTransport(TransportKind.nostr), same(replacement));
+      channel.firstStop.complete();
+      await removing;
+      expect(controller.carrierTransport(TransportKind.nostr), same(replacement));
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'replacement receives');
+      await _waitForIroh(() => controller.messagesFor(alice.identity!.deviceId)
+          .any((message) => message.body == 'replacement receives'));
+      expect(controller.messagesFor(alice.identity!.deviceId)
+          .any((message) => message.body == 'replacement receives'), isTrue);
+    });
+
+    test('a held unregister cannot remove a re-registered same carrier', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice');
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final removing = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      final other = CarrierTransportAdapter(kind: TransportKind.telegram,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(_FakeCarrierNetwork(), 'bot-other'));
+      await controller.registerCarrierTransport(other, advertise: false);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      channel.firstStop.complete();
+      await removing;
+      expect(controller.carrierTransport(TransportKind.nostr), same(carrier));
+      expect(controller.carrierTransport(TransportKind.telegram), same(other));
+      await controller.unregisterCarrierTransport(TransportKind.nostr);
+      expect(controller.carrierTransport(TransportKind.nostr), isNull);
+    });
+
+    test('a held register cannot replace a newer carrier', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice');
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final old = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(old, advertise: false);
+      CarrierTransportAdapter next(String address) => CarrierTransportAdapter(
+          kind: TransportKind.nostr, sealer: controller.carrierSealer,
+          framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(_FakeCarrierNetwork(), address));
+      final stale = next('npub-stale');
+      final pending = controller.registerCarrierTransport(stale, advertise: false);
+      await channel.stopEntered.future;
+      final latest = next('npub-latest');
+      await controller.registerCarrierTransport(latest, advertise: false);
+      channel.firstStop.complete();
+      await pending;
+      expect(controller.carrierTransport(TransportKind.nostr), same(latest));
+    });
+
+    test('a changed registry binding refuses stale public cleanup', () async {
+      final registry = TransportRegistry(const []);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        transportRegistryFactory: (_) async => registry);
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      expect(registry.adapterFor(TransportKind.nostr), same(carrier));
+      final pending = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      registry.register(carrier);
+      channel.firstStop.complete();
+      await expectLater(pending, throwsStateError);
+      expect(registry.adapterFor(TransportKind.nostr), same(carrier));
+      expect(controller.carrierTransport(TransportKind.nostr), same(carrier));
+      await controller.unregisterCarrierTransport(TransportKind.nostr);
+      expect(registry.adapterFor(TransportKind.nostr), isNull);
+    });
+
+    test('registry stop does not strand a pending carrier removal', () async {
+      final registry = TransportRegistry(const []);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        transportRegistryFactory: (_) async => registry);
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final pending = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      await registry.stop();
+      channel.firstStop.complete();
+      await pending;
+      expect(registry.adapterFor(TransportKind.nostr), isNull);
+      expect(controller.carrierTransport(TransportKind.nostr), isNull);
+    });
+
     test('removing a carrier clears the address at the contact', () async {
       final (alice, bob, _, _) = await linkedPair();
       await bob.unregisterCarrierTransport(TransportKind.nostr);

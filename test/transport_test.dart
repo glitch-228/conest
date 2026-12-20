@@ -133,6 +133,7 @@ void main() {
       final initial = registry.registrationFor(route.instance)!;
       expect(registry.adapterForRegistration(initial), same(adapter));
       expect(other.adapterForRegistration(initial), isNull);
+      expect(other.unregisterBinding(initial, adapter), isFalse);
       registry.register(_FakeAdapter(kind: TransportKind.lan,
           route: _route(TransportKind.lan, TransportPathKind.local)));
       expect(registry.adapterForRegistration(initial), same(adapter));
@@ -140,11 +141,16 @@ void main() {
       expect(registry.adapterForRegistration(initial), isNull);
       registry.register(adapter);
       expect(registry.adapterForRegistration(initial), isNull);
+      expect(registry.unregisterBinding(initial, adapter), isFalse);
       final fresh = registry.registrationFor(route.instance)!;
       expect(registry.adapterForRegistration(fresh), same(adapter));
       await registry.stop();
       expect(registry.adapterForRegistration(fresh), isNull);
       expect(registry.adapterForRegistration(registry.registrationFor(route.instance)!), same(adapter));
+      expect(registry.unregisterBinding(fresh, adapter), isTrue);
+      expect(registry.registrationFor(route.instance), isNull);
+      registry.register(adapter);
+      expect(registry.unregisterBinding(fresh, adapter), isFalse);
     });
 
     test('default instance lookup binds the existing per-kind adapter', () async {

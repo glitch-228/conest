@@ -9495,6 +9495,7 @@ class MessengerController extends ChangeNotifier {
   _carrierInboundSubscriptions = {};
   final Map<TransportKind, StreamSubscription<CarrierDeliveryReceipt>>
   _carrierReceiptSubscriptions = {};
+  final Map<TransportKind, Object> _carrierRegistrationTurns = {};
 
   /// Seals for every carrier with keys derived from each contact's pairwise
   /// key; new carrier adapters are built with it.
@@ -9518,17 +9519,31 @@ class MessengerController extends ChangeNotifier {
     if (!carrier.kind.isCarrier || carrier.kind == TransportKind.matrix) {
       throw ArgumentError('${carrier.kind.label} is not a sealed carrier.');
     }
+    final turn = Object();
+    final owner = _contactApprovalGeneration;
+    _carrierRegistrationTurns[carrier.kind] = turn;
+    bool current() => !_disposed && _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(_carrierRegistrationTurns[carrier.kind], turn);
+    if (!current()) return;
     final previous = _carrierTransports[carrier.kind];
     if (previous != null && !identical(previous, carrier)) {
-      await _detachCarrier(carrier.kind);
-      await _carrierInboundSubscriptions.remove(carrier.kind)?.cancel();
+      await _detachCarrier(carrier.kind, stillCurrent: current);
+      if (!current()) return;
+      final oldInbound = _carrierInboundSubscriptions.remove(carrier.kind);
+      await oldInbound?.cancel();
+      if (!current()) return;
     }
     _carrierTransports[carrier.kind] = carrier;
     unawaited(syncColdMode().catchError((Object _) {}));
-    await _carrierReceiptSubscriptions.remove(carrier.kind)?.cancel();
+    if (!current()) return;
+    final oldReceipt = _carrierReceiptSubscriptions.remove(carrier.kind);
+    await oldReceipt?.cancel();
+    if (!current()) return;
     _carrierReceiptSubscriptions[carrier.kind] = carrier.deliveryReceipts
         .listen(_onCarrierDeliveryReceipt);
     await _attachCarrier(carrier.kind);
+    if (!current()) return;
     _syncCarrierPeers();
     // Contacts learn the address to reach this device on the carrier.
     if (advertise) _advertiseProfileToContacts();
@@ -9536,13 +9551,25 @@ class MessengerController extends ChangeNotifier {
 
   /// Removes the carrier of [kind]; contacts are told to stop using it.
   Future<void> unregisterCarrierTransport(TransportKind kind) async {
-    await _detachCarrier(kind);
-    await _carrierInboundSubscriptions.remove(kind)?.cancel();
-    await _carrierReceiptSubscriptions.remove(kind)?.cancel();
+    final turn = Object();
+    final owner = _contactApprovalGeneration;
+    _carrierRegistrationTurns[kind] = turn;
+    bool current() => !_disposed && _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(_carrierRegistrationTurns[kind], turn);
+    if (!current()) return;
+    await _detachCarrier(kind, stillCurrent: current);
+    if (!current()) return;
+    final oldInbound = _carrierInboundSubscriptions.remove(kind);
+    await oldInbound?.cancel();
+    if (!current()) return;
+    final oldReceipt = _carrierReceiptSubscriptions.remove(kind);
+    await oldReceipt?.cancel();
+    if (!current()) return;
     final carrier = _carrierTransports.remove(kind);
     if (carrier != null) {
       await carrier.detach();
-      _advertiseProfileToContacts();
+      if (current()) _advertiseProfileToContacts();
     }
   }
 
@@ -9621,14 +9648,20 @@ class MessengerController extends ChangeNotifier {
 
   /// Takes a carrier out of the registry and stops it, so nothing is
   /// received while it is off.
-  Future<void> _detachCarrier(TransportKind kind) async {
+  Future<void> _detachCarrier(TransportKind kind, {bool Function()? stillCurrent}) async {
     final carrier = _carrierTransports[kind];
     if (carrier == null) return;
-    await carrier.stop();
     final registry = _transportRegistry;
-    if (identical(registry?.adapterFor(kind), carrier)) {
-      registry!.unregister(kind);
+    final registration = registry?.registrationFor(defaultTransportInstance(kind));
+    await carrier.stop();
+    if (!(stillCurrent?.call() ?? true)) return;
+    final removed = registry != null && registration != null &&
+        identical(registry, _transportRegistry) &&
+        registry.unregisterBinding(registration, carrier);
+    if (removed) {
       if (registry.adapters.isEmpty) _transportRegistry = null;
+    } else if (stillCurrent != null && _transportRegistry?.adapterFor(kind) != null) {
+      throw StateError('Carrier changed while stopping.');
     }
   }
 

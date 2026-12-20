@@ -2269,6 +2269,30 @@ class _FakeCarrierChannel implements CarrierChannel {
       _network.deliver(carrierSenderIdentity(localAddress), address, frame);
 }
 
+class _HeldCarrierStop implements ManagedCarrierChannel {
+  _HeldCarrierStop([this.localAddress = 'npub-old']);
+  final firstStop = Completer<void>();
+  final stopEntered = Completer<void>();
+  int stops = 0;
+  @override
+  final String localAddress;
+  @override
+  String get routeLabel => 'fake';
+  @override
+  void start() {}
+  @override
+  Future<void> stop() {
+    stops++;
+    if (stops == 1) {
+      stopEntered.complete();
+      return firstStop.future;
+    }
+    return Future.value();
+  }
+  @override
+  Future<void> sendFrame(String address, Uint8List frame) async {}
+}
+
 /// A device's view of a shared fake relay network: it reaches only the
 /// hosts in [reachable] (all of them while that is null).
 class _GatedRelayClient extends RelayClient {
