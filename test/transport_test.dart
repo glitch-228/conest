@@ -124,6 +124,193 @@ void main() {
     );
   });
 
+  group('registry lifetime', () {
+    _FakeAdapter account({Future<void> Function()? discover}) => _FakeAdapter(
+      kind: TransportKind.telegram,
+      route: _route(TransportKind.telegram, TransportPathKind.storeForward),
+      onDiscover: discover,
+    );
+
+    Future<TransportDeliveryResult> deliver(
+      TransportRegistry registry, {
+      bool Function()? stillWanted,
+    }) => registry.deliverEnvelope(
+      peer: peer,
+      envelope: _envelope(),
+      policies: const {TransportKind.lan: TransportPolicy.preferred},
+      stillWanted: stillWanted,
+    );
+
+    for (final scenario in ['replace', 'same', 'removed', 'error', 'stop']) {
+      test('stale discovery after $scenario cannot send', () async {
+        final entered = Completer<void>();
+        final released = Completer<void>();
+        final original = account(
+          discover: () async {
+            if (entered.isCompleted) return;
+            entered.complete();
+            await released.future;
+            if (scenario == 'error') throw StateError('stale discovery');
+          },
+        );
+        final next = scenario == 'same' ? original : account();
+        final registry = TransportRegistry([original]);
+        final result = deliver(registry);
+        await entered.future;
+        if (scenario == 'stop') {
+          await registry.stop();
+        } else {
+          if (scenario != 'replace') registry.unregister(original.kind);
+          if (scenario != 'removed') registry.register(next);
+        }
+        released.complete();
+        await expectLater(result, throwsStateError);
+        expect(original.sendCount, 0);
+        expect(next.sendCount, 0);
+        expect(registry.statsFor(peer.deviceId, original.kind), isNull);
+        if (scenario == 'removed' || scenario == 'stop') {
+          registry.register(next);
+        }
+        await deliver(registry);
+        expect(next.sendCount, 1);
+      });
+    }
+
+    test('synchronous removal retires discovery before it starts', () async {
+      var staleQueries = 0;
+      final second = account(
+        discover: () async {
+          staleQueries++;
+        },
+      );
+      late final TransportRegistry registry;
+      final first = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.lan, TransportPathKind.local),
+        onDiscover: () async {
+          registry.register(account());
+        },
+      );
+      registry = TransportRegistry([first, second]);
+      final result = await deliver(registry);
+      expect(result.receipt.route.transport, first.kind);
+      expect(staleQueries, 0);
+    });
+
+    test('a discovery result cannot claim another registered kind', () async {
+      final wrong = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.telegram, TransportPathKind.local),
+      );
+      final next = account();
+      final registry = TransportRegistry([wrong, next]);
+      await expectLater(
+        registry.deliverEnvelope(
+          peer: peer,
+          envelope: _envelope(),
+          policies: const {TransportKind.telegram: TransportPolicy.disabled},
+        ),
+        throwsStateError,
+      );
+      expect(next.sendCount, 0);
+      expect(wrong.sendCount, 0);
+    });
+
+    test(
+      'fresh discovery wins even when old discovery finishes later',
+      () async {
+        final released = Completer<void>();
+        final original = account(discover: () => released.future);
+        final next = account();
+        final registry = TransportRegistry([original]);
+        final stale = deliver(registry);
+        registry.register(next);
+        await deliver(registry);
+        released.complete();
+        await expectLater(stale, throwsStateError);
+        expect(next.sendCount, 1);
+        expect(original.sendCount, 0);
+      },
+    );
+
+    test('stale routes are absent from discovery results', () async {
+      final ready = Completer<void>();
+      final original = account(discover: () => ready.future);
+      final registry = TransportRegistry([original]);
+      final result = registry.routesFor(peer, policies: const {});
+      registry.register(account());
+      ready.complete();
+      expect(await result, isEmpty);
+      expect(await registry.routesFor(peer, policies: const {}), hasLength(1));
+    });
+
+    test(
+      'fallback skips retired registration but preserves other routes',
+      () async {
+        final original = account();
+        final next = account();
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        final first = _FakeAdapter(
+          kind: TransportKind.lan,
+          route: _route(TransportKind.lan, TransportPathKind.local),
+          fail: true,
+          onSend: entered.complete,
+          onAttempt: () => release.future,
+        );
+        final fallback = _FakeAdapter(
+          kind: TransportKind.tor,
+          route: _route(TransportKind.tor, TransportPathKind.storeForward),
+        );
+        final registry = TransportRegistry([first, original, fallback]);
+        final result = deliver(registry);
+        await entered.future;
+        registry.register(next);
+        release.complete();
+        final delivered = await result;
+        expect(original.sendCount, 0);
+        expect(next.sendCount, 0);
+        expect(delivered.attempts.map((a) => a.route.transport), [
+          first.kind,
+          fallback.kind,
+        ]);
+      },
+    );
+
+    test('final caller check can retire a registration', () async {
+      final original = account();
+      final registry = TransportRegistry([original]);
+      final result = deliver(
+        registry,
+        stillWanted: () {
+          registry.unregister(original.kind);
+          registry.register(original);
+          return true;
+        },
+      );
+      await expectLater(result, throwsStateError);
+      expect(original.sendCount, 0);
+    });
+
+    test('a previously issued attempt retains its real outcome', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final first = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.lan, TransportPathKind.local),
+        onSend: entered.complete,
+        onAttempt: () => release.future,
+      );
+      final registry = TransportRegistry([first]);
+      final result = deliver(registry);
+      await entered.future;
+      registry.unregister(first.kind);
+      release.complete();
+      expect((await result).receipt.accepted, isTrue);
+      expect(first.sendCount, 1);
+    });
+  });
+
   test(
     'registry prefers configured routes and falls back sequentially',
     () async {
@@ -612,6 +799,8 @@ class _FakeAdapter implements TransportAdapter {
     this.fail = false,
     this.sendDelay = Duration.zero,
     this.onSend,
+    this.onDiscover,
+    this.onAttempt,
   });
 
   @override
@@ -620,6 +809,8 @@ class _FakeAdapter implements TransportAdapter {
   bool fail;
   final Duration sendDelay;
   final void Function()? onSend;
+  final Future<void> Function()? onDiscover;
+  final Future<void> Function()? onAttempt;
   int sendCount = 0;
 
   @override
@@ -643,9 +834,10 @@ class _FakeAdapter implements TransportAdapter {
   @override
   Future<void> cancel(String operationId) async {}
   @override
-  Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async => [
-    route,
-  ];
+  Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async {
+    if (onDiscover != null) await onDiscover!();
+    return [route];
+  }
 
   @override
   Future<DeliveryReceipt> sendEnvelope({
@@ -655,6 +847,7 @@ class _FakeAdapter implements TransportAdapter {
   }) async {
     sendCount++;
     onSend?.call();
+    if (onAttempt != null) await onAttempt!();
     if (sendDelay > Duration.zero) await Future<void>.delayed(sendDelay);
     if (fail) throw StateError('unavailable');
     return DeliveryReceipt(

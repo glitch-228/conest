@@ -257,6 +257,14 @@ class TransportRegistry {
 
   final Map<TransportKind, TransportAdapter> _adapters;
 
+  // Discovery and ordered fallback can span account replacement. Even the
+  // same adapter object may be registered again with another account.
+  int _generation = 0;
+  final Map<TransportKind, int> _registeredAt = {};
+
+  bool _current(TransportKind kind, int discovery) =>
+      _adapters.containsKey(kind) && (_registeredAt[kind] ?? 0) <= discovery;
+
   /// Told of every send's outcome (for the network history).
   void Function(TransportKind kind, bool ok, Object? error, String deviceId)?
   onOutcome;
@@ -306,28 +314,45 @@ class TransportRegistry {
 
   /// Adds an adapter that becomes available after startup (for example
   /// Matrix after sign-in). The caller starts it.
-  void register(TransportAdapter adapter) => _adapters[adapter.kind] = adapter;
+  void register(TransportAdapter adapter) {
+    final kind = adapter.kind;
+    _adapters[kind] = adapter;
+    _registeredAt[kind] = ++_generation;
+  }
 
   TransportAdapter? unregister(TransportKind kind) => _adapters.remove(kind);
 
   Future<void> start() => Future.wait(_adapters.values.map((a) => a.start()));
-  Future<void> stop() => Future.wait(_adapters.values.map((a) => a.stop()));
+  Future<void> stop() {
+    final stopped = ++_generation;
+    for (final kind in _adapters.keys) {
+      _registeredAt[kind] = stopped;
+    }
+    return Future.wait(
+      _adapters.values.toList(growable: false).map((a) => a.stop()),
+    );
+  }
 
   Future<List<RouteCandidate>> routesFor(
     TransportPeer peer, {
     required Map<TransportKind, TransportPolicy> policies,
     bool includeManual = false,
   }) async {
+    final discovery = _generation;
     final batches = await Future.wait(
-      _adapters.values.map((adapter) async {
-        final policy = policies[adapter.kind] ?? TransportPolicy.automatic;
+      _adapters.values.toList(growable: false).map((adapter) async {
+        final kind = adapter.kind;
+        final policy = policies[kind] ?? TransportPolicy.automatic;
         if (policy == TransportPolicy.disabled ||
             (!includeManual && policy == TransportPolicy.askBeforeUse) ||
-            (!includeManual && adapter.capabilities.requiresUserAction)) {
+            (!includeManual && adapter.capabilities.requiresUserAction) ||
+            !_current(kind, discovery) ||
+            !identical(adapter, _adapters[kind])) {
           return const <RouteCandidate>[];
         }
         try {
-          return await adapter.discoverRoutes(peer);
+          final routes = await adapter.discoverRoutes(peer);
+          return routes.where((route) => route.transport == kind);
         } catch (_) {
           return const <RouteCandidate>[];
         }
@@ -336,7 +361,9 @@ class TransportRegistry {
     final routes = batches
         .expand((entries) => entries)
         .where((route) {
-          if (!route.healthy) return false;
+          if (!route.healthy || !_current(route.transport, discovery)) {
+            return false;
+          }
           if (!peer.allowRelay && route.path == TransportPathKind.relayed) {
             return false;
           }
@@ -400,6 +427,7 @@ class TransportRegistry {
     // a slow route was still trying): no further route is tried.
     bool Function()? stillWanted,
   }) async {
+    final discovery = _generation;
     final routes = [
       for (final route in await routesFor(peer, policies: policies))
         if (!skipRouteIds.contains(route.routeId)) route,
@@ -409,7 +437,7 @@ class TransportRegistry {
     for (final route in routes) {
       if (!route.permitsPayload(envelope.bytes.length)) continue;
       final adapter = _adapters[route.transport];
-      if (adapter == null) continue;
+      if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
       }
@@ -423,6 +451,8 @@ class TransportRegistry {
       final queued = turns != null && turns.projectedWait > Duration.zero;
       // Raised by the limiter while THIS send waits for its turn.
       final waiting = LimiterWaitProbe();
+      // The caller's stillWanted hook can synchronously retire this route.
+      if (!_current(route.transport, discovery)) continue;
       try {
         final receipt =
             await runZoned(
