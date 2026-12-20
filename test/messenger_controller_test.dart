@@ -2278,6 +2278,7 @@ class _HeldCarrierStop implements ManagedCarrierChannel {
   _HeldCarrierStop([this.localAddress = 'npub-old']);
   final firstStop = Completer<void>();
   final stopEntered = Completer<void>();
+  void Function()? onFirstStop;
   int stops = 0;
   @override
   final String localAddress;
@@ -2289,6 +2290,7 @@ class _HeldCarrierStop implements ManagedCarrierChannel {
   Future<void> stop() {
     stops++;
     if (stops == 1) {
+      onFirstStop?.call();
       stopEntered.complete();
       return firstStop.future;
     }
