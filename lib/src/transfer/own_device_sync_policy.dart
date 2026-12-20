@@ -29,16 +29,34 @@ enum SyncTraffic {
   files,
 }
 
+/// The policy decision that limits a transfer. The UI localizes the enum.
+enum SyncLimit {
+  paused('Sync is paused.'),
+  filesMetered('Files wait for an unmetered network.'),
+  cold(
+    'Cold mode pauses sync until the app opens or the device '
+    'charges on an unmetered network.',
+  ),
+  lowBattery('Battery is low.'),
+  batterySaver('Battery saver is on.'),
+  fastUnconfirmed('Fast sync was not confirmed.'),
+  fastMetered('Fast sync gives way on a metered network.');
+
+  const SyncLimit(this.description);
+  final String description;
+}
+
 /// What a sync may use right now.
 class SyncPermission {
   const SyncPermission({
     required this.allowed,
     this.bytesPerSecond,
     this.maxPaths = 2,
-    this.reason,
+    String? reason,
+    this.limit,
     this.speed = SyncSpeed.steady,
     this.hold = false,
-  });
+  }) : _reason = reason;
 
   final bool allowed;
 
@@ -50,7 +68,9 @@ class SyncPermission {
   final int maxPaths;
 
   /// Why it is not allowed, or why it is slower than asked.
-  final String? reason;
+  final SyncLimit? limit;
+  final String? _reason;
+  String? get reason => limit?.description ?? _reason;
 
   /// The speed in effect (fast can fall back to steady).
   final SyncSpeed speed;
@@ -126,7 +146,7 @@ class OwnDeviceSyncPolicy {
         return const SyncPermission(
           allowed: false,
           hold: true,
-          reason: 'Sync is paused.',
+          limit: SyncLimit.paused,
           speed: SyncSpeed.paused,
         );
       }
@@ -137,7 +157,7 @@ class OwnDeviceSyncPolicy {
     if (now.metered) {
       return SyncPermission(
         allowed: false,
-        reason: 'Files wait for an unmetered network.',
+        limit: SyncLimit.filesMetered,
         speed: bulk.speed,
       );
     }
@@ -151,16 +171,14 @@ class OwnDeviceSyncPolicy {
     if (speed == SyncSpeed.paused) {
       return const SyncPermission(
         allowed: false,
-        reason: 'Sync is paused.',
+        limit: SyncLimit.paused,
         speed: SyncSpeed.paused,
       );
     }
     if (now.cold && !now.foreground && !(now.charging && !now.metered)) {
       return SyncPermission(
         allowed: false,
-        reason:
-            'Cold mode pauses sync until the app opens or the device '
-            'charges on an unmetered network.',
+        limit: SyncLimit.cold,
         speed: speed,
       );
     }
@@ -171,16 +189,16 @@ class OwnDeviceSyncPolicy {
     if (low || (now.batterySaver && !now.charging)) {
       return SyncPermission(
         allowed: false,
-        reason: low ? 'Battery is low.' : 'Battery saver is on.',
+        limit: low ? SyncLimit.lowBattery : SyncLimit.batterySaver,
         speed: speed,
       );
     }
     if (speed == SyncSpeed.fast) {
       if (!fastConfirmed) {
-        return _steady('Fast sync was not confirmed.');
+        return _steady(SyncLimit.fastUnconfirmed);
       }
       if (now.metered) {
-        return _steady('Fast sync gives way on a metered network.');
+        return _steady(SyncLimit.fastMetered);
       }
       return const SyncPermission(
         allowed: true,
@@ -191,11 +209,11 @@ class OwnDeviceSyncPolicy {
     return _steady(null);
   }
 
-  SyncPermission _steady(String? reason) => SyncPermission(
+  SyncPermission _steady(SyncLimit? limit) => SyncPermission(
     allowed: true,
     bytesPerSecond: steadyBytesPerSecond,
     maxPaths: steadyPaths,
-    reason: reason,
+    limit: limit,
   );
 
   /// Whether to ask the user to start a fast sync: a big backlog, and a

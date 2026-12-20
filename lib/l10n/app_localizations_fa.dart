@@ -6387,6 +6387,48 @@ class AppLocalizationsFa extends AppLocalizations {
   String get linkLeaveAndContinue => 'خروج از آن حساب و ادامه';
 
   @override
+  String get devicesCheckSync => 'بررسی وضعیت همگام‌سازی';
+
+  @override
+  String get devicesSyncSnapshot => 'وضعیت در آخرین بررسی';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'به‌روزرسانی‌های در صف $queued · گفتگوهای منتظر سابقه $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => 'خالی بودن صف به معنی تأیید تحویل نیست.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'همگام‌سازی سابقه · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'همگام‌سازی در این دستگاه متوقف است.';
+
+  @override
+  String get devicesSyncCold =>
+      'در حالت سرد برنامه را باز کنید تا همگام‌سازی سابقه و فایل‌ها ادامه یابد.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'همگام‌سازی سابقه و فایل‌ها منتظر شارژ بیشتر است.';
+
+  @override
+  String get devicesSyncSaver =>
+      'حالت ذخیره باتری همگام‌سازی سابقه و فایل‌ها را متوقف کرده است.';
+
+  @override
+  String get devicesSyncMetered =>
+      'فایل‌ها و همگام‌سازی سریع به شبکه نامحدود نیاز دارند.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'همگام‌سازی سریع نیاز به تأیید دوباره دارد.';
+
+  @override
   String get devicesSyncSpeed => 'همگام‌سازی با دستگاه‌های من';
 
   @override

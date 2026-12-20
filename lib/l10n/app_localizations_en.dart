@@ -6387,6 +6387,47 @@ class AppLocalizationsEn extends AppLocalizations {
   String get linkLeaveAndContinue => 'Leave that account and continue';
 
   @override
+  String get devicesCheckSync => 'Check sync status';
+
+  @override
+  String get devicesSyncSnapshot => 'Sync status at last check';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'Queued updates $queued · Chats awaiting history $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint =>
+      'An empty queue does not confirm delivery.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'History sync · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'Sync is paused on this device.';
+
+  @override
+  String get devicesSyncCold =>
+      'Open the app to resume history and files in cold mode.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'History and files are waiting for more battery power.';
+
+  @override
+  String get devicesSyncSaver => 'Battery saver has paused history and files.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Files and fast sync need an unmetered network.';
+
+  @override
+  String get devicesSyncConfirmAgain => 'Fast sync needs confirmation again.';
+
+  @override
   String get devicesSyncSpeed => 'Syncing with my devices';
 
   @override

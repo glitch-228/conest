@@ -10307,6 +10307,72 @@ abstract class AppLocalizations {
   /// **'Leave that account and continue'**
   String get linkLeaveAndContinue;
 
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Check sync status'**
+  String get devicesCheckSync;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync status at last check'**
+  String get devicesSyncSnapshot;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Queued updates {queued} · Chats awaiting history {asked}'**
+  String devicesSyncCounts(int queued, int asked);
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'An empty queue does not confirm delivery.'**
+  String get devicesSyncQueueHint;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'History sync · {speed}'**
+  String devicesSyncHistorySpeed(String speed);
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync is paused on this device.'**
+  String get devicesSyncPauseHint;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Open the app to resume history and files in cold mode.'**
+  String get devicesSyncCold;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'History and files are waiting for more battery power.'**
+  String get devicesSyncLowBattery;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Battery saver has paused history and files.'**
+  String get devicesSyncSaver;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Files and fast sync need an unmetered network.'**
+  String get devicesSyncMetered;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Fast sync needs confirmation again.'**
+  String get devicesSyncConfirmAgain;
+
   /// Settings, Devices: label of the sync speed choice between own devices.
   ///
   /// In en, this message translates to:

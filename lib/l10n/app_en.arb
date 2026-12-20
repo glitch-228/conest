@@ -9407,6 +9407,63 @@
   "@linkLeaveAndContinue": {
     "description": "Link dialog button: leave the old account and link."
   },
+  "devicesCheckSync": "Check sync status",
+  "@devicesCheckSync": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncSnapshot": "Sync status at last check",
+  "@devicesSyncSnapshot": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncCounts": "Queued updates {queued} · Chats awaiting history {asked}",
+  "@devicesSyncCounts": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot.",
+    "placeholders": {
+      "queued": {
+        "type": "int"
+      },
+      "asked": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncQueueHint": "An empty queue does not confirm delivery.",
+  "@devicesSyncQueueHint": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncHistorySpeed": "History sync · {speed}",
+  "@devicesSyncHistorySpeed": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot.",
+    "placeholders": {
+      "speed": {
+        "type": "String"
+      }
+    }
+  },
+  "devicesSyncPauseHint": "Sync is paused on this device.",
+  "@devicesSyncPauseHint": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncCold": "Open the app to resume history and files in cold mode.",
+  "@devicesSyncCold": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncLowBattery": "History and files are waiting for more battery power.",
+  "@devicesSyncLowBattery": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncSaver": "Battery saver has paused history and files.",
+  "@devicesSyncSaver": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncMetered": "Files and fast sync need an unmetered network.",
+  "@devicesSyncMetered": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncConfirmAgain": "Fast sync needs confirmation again.",
+  "@devicesSyncConfirmAgain": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
   "devicesSyncSpeed": "Syncing with my devices",
   "@devicesSyncSpeed": {
     "description": "Settings, Devices: label of the sync speed choice between own devices."

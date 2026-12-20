@@ -6382,6 +6382,49 @@ class AppLocalizationsId extends AppLocalizations {
   String get linkLeaveAndContinue => 'Keluar dari akun itu dan lanjutkan';
 
   @override
+  String get devicesCheckSync => 'Periksa status sinkronisasi';
+
+  @override
+  String get devicesSyncSnapshot => 'Status saat terakhir diperiksa';
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'Pembaruan dalam antrean $queued · Chat menunggu riwayat $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint =>
+      'Antrean kosong bukan bukti pesan terkirim.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'Sinkronisasi riwayat · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'Sinkronisasi dijeda di perangkat ini.';
+
+  @override
+  String get devicesSyncCold =>
+      'Buka aplikasi untuk melanjutkan riwayat dan berkas dalam mode dingin.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'Riwayat dan berkas menunggu baterai diisi.';
+
+  @override
+  String get devicesSyncSaver =>
+      'Penghemat baterai menjeda riwayat dan berkas.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Berkas dan sinkronisasi cepat memerlukan jaringan tanpa kuota.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'Konfirmasikan kembali sinkronisasi cepat.';
+
+  @override
   String get devicesSyncSpeed => 'Sinkronisasi dengan perangkat saya';
 
   @override
