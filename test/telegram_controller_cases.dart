@@ -1362,6 +1362,23 @@ void _telegramControllerTests() {
       });
     }
 
+    testWidgets('Telegram retired ordinary page cannot grant a read', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, hold: 'getChatHistory');
+      expect(engine.entered.isCompleted, isTrue);
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(id: 701, chatId: 10, text: 'live'),
+      });
+      await tester.pump();
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client!.messagesOf(10).single.id, 701);
+      expect(engine.count('viewMessages'), 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('Telegram reads the visible newest row once across refreshes', (
       tester,
     ) async {

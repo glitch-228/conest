@@ -944,6 +944,128 @@ void main() {
     });
   });
 
+  group('ordinary Telegram history', () {
+    Future<(TelegramClient, _EarlierEngine)> ready() async {
+      final engine = _EarlierEngine();
+      engine.addChat(
+        10,
+        'History',
+        messages: [
+          for (var i = 1; i <= 100; i++)
+            FakeTdEngine.message(id: i, chatId: 10, text: 'm$i'),
+        ],
+      );
+      final client = await startClient(engine);
+      await until(
+        () =>
+            client.auth == TgAuth.ready &&
+            client.selfUserId > 0 &&
+            client.chats.containsKey(10),
+      );
+      return (client, engine);
+    }
+
+    test('100 rows publish once and never reach the live bridge', () async {
+      final (client, engine) = await ready();
+      var live = 0;
+      client.onLiveMessage = (_, _) => live++;
+      final seen = <int>[];
+      client.addListener(() => seen.add(client.messagesOf(10).length));
+      await client.loadOlder(10, limit: 100);
+      expect(seen, [100]);
+      engine.overrideRows = [
+        FakeTdEngine.message(id: 101, chatId: 10, text: 'old'),
+        FakeTdEngine.message(id: 103, chatId: 11, text: 'other'),
+        FakeTdEngine.message(id: 101, chatId: 10, text: 'new'),
+      ];
+      await client.loadOlder(10);
+      expect(seen, [100, 101]);
+      expect(client.chats[10]!.lastMessage!.content.text, 'new');
+      expect(
+        client.messagesOf(10).map((m) => m.id),
+        orderedEquals(List.generate(101, (i) => i + 1)),
+      );
+      expect(live, 0);
+    });
+
+    test(
+      'no partial page is observable even if a listener replaces the chat',
+      () async {
+        final (client, _) = await ready();
+        final seen = <int>[];
+        client.addListener(() {
+          seen.add(client.messagesOf(10).length);
+          client.chats.remove(10);
+        });
+        expect(await client.openChat(10), isFalse);
+        expect(seen, [50]);
+      },
+    );
+
+    for (final kind in [
+      'edit',
+      'delete',
+      'marker',
+      'logout',
+      'replacement',
+      'live',
+      'preview',
+    ]) {
+      test('held page retired on $kind', () async {
+        final (client, engine) = await ready();
+        engine.hold = true;
+        final opening = client.openChat(10);
+        await engine.entered.future;
+        final row = FakeTdEngine.message(id: 100, chatId: 10, text: 'live');
+        engine.emit(switch (kind) {
+          'edit' => {
+            '@type': 'updateMessageContent',
+            'chat_id': 10,
+            'message_id': 100,
+            'new_content': row['content'],
+          },
+          'delete' => {
+            '@type': 'updateDeleteMessages',
+            'chat_id': 10,
+            'is_permanent': true,
+            'message_ids': [100],
+          },
+          'marker' => {
+            '@type': 'updateChatReadInbox',
+            'chat_id': 10,
+            'last_read_inbox_message_id': 80,
+            'unread_count': 20,
+          },
+          'logout' => {
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': 'authorizationStateClosed'},
+          },
+          'replacement' => {
+            '@type': 'updateNewChat',
+            'chat': engine.addChat(10, 'Replacement'),
+          },
+          'preview' => {
+            '@type': 'updateChatLastMessage',
+            'chat_id': 10,
+            'last_message': row,
+          },
+          _ => {'@type': 'updateNewMessage', 'message': row},
+        });
+        await pump(0);
+        engine.release.complete();
+        expect(await opening, isFalse);
+        expect(client.historyComplete(10), isFalse);
+        expect(
+          client.messagesOf(10).map((m) => m.content.text),
+          kind == 'live' ? ['live'] : isEmpty,
+        );
+        if (kind == 'preview') {
+          expect(client.chats[10]!.lastMessage!.content.text, 'live');
+        }
+      });
+    }
+  });
+
   group('earlier Telegram history', () {
     Future<(TelegramClient, _EarlierEngine)> full() async {
       final engine = _EarlierEngine();
@@ -1222,6 +1344,50 @@ void main() {
           'local': {'is_downloading_active': true, 'downloaded_size': bytes},
         },
       });
+    }
+
+    for (final capture in [false, true]) {
+      test(
+        'held page cannot undo current progress (capture $capture)',
+        () async {
+          final engine = _EarlierEngine();
+          final chat = engine.addChat(10, 'History', unread: 1);
+          chat['last_read_inbox_message_id'] = 2;
+          final client = await startClient(engine);
+          await until(
+            () =>
+                client.auth == TgAuth.ready &&
+                client.selfUserId > 0 &&
+                client.chats.containsKey(10),
+          );
+          addFile(engine, 10, 3, 77);
+          progress(engine, 77, 10);
+          await pump(0);
+          engine.overrideRows = [
+            FakeTdEngine.message(
+              id: 3,
+              chatId: 10,
+              content: document(77, 'stale'),
+            ),
+            FakeTdEngine.message(id: 2, chatId: 10, text: 'older'),
+          ];
+          engine.hold = true;
+          final page = capture
+              ? client.openChat(10, captureUnread: true)
+              : client.loadOlder(10);
+          await engine.entered.future;
+          progress(engine, 77, 70);
+          await pump(0);
+          engine.release.complete();
+          await page;
+          expect(
+            client.visibleMessage(10, 3)!.content.file!.downloadedBytes,
+            70,
+          );
+          expect(client.firstUnreadAnchor(10), isNull);
+          expect(client.visibleMessage(10, 2), isNull);
+        },
+      );
     }
 
     test(

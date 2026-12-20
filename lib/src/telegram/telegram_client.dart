@@ -104,7 +104,7 @@ class TelegramClient extends ChangeNotifier {
   bool _closed = false;
   int _startupGeneration = 0;
   final Set<int> _fullyLoaded = {};
-  final _unreadCaptureOwners = <int, Object>{};
+  final _historyTurns = <int, Object>{};
   final _unreadAnchors =
       <int, ({TgChat chat, int actor, int marker, int id})>{};
 
@@ -131,7 +131,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _noteHistoryChange(int chatId) {
-    _unreadCaptureOwners.remove(chatId);
+    _historyTurns.remove(chatId);
     _unreadAnchors.remove(chatId);
   }
 
@@ -208,7 +208,7 @@ class TelegramClient extends ChangeNotifier {
     _fileLocations.clear();
     _closed = true;
     _earlier?.close();
-    _unreadCaptureOwners.clear();
+    _historyTurns.clear();
     _unreadAnchors.clear();
     await _subscription?.cancel();
     await engine.close();
@@ -316,6 +316,7 @@ class TelegramClient extends ChangeNotifier {
       case 'updateChatLastMessage':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null) {
+          _historyTurns.remove(chat.id);
           chat.lastMessage = TgMessage.parse(update['last_message']);
           for (final position in _list(update['positions'])) {
             chat.applyPosition(position);
@@ -426,7 +427,7 @@ class TelegramClient extends ChangeNotifier {
     if (state is! Map) return;
     _fileLocations.clear();
     _ownName = null;
-    _unreadCaptureOwners.clear();
+    _historyTurns.clear();
     _unreadAnchors.clear();
     final generation = ++_startupGeneration;
     switch (state['@type']) {
@@ -467,7 +468,7 @@ class TelegramClient extends ChangeNotifier {
     userNames.clear();
     files.clear();
     _fullyLoaded.clear();
-    _unreadCaptureOwners.clear();
+    _historyTurns.clear();
     _unreadAnchors.clear();
     folders = const [];
     selfUserId = 0;
@@ -600,6 +601,8 @@ class TelegramClient extends ChangeNotifier {
     int? messageId,
     TgMessage Function(TgMessage message) change,
   ) {
+    // A changed row may be on the pending page but outside the cache.
+    if (chatId != null) _historyTurns.remove(chatId);
     final list = chatId == null ? null : _messages[chatId];
     if (list == null) return;
     final index = list.indexWhere((m) => m.id == messageId);
@@ -656,6 +659,7 @@ class TelegramClient extends ChangeNotifier {
   void _refreshFileRows(int id, TgFile next) {
     void refresh(List<TgMessage> rows, int index) {
       final message = rows[index];
+      _historyTurns.remove(message.chatId);
       rows[index] = message.copyWith(
         content: message.content.withFile(
           TgFile(
@@ -722,14 +726,15 @@ class TelegramClient extends ChangeNotifier {
     final generation = _startupGeneration;
     final actor = selfUserId;
     final chat = chats[chatId];
+    bool current() =>
+        (stillCurrent?.call() ?? true) &&
+        !_closed &&
+        generation == _startupGeneration &&
+        selfUserId == actor &&
+        identical(chat, chats[chatId]);
+
     await engine.send({'@type': 'openChat', 'chat_id': chatId});
-    if (_closed || !(stillCurrent?.call() ?? true)) return false;
-    if (captureUnread &&
-        (generation != _startupGeneration ||
-            selfUserId != actor ||
-            !identical(chat, chats[chatId]))) {
-      return false;
-    }
+    if (!current()) return false;
     final marker = chat?.currentInboxMarker;
     if (captureUnread &&
         chat != null &&
@@ -740,7 +745,7 @@ class TelegramClient extends ChangeNotifier {
         auth == TgAuth.ready) {
       return _captureUnread(chat, actor, marker, stillCurrent);
     } else if ((_messages[chatId] ?? const []).isEmpty) {
-      await loadOlder(chatId, stillCurrent: stillCurrent);
+      return _loadOlder(chatId, 50, current);
     }
     return true;
   }
@@ -754,7 +759,7 @@ class TelegramClient extends ChangeNotifier {
     const limit = 50;
     final id = chat.id;
     final turn = Object();
-    _unreadCaptureOwners[id] = turn;
+    _historyTurns[id] = turn;
     _unreadAnchors.remove(id);
     try {
       final answer = await engine.send({
@@ -797,7 +802,7 @@ class TelegramClient extends ChangeNotifier {
       if (rows.isEmpty ||
           !(stillCurrent?.call() ?? true) ||
           _closed ||
-          !identical(_unreadCaptureOwners[id], turn) ||
+          !identical(_historyTurns[id], turn) ||
           auth != TgAuth.ready ||
           selfUserId != actor ||
           !identical(chats[id], chat) ||
@@ -806,21 +811,7 @@ class TelegramClient extends ChangeNotifier {
         return false;
       }
 
-      // Publish a single non-live history batch. Do not relay any rows or
-      // let observers act on a partial page. Keep the same newest-first cap.
-      final byId = <int, TgMessage>{
-        for (final row in _messages[id] ?? const <TgMessage>[]) row.id: row,
-        for (final row in rows) row.id: row,
-      };
-      final merged = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
-      if (merged.length > maxTelegramMessagesPerChat) {
-        merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
-      }
-      _fileLocations.clear();
-      _messages[id] = merged;
-      for (final row in rows) {
-        if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
-      }
+      _mergeHistoryPage(chat, rows);
       final markerIndex = orderedPage
           ? rows.indexWhere((message) => message.id == marker)
           : -1;
@@ -839,10 +830,10 @@ class TelegramClient extends ChangeNotifier {
         break;
       }
       notifyListeners();
-      return orderedPage && identical(_unreadCaptureOwners[id], turn);
+      return orderedPage && identical(_historyTurns[id], turn);
     } finally {
-      if (identical(_unreadCaptureOwners[id], turn)) {
-        _unreadCaptureOwners.remove(id);
+      if (identical(_historyTurns[id], turn)) {
+        _historyTurns.remove(id);
       }
     }
   }
@@ -855,33 +846,82 @@ class TelegramClient extends ChangeNotifier {
     }
   }
 
+  void _mergeHistoryPage(TgChat chat, List<TgMessage> rows) {
+    final id = chat.id;
+    // Publish a single non-live history batch. Do not relay any rows or
+    // let observers act on a partial page. Keep the same newest-first cap.
+    final byId = <int, TgMessage>{
+      for (final row in _messages[id] ?? const <TgMessage>[]) row.id: row,
+      for (final row in rows) row.id: row,
+    };
+    final merged = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
+    if (merged.length > maxTelegramMessagesPerChat) {
+      merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
+    }
+    _fileLocations.clear();
+    _messages[id] = merged;
+    for (final row in rows) {
+      if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
+    }
+  }
+
   /// Loads a page of history before the oldest message shown.
   Future<void> loadOlder(
     int chatId, {
     int limit = 50,
     bool Function()? stillCurrent,
   }) async {
-    if (_fullyLoaded.contains(chatId)) return;
+    await _loadOlder(chatId, limit, stillCurrent);
+  }
+
+  Future<bool> _loadOlder(
+    int chatId,
+    int limit,
+    bool Function()? stillCurrent,
+  ) async {
+    final generation = _startupGeneration;
+    final actor = selfUserId;
+    final chat = chats[chatId];
+    if (chat == null || actor <= 0) return false;
+    bool current() =>
+        (stillCurrent?.call() ?? true) &&
+        !_closed &&
+        auth == TgAuth.ready &&
+        generation == _startupGeneration &&
+        selfUserId == actor &&
+        identical(chat, chats[chatId]);
+
+    if (!current()) return false;
+    if (_fullyLoaded.contains(chatId)) return true;
     final oldest = _messages[chatId]?.firstOrNull?.id ?? 0;
-    final answer = await engine.send({
-      '@type': 'getChatHistory',
-      'chat_id': chatId,
-      'from_message_id': oldest,
-      'offset': 0,
-      'limit': limit.clamp(1, 100),
-      'only_local': false,
-    });
-    if (stillCurrent != null && !stillCurrent()) return;
-    final page = _list(answer['messages']).toList();
-    var added = 0;
-    for (final json in page) {
-      final message = TgMessage.parse(json);
-      if (message != null && message.chatId == chatId) {
-        _addMessage(message);
-        added++;
+    final turn = Object();
+    _historyTurns[chatId] = turn;
+    try {
+      final answer = await engine.send({
+        '@type': 'getChatHistory',
+        'chat_id': chatId,
+        'from_message_id': oldest,
+        'offset': 0,
+        'limit': limit.clamp(1, 100),
+        'only_local': false,
+      });
+      if (!current() || !identical(_historyTurns[chatId], turn)) return false;
+      final rows = <TgMessage>[];
+      for (final json in _list(answer['messages'])) {
+        final message = TgMessage.parse(json);
+        if (message != null && message.chatId == chatId) rows.add(message);
       }
+      if (rows.isEmpty) {
+        _fullyLoaded.add(chatId);
+      } else {
+        _unreadAnchors.remove(chatId);
+        _mergeHistoryPage(chat, rows);
+        notifyListeners();
+      }
+      return current() && identical(_historyTurns[chatId], turn);
+    } finally {
+      if (identical(_historyTurns[chatId], turn)) _historyTurns.remove(chatId);
     }
-    if (added == 0) _fullyLoaded.add(chatId);
   }
 
   /// Look up one visible target without filtering the entire history per reply.
@@ -1141,7 +1181,7 @@ class TelegramClient extends ChangeNotifier {
     _fileLocations.clear();
     _closed = true;
     _earlier?.close();
-    _unreadCaptureOwners.clear();
+    _historyTurns.clear();
     _unreadAnchors.clear();
     _subscription?.cancel();
     super.dispose();
