@@ -1973,6 +1973,57 @@ void main() {
   });
 
   group('Telegram pending bridge owner', () {
+    test('retiring during flush leaves new account events pending', () async {
+      final engine = FakeTdEngine(loggedIn: true)..addChat(10, 'First');
+      final dir = await Directory.systemTemp.createTemp('tg-batch-');
+      addTearDown(() => dir.delete(recursive: true));
+      final batches = <Map<String, Object?>>[];
+      late final TelegramService service;
+      void admit(int id) {
+        final client = service.client!;
+        client.onLiveMessage!(client.visibleMessage(10, id)!, client.chats[10]!);
+      }
+
+      service = TelegramService(
+        keys: _keys,
+        engineFactory: () => engine,
+        directory: () async => dir,
+        readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+        writeAccount: (_) async {},
+        readMods: () => null,
+        writeMods: (_) async {},
+        readBridge: () => {
+          'chats': [10],
+        },
+        bridgeOut: (batch) {
+          batches.add(batch);
+          if (batches.length == 1) {
+            service.retireBridgeBatches();
+            admit(2);
+          }
+        },
+      );
+      await service.start();
+      await until(() => service.client?.chats.containsKey(10) == true);
+      for (final id in [1, 2]) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: 10, text: 'row$id'),
+        });
+      }
+      await pump(0);
+      service.retireBridgeBatches();
+      expect(batches, isEmpty);
+      for (var i = 0; i < 20; i++) {
+        admit(1);
+      }
+      expect(batches, hasLength(1));
+      expect(batches.single['items'], hasLength(20));
+      service.dispose();
+      expect(batches, hasLength(2));
+      expect((batches.last['items'] as List).single['text'], 'row2');
+    });
+
     for (final scenario in [
       'stop',
       'restart',

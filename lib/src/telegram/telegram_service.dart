@@ -67,9 +67,15 @@ class TelegramService extends ChangeNotifier {
 
   TelegramBridgeSettings? _bridge;
 
-  late final TelegramBridgeBatcher? _batcher = bridgeOut == null
-      ? null
-      : TelegramBridgeBatcher(send: bridgeOut!);
+  TelegramBridgeBatcher? _batcher;
+
+  /// A link grant changed the receiving account. Detach first, so even a
+  /// reentrant flush cannot consume an event destined for the new account.
+  void retireBridgeBatches() {
+    final prior = _batcher;
+    _batcher = null;
+    prior?.dispose();
+  }
 
   /// What this device relays to the account's other devices.
   TelegramBridgeSettings get bridge =>
@@ -83,7 +89,8 @@ class TelegramService extends ChangeNotifier {
   void _relay(TelegramClient client, TgMessage message, TgChat chat) {
     final login = client.bridgeLogin;
     final profile = _ownerAtStart;
-    if (_batcher == null ||
+    final send = bridgeOut;
+    if (send == null ||
         _disabling != 0 ||
         login == null ||
         profile == null ||
@@ -104,10 +111,12 @@ class TelegramService extends ChangeNotifier {
       settings: bridge,
     );
     if (event == null) return;
-    _batcher.add(
+    final batcher = _batcher ??= TelegramBridgeBatcher(send: send);
+    batcher.add(
       event,
       settings: bridge,
       ownerCurrent: () =>
+          identical(batcher, _batcher) &&
           _disabling == 0 &&
           identical(profile, _owner) &&
           identical(profile, _ownerAtStart) &&
