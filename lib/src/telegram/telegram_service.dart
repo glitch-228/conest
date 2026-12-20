@@ -84,7 +84,7 @@ class TelegramService extends ChangeNotifier {
           : client.nameOf(message.senderId),
       settings: bridge,
     );
-    if (event != null) _batcher.add(event);
+    if (event != null) _batcher.add(event, settings: bridge);
   }
 
   TelegramClient? _client;

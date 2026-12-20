@@ -227,6 +227,47 @@ void batcherTests() {
       expect(batcher.pending, 0);
     });
 
+    test('timer checks the original grant and frozen event at handoff', () {
+      final settings = TelegramBridgeSettings(chats: {10, 11});
+      final batcher = make();
+      batcher.add(event(1), settings: settings);
+      final chosen = {...event(2), 'chat': '11'};
+      batcher.add(chosen, settings: settings);
+      chosen['chat'] = '10';
+      settings.setChat(10, false);
+      settings.setChat(10, true);
+      settings.setChat(11, true);
+      batcher.add(event(3), settings: settings);
+      expect(timers.length, 1);
+      expect(batcher.pending, 3);
+      timers.single.callback();
+      expect(batcher.pending, 0);
+      expect(sent.single['items'], [
+        {...event(2), 'chat': '11'},
+        event(3),
+      ]);
+      expect(settings.toJson(), {
+        'saved': false,
+        'chats': [11, 10],
+      });
+    });
+
+    test('repeated opt-outs free all grant slots', () {
+      final settings = TelegramBridgeSettings();
+      final batcher = make();
+      for (var i = 1; i < TelegramBridgeSettings.maxChats * 2; i++) {
+        expect(settings.setChat(i, true), isTrue);
+        batcher.add({...event(i), 'chat': '$i'}, settings: settings);
+        settings.setChat(i, false);
+        batcher.flush();
+      }
+      expect(sent, isEmpty);
+      expect(settings.setChat(10, true), isTrue);
+      batcher.add(event(1), settings: settings);
+      batcher.flush();
+      expect(sent.single['items'], [event(1)]);
+    });
+
     test('a full batch goes at once, in bounded pieces', () {
       final batcher = make(maxItems: 3);
       for (var i = 0; i < 7; i++) {

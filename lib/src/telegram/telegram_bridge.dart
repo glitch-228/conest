@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'telegram_models.dart';
 
@@ -6,12 +7,37 @@ import 'telegram_models.dart';
 /// (M30 bridge): Saved Messages and chats the user chose. Only message
 /// text goes, never the login session, the database key or any file.
 class TelegramBridgeSettings {
-  TelegramBridgeSettings({this.savedMessages = false, Set<int>? chats})
-    : chats = chats ?? <int>{};
+  TelegramBridgeSettings({bool savedMessages = false, Set<int>? chats})
+    : _savedMessages = savedMessages,
+      chats = chats ?? <int>{};
 
   static const int maxChats = 50;
 
-  bool savedMessages;
+  bool _savedMessages;
+  bool get savedMessages => _savedMessages;
+  set savedMessages(bool value) {
+    if (!value) _savedChoice = null;
+    _savedMessages = value;
+  }
+
+  // At most one grant per enabled chat plus Saved. Disabling a choice
+  // retires only that grant, even if re-enabled before the batch flushes.
+  Object? _savedChoice;
+  final _choices = <int, Object>{};
+
+  bool Function()? _pendingChoice(Map<String, Object?> event) {
+    if (event['saved'] == true) {
+      if (!savedMessages) return null;
+      final choice = _savedChoice ??= Object();
+      return () => identical(choice, _savedChoice);
+    }
+    final id = tdDecimalInt(event['chat']);
+    if (id == null || !chats.contains(id)) return null;
+    if (_choices.length >= maxChats && !_choices.containsKey(id)) return null;
+    final choice = _choices[id] ??= Object();
+    return () => identical(choice, _choices[id]) && chats.contains(id);
+  }
+
   final Set<int> chats;
 
   // A menu that has stayed open through two opposing choices is stale
@@ -27,6 +53,7 @@ class TelegramBridgeSettings {
   /// Adds or removes [chatId]; false when the limit is reached.
   bool setChat(int chatId, bool on) {
     if (!on) {
+      _choices.remove(chatId);
       if (chats.remove(chatId)) _chatRevision = Object();
       return true;
     }
@@ -270,15 +297,23 @@ class TelegramBridgeBatcher {
   static const int maxReceivedItems = 50;
   final Timer Function(Duration, void Function()) _timer;
 
-  final List<Map<String, Object?>> _items = [];
+  final _items =
+      Queue<({Map<String, Object?> event, bool Function()? allowed})>();
   int _chars = 0;
   Timer? _scheduled;
 
   int get pending => _items.length;
 
-  void add(Map<String, Object?> event) {
+  void add(Map<String, Object?> event, {TelegramBridgeSettings? settings}) {
+    final allowed = settings?._pendingChoice(event);
+    if (settings != null && allowed == null) return;
     final size = (event['text'] as String? ?? '').length + 300;
-    _items.add(event);
+    // The production event has scalar fields. Freeze the selected chat,
+    // message and text with the grant until the next handoff.
+    _items.add((
+      event: settings == null ? event : Map.unmodifiable(event),
+      allowed: allowed,
+    ));
     _chars += size;
     if (_items.length >= maxItems || _chars >= maxChars) {
       flush();
@@ -293,15 +328,18 @@ class TelegramBridgeBatcher {
     while (_items.isNotEmpty) {
       final batch = <Map<String, Object?>>[];
       var chars = 0;
+      var taken = 0;
       while (_items.isNotEmpty &&
-          batch.length < maxItems &&
-          (batch.isEmpty ||
-              chars + _items.first.toString().length < maxChars)) {
-        final item = _items.removeAt(0);
-        chars += item.toString().length;
-        batch.add(item);
+          taken < maxItems &&
+          (taken == 0 ||
+              chars + _items.first.event.toString().length < maxChars)) {
+        final item = _items.removeFirst();
+        // Keep the original batch boundaries and ordering even on opt-out.
+        taken++;
+        chars += item.event.toString().length;
+        if (item.allowed?.call() ?? true) batch.add(item.event);
       }
-      send({'type': 'tgx', 'items': batch});
+      if (batch.isNotEmpty) send({'type': 'tgx', 'items': batch});
     }
     _chars = 0;
   }

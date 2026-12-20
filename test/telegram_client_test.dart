@@ -1973,6 +1973,78 @@ void main() {
   });
 
   group('the bridge respects mods', () {
+    for (final scenario in ['mixed', 'saved', 'all off', 'capacity']) {
+      test('unissued Telegram relay respects $scenario changes', () async {
+        final engine = FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'First')
+          ..addChat(11, 'Second')
+          ..addChat(12, 'Saved', userId: 1);
+        final relayed = <Map<String, Object?>>[];
+        final service = TelegramService(
+          keys: _keys,
+          engineFactory: () => engine,
+          directory: () async => Directory.systemTemp,
+          readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+          writeAccount: (_) async {},
+          readMods: () => null,
+          writeMods: (_) async {},
+          readBridge: () => {
+            'saved': true,
+            'chats': [10, 11],
+          },
+          bridgeOut: relayed.add,
+        );
+        await service.start();
+        await until(() => service.client?.chats.length == 3);
+        expect(service.client!.chats[12]!.kind, TgChatKind.saved);
+        void emit(int chatId, int id) => engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(
+            id: id,
+            chatId: chatId,
+            text: 'row$id',
+          ),
+        });
+        emit(10, 1);
+        emit(11, 2);
+        emit(12, 3);
+        await pump(0);
+        expect(relayed, isEmpty);
+        final settings = service.bridge;
+        if (scenario != 'saved') settings.setChat(10, false);
+        if (scenario == 'all off') settings.setChat(11, false);
+        if (scenario == 'saved' || scenario == 'all off') {
+          settings.savedMessages = false;
+        }
+        service.saveBridge();
+        if (scenario == 'mixed' || scenario == 'capacity') {
+          settings.setChat(10, true);
+        }
+        if (scenario == 'saved') settings.savedMessages = true;
+        service.saveBridge();
+        emit(scenario == 'saved' ? 12 : 10, 4);
+        if (scenario == 'capacity') {
+          for (var id = 5; id <= 20; id++) {
+            emit(11, id);
+          }
+        }
+        await pump(0);
+        expect(relayed.length, scenario == 'capacity' ? 1 : 0);
+        service.dispose();
+        final texts = [
+          for (final batch in relayed)
+            for (final item in batch['items'] as List) (item as Map)['text'],
+        ];
+        expect(texts, switch (scenario) {
+          'mixed' => ['row2', 'row3', 'row4'],
+          'capacity' => [for (var id = 2; id <= 20; id++) 'row$id'],
+          'saved' => ['row1', 'row2', 'row4'],
+          _ => <String>[],
+        });
+        if (scenario == 'all off') expect(relayed, isEmpty);
+      });
+    }
+
     test('messages hidden by the user are not relayed', () async {
       final engine = FakeTdEngine(loggedIn: true)
         ..addChat(10, 'Alice', order: 300);
