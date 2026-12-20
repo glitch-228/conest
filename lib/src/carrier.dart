@@ -631,12 +631,26 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     required RouteCandidate route,
     required TransportEnvelope envelope,
   }) async {
+    final generation = _generation;
     final channel = _channel;
     final address = peer.transportAddresses[kind];
     if (channel == null || address == null || !_isValidAddress(address)) {
       throw StateError('${kind.label} is not available for this contact.');
     }
-    final generation = _generation;
+    bool current() =>
+        _started && generation == _generation && identical(channel, _channel);
+    void requireCurrent() {
+      if (!current()) throw TransportRegistrationRetired(kind);
+    }
+
+    // The handoff callback itself can synchronously switch the account.
+    void beforeHandoff() {
+      requireCurrent();
+      envelope.beforeHandoff?.call();
+      requireCurrent();
+    }
+
+    requireCurrent();
     final startedAt = _now();
     final sendId = carrierSendId(peer.deviceId, envelope.id);
     // For an envelope still to be sealed this is its placeholder, as big as
@@ -661,10 +675,14 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     }
 
     await frameUp(envelope.bytes);
+    requireCurrent();
     var realFrames = envelope.seal == null;
     Future<void> realize() async {
+      requireCurrent();
       if (realFrames) return;
-      await frameUp(await envelope.sealedBytes());
+      final wire = await envelope.sealedBytes();
+      requireCurrent();
+      await frameUp(wire);
       realFrames = true;
     }
 
@@ -696,6 +714,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     }
     // Stops a frame that waited for its turn after the send was cancelled.
     Future<T> Function() guarded<T>(Future<T> Function() send) => () {
+      requireCurrent();
       if (_cancelled[sendId] case final cancelledAt?
           when !cancelledAt.isBefore(startedAt)) {
         throw TransportSendCancelled('${kind.label}: no longer needed.');
@@ -707,9 +726,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
         await Future<void>.delayed(frameSpacing);
       }
       // Turned off or switched to another channel meanwhile: send no more.
-      if (!_started || generation != _generation) {
-        throw StateError('${kind.label} stopped while sending.');
-      }
+      requireCurrent();
       // Its receipt came by another route: the rest of the airtime is
       // saved.
       if (_cancelled[sendId] case final cancelledAt?
@@ -721,16 +738,16 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           guarded(() async {
             // The turn has come: seal now, not before the wait.
             await realize();
-            envelope.beforeHandoff?.call();
+            beforeHandoff();
             return channel.sendTrackedFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),
           started: index > 0,
           timeLeft: timeLeft(),
         );
-        if (id == 0) {
-          // No ack code (a radio that does not confirm this kind of
-          // message): not tracked, and the envelope is never "delivered".
+        if (!current() || id == 0) {
+          // Never register a late frame ID against a replacement radio.
+          // An issued frame without a usable ACK cannot confirm delivery.
           pending.unconfirmable = true;
         } else {
           pending.tracked = true;
@@ -751,7 +768,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           timeLeft: timeLeft(),
           guarded(() async {
             await realize();
-            envelope.beforeHandoff?.call();
+            beforeHandoff();
             return (channel as InboxCarrierChannel).sendInboxFrame(
               address,
               frames[index],
@@ -769,12 +786,12 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
               final index0 = index;
               return channel.sendFrameLazy(address, () async {
                 await realize();
-                envelope.beforeHandoff?.call();
+                beforeHandoff();
                 return frames[index0];
               });
             }
             await realize();
-            envelope.beforeHandoff?.call();
+            beforeHandoff();
             return channel.sendFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),

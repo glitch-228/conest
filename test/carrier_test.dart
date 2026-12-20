@@ -329,6 +329,200 @@ void main() {
       },
     );
 
+    for (final scenario in ['stop', 'replace', 'same', 'lazy', 'unchanged']) {
+      test('carrier ownership after sealing with $scenario', () async {
+        if (scenario == 'lazy') {
+          channel = _LazyChannel(channel.localAddress);
+          adapter.attach(channel);
+        }
+        await adapter.start();
+        final route = (await adapter.discoverRoutes(peer)).single;
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        final sending = adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'm',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(600),
+            seal: () async {
+              entered.complete();
+              await release.future;
+              return pattern(500);
+            },
+            createdAt: DateTime.utc(2026),
+          ),
+        );
+        await entered.future;
+        final replacement = _RecordingChannel(channel.localAddress);
+        switch (scenario) {
+          case 'stop':
+            await adapter.stop();
+          case 'replace':
+            adapter.attach(replacement);
+          case 'lazy':
+          case 'same':
+            await adapter.stop();
+            adapter.attach(channel);
+            await adapter.start();
+        }
+        release.complete();
+        if (scenario == 'unchanged') {
+          expect((await sending).accepted, isTrue);
+          expect(channel.sent, hasLength(1));
+        } else {
+          await expectLater(sending, throwsStateError);
+          expect(channel.sent, isEmpty);
+          expect(replacement.sent, isEmpty);
+        }
+      });
+    }
+
+    for (final index in [0, 1]) {
+      test(
+        'carrier ownership at frame $index preserves fallback health',
+        () async {
+          await adapter.start();
+          final fallback = _StaticAdapter(TransportKind.tor);
+          final registry = TransportRegistry([adapter, fallback]);
+          final outcomes = <TransportKind>[];
+          registry.onOutcome = (kind, ok, error, id) => outcomes.add(kind);
+          final result = await registry.deliverEnvelope(
+            peer: peer,
+            policies: const {TransportKind.nostr: TransportPolicy.preferred},
+            envelope: TransportEnvelope(
+              id: 'm',
+              recipientDeviceId: peer.deviceId,
+              bytes: pattern(50 * 1024),
+              createdAt: DateTime.utc(2026),
+              beforeHandoff: () {
+                if (channel.sent.length == index) adapter.attach(channel);
+              },
+            ),
+          );
+          expect(channel.sent, hasLength(index));
+          final receiver = CarrierReassembler(framing: CarrierFraming.nostr);
+          for (final (_, frame) in channel.sent) {
+            expect(receiver.addBinary('sender', frame), isNull);
+          }
+          expect(result.receipt.route.transport, fallback.kind);
+          expect(result.attempts, hasLength(2));
+          expect(
+            result.attempts.first.error,
+            isA<TransportRegistrationRetired>(),
+          );
+          expect(outcomes, [fallback.kind]);
+          expect(registry.statsFor(peer.deviceId, adapter.kind), isNull);
+        },
+      );
+    }
+
+    for (final tracked in [true, false]) {
+      test('carrier ownership at tracked=$tracked final handoff', () async {
+        final radio = _AckingChannel(channel.localAddress);
+        final inbox = _InboxChannel(channel.localAddress);
+        final seal = _InboxSealer()..inboxSizes.add(100);
+        final target = CarrierTransportAdapter(
+          kind: TransportKind.nostr,
+          sealer: seal,
+          framing: CarrierFraming.nostr,
+        )..attach(tracked ? radio : inbox);
+        await target.start();
+        final route = (await target.discoverRoutes(peer)).single;
+        await expectLater(
+          target.sendEnvelope(
+            peer: peer,
+            route: route,
+            envelope: TransportEnvelope(
+              id: 'retire',
+              recipientDeviceId: peer.deviceId,
+              bytes: pattern(100),
+              createdAt: DateTime.utc(2026),
+              beforeHandoff: () => target.attach(channel),
+            ),
+          ),
+          throwsStateError,
+        );
+        expect(radio.sentIds, isEmpty);
+        expect(inbox.inbox, isEmpty);
+        expect(inbox.plain, isEmpty);
+      });
+    }
+
+    test(
+      'carrier ownership ignores a retired radio ID returned late',
+      () async {
+        final first = _HeldRadio(channel.localAddress);
+        final next = _AckingChannel(channel.localAddress);
+        adapter.attach(first);
+        await adapter.start();
+        final route = (await adapter.discoverRoutes(peer)).single;
+        final receipts = <CarrierDeliveryReceipt>[];
+        final subscription = adapter.deliveryReceipts.listen(receipts.add);
+        addTearDown(subscription.cancel);
+        final sending = adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'issued',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(100),
+            createdAt: DateTime.utc(2026),
+          ),
+        );
+        await first.entered.future;
+        adapter.attach(next);
+        first.release.complete();
+        expect((await sending).accepted, isTrue);
+        next.ack(first.sentIds.single);
+        await Future<void>.delayed(Duration.zero);
+        expect(receipts, isEmpty);
+        expect(next.sentIds, isEmpty);
+      },
+    );
+
+    testWidgets('carrier ownership rechecks limiter before sealing', (
+      tester,
+    ) async {
+      final limiter = NetworkLimiter(
+        const LimiterBudget(name: 'ownership', gap: Duration(seconds: 1)),
+        now: tester.binding.clock.now,
+      );
+      addTearDown(limiter.close);
+      adapter.limiter = limiter;
+      await adapter.start();
+      await limiter.acquire();
+      final route = (await adapter.discoverRoutes(peer)).single;
+      var seals = 0;
+      final result = expectLater(
+        adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'held',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(100),
+            createdAt: DateTime.utc(2026),
+            seal: () async {
+              seals++;
+              return pattern(80);
+            },
+          ),
+        ),
+        throwsA(isA<TransportRegistrationRetired>()),
+      );
+      await tester.pump();
+      expect(limiter.queueLength, 1);
+      await adapter.stop();
+      adapter.attach(channel);
+      await adapter.start();
+      await tester.pump(const Duration(seconds: 1));
+      await result;
+      expect(seals, 0);
+      expect(channel.sent, isEmpty);
+    });
+
     test('stopping mid-envelope sends no further frames', () async {
       final slow = CarrierTransportAdapter(
         kind: TransportKind.nostr,
@@ -1411,6 +1605,21 @@ class _AckingChannel implements AcknowledgingCarrierChannel {
   Stream<({int frameId, bool ok})> get frameAcks => _acks.stream;
 
   void ack(int id, {bool ok = true}) => _acks.add((frameId: id, ok: ok));
+}
+
+class _HeldRadio extends _AckingChannel {
+  _HeldRadio(super.localAddress);
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<int> sendTrackedFrame(String address, Uint8List frame) async {
+    final id = await super.sendTrackedFrame(address, frame);
+    entered.complete();
+    await release.future;
+    return id;
+  }
 }
 
 class _HookChannel extends _RecordingChannel {
