@@ -1958,11 +1958,40 @@ void registerMessengerControllerShard10() {
             expect(alice.historyPageTimersForTesting, 0);
           }
           if (revoke) {
-            await Future<void>.delayed(const Duration(seconds: 1));
             expect(alice.queuedSyncForTesting('history_page', phoneId), lessThanOrEqualTo(before));
           } else {
             await _waitForIroh(() => alice.queuedSyncForTesting('history_page', phoneId) > before, reason: 'eligible paced page was not queued');
           }
+        });
+      }
+
+      for (final reset in [true, false]) {
+        test('paced history page cancels on ${reset ? 'reset' : 'dispose'}', () async {
+          var stopped = false;
+          final (alice, _, phone, network, relay, _) = await linkedPair(
+            aliceStopped: () => stopped,
+          );
+          final aliceId = alice.identity!.deviceId;
+          final phoneId = phone.identity!.deviceId;
+          await alice.sendMessage(contact: alice.savedMessagesContact!, body: List.filled(32000, 'x').join());
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          await phone.sendAccountSyncBatchForTesting(aliceId, [
+            {'type': 'history_req', 'chats': [for (var i = 0; i < 32; i++) {'chat': 'saved'}]},
+            {'type': 'reach', 'heard': {'page-lifecycle': 123}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(phoneId)?['page-lifecycle'] == 123;
+          }, reason: 'history request bundle not received');
+          expect(alice.historyPageTimersForTesting, inInclusiveRange(1, 8));
+          if (reset) {
+            await alice.resetIdentity();
+          } else {
+            alice.dispose();
+            stopped = true;
+          }
+          expect(alice.historyPageTimersForTesting, 0);
         });
       }
 
