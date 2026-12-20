@@ -1861,6 +1861,100 @@ void registerMessengerControllerShard10() {
         expect(phone.messagesFor(device).single.body, 'unrelated');
       });
 
+      for (final action in [
+        'keep',
+        'sender delete',
+        'local delete',
+        'contact replaced',
+      ]) {
+        test('direct pass-on after $action', () async {
+          final (alice, bob, phone, network, relay, advance) =
+              await linkedPair();
+          final device = phone.identity!.deviceId;
+          final bobId = bob.identity!.deviceId;
+          final aliceId = alice.identity!.deviceId;
+          // Bob reaches Alice, never her other device.
+          network.blockedPairs.add((
+            bob.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, to, envelope) =>
+              to == device && envelope.senderDeviceId == bobId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          const id = 'shared-id';
+          await bob.sendMessage(
+            contact: bob.contacts.single,
+            body: 'pass on',
+            outgoingMessageId: id,
+          );
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.queuedSyncForTesting('rx', device) == 1;
+          });
+          expect(phone.messagesFor(bobId), isEmpty);
+          expect(alice.messagesFor(bobId).single.body, 'pass on');
+          await alice.sendMessage(
+            contact: alice.savedMessagesContact!,
+            body: 'other chat',
+            outgoingMessageId: id,
+          );
+          var replaced = false;
+          if (action == 'contact replaced') {
+            alice.afterDeleteDecryptionForTesting = () async {
+              final original = alice.contacts.single;
+              await alice.updateContactProfile(
+                deviceId: bobId,
+                alias: 'Changed alias',
+                bio: '',
+              );
+              replaced = !identical(original, alice.contacts.single);
+            };
+          }
+          if (action == 'sender delete' || action == 'contact replaced') {
+            await bob.deleteMessage(
+              contact: bob.contacts.single,
+              messageId: id,
+            );
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return !alice.messagesFor(bobId).any((m) => m.id == id);
+            });
+          } else if (action == 'local delete') {
+            await alice.deleteMessage(
+              contact: alice.contacts.single,
+              messageId: id,
+            );
+          }
+          expect(
+            alice.queuedSyncForTesting('rx', device),
+            action == 'sender delete' ? 0 : 1,
+          );
+          expect(alice.queuedSyncForTesting('sent', device), 1);
+          expect(alice.messagesFor(aliceId).single.body, 'other chat');
+          if (action == 'contact replaced') {
+            // The old authority cannot cancel a different record's work.
+            expect(replaced, isTrue);
+            return;
+          }
+          advance(const Duration(minutes: 1));
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await alice.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            return phone
+                    .messagesFor(device)
+                    .any((m) => m.body == 'other chat') &&
+                (action == 'sender delete' ||
+                    phone.messagesFor(bobId).any((m) => m.body == 'pass on'));
+          });
+          await phone.pollNow();
+          expect(
+            phone.messagesFor(bobId).any((m) => m.id == id),
+            action != 'sender delete',
+          );
+        });
+      }
+
       test(
         'outbound opt-out holds persisted notes until an allowed retry',
         () async {

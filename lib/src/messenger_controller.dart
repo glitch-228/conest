@@ -18954,7 +18954,7 @@ class MessengerController extends ChangeNotifier {
     }
     _clearOutboundAttempt(contact.deviceId, messageId);
     if (owner != null && identical(owner, identity)) {
-      _withdrawDeletedSent(owner, contact.deviceId, message);
+      _withdrawDeletedCopy(owner, contact.deviceId, message, incoming: false);
     }
     _deleteMessage(contact.deviceId, messageId);
     await _persist('Message deleted locally.');
@@ -28075,7 +28075,11 @@ class MessengerController extends ChangeNotifier {
     await _persist('Updated edited message from ${contact.alias}.');
   }
 
+  @visibleForTesting
+  Future<void> Function()? afterDeleteDecryptionForTesting;
+
   Future<void> _handleMessageDelete(RelayEnvelope envelope) async {
+    final owner = identity;
     final contact = _contactByDeviceId(envelope.senderDeviceId);
     if (contact == null) {
       return;
@@ -28084,6 +28088,8 @@ class MessengerController extends ChangeNotifier {
       contact: contact,
       envelope: envelope,
     );
+    final hook = afterDeleteDecryptionForTesting;
+    if (hook != null) await hook();
     final payload = jsonDecode(decoded);
     if (payload is! Map<String, dynamic>) {
       return;
@@ -28100,6 +28106,15 @@ class MessengerController extends ChangeNotifier {
     }
     if (existing.outbound) {
       return;
+    }
+    if (owner != null &&
+        identical(owner, identity) &&
+        identical(_contactByDeviceId(contact.deviceId), contact) &&
+        !contact.isHiddenDevice &&
+        envelope.senderAccountId == contact.accountId &&
+        envelope.recipientDeviceId == owner.deviceId &&
+        envelope.conversationId == existing.conversationId) {
+      _withdrawDeletedCopy(owner, contact.deviceId, existing, incoming: true);
     }
     _deleteMessage(contact.deviceId, targetMessageId);
     await _persist('Deleted message removed by ${contact.alias}.');
@@ -41142,31 +41157,12 @@ class MessengerController extends ChangeNotifier {
   void _syncReceivedMessage(String chatId, ChatMessage message) {
     if (!conestActive || message.poll != null || message.outbound) return;
     if (!_ownSyncAllowsChat(chatId)) return;
-    final attachment = _syncedAttachment(message);
-    // A file is passed on once it is here (the others fetch it from this
-    // device), not while it is still coming.
-    if (message.attachment != null &&
-        (attachment == null ||
-            !_locallyAvailableAttachments.contains(message.attachment!.id))) {
-      return;
-    }
     final devices = ownDevices.where((device) => device.canSendOutbound);
     if (devices.isEmpty) return;
-    final payload = _crypto.encodeDirectMessagePayload(message);
-    if (payload.length > _maxSyncedPayloadChars) return;
+    final event = _receivedEvent(chatId, message);
+    if (event == null) return;
     final plaintext = jsonEncode({
-      'events': [
-        {
-          'type': 'rx',
-          'chat': chatId,
-          'id': message.id,
-          // The contact's device that sent it (it may be a linked one).
-          'from': message.senderDeviceId,
-          'createdAt': message.createdAt.toUtc().toIso8601String(),
-          'payload': payload,
-          'attachment': ?attachment,
-        },
-      ],
+      'events': [event],
     });
     final now = _now().toUtc();
     for (final device in devices) {
@@ -41196,6 +41192,29 @@ class MessengerController extends ChangeNotifier {
         ),
       );
     }
+  }
+
+  Map<String, Object?>? _receivedEvent(String chatId, ChatMessage message) {
+    final attachment = _syncedAttachment(message);
+    // A file is passed on once it is here (the others fetch it from this
+    // device), not while it is still coming.
+    if (message.attachment != null &&
+        (attachment == null ||
+            !_locallyAvailableAttachments.contains(message.attachment!.id))) {
+      return null;
+    }
+    final payload = _crypto.encodeDirectMessagePayload(message);
+    if (payload.length > _maxSyncedPayloadChars) return null;
+    return {
+      'type': 'rx',
+      'chat': chatId,
+      'id': message.id,
+      // The contact's device that sent it (it may be a linked one).
+      'from': message.senderDeviceId,
+      'createdAt': message.createdAt.toUtc().toIso8601String(),
+      'payload': payload,
+      'attachment': ?attachment,
+    };
   }
 
   /// What waits to be passed on to one own device, at most.

@@ -176,19 +176,21 @@ extension OwnDeviceSyncController on MessengerController {
       _historyPageTimers.values.where((id) => id == deviceId).length <
           MessengerController._maxHistoryPageTimersPerDevice;
 
-  // Only an explicit local deletion of the exact current authored row
-  // withdraws its outstanding sent event. A missing row or a bare ID does
-  // not identify a deletion, and another chat can use the same ID.
-  void _withdrawDeletedSent(
+  // Only the author's explicit deletion of the exact current row
+  // withdraws an outstanding copy. A bare ID can belong to another chat.
+  void _withdrawDeletedCopy(
     IdentityRecord owner,
     String chat,
-    ChatMessage message,
-  ) {
+    ChatMessage message, {
+    required bool incoming,
+  }) {
     if (_disposed ||
-        !message.outbound ||
+        message.outbound == incoming ||
+        message.poll != null ||
+        message.groupFile != null ||
         message.deleted ||
-        message.senderDeviceId != owner.deviceId ||
-        message.recipientDeviceId != chat ||
+        message.senderDeviceId != (incoming ? chat : owner.deviceId) ||
+        message.recipientDeviceId != (incoming ? owner.deviceId : chat) ||
         message.id.isEmpty ||
         message.conversationId != _crypto.conversationIdFor(chat) ||
         chat == 'saved') {
@@ -219,7 +221,9 @@ extension OwnDeviceSyncController on MessengerController {
       return;
     }
     String? encoded() {
-      final event = _sentEvent(chat, message);
+      final event = incoming
+          ? _receivedEvent(chat, message)
+          : _sentEvent(chat, message);
       return event == null
           ? null
           : jsonEncode({
@@ -228,10 +232,11 @@ extension OwnDeviceSyncController on MessengerController {
     }
 
     late final expected = encoded();
+    final type = incoming ? 'rx' : 'sent';
     bool matches(String target, QueuedEnvelopePayload payload) =>
         payload.kind == 'account_sync' &&
         targets[target] == payload.conversationId &&
-        payload.plaintext.startsWith('{"events":[{"type":"sent",') &&
+        payload.plaintext.startsWith('{"events":[{"type":"$type",') &&
         payload.plaintext == expected;
     bool withdraw(PendingAckDelivery entry) {
       final payload = entry.payload;
@@ -246,7 +251,11 @@ extension OwnDeviceSyncController on MessengerController {
       return true;
     }
 
-    _encryptingSent.removeWhere((payload, target) => matches(target, payload));
+    if (!incoming) {
+      _encryptingSent.removeWhere(
+        (payload, target) => matches(target, payload),
+      );
+    }
     for (final target in targets.keys) {
       _recentControls[target]?.removeWhere((item) => withdraw(item.$1));
     }
