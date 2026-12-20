@@ -9,6 +9,49 @@ class AppLocalizationsId extends AppLocalizations {
   AppLocalizationsId([String locale = 'id']) : super(locale);
 
   @override
+  String get beamNoteTitle => 'Berkas catatan terenkripsi';
+
+  @override
+  String get beamNoteIntro =>
+      'Pilih kontak untuk menyimpan atau membaca catatan. Salin berkas secara manual. Untuk USB, buka kunci Android, pilih Transfer file dan gunakan File Explorer Windows.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Pilih penyimpanan lokal. Folder tersinkron dapat mengunggah berkas. Teks dienkripsi, tetapi pengenal, waktu, dan ukuran tetap terlihat.';
+
+  @override
+  String get beamNoteText => 'Catatan (maksimal 4.096 byte UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'Pilih lokasi penyimpanan';
+
+  @override
+  String get beamNoteOpen => 'Buka catatan dari kontak ini';
+
+  @override
+  String get beamNoteConfirm =>
+      'Simpan catatan terenkripsi ke lokasi yang dipilih?';
+
+  @override
+  String get beamNoteSaved => 'Berkas disimpan. Salin ke perangkat lain.';
+
+  @override
+  String get beamNoteError =>
+      'Tidak dapat menyelesaikan tindakan. Periksa berkas, kontak, dan ukuran catatan.';
+
+  @override
+  String get beamNoteRetired =>
+      'Kontak atau profil berubah. Buka kembali halaman pertukaran.';
+
+  @override
+  String get beamNoteUncertain =>
+      'Berkas mungkin sudah tersimpan. Periksa folder sebelum mencoba lagi.';
+
+  @override
+  String get beamNoteEmpty =>
+      'Pembatalan atau gangguan saat menyimpan dapat meninggalkan berkas kosong atau tidak lengkap. Periksa folder sebelum mencoba lagi.';
+
+  @override
   String groupAccountsHeading(int count) {
     return 'Akun anggota ($count)';
   }

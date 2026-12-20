@@ -35,6 +35,14 @@ class MainActivity : FlutterActivity() {
         super.startActivityForResult(intent, requestCode)
     }
 
+    private val beamNotes = BeamNoteFiles(this)
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!beamNotes.onResult(requestCode, resultCode, data)) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
     private var systemChannel: MethodChannel? = null
 
     /// What another app shared, copied into the cache, until Dart takes it.
@@ -65,6 +73,8 @@ class MainActivity : FlutterActivity() {
         ConestEngine.attachPlugins(applicationContext, flutterEngine)
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "pickBeamNote", "readBeamNote", "writeBeamNote", "discardBeamNote" ->
+                    beamNotes.handle(call, result)
                 "requestNotificationPermission" -> {
                     requestNotificationPermissionIfNeeded()
                     result.success(null)
@@ -537,6 +547,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        beamNotes.close()
         val keepRuntime = ConestBackgroundService.shouldKeepFlutterRuntime()
         if (!keepRuntime) {
             FlutterEngineCache.getInstance().remove(ConestEngine.CACHE_ID)

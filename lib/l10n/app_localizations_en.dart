@@ -9,6 +9,49 @@ class AppLocalizationsEn extends AppLocalizations {
   AppLocalizationsEn([String locale = 'en']) : super(locale);
 
   @override
+  String get beamNoteTitle => 'Encrypted note file';
+
+  @override
+  String get beamNoteIntro =>
+      'Choose a contact to save or read a note. Copy the file manually. For USB, unlock Android, choose File Transfer and use Windows Explorer.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Choose local storage. A synced folder can upload the file. The text is encrypted, but identifiers, time and size remain visible.';
+
+  @override
+  String get beamNoteText => 'Note (up to 4,096 UTF-8 bytes)';
+
+  @override
+  String get beamNoteChoose => 'Choose where to save';
+
+  @override
+  String get beamNoteOpen => 'Open a note from this contact';
+
+  @override
+  String get beamNoteConfirm =>
+      'Save the encrypted note to the selected location?';
+
+  @override
+  String get beamNoteSaved => 'File saved. Copy it to the other device.';
+
+  @override
+  String get beamNoteError =>
+      'Could not finish. Check the file, the contact and the note size.';
+
+  @override
+  String get beamNoteRetired =>
+      'This contact or profile changed. Open the exchange again.';
+
+  @override
+  String get beamNoteUncertain =>
+      'The file may already be saved. Check the destination before trying again.';
+
+  @override
+  String get beamNoteEmpty =>
+      'A cancelled or interrupted save can leave an empty or partial file. Check the destination before trying again.';
+
+  @override
   String groupAccountsHeading(int count) {
     return 'Member accounts ($count)';
   }

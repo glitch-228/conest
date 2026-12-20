@@ -39,6 +39,10 @@ import 'src/adaptive_chat_dialog.dart';
 import 'src/group_file_tile.dart';
 import 'src/attachment_safety.dart';
 import 'src/build_info.dart';
+import 'src/beam_note_android.dart';
+import 'src/beam_note_windows.dart';
+import 'src/ui/beam_note_screen.dart';
+import 'src/ui/route_visibility.dart';
 import 'src/chat_message_search.dart';
 import 'src/chat_day_separator.dart';
 import 'src/conest_theme.dart';
@@ -418,6 +422,12 @@ Future<void> _runConestWithProfile(
   final platformBridge = PlatformBridge();
   final controller = MessengerController(
     vaultStore: vaultStore,
+    allowBeamNotes: buildInfo.canaryFeatures &&
+        _debugRequest == null &&
+        (Platform.isAndroid || Platform.isWindows) &&
+        switch (profile.mode) {
+          AppStorageMode.device || AppStorageMode.portable => true,
+        },
     // Attachments, voice recordings and Telegram's data follow the profile:
     // a portable copy beside the app (the lab's, say) must not share them
     // with this machine's other Conest.
@@ -14442,6 +14452,47 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
     );
   }
 
+  Future<void> _exchangeNote() async {
+    final controller = widget.controller;
+    bool sameView() => mounted && identical(controller, widget.controller);
+    bool current() => sameView() &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        allContainingRoutesCurrent(context);
+    if (_busy || !current()) return;
+    final choices = BeamNoteChoices.capture(controller);
+    if (choices == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final peer = await showDialog<BeamNotePeer>(
+        context: context,
+        builder: (_) => BeamNoteDialog(
+          choices: choices,
+          sameView: sameView,
+        ),
+      );
+      if (peer == null || !mounted || !current()) return;
+      if (!choices.current || !peer.current) {
+        _error = l10nOf(context).beamNoteRetired;
+        return;
+      }
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => BeamNoteScreen(
+            peer: peer,
+            picker: Platform.isAndroid
+                ? const AndroidBeamNotePicker()
+                : const WindowsBeamNotePicker(),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<ContactRecord?> _chooseContact() => showDialog<ContactRecord>(
     context: context,
     builder: (context) => SimpleDialog(
@@ -14584,6 +14635,14 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
               style: TextStyle(color: palette.inkSoft),
             ),
             const SizedBox(height: 20),
+            if (widget.controller.allowBeamNotes)
+              _BeamActionCard(
+                palette: palette,
+                icon: Icons.usb,
+                title: l10nOf(context).beamNoteTitle,
+                detail: l10nOf(context).beamNoteIntro,
+                onTap: _busy ? null : _exchangeNote,
+              ),
             _BeamActionCard(
               palette: palette,
               icon: Icons.download_outlined,

@@ -9,6 +9,49 @@ class AppLocalizationsAr extends AppLocalizations {
   AppLocalizationsAr([String locale = 'ar']) : super(locale);
 
   @override
+  String get beamNoteTitle => 'ملف ملاحظة مشفّرة';
+
+  @override
+  String get beamNoteIntro =>
+      'اختر جهة اتصال لحفظ ملاحظة أو قراءتها. انسخ الملف يدويًا. لاستخدام USB، افتح قفل Android واختر نقل الملفات واستخدم مستكشف ملفات Windows.';
+
+  @override
+  String get beamNotePrivacy =>
+      'اختر تخزينًا محليًا. قد يرفع المجلد المتزامن الملف إلى السحابة. النص مشفّر لكن المعرّفات والوقت والحجم تظل ظاهرة.';
+
+  @override
+  String get beamNoteText => 'ملاحظة (حتى 4096 بايت بترميز UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'اختر مكان الحفظ';
+
+  @override
+  String get beamNoteOpen => 'افتح ملاحظة من جهة الاتصال هذه';
+
+  @override
+  String get beamNoteConfirm =>
+      'هل تريد حفظ الملاحظة المشفّرة في المكان المحدّد؟';
+
+  @override
+  String get beamNoteSaved => 'تم حفظ الملف. انسخه إلى الجهاز الآخر.';
+
+  @override
+  String get beamNoteError =>
+      'تعذّر إكمال العملية. تحقّق من الملف وجهة الاتصال وحجم الملاحظة.';
+
+  @override
+  String get beamNoteRetired =>
+      'تغيّرت جهة الاتصال أو الملف الشخصي. افتح صفحة التبادل مجددًا.';
+
+  @override
+  String get beamNoteUncertain =>
+      'قد يكون الملف قد حُفظ بالفعل. تحقق من المجلد قبل إعادة المحاولة.';
+
+  @override
+  String get beamNoteEmpty =>
+      'قد يترك إلغاء الحفظ أو انقطاعه ملفًا فارغًا أو ناقصًا. تحقق من المجلد قبل إعادة المحاولة.';
+
+  @override
   String groupAccountsHeading(int count) {
     return 'حسابات الأعضاء ($count)';
   }

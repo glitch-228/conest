@@ -29,6 +29,7 @@ import 'group_file_service.dart';
 import 'group_message_projection.dart';
 import 'group_membership_history.dart';
 import 'beam_protocol.dart';
+import 'beam_note_picker.dart';
 import 'bitchat/platform_links.dart';
 import 'bitchat/direct.dart';
 import 'bitchat/gateway.dart';
@@ -171,6 +172,7 @@ import 'content_routing.dart';
 import 'group_account_member.dart';
 import 'group_accounts.dart';
 
+part 'beam_note_peer.dart';
 part 'chat_list_index.dart';
 part 'delta_attachments_controller.dart';
 part 'group_accounts_controller.dart';
@@ -620,6 +622,7 @@ class _SiblingNotKnownYet implements Exception {
 class MessengerController extends ChangeNotifier {
   MessengerController({
     required VaultStore vaultStore,
+    this.allowBeamNotes = false,
     required RelayClient relayClient,
     LocalRelayNode? localRelayNode,
     PlatformBridge? platformBridge,
@@ -1243,6 +1246,22 @@ class MessengerController extends ChangeNotifier {
   static const Duration _outboundStallTimeout = Duration(seconds: 60);
   static const Duration _contactPairingRetryDelay = Duration(seconds: 30);
   static const int _outboundSmallFileFastLaneBytes = 8 * 1024 * 1024;
+
+  // Opt in only at startup for a supported build and persistent profile.
+  final bool allowBeamNotes;
+
+  // Only an open note view needs an immediate signal. Ordinary controller
+  // listeners continue to see the normal initialized/reset snapshot.
+  ValueNotifier<int>? _beamScope;
+  Listenable get _beamChanges => Listenable.merge([
+    this,
+    _beamScope ??= ValueNotifier(0),
+  ]);
+
+  void _invalidateBeamScope() {
+    final scope = _beamScope;
+    if (scope != null) scope.value++;
+  }
 
   bool get isReady => _ready;
   bool get hasIdentity => _snapshot.identity != null;
@@ -5218,6 +5237,7 @@ class MessengerController extends ChangeNotifier {
     if (_disposed || _contactApprovalResets != 0) return;
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _invalidateBeamScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     var initialized = false;
@@ -13216,6 +13236,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
     _contactApprovalOwner = null;
+    _invalidateBeamScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
@@ -13389,6 +13410,7 @@ class MessengerController extends ChangeNotifier {
     }
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _invalidateBeamScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
@@ -39749,6 +39771,7 @@ class MessengerController extends ChangeNotifier {
       _telegramService?.retireBridgeBatches();
     }
     _snapshot = linkedSnapshot;
+    _invalidateBeamScope();
     if (choice.settings == LinkSettingsChoice.takeAccount &&
         grant['settings'] is Map) {
       final before = identity!.connectivity;
@@ -45888,6 +45911,9 @@ class MessengerController extends ChangeNotifier {
     _digestCache = null;
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _invalidateBeamScope();
+    _beamScope?.dispose();
+    _beamScope = null;
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _ownAttachmentPreparations.clear();
