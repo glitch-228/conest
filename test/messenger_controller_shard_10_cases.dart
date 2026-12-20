@@ -1337,10 +1337,12 @@ void registerMessengerControllerShard10() {
         },
       );
 
-      for (final saved in [false, true]) {
+      for (final scenario in ['large direct', 'saved', 'route loss']) {
       test(
-        'mixed bundle rechecks preference after an attachment wait ${saved ? 'saved' : 'large direct'}',
+        'mixed bundle rechecks preference after an attachment wait $scenario',
         () async {
+          final saved = scenario == 'saved';
+          final routeLoss = scenario == 'route loss';
           final root = await Directory.systemTemp.createTemp('category-wait-');
           addTearDown(() async {
             if (await root.exists()) await root.delete(recursive: true);
@@ -1348,18 +1350,20 @@ void registerMessengerControllerShard10() {
           MessengerController? receiver;
           var armed = false;
           var changed = false;
+          var stopped = false;
+          final vault = _MemoryVaultStore();
           final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
             aliceAttachmentRoot: () async => root,
             aliceStorageCapacity: (_) async {
               if (armed) {
                 armed = false;
-                await receiver!.updateGlobalConnectivity(
-                  receiver.identity!.connectivity.copyWith(
-                    ownDeviceSync: OwnDeviceSyncPrefs.forMode(
-                      OwnDeviceSyncMode.independent,
-                    ),
-                  ),
-                );
+                final prefs = receiver!.identity!.connectivity;
+                await receiver.updateGlobalConnectivity(routeLoss
+                    ? prefs.copyWith(lanEnabled: false, onlineEnabled: false)
+                    : prefs.copyWith(ownDeviceSync: OwnDeviceSyncPrefs.forMode(
+                        OwnDeviceSyncMode.independent)));
                 changed = true;
               }
               return const StorageCapacity(
@@ -1369,6 +1373,11 @@ void registerMessengerControllerShard10() {
             },
           );
           receiver = alice;
+          if (routeLoss) {
+            await alice.updateGlobalConnectivity(alice.identity!.connectivity.copyWith(
+              autoDownloadPreset: AutoDownloadPreset.high,
+            ));
+          }
           final aliceId = alice.identity!.deviceId;
           final bobId = bob.identity!.deviceId;
           final chat = saved ? aliceId : bobId;
@@ -1379,9 +1388,9 @@ void registerMessengerControllerShard10() {
             id: 'category-wait-file',
             fileName: 'test.jpg',
             mimeType: 'image/jpeg',
-            sizeBytes: saved ? 3 : 512 * 1024,
-            chunkSize: 128 * 1024,
-            chunkCount: saved ? 1 : 4,
+            sizeBytes: saved ? 3 : routeLoss ? 31 * 1024 * 1024 : 512 * 1024,
+            chunkSize: routeLoss ? 1024 * 1024 : 128 * 1024,
+            chunkCount: saved ? 1 : routeLoss ? 31 : 4,
             chunkHashes: const [],
             fileHashBase64: base64Encode(List<int>.filled(32, 7)),
             encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
@@ -1437,8 +1446,25 @@ void registerMessengerControllerShard10() {
           );
           expect(
             alice.messagesFor(chat).any((m) => m.id == 'after-wait'),
-            isFalse,
+            routeLoss ? isTrue : isFalse,
           );
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(alice.queuedSyncForTesting('have_q', phone.identity!.deviceId), haveBefore);
+          await alice.flushPendingChanges();
+          final session = vault._snapshot.transferSessions.singleWhere((s) => s.id == file.id);
+          expect(session.relativePath, isEmpty);
+          expect(session.state, TransferState.pending);
+          alice.dispose();
+          stopped = true;
+          await alice.flushPendingChanges();
+          final again = await _createController(
+            relayClient: relay, displayName: 'Alice', vaultStore: vault,
+            createIdentity: false, transportRegistryFactory: network.registry,
+            attachmentRootProvider: () async => root,
+          );
+          addTearDown(() async { again.dispose(); await again.flushPendingChanges(); });
+          expect(again.attachmentAwaitingAcceptance(file.id), isTrue);
+          expect(vault._snapshot.transferSessions.singleWhere((s) => s.id == file.id).relativePath, isEmpty);
         },
       );
       }
