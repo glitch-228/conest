@@ -6553,8 +6553,13 @@ class AppLocalizationsAr extends AppLocalizations {
   String get devicesSyncSnapshot => 'حالة المزامنة عند آخر تحقق';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return 'المحادثات التي جُدول طلب سجلها مجددًا: $count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return 'تحديثات في الانتظار $queued · محادثات تنتظر السجل $asked';
+    return 'تحديثات في الانتظار $queued · طلبات السجل النشطة $asked';
   }
 
   @override

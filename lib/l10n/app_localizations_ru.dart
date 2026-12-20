@@ -6562,8 +6562,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get devicesSyncSnapshot => 'Состояние при последней проверке';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return 'Чатов с запланированным повторным запросом истории: $count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return 'В очереди обновлений $queued · Ждут историю чатов $asked';
+    return 'В очереди обновлений $queued · Активные запросы истории $asked';
   }
 
   @override

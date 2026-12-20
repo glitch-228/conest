@@ -6429,8 +6429,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesSyncSnapshot => 'Sync status at last check';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return 'Chats with a history retry scheduled: $count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return 'Queued updates $queued · Chats awaiting history $asked';
+    return 'Queued updates $queued · Active history requests $asked';
   }
 
   @override

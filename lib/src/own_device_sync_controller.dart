@@ -19,6 +19,12 @@ extension OwnDeviceSyncController on MessengerController {
       final count = queued[id];
       if (count != null) queued[id] = count + 1;
     }
+    // A deferred chat can outlive its ordinary request or overlap it.
+    // Count chat keys, since a single timer may serve several chats.
+    final deferred = <String, int>{};
+    for (final (peer, _) in _historyWaits.keys) {
+      deferred[peer] = (deferred[peer] ?? 0) + 1;
+    }
     final policy = ownDeviceSyncPolicy;
     final conditions = _syncConditions;
     return OwnSyncStatus(
@@ -31,6 +37,7 @@ extension OwnDeviceSyncController on MessengerController {
               name: device.name,
               queued: queued[device.deviceId]!,
               asked: _historyAsked[device.deviceId]?.length ?? 0,
+              deferred: deferred[device.deviceId] ?? 0,
             ),
       ],
     );
@@ -558,7 +565,7 @@ class OwnSyncStatus {
 
   final SyncPermission history;
   final SyncPermission files;
-  final List<({String name, int queued, int asked})> peers;
+  final List<({String name, int queued, int asked, int deferred})> peers;
 }
 
 typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});

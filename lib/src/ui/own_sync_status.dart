@@ -38,6 +38,8 @@ Future<void> showOwnSyncStatus(BuildContext context, OwnSyncStatus status) {
               const SizedBox(height: 12),
               Text(peer.name, style: Theme.of(context).textTheme.titleSmall),
               Text(strings.devicesSyncCounts(peer.queued, peer.asked)),
+              if (peer.deferred > 0)
+                Text(strings.devicesSyncDeferred(peer.deferred)),
             ],
             const SizedBox(height: 12),
             Text(

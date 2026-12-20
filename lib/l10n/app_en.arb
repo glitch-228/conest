@@ -9474,7 +9474,16 @@
   "@devicesSyncSnapshot": {
     "description": "Settings, Devices. Local linked-device sync status snapshot."
   },
-  "devicesSyncCounts": "Queued updates {queued} · Chats awaiting history {asked}",
+  "devicesSyncDeferred": "Chats with a history retry scheduled: {count}",
+  "@devicesSyncDeferred": {
+    "description": "Chats scheduled for a later history request. May overlap active requests.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncCounts": "Queued updates {queued} · Active history requests {asked}",
   "@devicesSyncCounts": {
     "description": "Settings, Devices. Local linked-device sync status snapshot.",
     "placeholders": {

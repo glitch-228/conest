@@ -6149,8 +6149,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get devicesSyncSnapshot => '上次检查时的同步状态';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return '已安排重试历史记录请求的聊天数：$count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return '排队中的更新 $queued · 等待历史记录的聊天 $asked';
+    return '排队中的更新 $queued · 当前历史记录请求 $asked';
   }
 
   @override

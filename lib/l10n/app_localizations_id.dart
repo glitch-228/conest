@@ -6425,8 +6425,13 @@ class AppLocalizationsId extends AppLocalizations {
   String get devicesSyncSnapshot => 'Status saat terakhir diperiksa';
 
   @override
+  String devicesSyncDeferred(int count) {
+    return 'Chat dengan permintaan ulang riwayat terjadwal: $count';
+  }
+
+  @override
   String devicesSyncCounts(int queued, int asked) {
-    return 'Pembaruan dalam antrean $queued · Chat menunggu riwayat $asked';
+    return 'Pembaruan dalam antrean $queued · Permintaan riwayat aktif $asked';
   }
 
   @override

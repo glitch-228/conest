@@ -10373,10 +10373,16 @@ abstract class AppLocalizations {
   /// **'Sync status at last check'**
   String get devicesSyncSnapshot;
 
+  /// Chats scheduled for a later history request. May overlap active requests.
+  ///
+  /// In en, this message translates to:
+  /// **'Chats with a history retry scheduled: {count}'**
+  String devicesSyncDeferred(int count);
+
   /// Settings, Devices. Local linked-device sync status snapshot.
   ///
   /// In en, this message translates to:
-  /// **'Queued updates {queued} · Chats awaiting history {asked}'**
+  /// **'Queued updates {queued} · Active history requests {asked}'**
   String devicesSyncCounts(int queued, int asked);
 
   /// Settings, Devices. Local linked-device sync status snapshot.
