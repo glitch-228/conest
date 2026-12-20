@@ -501,6 +501,66 @@ void main() {
       },
     );
 
+    for (final count in [50, 51]) {
+      test('first unread uses a single bounded page of $count rows', () async {
+        final engine = FakeTdEngine(loggedIn: true);
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: count - 2,
+          messages: [
+            for (var id = 100; id < 100 + count; id++)
+              FakeTdEngine.message(
+                id: id,
+                chatId: 10,
+                text: 'message $id',
+                outgoing: id == 101,
+              ),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        expect(await client.openChat(10, captureUnread: true), isTrue);
+        expect(client.firstUnreadAnchor(10), count == 50 ? 102 : null);
+        expect(client.messagesOf(10), hasLength(50));
+        final requests = engine.requests.where(
+          (r) => r['@type'] == 'getChatHistory',
+        );
+        expect(requests.single['from_message_id'], 0);
+        expect(requests.single['limit'], 50);
+      });
+    }
+
+    test('a held unread page cannot cross chat replacement', () async {
+      final engine = _HeldUnreadEngine();
+      final chat = engine.addChat(
+        10,
+        'Alice',
+        unread: 2,
+        messages: [
+          FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+          FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 100;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      final opening = client.openChat(10, captureUnread: true);
+      await engine.entered.future;
+      final previous = client.chats[10];
+      engine.emit({'@type': 'updateNewChat', 'chat': {...chat}});
+      await until(() => !identical(previous, client.chats[10]));
+      engine.release.complete();
+      expect(await opening, isFalse);
+      expect(client.firstUnreadAnchor(10), isNull);
+      expect(client.visibleMessage(10, 101), isNull);
+    });
+
     test(
       'a held history page cannot restore an anchor after a live deletion',
       () async {
