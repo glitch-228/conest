@@ -1161,6 +1161,73 @@ void _telegramControllerTests() {
       );
     }
 
+    Future<void> openActions(WidgetTester tester, [int id = 100]) async {
+      final bubble = find.byKey(ValueKey('telegram-message-$id'));
+      await tester.longPressAt(
+        tester.getTopLeft(bubble) + const Offset(20, 10),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    void replaceFirst(_HeldChatEngine engine) {
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 100,
+        'new_content': {
+          '@type': 'messageText',
+          'text': {'text': 'replacement'},
+        },
+      });
+    }
+
+    testWidgets('Telegram checks a reaction target after the sheet closes', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester, writable: true);
+      await openActions(tester);
+      replaceFirst(engine);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-react-👍')));
+      await tester.pumpAndSettle();
+      expect(engine.count('addMessageReaction'), 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final held in [false, true]) {
+      testWidgets('Telegram drops obsolete translations held=$held', (
+        tester,
+      ) async {
+        final (owner, engine) = await openFixture(
+          tester,
+          hold: held ? 'translateText' : null,
+          writable: true,
+        );
+        owner.telegram.client!.mods.translateTo = 'es';
+        await openActions(tester);
+        final translate = find.byKey(const ValueKey('telegram-translate'));
+        await tester.tap(translate);
+        await tester.pumpAndSettle();
+        if (held) {
+          expect(engine.entered.isCompleted, isTrue);
+        } else {
+          expect(find.text('[es] first'), findsOneWidget);
+        }
+        replaceFirst(engine);
+        await tester.pumpAndSettle();
+        if (held) {
+          engine.released.complete();
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('[es] first'), findsNothing);
+        await openActions(tester);
+        await tester.tap(translate);
+        await tester.pumpAndSettle();
+        expect(find.text('[es] replacement'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     testWidgets('Telegram retires an open reply sheet on login change', (
       tester,
     ) async {

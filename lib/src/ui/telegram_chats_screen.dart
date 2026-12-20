@@ -235,7 +235,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   int? _seen;
   TgMessage? _renderedNewest;
   List<TgSponsored> _sponsored = const [];
-  final Map<int, String> _translated = {};
+  // Do not keep translated text alive after its source leaves the cache.
+  final _translated = Expando<({DateTime? editedAt, String text})>();
 
   static const _quickReactions = ['👍', '❤', '😂', '😮', '😢', '🎉'];
 
@@ -542,8 +543,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
       ),
     );
     if (!mounted || action == null || !_current()) return;
-    if ((action == 'reply' || action == 'edit') &&
-        !client.hasCurrentTarget(message)) {
+    if (!client.hasCurrentTarget(message)) {
       _toast(StateError(l10nOf(context).telegramStaleTarget));
       return;
     }
@@ -564,7 +564,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
       case 'translate':
         await _run(() async {
           final result = await client.translate(text);
-          if (mounted) setState(() => _translated[message.id] = result);
+          if (!_current() || !client.hasCurrentTarget(message)) return;
+          setState(() {
+            _translated[message.content] = (
+              editedAt: message.editedAt,
+              text: result,
+            );
+          });
         });
       case 'edit':
         setState(() {
@@ -645,9 +651,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
         if (content.text.isNotEmpty) SelectableText(content.text),
-        if (_translated[message.id] case final translation?)
+        if (_translated[content] case final translation?
+            when translation.editedAt == message.editedAt)
           Text(
-            translation,
+            translation.text,
             style: theme.textTheme.bodySmall?.copyWith(
               fontStyle: FontStyle.italic,
             ),
@@ -734,7 +741,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       ? AlignmentDirectional.centerEnd
                       : AlignmentDirectional.centerStart,
                   child: GestureDetector(
-                    onLongPress: () => _menu(message),
+                    onLongPress: message.content.kind == TgContentKind.deleted
+                        ? null
+                        : () => _menu(message),
                     child: Container(
                       key: ValueKey('telegram-message-${message.id}'),
                       margin: const EdgeInsets.symmetric(
