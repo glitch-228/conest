@@ -70,6 +70,22 @@ class TelegramClient extends ChangeNotifier {
   String? authError;
   int selfUserId = 0;
   String selfName = '';
+  ({int actor, String name, Object revision})? _ownName;
+
+  /// Opaque proof of the cached own name, scoped to this login. Compare
+  /// by identity at use, never persist. No profile lookup is performed.
+  Object? get ownNameRevision {
+    final current = _ownName;
+    if (_closed ||
+        auth != TgAuth.ready ||
+        current == null ||
+        current.actor != selfUserId ||
+        current.name != selfName ||
+        current.name.trim().isEmpty) {
+      return null;
+    }
+    return current.revision;
+  }
 
   final Map<int, TgChat> chats = {};
   final Map<int, List<TgMessage>> _messages = {};
@@ -332,6 +348,7 @@ class TelegramClient extends ChangeNotifier {
 
   void _onAuthState(Object? state) {
     if (state is! Map) return;
+    _ownName = null;
     final generation = ++_startupGeneration;
     switch (state['@type']) {
       case 'authorizationStateWaitTdlibParameters':
@@ -382,10 +399,10 @@ class TelegramClient extends ChangeNotifier {
     try {
       final me = await engine.send({'@type': 'getMe'});
       if (!current()) return;
-      _putUser(me);
-      if (!current()) return;
       selfUserId = tdInt(me['id']) ?? 0;
-      selfName = nameOf(selfUserId);
+      selfName = '';
+      _putUser(me, own: true);
+      if (!current()) return;
       for (final list in const ['chatListMain', 'chatListArchive']) {
         await engine
             .send({
@@ -405,7 +422,7 @@ class TelegramClient extends ChangeNotifier {
     }
   }
 
-  void _putUser(Object? user) {
+  void _putUser(Object? user, {bool own = false}) {
     if (user is! Map) return;
     final id = tdInt(user['id']);
     if (id == null) return;
@@ -413,6 +430,16 @@ class TelegramClient extends ChangeNotifier {
       tdText(user['first_name'], 100),
       tdText(user['last_name'], 100),
     ].where((part) => part.isNotEmpty).join(' ');
+    if (id > 0 && id == selfUserId && (own || _ownName?.actor == id)) {
+      selfName = name;
+      final valid = user['@type'] == 'user' &&
+          (user['id'] == id || user['id'] == id.toString());
+      if (!valid) {
+        _ownName = null;
+      } else if (_ownName?.name != name) {
+        _ownName = (actor: id, name: name, revision: Object());
+      }
+    }
     final type = user['type'];
     if (type is Map && type['@type'] == 'userTypeBot') {
       if (botUsers.length < 20000) botUsers.add(id);

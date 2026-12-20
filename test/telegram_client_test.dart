@@ -158,6 +158,56 @@ void main() {
       );
     }
 
+    test('Telegram own name proof tracks the current login and name', () async {
+      final (client, engine) = await signedIn();
+      final first = client.ownNameRevision;
+      expect(first, isNotNull);
+      expect(client.selfName, 'Me Self');
+      Future<void> rename(int id, String name) async {
+        engine.emit({
+          '@type': 'updateUser',
+          'user': {'@type': 'user', 'id': id, 'first_name': name},
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await rename(2, 'Other');
+      await rename(engine.selfId, 'Me Self');
+      expect(client.ownNameRevision, same(first));
+      await rename(engine.selfId, 'Changed');
+      expect(client.selfName, 'Changed');
+      expect(client.ownNameRevision, isNotNull);
+      expect(client.ownNameRevision, isNot(same(first)));
+      await rename(engine.selfId, 'Me Self');
+      expect(client.ownNameRevision, isNot(same(first)));
+      await rename(engine.selfId, '   ');
+      expect(client.ownNameRevision, isNull);
+      await rename(engine.selfId, 'Current');
+      expect(client.ownNameRevision, isNotNull);
+      await client.close();
+      expect(client.ownNameRevision, isNull);
+    });
+
+    test('Telegram own name needs getMe from this ready transition', () async {
+      final engine = _DelayedStartupEngine('getMe');
+      final client = await startClient(engine);
+      await engine.entered.future;
+      expect(client.ownNameRevision, isNull);
+      engine.transition('authorizationStateReady');
+      await until(() => client.ownNameRevision != null);
+      final current = client.ownNameRevision;
+      engine.release.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(client.ownNameRevision, same(current));
+      expect(client.selfUserId, engine.selfId);
+      engine.transition('authorizationStateLoggingOut');
+      await until(() => client.auth == TgAuth.loggedOut);
+      expect(client.ownNameRevision, isNull);
+      engine.transition('authorizationStateReady');
+      await until(() => client.ownNameRevision != null);
+      expect(client.ownNameRevision, isNot(same(current)));
+    });
+
     test('phone, code, then the 2FA password', () async {
       final engine = FakeTdEngine(password: 'secret');
       final client = await startClient(engine);
