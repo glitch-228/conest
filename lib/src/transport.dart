@@ -6,6 +6,17 @@ import 'limits/network_limiter.dart';
 import 'path_stats.dart';
 import 'transport_models.dart';
 
+/// Compatibility identity for the one existing local adapter of each kind.
+/// This does not register additional instances or persist account metadata.
+typedef TransportInstanceKey = (TransportKind, String);
+
+final List<TransportInstanceKey> _defaultInstances = List.unmodifiable([
+  for (final kind in TransportKind.values) (kind, 'legacy:${kind.name}'),
+]);
+
+TransportInstanceKey defaultTransportInstance(TransportKind kind) =>
+    _defaultInstances[kind.index];
+
 class TransportCapabilities {
   const TransportCapabilities({
     required this.requiresPeerOnline,
@@ -73,6 +84,8 @@ class RouteCandidate {
   final bool healthy;
   final int? maximumPayloadBytes;
   final String? detail;
+
+  TransportInstanceKey get instance => defaultTransportInstance(transport);
 
   bool permitsPayload(int byteLength) =>
       maximumPayloadBytes == null || byteLength <= maximumPayloadBytes!;
@@ -319,6 +332,12 @@ class TransportRegistry {
   Iterable<TransportAdapter> get adapters => _adapters.values;
   TransportAdapter? adapterFor(TransportKind kind) => _adapters[kind];
 
+  /// Only the current legacy/default instance is wired in this registry.
+  TransportAdapter? adapterForInstance(TransportInstanceKey instance) =>
+      instance == defaultTransportInstance(instance.$1)
+      ? _adapters[instance.$1]
+      : null;
+
   /// Adds an adapter that becomes available after startup (for example
   /// Matrix after sign-in). The caller starts it.
   void register(TransportAdapter adapter) {
@@ -368,7 +387,9 @@ class TransportRegistry {
     final routes = batches
         .expand((entries) => entries)
         .where((route) {
-          if (!route.healthy || !_current(route.transport, discovery)) {
+          if (!route.healthy ||
+              route.instance != defaultTransportInstance(route.transport) ||
+              !_current(route.transport, discovery)) {
             return false;
           }
           if (!peer.allowRelay && route.path == TransportPathKind.relayed) {
@@ -443,7 +464,9 @@ class TransportRegistry {
     Object? lastError;
     for (final route in routes) {
       if (!route.permitsPayload(envelope.bytes.length)) continue;
-      final adapter = _adapters[route.transport];
+      final instance = route.instance;
+      if (instance != defaultTransportInstance(route.transport)) continue;
+      final adapter = adapterForInstance(instance);
       if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
