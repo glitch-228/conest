@@ -1906,6 +1906,66 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      test('paced history page preserves cursor on bounded pause refusal', () async {
+        final (alice, _, phone, network, relay, _) = await linkedPair();
+        final aliceId = alice.identity!.deviceId;
+        final phoneId = phone.identity!.deviceId;
+        await alice.sendMessage(contact: alice.savedMessagesContact!, body: List.filled(32000, 'x').join());
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        final servedBefore = alice.historyPagesServedForTesting(phoneId);
+        final cursor = {'at': DateTime.now().toUtc().add(const Duration(days: 1)).toIso8601String(), 'id': 'cursor-marker'};
+        await phone.sendAccountSyncBatchForTesting(aliceId, [
+          {'type': 'history_req', 'chats': [for (var i = 0; i < 32; i++) {'chat': 'saved', 'cursor': cursor}]},
+          {'type': 'reach', 'heard': {'page-test': 123}},
+        ]);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.ownReachForTesting(phoneId)?['page-test'] == 123;
+        }, reason: 'history request bundle not received');
+        expect(alice.historyPageTimersForTesting, inInclusiveRange(1, 8));
+        expect(alice.historyPagesServedForTesting(phoneId) - servedBefore, lessThanOrEqualTo(9));
+        final refused = alice.queuedSyncEventsForTesting('history_wait', phoneId);
+        expect(refused, isNotEmpty);
+        final chats = refused.expand((e) => e['chats'] as List).whereType<Map>();
+        expect(chats.any((item) => item['chat'] == 'saved' && item['cursor'] is Map &&
+            (item['cursor'] as Map)['id'] == 'cursor-marker' && (item['cursor'] as Map)['at'] == cursor['at']), isTrue);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final before = alice.queuedSyncForTesting('history_wait', phoneId);
+        await _waitForIroh(() => alice.queuedSyncForTesting('history_wait', phoneId) > before, reason: 'paced page was not refused after pause');
+      });
+
+      for (final revoke in [false, true]) {
+        test('paced history page ${revoke ? 'stops on revocation' : 'continues when eligible'}', () async {
+          final (alice, _, phone, network, relay, _) = await linkedPair();
+          final aliceId = alice.identity!.deviceId;
+          final phoneId = phone.identity!.deviceId;
+          await alice.sendMessage(contact: alice.savedMessagesContact!, body: List.filled(32000, 'x').join());
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          await phone.sendAccountSyncBatchForTesting(aliceId, [
+            {'type': 'history_req', 'chats': [for (var i = 0; i < 32; i++) {'chat': 'saved'}]},
+            {'type': 'reach', 'heard': {'page-control': 123}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(phoneId)?['page-control'] == 123;
+          }, reason: 'history request bundle not received');
+          expect(alice.historyPageTimersForTesting, inInclusiveRange(1, 8));
+          final before = alice.queuedSyncForTesting('history_page', phoneId);
+          if (revoke) {
+            await alice.revokeAccountDevice(phoneId);
+            expect(alice.historyPageTimersForTesting, 0);
+          }
+          if (revoke) {
+            await Future<void>.delayed(const Duration(seconds: 1));
+            expect(alice.queuedSyncForTesting('history_page', phoneId), lessThanOrEqualTo(before));
+          } else {
+            await _waitForIroh(() => alice.queuedSyncForTesting('history_page', phoneId) > before, reason: 'eligible paced page was not queued');
+          }
+        });
+      }
+
       test('read on one device, its notification goes on the other', () async {
         final recorder = _RecordingPlatformBridge();
         final (alice, bob, phone, _, _, advance) = await linkedPair(

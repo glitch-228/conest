@@ -12890,6 +12890,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory = null;
     _parkedOwnSync.clear();
     _clearOwnServing();
+    _cancelHistoryPages();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
     _recentControls.clear();
@@ -39874,6 +39875,7 @@ class MessengerController extends ChangeNotifier {
       if (list.deviceFor(device.deviceId) == null ||
           list.revoked.containsKey(device.deviceId)) {
         _clearOwnServing(deviceId: device.deviceId);
+        _cancelHistoryPages(deviceId: device.deviceId);
       }
     }
     final contacts = <ContactRecord>[
@@ -40843,6 +40845,13 @@ class MessengerController extends ChangeNotifier {
       .length;
 
   @visibleForTesting
+  List<Map<String, dynamic>> queuedSyncEventsForTesting(String type, String deviceId) => [
+    for (final entry in _snapshot.pendingAckDeliveries)
+      if (entry.targetDeviceId == deviceId)
+        if (_queuedSyncEvent(entry) case final event? when event['type'] == type) event,
+  ];
+
+  @visibleForTesting
   void queueOwnSyncForTesting(String deviceId, Map<String, Object?> event) =>
       _syncToOwnDevices(event, only: deviceId);
 
@@ -41506,6 +41515,16 @@ class MessengerController extends ChangeNotifier {
   @visibleForTesting
   static int historyPagesPerHour = 300;
   static const int _maxHistoryChats = 256;
+  static const int _maxHistoryPageTimers = 64;
+  static const int _maxHistoryPageTimersPerDevice = 8;
+  final Map<Timer, String> _historyPageTimers = {};
+
+  @visibleForTesting
+  int get historyPageTimersForTesting => _historyPageTimers.length;
+
+  @visibleForTesting
+  int historyPagesServedForTesting(String deviceId) =>
+      _historyPagesServed[deviceId]?.length ?? 0;
 
   // Saved is a separate choice even when it is addressed by this device ID.
   bool _ownSyncAllowsChat(String chat) {
@@ -41675,6 +41694,26 @@ class MessengerController extends ChangeNotifier {
     return byTime != 0 ? byTime : b.id.compareTo(a.id);
   }
 
+  Map<String, Object?>? _boundedHistoryRequest(Object? raw) {
+    if (raw is! Map) return null;
+    final chat = raw['chat'];
+    if (chat is! String || chat.isEmpty || chat.length > 170 ||
+        !_ownSyncAllowsHistory(chat)) return null;
+    final cursor = raw['cursor'];
+    final at = cursor is Map && cursor['at'] is String
+        ? cursor['at'] as String
+        : null;
+    final id = cursor is Map && cursor['id'] is String
+        ? cursor['id'] as String
+        : '';
+    if ((at != null && at.length > 64) || id.length > 160) return null;
+    return {
+      'chat': chat,
+      if (at != null && DateTime.tryParse(at) != null)
+        'cursor': {'at': at, if (id.isNotEmpty) 'id': id},
+    };
+  }
+
   /// [sender], one of this account's devices, asks for pages of history:
   /// each chat's next page past its cursor, within the window. Past this
   /// hour's pages, it is told when to ask again.
@@ -41682,8 +41721,7 @@ class MessengerController extends ChangeNotifier {
     if (chats is! List) return;
     final eligible = [
       for (final item in chats.take(32))
-        if (item is Map && item['chat'] is String &&
-            _ownSyncAllowsHistory(item['chat'] as String)) item,
+        if (_boundedHistoryRequest(item) case final request?) request,
     ];
     if (eligible.isEmpty) return;
     // Paused, or held up by the battery: asked again later.
@@ -41703,14 +41741,18 @@ class MessengerController extends ChangeNotifier {
         .where((at) => now.difference(at) < const Duration(hours: 1))
         .toList();
     final later = <Object?>[];
+    final capacityWait = <Object?>[];
     for (final item in eligible) {
       if (served.length >= historyPagesPerHour) {
         later.add(item);
         continue;
       }
-      final chat = item['chat'];
-      if (chat is! String || chat.isEmpty || chat.length > 170) continue;
+      final chat = item['chat'] as String;
       if (!_ownSyncAllowsHistory(chat)) continue;
+      if (!_hasHistoryPageCapacity(sender.deviceId)) {
+        capacityWait.add(item);
+        continue;
+      }
       final held = _historyMessages(chat);
       if (held == null) {
         // Nothing for that chat here: an empty last page ends the asking.
@@ -41760,7 +41802,6 @@ class MessengerController extends ChangeNotifier {
         considered++;
         last = message;
       }
-      served.add(now);
       final pageEvent = <String, Object?>{
         'type': 'history_page',
         'chat': chat,
@@ -41774,17 +41815,19 @@ class MessengerController extends ChangeNotifier {
       };
       // At the pace the speed policy allows.
       final wait = _syncPacer.reserve(chars, permission.bytesPerSecond);
+      served.add(now);
       if (wait <= Duration.zero) {
         _syncToOwnDevices(pageEvent, only: sender.deviceId);
       } else {
-        Timer(wait, () {
-          if (!_disposed && _ownSyncAllowsHistory(chat)) {
-            _syncToOwnDevices(pageEvent, only: sender.deviceId);
-          }
-        });
+        _sendHistoryPageLater(sender, chat, item, pageEvent, wait);
       }
     }
     _historyPagesServed[sender.deviceId] = served;
+    if (capacityWait.isNotEmpty) {
+      _syncToOwnDevices({
+        'type': 'history_wait', 'chats': capacityWait, 'seconds': 300,
+      }, only: sender.deviceId);
+    }
     if (later.isNotEmpty) {
       final wait = served.isEmpty
           ? const Duration(minutes: 1)
@@ -44970,6 +45013,7 @@ class MessengerController extends ChangeNotifier {
   void dispose() {
     _clearGroupAccountState();
     _clearOwnServing();
+    _cancelHistoryPages();
     _sendingSync.clear();
     _recentControls.clear();
     final receipts = _receiptDiagnostics;

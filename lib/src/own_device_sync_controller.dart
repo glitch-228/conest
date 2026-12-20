@@ -2,6 +2,61 @@ part of 'messenger_controller.dart';
 
 /// The speed controls for the existing own-device event queue.
 extension OwnDeviceSyncController on MessengerController {
+  void _cancelHistoryPages({String? deviceId}) {
+    _historyPageTimers.removeWhere((timer, owner) {
+      if (deviceId != null && owner != deviceId) return false;
+      timer.cancel();
+      return true;
+    });
+  }
+
+  bool _hasHistoryPageCapacity(String deviceId) =>
+      _historyPageTimers.length < MessengerController._maxHistoryPageTimers &&
+      _historyPageTimers.values.where((id) => id == deviceId).length <
+          MessengerController._maxHistoryPageTimersPerDevice;
+
+  void _sendHistoryPageLater(
+    ContactRecord sender,
+    String chat,
+    Map<String, Object?> request,
+    Map<String, Object?> event,
+    Duration wait,
+  ) {
+    final me = identity!;
+    final cert = accountDevices?.deviceFor(sender.deviceId);
+    final accountId = me.accountId;
+    final deviceId = me.deviceId;
+    final accountKey = me.accountKeyPublicBase64;
+    late final Timer timer;
+    timer = Timer(wait, () {
+      _historyPageTimers.remove(timer);
+      final current = identity;
+      final contact = _contactByDeviceId(sender.deviceId);
+      final devices = accountDevices;
+      final currentCert = devices?.deviceFor(sender.deviceId);
+      if (_disposed || current == null || current.accountId != accountId ||
+          current.deviceId != deviceId || current.accountKeyPublicBase64 != accountKey ||
+          contact == null || !contact.ownDevice || !contact.canSendOutbound ||
+          !MessengerController._sameKeys(contact, sender) || isOwnDeviceUnconfirmed(contact) ||
+          cert == null || currentCert == null ||
+          devices!.revoked.containsKey(sender.deviceId) ||
+          !currentCert.linkedAt.isAtSameMomentAs(cert.linkedAt) ||
+          currentCert.encryptionKeyBase64 != cert.encryptionKeyBase64 ||
+          currentCert.signingKeyBase64 != cert.signingKeyBase64 ||
+          !_ownSyncAllowsHistory(chat) || _historyMessages(chat) == null) return;
+      if (_historySyncPermission.allowed) {
+        _syncToOwnDevices(event, only: sender.deviceId);
+      } else {
+        _syncToOwnDevices({
+          'type': 'history_wait',
+          'chats': [request],
+          'seconds': 300,
+        }, only: sender.deviceId);
+      }
+    });
+    _historyPageTimers[timer] = sender.deviceId;
+  }
+
   /// Keep the signed device list as the authorization snapshot. If it
   /// changes during a read or a send, the next request must qualify again.
   bool _mayContinueOwnFile(
