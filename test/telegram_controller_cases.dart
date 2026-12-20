@@ -962,10 +962,12 @@ void _telegramControllerTests() {
       quote(102, 11);
       quote(103, '10');
       quote(104, 'oops');
+      quote(106, '0x0');
       await tester.pumpAndSettle();
       expect(preview(103, 'first'), findsOneWidget);
       expect(preview(102, 'first'), findsNothing);
       expect(preview(104, 'first'), findsNothing);
+      expect(preview(106, 'first'), findsNothing);
       owner.telegram.client!.mods.hiddenWords = ['first'];
       quote(105, 0);
       await tester.pumpAndSettle();

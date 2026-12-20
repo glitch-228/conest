@@ -16,6 +16,14 @@ int? tdInt(Object? value) => switch (value) {
   _ => null,
 };
 
+// int.tryParse also accepts hex and whitespace, including spellings of zero.
+int? _decimalInt(Object? value) {
+  if (value is int) return value;
+  if (value is! String || value.length > 20) return null;
+  final parsed = int.tryParse(value);
+  return parsed != null && parsed.toString() == value ? parsed : null;
+}
+
 String tdText(Object? value, int limit) {
   if (value is! String) return '';
   return value.length <= limit ? value : value.substring(0, limit);
@@ -284,8 +292,12 @@ class TgMessage {
     int? replyId;
     if (reply is Map && reply['@type'] == 'messageReplyToMessage') {
       // A foreign message ID can also identify an unrelated local message.
-      final source = reply.containsKey('chat_id') ? tdInt(reply['chat_id']) : 0;
-      if (source == 0 || source == chatId) replyId = tdInt(reply['message_id']);
+      final source = reply.containsKey('chat_id')
+          ? _decimalInt(reply['chat_id'])
+          : 0;
+      if (source == 0 || source == chatId) {
+        replyId = _decimalInt(reply['message_id']);
+      }
     }
     final edit = tdInt(json['edit_date']);
     final (counts, mine) = parseReactions(json['interaction_info']);
