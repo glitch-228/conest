@@ -16,6 +16,13 @@ int? tdInt(Object? value) => switch (value) {
   _ => null,
 };
 
+/// Reject values outside Dart's representable DateTime range before scaling.
+DateTime? tdDateTime(int seconds) {
+  const maxSeconds = 8640000000000;
+  if (seconds < -maxSeconds || seconds > maxSeconds) return null;
+  return DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
+}
+
 // int.tryParse also accepts hex and whitespace, including spellings of zero.
 int? tdDecimalInt(Object? value) {
   if (value is int) return value;
@@ -300,20 +307,21 @@ class TgMessage {
       }
     }
     final edit = tdInt(json['edit_date']);
+    final timestamp = tdDateTime(date);
+    final editedAt = edit == null || edit == 0 ? null : tdDateTime(edit);
+    if (timestamp == null || (edit != null && edit != 0 && editedAt == null)) return null;
     final (counts, mine) = parseReactions(json['interaction_info']);
     final state = json['sending_state'];
     final scheduling = json['scheduling_state'];
     return TgMessage(
       id: id,
       chatId: chatId,
-      date: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+      date: timestamp,
       outgoing: json['is_outgoing'] == true,
       content: TgContent.parse(json['content']),
       senderId: senderId,
       replyToId: replyId == null || replyId == 0 ? null : replyId,
-      editedAt: edit == null || edit == 0
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(edit * 1000, isUtc: true),
+      editedAt: editedAt,
       reactions: counts,
       myReactions: mine,
       sendState: state is Map

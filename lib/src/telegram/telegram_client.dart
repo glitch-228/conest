@@ -422,13 +422,13 @@ class TelegramClient extends ChangeNotifier {
         );
       case 'updateMessageEdited':
         final date = tdInt(update['edit_date']);
+        final editedAt = date == null ? null : tdDateTime(date);
+        if (date != null && editedAt == null) break;
         _changeMessage(
           tdInt(update['chat_id']),
           tdInt(update['message_id']),
           (message) => message.copyWith(
-            editedAt: date == null
-                ? null
-                : DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+            editedAt: editedAt,
           ),
         );
       case 'updateMessageInteractionInfo':
