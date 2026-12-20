@@ -151,6 +151,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   XmppChatClient? _viewClient;
   int? _viewGeneration;
   Object? _viewChat;
+  Object? _attachmentTurn;
   String _lastDraftText = '';
   int _draftRevision = 0;
   XmppChatMessage? _replyTo;
@@ -186,6 +187,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   void _replaceComposerScope() {
+    _attachmentTurn = null;
     _text.clear();
     _replyTo = null;
     _editing = null;
@@ -311,16 +313,16 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     client.markRead(widget.jid);
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<void> _run(Future<void> Function() action, {bool Function()? reportError, String? safeError}) async {
     final token = _viewToken;
     if (_busy || !_currentComposer(token)) return;
     setState(() => _busy = true);
     try {
       await action();
     } catch (error) {
-      if (mounted && _currentComposer(token)) {
+      if (mounted && _currentComposer(token) && (reportError?.call() ?? true)) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(describeActionError(error))),
+          SnackBar(content: Text(safeError ?? describeActionError(error))),
         );
       }
     } finally {
@@ -372,44 +374,81 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   Future<void> _attach() async {
-    final client = _client;
-    if (client == null) return;
-    final picked = await FilePicker.pickFiles();
-    final path = picked?.files.singleOrNull?.path;
-    if (path == null || !mounted) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    final jid = widget.jid;
+    final chat = widget.controller.xmppChats.chats[jid];
+    if (_attachmentTurn != null ||
+        _busy ||
+        client == null ||
+        chat == null ||
+        chat.request ||
+        !_currentComposer(token)) {
+      return;
+    }
+    final turn = Object();
+    _attachmentTurn = turn;
     final l10n = l10nOf(context);
-    await _run(() async {
-      final upload = await prepareXmppUpload(path);
-      try {
-        if (upload.needsConsent && mounted) {
-          final go = await showDialog<bool>(
-            context: context,
-            builder: (context) => AlertDialog(
-              title: Text(l10n.xmppMetadataTitle),
-              content: Text(l10n.xmppMetadataBody),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: Text(l10n.actionCancel),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  child: Text(l10n.xmppSendAnyway),
-                ),
-              ],
-            ),
-          );
-          if (go != true) return;
-        }
-        await client.sendFile(
-          widget.jid,
-          upload.file,
-          contentType: xmppContentType(upload.file.path),
-        );
-      } finally {
-        await upload.discard();
+    bool current() {
+      if (!mounted ||
+          !identical(_attachmentTurn, turn) ||
+          !_currentComposer(token)) {
+        return false;
       }
-    });
+      final now = widget.controller.xmppChats.chats[jid];
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+          allContainingRoutesCurrent(context) &&
+          TickerMode.valuesOf(context).enabled &&
+          now != null &&
+          !now.request &&
+          now.room == chat.room &&
+          now.nick == chat.nick &&
+          now.encryption == chat.encryption;
+    }
+
+    try {
+      await _run(() async {
+        if (!current()) return;
+        final picked = await FilePicker.pickFiles();
+        final path = picked?.files.singleOrNull?.path;
+        if (path == null || !mounted || !current()) return;
+        final upload = await prepareXmppUpload(path);
+        try {
+          if (!mounted || !current()) return;
+          if (upload.needsConsent) {
+            final go = await showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: Text(l10n.xmppMetadataTitle),
+                content: Text(l10n.xmppMetadataBody),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(l10n.actionCancel),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(l10n.xmppSendAnyway),
+                  ),
+                ],
+              ),
+            );
+            if (go != true || !current()) return;
+          }
+          if (!current()) return;
+          await client.sendFile(
+            jid,
+            upload.file,
+            contentType: xmppContentType(upload.file.path),
+          );
+        } finally {
+          await upload.discard();
+        }
+      }, reportError: current, safeError: l10n.uiCouldNotSendAttachmentValueEFF771(l10n.brokenPartNotice));
+    } finally {
+      if (identical(_attachmentTurn, turn)) _attachmentTurn = null;
+    }
   }
 
   Future<void> _actions(XmppChatMessage message, XmppChat chat) async {
@@ -672,7 +711,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
                           hintText: l10n.xmppMessageHint,
                           isDense: true,
                         ),
-                        onSubmitted: (_) => _send(),
+                        onSubmitted: _busy ? null : (_) => _send(),
                       ),
                     ),
                     IconButton(

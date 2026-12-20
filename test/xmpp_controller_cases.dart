@@ -1,5 +1,54 @@
 part of 'messenger_controller_test.dart';
 
+class _XmppTestHeaders implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _XmppTestResponse extends Stream<List<int>> implements HttpClientResponse {
+  @override
+  int get statusCode => 200;
+  @override
+  StreamSubscription<List<int>> listen(void Function(List<int>)? onData,
+          {Function? onError, void Function()? onDone, bool? cancelOnError}) =>
+      Stream<List<int>>.empty().listen(onData, onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _XmppTestRequest implements HttpClientRequest {
+  @override
+  final HttpHeaders headers = _XmppTestHeaders();
+  @override
+  set followRedirects(bool value) {}
+  @override
+  set contentLength(int value) {}
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async { await stream.drain<void>(); }
+  @override
+  Future<HttpClientResponse> close() async => _XmppTestResponse();
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _XmppTestHttpClient implements HttpClient {
+  @override
+  set connectionTimeout(Duration? value) {}
+  @override
+  Future<HttpClientRequest> putUrl(Uri url) async => _XmppTestRequest();
+  @override
+  void close({bool force = false}) {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _XmppTestHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => _XmppTestHttpClient();
+}
+
 /// The XMPP carrier (M51) inside the controller.
 void _xmppControllerTests() {
   group('XMPP carrier', () {
@@ -532,6 +581,104 @@ void _xmppControllerTests() {
       expect(find.text('private for Bob'), findsNothing);
       await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'for Carol');
       expect(find.text('for Carol'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(alice.disableXmppChats);
+      await tester.pump(const Duration(seconds: 1));
+    });
+    testWidgets('a held XMPP picker cannot send to a replacement chat', (tester) async {
+      final server = FakeXmppServer()..addAccount('alice', 'pa')..addAccount('bob', 'pb')..addAccount('carol', 'pc');
+      late MessengerController alice;
+      await tester.runAsync(() async {
+        alice = await person(server, _FakeRelayClient(), 'Alice');
+        await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
+        for (var i = 0; i < 200 && !(alice.xmppChatClient?.canSendFiles ?? false); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        alice.xmppChatClient!.startChat('bob@xmpp.test');
+        alice.xmppChatClient!.startChat('carol@xmpp.test');
+      });
+      expect(alice.xmppChatClient!.canSendFiles, isTrue);
+      final pending = Completer<Object?>();
+      const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (_) => pending.future);
+      addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+      final chat = ValueNotifier<String>('bob@xmpp.test');
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: ValueListenableBuilder<String>(valueListenable: chat,
+          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+      ));
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      expect(tester.widget<IconButton>(find.byKey(const ValueKey('xmpp-send'))).onPressed, isNull);
+      chat.value = 'carol@xmpp.test';
+      await tester.pump();
+      pending.complete([{'name': 'example.txt', 'path': '/tmp/nonexistent-xmpp-picker-example.txt', 'size': 1}]);
+      for (var i = 0; i < 50 && find.byType(SnackBar).evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(server.uploads, isEmpty);
+      expect(find.byType(SnackBar), findsNothing);
+      final directory = Directory.systemTemp.createTempSync('xmpp-picker-test-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/example.txt');
+      file.writeAsStringSync('synthetic');
+      final oldHttp = HttpOverrides.current;
+      HttpOverrides.global = _XmppTestHttpOverrides();
+      addTearDown(() => HttpOverrides.global = oldHttp);
+      final allowed = Completer<Object?>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (_) => allowed.future);
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      allowed.complete([{'name': 'example.txt', 'path': file.path, 'size': 9}]);
+      for (var i = 0; i < 100 && server.uploads.isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(server.uploads.length, 1);
+      for (var i = 0; i < 100 && tester.widget<IconButton>(find.byKey(const ValueKey('xmpp-send'))).onPressed == null; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(alice.xmppChats.chats['carol@xmpp.test']!.messages.any((m) => m.outgoing && m.fileUrl != null), isTrue);
+      final damaged = File('${directory.path}/damaged.jpg');
+      damaged.writeAsBytesSync([0xff, 0xd8, 0xff, 0xe1]);
+      final consent = Completer<Object?>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (_) => consent.future);
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      consent.complete([{'name': 'damaged.jpg', 'path': damaged.path, 'size': 4}]);
+      for (var i = 0; i < 100 && find.byType(AlertDialog).evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(find.byType(AlertDialog), findsOneWidget);
+      chat.value = 'bob@xmpp.test';
+      await tester.pump();
+      await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.byType(FilledButton)));
+      await tester.pumpAndSettle();
+      expect(server.uploads.length, 1);
+      final next = Completer<Object?>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (_) => next.future);
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      next.complete([{'name': 'example.txt', 'path': '/tmp/nonexistent-xmpp-picker-example.txt', 'size': 1}]);
+      for (var i = 0; i < 50 && find.byType(SnackBar).evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.textContaining('nonexistent-xmpp-picker-example'), findsNothing);
+      final cancelled = Completer<Object?>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (_) => cancelled.future);
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      cancelled.complete(null);
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(find.byKey(const ValueKey('xmpp-send'))).onPressed, isNotNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(alice.disableXmppChats);
       await tester.pump(const Duration(seconds: 1));
