@@ -29,6 +29,7 @@ import 'group_file_service.dart';
 import 'group_message_projection.dart';
 import 'group_membership_history.dart';
 import 'beam_protocol.dart';
+import 'beam_note_picker.dart';
 import 'bitchat/platform_links.dart';
 import 'bitchat/direct.dart';
 import 'bitchat/gateway.dart';
@@ -171,6 +172,7 @@ import 'content_routing.dart';
 import 'group_account_member.dart';
 import 'group_accounts.dart';
 
+part 'beam_note_peer.dart';
 part 'chat_list_index.dart';
 part 'delta_attachments_controller.dart';
 part 'group_accounts_controller.dart';
@@ -620,6 +622,7 @@ class _SiblingNotKnownYet implements Exception {
 class MessengerController extends ChangeNotifier {
   MessengerController({
     required VaultStore vaultStore,
+    this.allowBeamNotes = false,
     required RelayClient relayClient,
     LocalRelayNode? localRelayNode,
     PlatformBridge? platformBridge,
@@ -1243,6 +1246,9 @@ class MessengerController extends ChangeNotifier {
   static const Duration _outboundStallTimeout = Duration(seconds: 60);
   static const Duration _contactPairingRetryDelay = Duration(seconds: 30);
   static const int _outboundSmallFileFastLaneBytes = 8 * 1024 * 1024;
+
+  // Opt in only at startup for a supported build and persistent profile.
+  final bool allowBeamNotes;
 
   bool get isReady => _ready;
   bool get hasIdentity => _snapshot.identity != null;

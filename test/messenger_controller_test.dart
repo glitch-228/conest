@@ -38,6 +38,7 @@ import 'package:conest/src/bitchat/packet.dart';
 import 'package:conest/src/bitchat_carrier.dart';
 import 'package:conest/src/bitchat_chats.dart';
 import 'package:conest/src/build_info.dart';
+import 'package:conest/src/beam_note_picker.dart';
 import 'package:conest/src/crash_catcher.dart';
 import 'package:conest/src/problem_report.dart';
 import 'package:conest/src/problem_report_sources.dart';
@@ -183,6 +184,7 @@ part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
 part 'discord_controller_cases.dart';
 part 'cable_links_controller_cases.dart';
+part 'beam_note_controller_cases.dart';
 part 'group_accounts_controller_cases.dart';
 part 'messenger_controller_shard_01_cases.dart';
 part 'messenger_controller_shard_02_cases.dart';
@@ -1458,6 +1460,7 @@ Future<MessengerController> _createController({
   Future<SignedRelayDefaults?> Function()? signedRelayDefaultsLoader,
   VaultStore? vaultStore,
   bool createIdentity = true,
+  bool allowBeamNotes = false,
   bool enableLongPoll = false,
   LocalRelayNode? localRelayNode,
   Future<Directory> Function()? attachmentRootProvider,
@@ -1494,6 +1497,7 @@ Future<MessengerController> _createController({
   Directory? attachmentBase;
   final controller = MessengerController(
     keepErrorHistory: keepErrorHistory,
+    allowBeamNotes: allowBeamNotes,
     // No real XMPP server is ever contacted from tests.
     xmppNetwork: xmppNetwork ?? _unreachableXmppNetwork,
     // No real Telegram is ever contacted from tests (an empty hub: every

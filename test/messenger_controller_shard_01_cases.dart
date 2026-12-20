@@ -1,6 +1,7 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard01() {
+  _registerBeamNoteControls();
   deltaContentControllerTests();
   _localizationControllerTests();
   _xmppControllerTests();
