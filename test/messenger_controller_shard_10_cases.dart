@@ -5391,6 +5391,124 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final change in ['direct', 'Saved', 'failed replay', 'ordinary timeout',
+          'replacement', 'revoke', 'opt out', 'overlap', 'multi', 'held retry', 'owner', 'cap']) {
+        test('durable cursor waits for page save after $change', () async {
+          final saved = change != 'direct';
+          final vault = _DelayedVaultStore();
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(aliceVault: vault);
+          await idleHistory(alice, phone);
+          final self = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final chat = saved ? 'saved' : bob.identity!.deviceId;
+          final id = saved ? self : chat;
+          network.blockedPairs.addAll([
+            (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!),
+            (phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+          alice.askHistoryForTesting(peer);
+          await _waitForIroh(() => alice.queuedSyncEventsForTesting('history_req', peer).length == 2,
+              reason: 'initial requests not held');
+          await alice.flushPendingChanges();
+          final row = ChatMessage(id: 'page-before-save', conversationId: 'conv',
+            senderDeviceId: saved ? self : chat, recipientDeviceId: self,
+            body: 'first page', outbound: saved, state: DeliveryState.delivered,
+            createdAt: alice.identity!.createdAt.toUtc().subtract(const Duration(minutes: 1)));
+          Future<RelayEnvelope> page() async {
+            final offset = relay.storedEnvelopes.length;
+            final direct = bob.identity!.deviceId;
+            final other = ChatMessage(id: 'second', conversationId: 'conv',
+              senderDeviceId: direct, recipientDeviceId: self, body: 'direct',
+              outbound: false, state: DeliveryState.delivered, createdAt: row.createdAt);
+            Map<String, Object?> event(String key, ChatMessage message) => {
+              'type': 'history_page', 'chat': key, 'messages': [jsonEncode(message.toJson())],
+              'more': true, 'cursor': {'at': message.createdAt.toIso8601String(), 'id': message.id},
+            };
+            await phone.sendAccountSyncBatchForTesting(self, [
+              event(chat, row),
+              if (change == 'multi') event(direct, other),
+            ]);
+            return relay.storedEnvelopes.skip(offset).firstWhere((e) =>
+                e.kind == 'account_sync' && e.senderDeviceId == peer);
+          }
+          final first = await page();
+          final second = change == 'overlap' ? await page() : null;
+          var before = alice.historyAsksForTesting;
+          final started = vault.writeStarted = Completer<void>();
+          final gate = vault.releaseWrite = Completer<void>();
+          final pending = alice.processEnvelopesForTesting([first], failOnProcessingError: true);
+          try {
+            await started.future.timeout(const Duration(seconds: 5));
+            expect(alice.messagesFor(id).where((m) => m.id == row.id), hasLength(1));
+            expect(alice.historyAsksForTesting, before);
+            if (change == 'replacement') {
+              alice.askHistoryForTesting(peer);
+              before += 2;
+            } else if (change == 'held retry') {
+              advance(MessengerController.historyAskTimeout);
+              alice.expireHistoryAsksForTesting(peer);
+              before += 2;
+            } else if (change == 'owner') {
+              await alice.initialize();
+            } else if (change == 'cap') {
+              for (var n = 0; n < 50; n++) {
+                alice.importHistoryPageForTesting(peer, {
+                  'chat': chat, 'messages': List.filled(100, null), 'more': true,
+                  'cursor': {'at': 'invalid'},
+                });
+              }
+              expect(alice.ownSyncStatus().peers.single.asked, 1);
+            } else if (change == 'revoke') {
+              await alice.revokeAccountDevice(peer);
+            } else if (change == 'opt out') {
+              await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off));
+            } else if (second != null) {
+              await alice.processEnvelopesForTesting([second], failOnProcessingError: true);
+              expect(alice.historyAsksForTesting, before + 1);
+            }
+          } finally {
+            if (change == 'failed replay' || change == 'ordinary timeout') {
+              gate.completeError(StateError('simulated failed page write'));
+              await expectLater(pending, throwsStateError);
+            } else {
+              gate.complete();
+              await pending;
+            }
+          }
+          if (change == 'failed replay' || change == 'ordinary timeout') {
+            expect(alice.historyAsksForTesting, before);
+            if (change == 'ordinary timeout') {
+              advance(MessengerController.historyAskTimeout);
+              alice.expireHistoryAsksForTesting(peer);
+              before += 2;
+              expect(alice.historyAsksForTesting, before);
+            }
+            final writing = vault.writeStarted = Completer<void>();
+            final release = vault.releaseWrite = Completer<void>();
+            final replay = alice.processEnvelopesForTesting([first], failOnProcessingError: true);
+            try {
+              await writing.future.timeout(const Duration(seconds: 5));
+              expect(alice.historyAsksForTesting, before);
+            } finally {
+              release.complete();
+              await replay;
+            }
+          }
+          if (const ['replacement', 'revoke', 'opt out', 'held retry', 'owner', 'cap'].contains(change)) {
+            expect(alice.historyAsksForTesting, before);
+          } else {
+            expect(alice.historyAsksForTesting, before + (change == 'multi' ? 2 : 1));
+            if (change == 'multi') {
+              expect(vault._snapshot.conversations.expand((c) => c.messages)
+                  .where((m) => m.id == 'second'), hasLength(1));
+            }
+            expect(vault._snapshot.conversations.expand((c) => c.messages)
+                .where((m) => m.id == row.id), hasLength(1));
+          }
+        });
+      }
+
       test('explicit Saved request preserves a long wait after ordinary timeout', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
         await idleHistory(alice, phone);
