@@ -1984,6 +1984,469 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final scenario in [
+        'recent',
+        'old',
+        'receiver off',
+        'restore',
+        'edit then delete',
+        'same ID',
+        'sender off',
+      ]) {
+        test('paused Saved intent follows edit, $scenario', () async {
+          final vault = _MemoryVaultStore();
+          var stopped = false;
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final device = phone.identity!.deviceId;
+          final target = alice.savedMessagesContact!;
+          final disabled = OwnDeviceSyncPrefs.legacy.withCategory(
+            SyncCategory.saved,
+            SyncAmount.off,
+          );
+          if (scenario == 'receiver off') await outboundPrefs(phone, disabled);
+          if (scenario == 'old') {
+            await alice.setOwnDeviceTouchDays(30);
+            await phone.setOwnDeviceTouchDays(30);
+          }
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          const id = 'same-note';
+          await alice.sendMessage(
+            contact: target,
+            body: 'old note',
+            outgoingMessageId: id,
+          );
+          if (scenario == 'same ID') {
+            await alice.sendMessage(
+              contact: alice.contacts.single,
+              body: 'old note',
+              outgoingMessageId: id,
+            );
+          }
+          if (scenario == 'old') {
+            advance(const Duration(days: 8));
+          }
+          if (scenario == 'sender off') await outboundPrefs(alice, disabled);
+          PendingAckDelivery original(MessengerController c) =>
+              c.pendingAckDeliveriesForTesting.singleWhere(
+                (e) =>
+                    e.targetDeviceId == device &&
+                    (e.payload?.plaintext.contains(
+                          '"type":"sent","chat":"saved"',
+                        ) ??
+                        false),
+              );
+          final before = original(alice);
+          expect(before.attempts, 0);
+          var sender = alice;
+          final saved = sender.savedMessagesContact!;
+          if (scenario == 'recent') {
+            await sender.editMessage(
+              contact: saved,
+              messageId: id,
+              body: 'old note',
+            );
+            expect(
+              original(sender).acknowledgedMessageId,
+              before.acknowledgedMessageId,
+            );
+          }
+          for (final body in ['first edit', 'last edit']) {
+            final previous = original(sender);
+            await sender.editMessage(contact: saved, messageId: id, body: body);
+            final after = original(sender);
+            if (scenario == 'sender off') {
+              expect(after.payload!.plaintext, before.payload!.plaintext);
+              expect(after.acknowledgedMessageId, before.acknowledgedMessageId);
+              return;
+            }
+            expect(after.payload!.createdAt, before.payload!.createdAt);
+            expect(after.lastAttemptedAt, before.lastAttemptedAt);
+            expect(after.attempts, 0);
+            expect(after.payload!.messageId, after.acknowledgedMessageId);
+            expect(
+              after.acknowledgedMessageId,
+              isNot(previous.acknowledgedMessageId),
+            );
+            final queued = sender.queuedSyncEventsForTesting('sent', device);
+            expect(
+              queued.singleWhere((e) => e['chat'] == 'saved')['payload'],
+              body,
+            );
+            if (scenario == 'same ID') {
+              expect(
+                queued.singleWhere(
+                  (e) => e['chat'] == bob.identity!.deviceId,
+                )['payload'],
+                'old note',
+              );
+            }
+          }
+          if (scenario == 'restore') {
+            await alice.flushPendingChanges();
+            alice.dispose();
+            stopped = true;
+            await alice.flushPendingChanges();
+            vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+            sender = await _createController(
+              relayClient: relay,
+              displayName: 'Alice',
+              vaultStore: vault,
+              createIdentity: false,
+              transportRegistryFactory: network.registry,
+            );
+            addTearDown(() async {
+              sender.dispose();
+              await sender.flushPendingChanges();
+            });
+          }
+          expect(phone.messagesFor(device), isEmpty);
+          if (scenario == 'edit then delete') {
+            await sender.deleteMessage(contact: saved, messageId: id);
+            expect(sender.queuedSyncForTesting('sent', device), 0);
+            await sender.sendMessage(contact: saved, body: 'barrier');
+          }
+          final attempted = <String>[];
+          sender.onOwnSyncRetrySendForTesting = (event) {
+            if (event?['type'] == 'sent' && event?['chat'] == 'saved') {
+              attempted.add(event!['payload'] as String);
+            }
+          };
+          await sender.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await sender.retryUnacknowledgedMessagesNow();
+          final expected = scenario == 'edit then delete'
+              ? 'barrier'
+              : 'last edit';
+          expect(attempted, contains(expected));
+          expect(attempted, isNot(contains('old note')));
+          if (scenario != 'receiver off') {
+            await _waitForIroh(() {
+              unawaited(phone.pollNow());
+              unawaited(sender.pollNow());
+              return phone.messagesFor(device).any((m) => m.body == expected);
+            });
+          }
+          await phone.pollNow();
+          expect(
+            phone.messagesFor(device).any((m) => m.body == 'old note'),
+            isFalse,
+          );
+          if (scenario == 'receiver off') {
+            expect(phone.messagesFor(device), isEmpty);
+          }
+        });
+      }
+
+      test('paused Saved edit preserves a full sibling queue', () async {
+        final vault = _MemoryVaultStore();
+        var stopped = false;
+        final (alice, _, phone, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+          aliceStopped: () => stopped,
+        );
+        final device = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(
+          contact: alice.savedMessagesContact!,
+          body: 'seed',
+        );
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await alice.flushPendingChanges();
+        final seed = vault._snapshot.pendingAckDeliveries.singleWhere(
+          (e) =>
+              e.targetDeviceId == device &&
+              (e.payload?.plaintext.contains('"type":"sent"') ?? false),
+        );
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingAckDeliveries: [
+            for (var i = 0; i < 499; i++)
+              PendingAckDelivery(
+                targetDeviceId: device,
+                acknowledgedMessageId: 'prior-$i',
+                conversationId: seed.conversationId,
+                kind: seed.kind,
+                lastAttemptedAt: seed.lastAttemptedAt,
+                attempts: 0,
+                payload: QueuedEnvelopePayload(
+                  kind: 'account_sync',
+                  messageId: 'prior-$i',
+                  conversationId: seed.conversationId,
+                  plaintext: jsonEncode({
+                    'events': [
+                      {'type': 'state', 'id': 'prior-$i', 'chat': 'saved'},
+                    ],
+                  }),
+                  createdAt: seed.payload!.createdAt,
+                ),
+              ),
+          ],
+        );
+        final sender = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: vault,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(() async {
+          sender.dispose();
+          await sender.flushPendingChanges();
+        });
+        final target = sender.savedMessagesContact!;
+        await sender.sendMessage(
+          contact: target,
+          body: 'fresh',
+          outgoingMessageId: 'fresh',
+        );
+        List<PendingAckDelivery> pending() => sender
+            .pendingAckDeliveriesForTesting
+            .where(
+              (e) =>
+                  e.targetDeviceId == device &&
+                  e.kind == PendingAckKind.accountSync,
+            )
+            .toList();
+        final before = pending();
+        expect(before, hasLength(500));
+        await sender.editMessage(
+          contact: target,
+          messageId: 'fresh',
+          body: 'new',
+        );
+        final after = pending();
+        expect(after, hasLength(500));
+        expect(after.take(499), orderedEquals(before.take(499)));
+        expect(
+          sender.queuedSyncEventsForTesting('sent', device).single['payload'],
+          'new',
+        );
+      });
+
+      test('paused Saved edit does not rebind a resumed retry', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair();
+        final target = alice.savedMessagesContact!;
+        final device = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(
+          contact: target,
+          body: 'original',
+          outgoingMessageId: 'pending',
+        );
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        alice.beforeOwnSyncRetryForTesting = (type) async {
+          if (type == 'sent') {
+            if (!entered.isCompleted) entered.complete();
+            await release.future;
+          }
+        };
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await entered.future.timeout(const Duration(seconds: 5));
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.editMessage(
+          contact: target,
+          messageId: 'pending',
+          body: 'late',
+        );
+        expect(
+          alice.queuedSyncEventsForTesting('sent', device).single['payload'],
+          'original',
+        );
+        release.complete();
+      });
+
+      test('paused Saved edit during reset retires prior intent', () async {
+        final bridge = _HeldResetBridge();
+        final (alice, _, phone, _, _, _) = await linkedPair(
+          aliceBridge: bridge,
+        );
+        final target = alice.savedMessagesContact!;
+        final device = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(
+          contact: target,
+          body: 'original',
+          outgoingMessageId: 'pending',
+        );
+        final entered = bridge.started = Completer<void>();
+        final release = bridge.release = Completer<void>();
+        final reset = alice.resetIdentity();
+        try {
+          await entered.future.timeout(const Duration(seconds: 5));
+          expect(alice.identity, isNotNull);
+          await alice.editMessage(
+            contact: target,
+            messageId: 'pending',
+            body: 'late',
+          );
+          expect(
+            alice.queuedSyncEventsForTesting('sent', device).single['payload'],
+            'original',
+          );
+        } finally {
+          release.complete();
+          await reset;
+        }
+      });
+
+      for (final prior in ['queued', 'encrypting', 'overflow', 'accepted']) {
+        test('paused Saved edit rejects a conflicting $prior copy', () async {
+          final (alice, _, phone, _, _, _) = await linkedPair(
+            useRatchet: prior == 'accepted',
+          );
+          final device = phone.identity!.deviceId;
+          final target = alice.savedMessagesContact!;
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          addTearDown(() {
+            if (!release.isCompleted) release.complete();
+          });
+          if (prior == 'overflow') alice.sentTrackingLimitForTesting = 0;
+          if (prior == 'encrypting' || prior == 'overflow') {
+            alice.afterSentEncryptionForTesting = () async {
+              entered.complete();
+              await release.future;
+            };
+          }
+          if (prior == 'queued') {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          }
+          const id = 'same-note';
+          await alice.sendMessage(
+            contact: target,
+            body: 'prior',
+            outgoingMessageId: id,
+          );
+          if (prior == 'encrypting' || prior == 'overflow') {
+            await entered.future.timeout(const Duration(seconds: 5));
+          }
+          if (prior == 'accepted') {
+            await _waitForIroh(
+              () => alice.recentSentForTesting(device).contains(id),
+            );
+          }
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await alice.sendMessage(
+            contact: target,
+            body: 'another',
+            outgoingMessageId: id,
+          );
+          final original = alice.queuedSyncEventsForTesting('sent', device);
+          expect(original.last['payload'], 'another');
+          await alice.editMessage(
+            contact: target,
+            messageId: id,
+            body: 'changed',
+          );
+          expect(alice.queuedSyncEventsForTesting('sent', device), original);
+          release.complete();
+          if (prior == 'overflow') {
+            await _waitForIroh(
+              () => alice.queuedSyncForTesting('sent', device) == 2,
+            );
+            expect(
+              alice.queuedSyncEventsForTesting('sent', device).last['payload'],
+              'prior',
+            );
+            await alice.sendMessage(
+              contact: target,
+              body: 'fresh',
+              outgoingMessageId: 'distinct',
+            );
+            await alice.editMessage(
+              contact: target,
+              messageId: 'distinct',
+              body: 'updated',
+            );
+            expect(
+              alice.queuedSyncEventsForTesting('sent', device).last['payload'],
+              'updated',
+            );
+          }
+        });
+      }
+
+      test(
+        'issued Saved note can restore with pristine metadata after failed saves',
+        () async {
+          final vault = _MemoryVaultStore();
+          var stopped = false;
+          final (alice, _, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+            aliceStopped: () => stopped,
+          );
+          final device = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await alice.sendMessage(
+            contact: alice.savedMessagesContact!,
+            body: 'went out',
+          );
+          await alice.flushPendingChanges();
+          final entry = vault._snapshot.pendingAckDeliveries.singleWhere(
+            (e) =>
+                e.targetDeviceId == device &&
+                (e.payload?.plaintext.contains('"type":"sent"') ?? false),
+          );
+          vault.failSaves = true;
+          try {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          } on FileSystemException {
+            // A failed post-resume save cannot recall a handoff.
+          }
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            return phone.messagesFor(device).any((m) => m.body == 'went out');
+          });
+          expect(alice.queuedSyncForTesting('sent', device), 0);
+          alice.dispose();
+          stopped = true;
+          try {
+            await alice.flushPendingChanges();
+          } on FileSystemException {
+            // Keep the last successfully saved snapshot.
+          }
+          vault.failSaves = false;
+          vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+          final again = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: vault,
+            createIdentity: false,
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(() async {
+            again.dispose();
+            await again.flushPendingChanges();
+          });
+          final restored = again.pendingAckDeliveriesForTesting.singleWhere(
+            (e) => e.acknowledgedMessageId == entry.acknowledgedMessageId,
+          );
+          expect(restored.attempts, 0);
+          expect(restored.lastAttemptedAt.millisecondsSinceEpoch, 0);
+          expect(restored.envelopeJson, isNull);
+          expect(restored.requiresPeerUpdate, isFalse);
+          expect(restored.payload!.plaintext, entry.payload!.plaintext);
+          expect(again.recentSentForTesting(device), isEmpty);
+          final id = again.messagesFor(again.identity!.deviceId).single.id;
+          await again.editMessage(
+            contact: again.savedMessagesContact!,
+            messageId: id,
+            body: 'edited after restore',
+          );
+          final unchanged = again.pendingAckDeliveriesForTesting.singleWhere(
+            (e) => e.acknowledgedMessageId == entry.acknowledgedMessageId,
+          );
+          expect(unchanged.payload!.plaintext, entry.payload!.plaintext);
+        },
+      );
+
       test(
         'outbound opt-out holds persisted notes until an allowed retry',
         () async {

@@ -5172,6 +5172,7 @@ class MessengerController extends ChangeNotifier {
     if (_disposed || _contactApprovalResets != 0) return;
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _pausedSavedIntents = null;
     var initialized = false;
     try {
       final restored = await _vaultStore.load();
@@ -13119,6 +13120,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
     _contactApprovalOwner = null;
+    _pausedSavedIntents = null;
     _notificationActionsBeforeReady.clear();
     if (!_ready) _discardPendingNotificationActions = true;
     _ownAttachmentPreparations.clear();
@@ -13291,6 +13293,7 @@ class MessengerController extends ChangeNotifier {
     }
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _pausedSavedIntents = null;
     _notificationActionsBeforeReady.clear();
     if (!_ready) _discardPendingNotificationActions = true;
     final algorithm = X25519();
@@ -14500,7 +14503,7 @@ class MessengerController extends ChangeNotifier {
           : _replySenderDisplayName(replyTo),
     );
     _upsertMessage(me.deviceId, message);
-    _syncSentMessage(me.deviceId, message);
+    _syncSentMessage(me.deviceId, message, savedText: true);
     await _persist('Saved.');
   }
 
@@ -19039,6 +19042,7 @@ class MessengerController extends ChangeNotifier {
       body: trimmed,
       editedAt: editedAt,
       editClock: clock.encode(),
+      savedOriginal: isSavedMessages(contact.deviceId) ? message : null,
     );
     await _persist('Message edited locally.');
 
@@ -29729,6 +29733,10 @@ class MessengerController extends ChangeNotifier {
   // actually encrypting, by request identity, without displacing a live
   // turn or changing legacy delivery when the tracking limit is full.
   final _encryptingSent = Map<QueuedEnvelopePayload, String>.identity();
+  // Overflow keeps its existing send behavior, but the absence of a
+  // competing note cannot be proved until every untracked turn settles.
+  // Never reset this count while an older encryption can still complete.
+  int _untrackedSentEncryptions = 0;
   @visibleForTesting
   Future<void> Function()? afterSentEncryptionForTesting;
   @visibleForTesting
@@ -29754,7 +29762,10 @@ class MessengerController extends ChangeNotifier {
   // replaces it. Track only live sends, independently of retry pass lifetime.
   final _sendingSync = Set<PendingAckDelivery>.identity();
 
+  Expando<_PausedSavedIntent>? _pausedSavedIntents;
+
   void _invalidateSyncEntry(PendingAckDelivery entry) {
+    _pausedSavedIntents?[entry] = null;
     _activeSyncRetryEntries.remove(entry);
     _sendingSync.remove(entry);
   }
@@ -29767,6 +29778,7 @@ class MessengerController extends ChangeNotifier {
     bool allowPausedRefusal = false,
     bool Function()? historyCurrent,
   }) async {
+    _pausedSavedIntents?[entry] = null;
     // Decode at most once per attempt, even on a many-frame carrier.
     final event = _queuedSyncEvent(entry);
     final type = event?['type'];
@@ -29957,17 +29969,20 @@ class MessengerController extends ChangeNotifier {
         _encryptingSent.length < _maxQueuedSyncEvents &&
         _encryptingSent.length <
             (sentTrackingLimitForTesting ?? _maxQueuedSyncEvents);
+    final overflow = syncSent && !track;
+    if (overflow) _untrackedSentEncryptions++;
     if (track) _encryptingSent[payload] = contact.deviceId;
     final RelayEnvelope envelope;
     try {
       envelope = await _encryptQueuedPayload(contact, payload);
-      if (track) {
+      if (syncSent) {
         final hook = afterSentEncryptionForTesting;
         if (hook != null) await hook();
-        if (!_encryptingSent.containsKey(payload)) return;
+        if (track && !_encryptingSent.containsKey(payload)) return;
       }
     } finally {
       if (track) _encryptingSent.remove(payload);
+      if (overflow) _untrackedSentEncryptions--;
     }
     final entry = PendingAckDelivery(
       targetDeviceId: contact.deviceId,
@@ -30222,6 +30237,7 @@ class MessengerController extends ChangeNotifier {
         final payload = entry.payload;
         if (entry.kind.carriesEnvelope && payload != null) {
           try {
+            if (sync) _pausedSavedIntents?[entry] = null;
             envelope = await _encryptQueuedPayload(contact, payload);
           } catch (_) {
             if (_settingsWithdrawn(entry, settingsEpoch) ||
@@ -40723,6 +40739,7 @@ class MessengerController extends ChangeNotifier {
   /// same chat or message.
   void _syncToOwnDevices(
     Map<String, Object?> event, {
+    ChatMessage? pausedNote,
     String? only,
     bool Function(ContactRecord device)? to,
   }) {
@@ -40829,20 +40846,19 @@ class MessengerController extends ChangeNotifier {
                 event['type'],
               );
         if (dropped) continue;
-        _enqueuePendingAckDelivery(
-          PendingAckDelivery(
-            targetDeviceId: device.deviceId,
-            acknowledgedMessageId: payload.messageId,
-            conversationId: payload.conversationId,
-            kind: PendingAckKind.accountSync,
-            lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(
-              0,
-              isUtc: true,
-            ),
-            attempts: 0,
-            payload: payload,
-          ),
+        final entry = PendingAckDelivery(
+          targetDeviceId: device.deviceId,
+          acknowledgedMessageId: payload.messageId,
+          conversationId: payload.conversationId,
+          kind: PendingAckKind.accountSync,
+          lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          attempts: 0,
+          payload: payload,
         );
+        _enqueuePendingAckDelivery(entry);
+        if (held && !unconfirmed && pausedNote != null) {
+          _trackPausedSaved(entry, pausedNote);
+        }
         continue;
       }
       unawaited(
@@ -40858,9 +40874,15 @@ class MessengerController extends ChangeNotifier {
 
   /// A message this device sent (or saved), a file with it, shows on the
   /// account's other devices too. Groups follow later.
-  void _syncSentMessage(String chatId, ChatMessage message) {
+  void _syncSentMessage(
+    String chatId,
+    ChatMessage message, {
+    bool savedText = false,
+  }) {
     final event = _sentEvent(chatId, message);
-    if (event != null) _syncToOwnDevices(event);
+    if (event != null) {
+      _syncToOwnDevices(event, pausedNote: savedText ? message : null);
+    }
   }
 
   Map<String, Object?>? _sentEvent(String chatId, ChatMessage message) {
@@ -44772,6 +44794,7 @@ class MessengerController extends ChangeNotifier {
     required String body,
     required DateTime editedAt,
     String? editClock,
+    ChatMessage? savedOriginal,
   }) {
     if (messageId.isEmpty) {
       return;
@@ -44804,7 +44827,12 @@ class MessengerController extends ChangeNotifier {
         .toList();
     conversations[conversationIndex] = conversations[conversationIndex]
         .copyWith(messages: updatedMessages);
-    _snapshot = _snapshot.copyWith(conversations: conversations);
+    _snapshot = _snapshot.copyWith(
+      conversations: conversations,
+      pendingAckDeliveries: savedOriginal == null || _pausedSavedIntents == null
+          ? null
+          : _editedSavedIntents(savedOriginal, updatedMessages),
+    );
     _markConversationMutationForBatch();
   }
 
@@ -45523,6 +45551,7 @@ class MessengerController extends ChangeNotifier {
     _portPreference = null;
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _pausedSavedIntents = null;
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();

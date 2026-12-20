@@ -176,6 +176,176 @@ extension OwnDeviceSyncController on MessengerController {
       _historyPageTimers.values.where((id) => id == deviceId).length <
           MessengerController._maxHistoryPageTimersPerDevice;
 
+  // The vault alone cannot prove an intent is unsent. An interrupted
+  // post-handoff write can leave a zero-attempt record on disk.
+  void _trackPausedSaved(PendingAckDelivery entry, ChatMessage row) {
+    final profile = _contactApprovalOwner;
+    if (profile == null ||
+        identity?.connectivity.syncSpeed != SyncSpeed.paused ||
+        row.attachment != null ||
+        row.replyToMessageId != null ||
+        row.linkPreview != null ||
+        row.poll != null ||
+        row.groupFile != null ||
+        row.editedAt != null ||
+        row.deleted ||
+        !row.outbound ||
+        row.senderDeviceId != identity?.deviceId ||
+        row.recipientDeviceId != row.senderDeviceId ||
+        row.id.isEmpty ||
+        row.id.length > 160) {
+      return;
+    }
+    final target = _historyOwner(entry.targetDeviceId);
+    if (target == null ||
+        _contactByDeviceId(entry.targetDeviceId)?.accountId != target.account) {
+      return;
+    }
+    final intents = _pausedSavedIntents ??= Expando<_PausedSavedIntent>();
+    intents[entry] = (
+      profile: profile,
+      target: target,
+      row: WeakReference(row),
+    );
+  }
+
+  /// Replace only the matching, still-paused text in its existing slot.
+  /// The caller publishes this and the new local row in one snapshot.
+  List<PendingAckDelivery>? _editedSavedIntents(
+    ChatMessage original,
+    List<ChatMessage> updated,
+  ) {
+    final proofs = _pausedSavedIntents;
+    final me = identity;
+    if (proofs == null ||
+        _untrackedSentEncryptions != 0 ||
+        me == null ||
+        !conestActive ||
+        me.connectivity.syncSpeed != SyncSpeed.paused ||
+        !_ownSyncAllowsChat('saved') ||
+        original.senderDeviceId != me.deviceId ||
+        original.conversationId != _crypto.conversationIdFor(me.deviceId) ||
+        _snapshot.conversations.any((c) => c.peerDeviceId == 'saved') ||
+        _snapshot.conversations
+                .where((c) => c.peerDeviceId == me.deviceId)
+                .singleOrNull
+                ?.kind !=
+            ConversationKind.direct) {
+      return null;
+    }
+    final row = updated.where((m) => m.id == original.id).singleOrNull;
+    if (row == null) return null;
+    final oldEvent = _sentEvent(me.deviceId, original);
+    final newEvent = _sentEvent(me.deviceId, row);
+    if (oldEvent == null || newEvent == null) return null;
+    final previous = jsonEncode({
+      'events': [oldEvent],
+    });
+    final replacement = jsonEncode({
+      'events': [newEvent],
+    });
+    final pending = _snapshot.pendingAckDeliveries;
+    final slots = <String, int>{};
+    final ambiguous = <String>{};
+    // Skip unrelated plaintext without decoding every pending message.
+    // Reject a competing event even when its old body differs.
+    final noteId = jsonEncode(original.id);
+    bool conflicts(QueuedEnvelopePayload? payload) {
+      if (payload == null) return true;
+      final text = payload.plaintext;
+      if (!text.contains(noteId)) return false;
+      try {
+        final bundle = jsonDecode(text);
+        final events = bundle is Map ? bundle['events'] : null;
+        return events is! List ||
+            events.any(
+              (event) =>
+                  event is! Map ||
+                  (event['type'] == 'sent' &&
+                      event['chat'] == 'saved' &&
+                      event['id'] == original.id),
+            );
+      } on FormatException {
+        return true;
+      }
+    }
+
+    bool sameNote(PendingAckDelivery entry) =>
+        entry.kind == PendingAckKind.accountSync && conflicts(entry.payload);
+    for (var i = 0; i < pending.length; i++) {
+      final entry = pending[i];
+      if (!sameNote(entry)) continue;
+      if (slots.containsKey(entry.targetDeviceId)) {
+        ambiguous.add(entry.targetDeviceId);
+      }
+      slots[entry.targetDeviceId] = i;
+    }
+    if (slots.isEmpty) return null;
+    for (final entry in _sendingSync) {
+      if (sameNote(entry)) ambiguous.add(entry.targetDeviceId);
+    }
+    for (final entry in _encryptingSent.entries) {
+      if (conflicts(entry.key)) ambiguous.add(entry.value);
+    }
+    List<PendingAckDelivery>? changed;
+    for (final slot in slots.entries) {
+      final device = slot.key;
+      final entry = pending[slot.value];
+      final payload = entry.payload;
+      final proof = proofs[entry];
+      if (proof == null ||
+          payload == null ||
+          ambiguous.contains(device) ||
+          !identical(proof.profile, _contactApprovalOwner) ||
+          !identical(proof.row.target, original) ||
+          proof.target != _historyOwner(device) ||
+          _contactByDeviceId(device)?.accountId != me.accountId ||
+          _activeSyncRetryEntries.contains(entry) ||
+          (_recentControls[device]?.any((item) => sameNote(item.$1)) ??
+              false) ||
+          entry.requiresPeerUpdate ||
+          entry.attempts != 0 ||
+          entry.envelopeJson != null ||
+          entry.lastAttemptedAt.microsecondsSinceEpoch != 0 ||
+          payload.kind != 'account_sync' ||
+          payload.plaintext != previous ||
+          payload.messageId != entry.acknowledgedMessageId ||
+          payload.conversationId != entry.conversationId ||
+          payload.conversationId != _crypto.conversationIdFor(device)) {
+        continue;
+      }
+      final nextProof = (
+        profile: proof.profile,
+        target: proof.target,
+        row: WeakReference(row),
+      );
+      if (previous == replacement) {
+        proofs[entry] = nextProof;
+        continue;
+      }
+      final id = _randomId('sync');
+      final fresh = PendingAckDelivery(
+        targetDeviceId: device,
+        acknowledgedMessageId: id,
+        conversationId: entry.conversationId,
+        kind: entry.kind,
+        attempts: 0,
+        lastAttemptedAt: entry.lastAttemptedAt,
+        payload: QueuedEnvelopePayload(
+          kind: payload.kind,
+          messageId: id,
+          conversationId: payload.conversationId,
+          plaintext: replacement,
+          createdAt: payload.createdAt,
+        ),
+      );
+      (changed ??= pending.toList())[slot.value] = fresh;
+      proofs[entry] = null;
+      proofs[fresh] = nextProof;
+    }
+    return changed;
+  }
+
   // Only the author's explicit deletion of the exact current row
   // withdraws an outstanding copy. A bare ID can belong to another chat.
   void _withdrawDeletedCopy(
@@ -634,6 +804,7 @@ extension OwnDeviceSyncController on MessengerController {
   /// each other device is told what this one holds, so what a full queue
   /// dropped is asked for again.
   void _resumeOwnDeviceSync() {
+    _pausedSavedIntents = null;
     final now = _now().toUtc();
     final refreshed = <PendingAckDelivery>[];
     var changed = false;
@@ -724,6 +895,12 @@ class OwnSyncStatus {
   final SyncPermission files;
   final List<({String name, int queued, int asked, int deferred})> peers;
 }
+
+typedef _PausedSavedIntent = ({
+  Object profile,
+  _HistoryOwner target,
+  WeakReference<ChatMessage> row,
+});
 
 typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
 
