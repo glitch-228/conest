@@ -200,6 +200,33 @@ class LinkTable {
     return entry;
   }
 
+  /// An evicted candidate can still prove its original endpoint. An answer
+  /// for one endpoint never proves a newer beacon's port or another link.
+  LinkEntry? confirmProbe(
+    LinkEntry issued,
+    int port, {
+    required bool Function() current,
+  }) {
+    _expire();
+    final now = _now();
+    if (!current()) return null;
+    final row = _at(issued.deviceId, issued.address);
+    if (row != null &&
+        (row.ifIndex != issued.ifIndex ||
+            row.ifName != issued.ifName ||
+            row.relayPort != port)) {
+      return null;
+    }
+    return _confirmAt(
+      now,
+      deviceId: issued.deviceId,
+      ifIndex: issued.ifIndex,
+      ifName: issued.ifName,
+      address: issued.address,
+      relayPort: port,
+    );
+  }
+
   /// An authenticated answer to our probe came from [address]: the entry
   /// is real and pinned. Created if forged beacons pushed it out meanwhile.
   LinkEntry confirm({
@@ -210,7 +237,24 @@ class LinkTable {
     required int relayPort,
   }) {
     _expire();
-    final now = _now();
+    return _confirmAt(
+      _now(),
+      deviceId: deviceId,
+      ifIndex: ifIndex,
+      ifName: ifName,
+      address: address,
+      relayPort: relayPort,
+    );
+  }
+
+  LinkEntry _confirmAt(
+    DateTime now, {
+    required String deviceId,
+    required int ifIndex,
+    required String ifName,
+    required String address,
+    required int relayPort,
+  }) {
     var entry = _at(deviceId, address);
     if (entry == null) {
       // The answer is proof: another device's older claim on this address

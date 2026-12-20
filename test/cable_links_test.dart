@@ -44,7 +44,10 @@ class Rig {
       RawInterface(name: 'enp3s0', index: 7, addresses: ['169.254.10.1']),
     ]);
     links = CableLinks(
-      now: () => now,
+      now: () {
+        beforeClock?.call();
+        return now;
+      },
       interfaceSource: ({required includeLinkLocal}) =>
           heldList?.future ?? interfaces(includeLinkLocal: includeLinkLocal),
       pingSockets: (local) async {
@@ -87,7 +90,10 @@ class Rig {
         probes.add((entry.deviceId, entry.address, probeId));
         return probeAnswer;
       },
-      newProbeId: () => 'probe-${probes.length + 1}',
+      newProbeId: () {
+        beforeId?.call();
+        return 'probe-${probes.length + 1}';
+      },
       onConfirmed: confirmed.add,
       onDropped: dropped.addAll,
       networkChanged: () async {
@@ -115,6 +121,8 @@ class Rig {
   int networkChanges = 0;
   bool probeAnswer = true;
   bool enabled = true;
+  void Function()? beforeId;
+  void Function()? beforeClock;
   final probes = <(String, String, String)>[];
   final confirmed = <LinkEntry>[];
   final dropped = <LinkEntry>[];
@@ -511,6 +519,100 @@ void main() {
     });
   });
 
+  group('cable probe lifetime', () {
+    testWidgets('a reset during ID creation prevents a pending send', (
+      tester,
+    ) async {
+      rig.beforeId = () {
+        rig.beforeId = null;
+        rig.links.reset();
+      };
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.probes, isEmpty);
+      expect(rig.links.probesInFlight, 0);
+      rig.links.dispose();
+    });
+    testWidgets('a reset during reply expiry cannot recreate a route', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      int read = 0;
+      rig.beforeClock = () {
+        if (++read == 3) {
+          rig.beforeClock = null;
+          rig.links.reset();
+        }
+      };
+      expect(rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer'), isFalse);
+      expect(rig.beforeClock, isNull);
+      expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
+      rig.links.dispose();
+    });
+
+    for (final change in [
+      'unplug',
+      'replug',
+      'rename',
+      'port',
+      'contact',
+      'disable',
+    ]) {
+      testWidgets('a late answer after $change cannot confirm a route', (
+        tester,
+      ) async {
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        final id = rig.probes.single.$3;
+        final listed = rig.interfaces.interfaces;
+        switch (change) {
+          case 'unplug':
+          case 'replug':
+            rig.interfaces.interfaces = [];
+            await rig.links.onLinksChanged();
+            if (change == 'replug') {
+              rig.interfaces.interfaces = listed;
+              await rig.links.onLinksChanged();
+              await settle(tester);
+            }
+          case 'rename':
+            rig.interfaces.interfaces = [
+              RawInterface(name: 'usb0', index: 7, addresses: [rig.me.address]),
+            ];
+            await rig.links.onLinksChanged();
+            await settle(tester);
+          case 'port':
+            rig.links.observeBeacon(
+              deviceId: 'dev-peer',
+              address: rig.peer.address,
+              relayPort: 8866,
+              ifIndex: 7,
+            );
+          case 'contact':
+            rig.knownDevices.clear();
+          case 'disable':
+            rig.enabled = false;
+        }
+        expect(rig.links.onProbeReply(id, 'dev-peer'), isFalse);
+        expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
+        expect(rig.confirmed, isEmpty);
+        rig.links.dispose();
+      });
+    }
+    testWidgets('an unchanged interface can recover an evicted candidate', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final id = rig.probes.single.$3;
+      rig.links.table.evict('dev-peer', rig.peer.address);
+      await rig.links.onLinksChanged();
+      expect(rig.links.onProbeReply(id, 'dev-peer'), isTrue);
+      expect(rig.confirmed.single.relayPort, 7667);
+      rig.links.dispose();
+    });
+  });
   group('the probe', () {
     testWidgets('its authenticated answer confirms the entry; a wrong id or '
         'an unknown probe does not', (tester) async {

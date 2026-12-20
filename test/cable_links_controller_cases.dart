@@ -323,6 +323,20 @@ void _cableLinkControllerTests() {
       expect(ports.binary, 1);
     });
 
+    test('a cable probe reply after unplug cannot resurrect a file endpoint', () async {
+      await rig();
+      await alice.cableLinks!.pingNow();
+      await foundBob();
+      final cable = alice.cableLinks!;
+      final id = cable.pendingProbeIdsForTesting.single;
+      cable.notePorts(bobId, {'direct': 7667, 'binary': 1});
+      aliceInterfaces.interfaces = [];
+      await cable.onLinksChanged();
+      expect(cable.onProbeReply(id, bobId), isFalse);
+      expect(cable.candidateRoutes(bobId), isEmpty);
+      expect(alice.peerLanDirectEndpointForTesting(bobId), isNull);
+    });
+
     test('an authenticated answer to the probe confirms the entry, makes it '
         'a route and seeds the LAN-direct endpoint; unplugging removes '
         'both', () async {

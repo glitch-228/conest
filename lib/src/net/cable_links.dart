@@ -111,7 +111,10 @@ class CableLinkEnvironment {
 }
 
 class _PendingProbe {
-  _PendingProbe(this.entry, this.at);
+  _PendingProbe(this.entry, this.at, this.link) : relayPort = entry.relayPort;
+  // A later unauthenticated beacon can edit an unconfirmed entry's port.
+  final int relayPort;
+  final LinkInterface link;
   final LinkEntry entry;
   final DateTime at;
 }
@@ -479,6 +482,11 @@ class CableLinks {
   }
 
   void _probe(LinkEntry entry) {
+    final owner = _lifetime;
+    final link = _links[entry.ifIndex];
+    if (_disposed || !_enabled() || link == null || link.name != entry.ifName) {
+      return;
+    }
     final now = _now();
     _expirePending();
     final key = '${entry.deviceId}|${entry.address}';
@@ -493,25 +501,30 @@ class CableLinks {
       if (!queued && _waiting.length < _maxWaiting) _waiting.add(entry);
       return;
     }
+    final id = _newProbeId();
+    if (!_isKnownDevice(entry.deviceId) ||
+        !_enabled() ||
+        _disposed ||
+        !identical(owner, _lifetime) ||
+        !identical(link, _links[entry.ifIndex])) {
+      return;
+    }
     _probedAt[key] = now;
     if (_probedAt.length > 64) {
       _probedAt.removeWhere((_, at) => now.difference(at) > _probeLife);
     }
-    final id = _newProbeId();
-    _pending[id] = _PendingProbe(entry, now);
+    final pending = _PendingProbe(entry, now, link);
+    _pending[id] = pending;
+    void failed() {
+      if (!identical(_pending[id], pending)) return;
+      _pending.remove(id);
+      _drainWaiting();
+    }
+
     unawaited(
-      _sendProbe(entry, id).then(
-        (sent) {
-          if (!sent) {
-            _pending.remove(id);
-            _drainWaiting();
-          }
-        },
-        onError: (Object _) {
-          _pending.remove(id);
-          _drainWaiting();
-        },
-      ),
+      _sendProbe(entry, id).then((sent) {
+        if (!sent) failed();
+      }, onError: (Object _) => failed()),
     );
   }
 
@@ -542,15 +555,20 @@ class CableLinks {
     _expirePending();
     final pending = _pending[probeId];
     if (pending == null || pending.entry.deviceId != deviceId) return false;
+    final owner = _lifetime;
     _pending.remove(probeId);
     _drainWaiting();
-    final entry = table.confirm(
-      deviceId: deviceId,
-      ifIndex: pending.entry.ifIndex,
-      ifName: pending.entry.ifName,
-      address: pending.entry.address,
-      relayPort: pending.entry.relayPort,
+    final entry = table.confirmProbe(
+      pending.entry,
+      pending.relayPort,
+      current: () =>
+          _isKnownDevice(deviceId) &&
+          _enabled() &&
+          !_disposed &&
+          identical(owner, _lifetime) &&
+          identical(_links[pending.link.index], pending.link),
     );
+    if (entry == null) return false;
     onConfirmed?.call(entry);
     revision.value++;
     return true;
