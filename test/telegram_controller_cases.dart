@@ -807,6 +807,104 @@ void _telegramControllerTests() {
       },
     );
 
+    testWidgets('Telegram ordinary reaction keeps its count and menu', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester);
+      engine.emit({
+        '@type': 'updateMessageInteractionInfo',
+        'chat_id': 10,
+        'message_id': 100,
+        'interaction_info': {
+          'reactions': [
+            {
+              'type': {'@type': 'reactionTypeEmoji', 'emoji': '👍'},
+              'total_count': 2,
+            },
+          ],
+        },
+      });
+      await tester.pumpAndSettle();
+      final reaction = find.text('👍 2');
+      expect(reaction, findsOneWidget);
+      await tester.longPress(reaction);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('telegram-react-👍')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final rtl in [false, true]) {
+      testWidgets('Telegram canary narrow reactions rtl=$rtl', (tester) async {
+        tester.view.physicalSize = const Size(320, 844);
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+        tester.platformDispatcher.localesTestValue = [
+          Locale(rtl ? 'ar' : 'en'),
+        ];
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+        const icons = [
+          '👍',
+          '❤',
+          '😂',
+          '😮',
+          '😢',
+          '🎉',
+          '🔥',
+          '👏',
+          '🏆',
+          '👋',
+          '❤️‍🔥',
+          '😊',
+          '🥳',
+          '💯',
+          '🚀',
+          '🥰',
+        ];
+        final (_, engine) = await openFixture(
+          tester,
+          canary: true,
+          rows: [
+            {
+              ...FakeTdEngine.message(id: 100, chatId: 10, text: 'example'),
+              'edit_date': 1790000050,
+              'interaction_info': {
+                'reactions': [
+                  for (final icon in icons)
+                    {
+                      'type': {'@type': 'reactionTypeEmoji', 'emoji': icon},
+                      'total_count': 1234,
+                    },
+                ],
+              },
+            },
+          ],
+        );
+        final bubble = find.byKey(const ValueKey('telegram-message-100'));
+        expect(
+          Directionality.of(tester.element(bubble)),
+          rtl ? TextDirection.rtl : TextDirection.ltr,
+        );
+        expect(tester.takeException(), isNull);
+        final data = tester
+            .widgetList<Text>(
+              find.descendant(of: bubble, matching: find.byType(Text)),
+            )
+            .map((text) => text.data)
+            .join(' ')
+            .replaceAll('\u00a0', ' ');
+        for (final icon in icons) {
+          expect(data, contains('$icon 1234'));
+        }
+        final l10n = AppLocalizations.of(tester.element(bubble));
+        expect(data, contains(l10n.xmppEdited));
+        expect(tester.getRect(bubble).width, lessThanOrEqualTo(320));
+        expect(engine.count('getChatHistory'), 1);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     Future<_HeldChatEngine> openDownload(
       WidgetTester tester, {
       required bool canary,

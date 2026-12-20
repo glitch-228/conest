@@ -941,6 +941,37 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final quoted = replyId == null
           ? null
           : client.visibleMessage(widget.chatId, replyId);
+      final wrapReactions =
+          widget.canaryFeatures && message.reactions.isNotEmpty;
+      // Keep each reaction and count together while wrapping between pairs.
+      final separator = wrapReactions ? '\u00a0' : ' ';
+      final metadata = <Widget>[
+        if (message.reactions.isNotEmpty)
+          Text(
+            message.reactions.entries
+                .map((e) => '${e.key}$separator${e.value}')
+                .join('  '),
+          ),
+        if (message.editedAt != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 6),
+            child: Text(l10n.xmppEdited, style: theme.textTheme.labelSmall),
+          ),
+        if (message.sendState == TgSendState.sending)
+          const Padding(
+            padding: EdgeInsets.only(left: 6),
+            child: Icon(Icons.schedule, size: 12),
+          ),
+        if (message.sendState == TgSendState.failed)
+          Padding(
+            padding: const EdgeInsets.only(left: 6),
+            child: Icon(
+              Icons.error_outline,
+              size: 14,
+              color: theme.colorScheme.error,
+            ),
+          ),
+      ];
       return Align(
         key: widget.canaryFeatures && index == 0 ? _newestKey : null,
         alignment: mine
@@ -984,39 +1015,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     ),
                   ),
                 _content(message, theme),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (message.reactions.isNotEmpty)
-                      Text(
-                        message.reactions.entries
-                            .map((e) => '${e.key} ${e.value}')
-                            .join('  '),
-                      ),
-                    if (message.editedAt != null)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 6),
-                        child: Text(
-                          l10n.xmppEdited,
-                          style: theme.textTheme.labelSmall,
-                        ),
-                      ),
-                    if (message.sendState == TgSendState.sending)
-                      const Padding(
-                        padding: EdgeInsets.only(left: 6),
-                        child: Icon(Icons.schedule, size: 12),
-                      ),
-                    if (message.sendState == TgSendState.failed)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 6),
-                        child: Icon(
-                          Icons.error_outline,
-                          size: 14,
-                          color: theme.colorScheme.error,
-                        ),
-                      ),
-                  ],
-                ),
+                if (wrapReactions)
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: metadata,
+                  )
+                else
+                  Row(mainAxisSize: MainAxisSize.min, children: metadata),
               ],
             ),
           ),
