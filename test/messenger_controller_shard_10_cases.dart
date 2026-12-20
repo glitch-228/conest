@@ -3166,8 +3166,72 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final enabled in [SyncCategory.messages, SyncCategory.saved]) {
+        test(
+          'queued metadata resumes mixed events with ${enabled.name}',
+          () async {
+            final (alice, bob, phone, _, _, _) = await linkedPair();
+            final device = phone.identity!.deviceId;
+            final direct = bob.identity!.deviceId;
+            final ids = enabled == SyncCategory.saved
+                ? [direct, 'saved']
+                : [alice.identity!.deviceId, direct];
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            final events = [
+              {
+                'type': 'digest',
+                'chats': {
+                  for (final id in ids) id: [1, '0123456789abcdef'],
+                },
+              },
+              {
+                'type': 'history_req',
+                'chats': [
+                  for (final id in ids.reversed) {'chat': id},
+                ],
+              },
+            ];
+            for (final event in events) {
+              alice.queueOwnSyncForTesting(device, event);
+            }
+            final off = OwnDeviceSyncPrefs.forMode(
+              OwnDeviceSyncMode.independent,
+            );
+            await outboundPrefs(alice, off);
+            final attempted = <String>[];
+            alice.onOwnSyncRetrySendForTesting = (event) {
+              attempted.add(jsonEncode(event));
+            };
+            final done = Completer<void>();
+            alice.onOwnSyncRetryPassDoneForTesting = () {
+              if (!done.isCompleted) done.complete();
+            };
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+            await done.future.timeout(const Duration(seconds: 10));
+            alice.onOwnSyncRetryPassDoneForTesting = null;
+            await alice.retryPendingAckDeliveriesForTesting();
+            for (final event in events) {
+              expect(attempted, isNot(contains(jsonEncode(event))));
+              expect(
+                alice.queuedSyncEventsForTesting(
+                  event['type'] as String,
+                  device,
+                ),
+                [event],
+              );
+            }
+            await outboundPrefs(
+              alice,
+              off.withCategory(enabled, SyncAmount.all),
+            );
+            await alice.retryPendingAckDeliveriesForTesting();
+            expect(attempted, containsAll(events.map(jsonEncode)));
+          },
+        );
+      }
+
       test(
-        'queued metadata excludes groups mixed legacy and malformed requests',
+        'queued metadata excludes group, legacy and malformed requests',
         () async {
           final (alice, bob, phone, _, _, advance) = await linkedPair();
           final device = phone.identity!.deviceId;
@@ -3193,11 +3257,16 @@ void registerMessengerControllerShard10() {
                 },
               },
             ],
+            [
+              {'chat': direct},
+              {'chat': 'saved'},
+            ],
           ];
           final allowed = [
             [
               {'chat': direct},
               {'chat': 'saved'},
+              {'chat': 'group:example'},
             ],
             [
               {'chat': 'group:example'},
@@ -3369,7 +3438,15 @@ void registerMessengerControllerShard10() {
               {'chat': bob.identity!.deviceId},
             ],
           };
+          final mixed = {
+            'type': 'history_req',
+            'chats': [
+              {'chat': bob.identity!.deviceId},
+              {'chat': 'saved'},
+            ],
+          };
           alice.queueOwnSyncForTesting(device, request);
+          alice.queueOwnSyncForTesting(device, mixed);
           alice.sendSyncStatusForTesting(device);
           final targets = <String>{};
           await _waitForIroh(() {
@@ -3377,18 +3454,16 @@ void registerMessengerControllerShard10() {
               final payload = entry.payload;
               if (entry.targetDeviceId != device || payload == null) continue;
               if (payload.plaintext.contains(jsonEncode(request)) ||
+                  payload.plaintext.contains(jsonEncode(mixed)) ||
                   payload.plaintext.contains(jsonEncode(digest))) {
                 targets.add(carrierSendId(device, payload.messageId));
               }
             }
-            return targets.length == 2 && channel.waiting.containsAll(targets);
+            return targets.length == 3 && channel.waiting.containsAll(targets);
           });
           await outboundPrefs(
             alice,
-            OwnDeviceSyncPrefs.legacy.withCategory(
-              SyncCategory.messages,
-              SyncAmount.off,
-            ),
+            OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
           );
           channel.release.complete();
           await _waitForIroh(
@@ -3403,6 +3478,7 @@ void registerMessengerControllerShard10() {
           expect(alice.queuedSyncEventsForTesting('digest', device), [digest]);
           expect(alice.queuedSyncEventsForTesting('history_req', device), [
             request,
+            mixed,
           ]);
         },
       );

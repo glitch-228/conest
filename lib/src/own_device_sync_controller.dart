@@ -458,8 +458,8 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
-  // A metadata envelope is indivisible. Hold only a recognized single
-  // category. Mixed, group and legacy requests keep their existing behavior.
+  // A metadata envelope is indivisible. Hold it only when every recognized
+  // category is off. Group and legacy requests keep their existing behavior.
   // This is a refusal check only: ID shape never grants access.
   static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
   static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
@@ -470,16 +470,20 @@ extension OwnDeviceSyncController on MessengerController {
     final owner = identity?.deviceId;
     if (owner == null || event.length != 2) return null;
     final chats = event['chats'];
-    SyncCategory? category;
+    var hasSaved = false;
+    var hasDirect = false;
     bool admit(Object? id) {
       if (id is! String || id.length > 170) return false;
       final saved = id == 'saved' || id == owner;
       if (!saved && (id.length != 24 || !_directHistoryId.hasMatch(id))) {
         return false;
       }
-      final next = saved ? SyncCategory.saved : SyncCategory.messages;
-      category ??= next;
-      return category == next;
+      if (saved) {
+        hasSaved = true;
+      } else {
+        hasDirect = true;
+      }
+      return true;
     }
 
     if (type == 'digest') {
@@ -519,16 +523,19 @@ extension OwnDeviceSyncController on MessengerController {
         }
       }
     }
-    final choice = category!;
     final profile = _contactApprovalOwner;
     return () {
       final current = identity;
-      return !_disposed &&
-          profile != null &&
-          identical(profile, _contactApprovalOwner) &&
-          current != null &&
-          current.deviceId == owner &&
-          current.connectivity.ownDeviceSync.allows(choice);
+      if (_disposed ||
+          profile == null ||
+          !identical(profile, _contactApprovalOwner) ||
+          current == null ||
+          current.deviceId != owner) {
+        return false;
+      }
+      final prefs = current.connectivity.ownDeviceSync;
+      return (hasDirect && prefs.allows(SyncCategory.messages)) ||
+          (hasSaved && prefs.allows(SyncCategory.saved));
     };
   }
 
