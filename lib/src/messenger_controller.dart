@@ -5861,6 +5861,7 @@ class MessengerController extends ChangeNotifier {
   /// The running Nostr connection, for relay status in settings.
   NostrCarrierChannel? get nostrChannel => _nostrChannel;
   NostrCarrierChannel? _nostrChannel;
+  Object _nostrSettingsTurn = Object();
   NostrRouteDiagnostics? _nostrRouteDiagnostics;
   ReceiptDiagnostics? _receiptDiagnostics;
 
@@ -5993,6 +5994,7 @@ class MessengerController extends ChangeNotifier {
           relays: parsed,
           since: _now().millisecondsSinceEpoch ~/ 1000,
         );
+    _nostrSettingsTurn = Object();
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts, 'nostr': config.toJson()},
     );
@@ -6003,7 +6005,16 @@ class MessengerController extends ChangeNotifier {
   /// Stops the Nostr carrier and forgets its key; contacts are told to stop
   /// using it.
   Future<void> disableNostrCarrier() async {
-    await unregisterCarrierTransport(TransportKind.nostr);
+    final turn = _nostrSettingsTurn = Object();
+    final owner = _contactApprovalGeneration;
+    final registration = Object();
+    await _unregisterCarrierTransport(TransportKind.nostr, registration);
+    if (_disposed || _contactApprovalResets != 0 ||
+        !identical(owner, _contactApprovalGeneration) ||
+        !identical(turn, _nostrSettingsTurn) ||
+        !identical(registration, _carrierRegistrationTurns[TransportKind.nostr])) {
+      return;
+    }
     _nostrChannel = null;
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts}..remove('nostr'),
@@ -9627,8 +9638,10 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// Removes the carrier of [kind]; contacts are told to stop using it.
-  Future<void> unregisterCarrierTransport(TransportKind kind) async {
-    final turn = Object();
+  Future<void> unregisterCarrierTransport(TransportKind kind) =>
+      _unregisterCarrierTransport(kind, Object());
+
+  Future<void> _unregisterCarrierTransport(TransportKind kind, Object turn) async {
     final owner = _contactApprovalGeneration;
     _carrierRegistrationTurns[kind] = turn;
     bool current() => !_disposed && _contactApprovalResets == 0 &&

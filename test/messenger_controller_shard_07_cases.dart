@@ -1951,6 +1951,76 @@ void registerMessengerControllerShard07() {
   });
 
   group('Nostr carrier', () {
+    test('a reentrant registration prevents the old Nostr disable cleanup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      Future<void>? registering;
+      channel.onFirstStop = () {
+        registering = controller.registerCarrierTransport(carrier, advertise: false);
+      };
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      channel.firstStop.complete();
+      await disabling;
+      await registering;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://first.test']);
+    });
+    test('a rejected Nostr setup does not cancel an in-flight disable', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      await expectLater(controller.enableNostrCarrier(relays: []), throwsArgumentError);
+      channel.firstStop.complete();
+      await disabling;
+      expect(controller.nostrCarrierConfig, isNull);
+      expect(controller.nostrChannel, isNull);
+    });
+    test('a held disable does not erase a newer Nostr setup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      relays.relay('wss://second.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      await controller.enableNostrCarrier(relays: ['wss://second.test']);
+      channel.firstStop.complete();
+      await disabling;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://second.test']);
+      expect(controller.nostrChannel, isNotNull);
+    });
     Future<void> settle(List<MessengerController> controllers) async {
       for (var round = 0; round < 6; round++) {
         for (final controller in controllers) {
