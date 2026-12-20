@@ -496,13 +496,14 @@ class PlatformBridge {
   }
 
   Future<bool> setVoiceCallSpeakerphoneEnabled(bool enabled) async {
-    if (!_supportsAndroidSystemCalls) return false;
+    if (!runsOnAndroid) return false;
     try {
-      return await _channel.invokeMethod<bool>(
-            'setVoiceCallSpeakerphoneEnabled',
-            {'enabled': enabled},
-          ) ??
-          false;
+      // Android echoes the requested setting, including false on success.
+      final applied = await _channel.invokeMethod<bool>(
+        'setVoiceCallSpeakerphoneEnabled',
+        {'enabled': enabled},
+      );
+      return applied == enabled;
     } on MissingPluginException {
       return false;
     }
