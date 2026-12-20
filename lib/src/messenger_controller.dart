@@ -1733,8 +1733,20 @@ class MessengerController extends ChangeNotifier {
       return (_groupCallService, room, room.admission);
     }
     final call = _voiceCallService?.active;
-    if (call == null || call.state != VoiceCallState.connected) return null;
-    return (_voiceCallService, call.callId, call.peerDeviceId, call.startedAt);
+    if (call == null) return null;
+    final owner = (
+      _voiceCallService,
+      call.callId,
+      call.peerDeviceId,
+      call.outgoing,
+      call.startedAt,
+    );
+    if (call.state == VoiceCallState.connected ||
+        (call.state == VoiceCallState.reconnecting &&
+            owner == _recoveringCallAudio)) {
+      return owner;
+    }
+    return null;
   }
 
   // Settings → Voice (voice_settings_controller.dart).
@@ -1759,7 +1771,12 @@ class MessengerController extends ChangeNotifier {
           if (group) {
             await _groupCallService!.reopenMedia();
           } else {
-            await _voiceCallService!.reopenMedia();
+            await _voiceCallService!.reopenMedia(
+              stillRecovering: current,
+              pushToTalkMuted: () =>
+                  voiceSettings.inputMode == VoiceInputMode.pushToTalk &&
+                  !_pushToTalkHeld,
+            );
           }
           if (!current()) return;
           appendDebugLog('Call audio moved to the current device.');
@@ -1863,9 +1880,12 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _sendVoiceCallAudioFrame(Uint8List frame) async {
-    final session = _voiceCallService?.active;
+    final service = _voiceCallService;
+    final session = service?.active;
     final me = identity;
     if (_disposed ||
+        service == null ||
+        service.recoveryMutePending ||
         session == null ||
         me == null ||
         (session.state != VoiceCallState.connected &&
@@ -1945,7 +1965,20 @@ class MessengerController extends ChangeNotifier {
           packetLength(encrypted.cipherText.length),
           encrypted.mac.bytes,
         );
-      if (packet.length > 1200) return;
+      final active = service.active;
+      if (packet.length > 1200 ||
+          _disposed ||
+          !identical(service, _voiceCallService) ||
+          service.recoveryMutePending ||
+          active == null ||
+          active.callId != session.callId ||
+          active.peerDeviceId != session.peerDeviceId ||
+          active.startedAt != session.startedAt ||
+          active.outgoing != session.outgoing ||
+          (active.state != VoiceCallState.connected &&
+              active.state != VoiceCallState.reconnecting)) {
+        return;
+      }
       await adapter.sendCallDatagram(
         peer: _transportPeerForContact(
           contact,

@@ -813,16 +813,19 @@ void registerMessengerControllerShard03() {
   });
 
   group('a call whose audio device stops', () {
-    Future<(MessengerController, _VoiceRecordingBridge)> connectedCall() async {
+    Future<(MessengerController, _VoiceRecordingBridge)> connectedCall({
+      _VoiceRecordingBridge? audio,
+      _InProcessIrohNetwork? mesh,
+    }) async {
       final waits = MessengerController.callAudioRetryWaits;
       MessengerController.callAudioRetryWaits = const [
         Duration(milliseconds: 10),
         Duration(milliseconds: 10),
       ];
       addTearDown(() => MessengerController.callAudioRetryWaits = waits);
-      final network = _InProcessIrohNetwork();
+      final network = mesh ?? _InProcessIrohNetwork();
       final relay = _FakeRelayClient();
-      final bridge = _VoiceRecordingBridge();
+      final bridge = audio ?? _VoiceRecordingBridge();
       final alice = await _createController(
         relayClient: relay,
         displayName: 'Alice',
@@ -880,9 +883,12 @@ void registerMessengerControllerShard03() {
         bridge.frames.addError(StateError('Same outage repeated.'));
         await Future<void>.delayed(Duration.zero);
         expect(retries, hasLength(2));
+        await service.reconnecting(callId: next.callId);
         retries.last();
         await Future<void>.delayed(Duration.zero);
         expect(bridge.opens, opened + 1);
+        expect(service.active!.state, VoiceCallState.reconnecting);
+        service.noteMediaReceived(next.callId);
         expect(service.active!.callId, next.callId);
         expect(service.active!.state, VoiceCallState.connected);
       }, zoneSpecification: ZoneSpecification(
@@ -894,6 +900,30 @@ void registerMessengerControllerShard03() {
           return parent.createTimer(zone, Duration.zero, () {});
         },
       ));
+    });
+
+    test('a recovered call restores push to talk before sending frames', () async {
+      final network = _InProcessIrohNetwork();
+      final media = _RecoveringVoiceBridge();
+      final (alice, _) = await connectedCall(audio: media, mesh: network);
+      await alice.updateVoiceSettings(
+        alice.voiceSettings.copyWith(inputMode: VoiceInputMode.pushToTalk),
+      );
+      expect(media.mutes.last, isTrue);
+      media.mutes.clear();
+      final packets = <IrohBridgeDatagram>[];
+      for (final endpoint in network.bridges.values) {
+        final watch = endpoint.datagrams.listen(packets.add);
+        addTearDown(watch.cancel);
+      }
+      media.frames.addError(StateError('Device changed'));
+      await _waitForIroh(() => alice.exportErrorHistory().contains('Call audio moved'));
+      expect(media.mutes, [true]);
+      expect(packets, isEmpty);
+      await alice.setPushToTalkHeld(true);
+      media.frames.add(Uint8List(20));
+      await _waitForIroh(() => packets.isNotEmpty);
+      expect(packets, hasLength(1));
     });
 
     test('moves to the current device and keeps going', () async {
@@ -919,4 +949,22 @@ void registerMessengerControllerShard03() {
       expect(alice.exportErrorHistory(), contains('Call audio did not reopen'));
     });
   });
+}
+
+class _RecoveringVoiceBridge extends _VoiceRecordingBridge {
+  @override
+  Future<bool> openVoiceCallMedia({
+    required String peerDeviceId,
+    required bool outgoing,
+  }) async {
+    final opened = await super.openVoiceCallMedia(
+      peerDeviceId: peerDeviceId,
+      outgoing: outgoing,
+    );
+    if (opens > 1) {
+      frames.add(Uint8List(20));
+      await Future<void>.delayed(Duration.zero);
+    }
+    return opened;
+  }
 }
