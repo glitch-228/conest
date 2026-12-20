@@ -66,10 +66,12 @@ void _xmppControllerTests() {
       FakeXmppServer server,
       _FakeRelayClient relay,
       String name,
+      {PlatformBridge? platformBridge}
     ) async {
       final controller = await _createController(
         relayClient: relay,
         displayName: name,
+        platformBridge: platformBridge,
         xmppNetwork: XmppNetwork(
           connector: server.connect,
           webSocketConnector: server.connectWebSocket,
@@ -587,9 +589,10 @@ void _xmppControllerTests() {
     });
     testWidgets('a held XMPP picker cannot send to a replacement chat', (tester) async {
       final server = FakeXmppServer()..addAccount('alice', 'pa')..addAccount('bob', 'pb')..addAccount('carol', 'pc');
+      final bridge = _RecordingPlatformBridge();
       late MessengerController alice;
       await tester.runAsync(() async {
-        alice = await person(server, _FakeRelayClient(), 'Alice');
+        alice = await person(server, _FakeRelayClient(), 'Alice', platformBridge: bridge);
         await alice.enableXmppChats(jid: 'alice@xmpp.test', password: 'pa');
         for (var i = 0; i < 200 && !(alice.xmppChatClient?.canSendFiles ?? false); i++) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -644,6 +647,19 @@ void _xmppControllerTests() {
         await tester.pump(const Duration(milliseconds: 20));
       }
       expect(alice.xmppChats.chats['carol@xmpp.test']!.messages.any((m) => m.outgoing && m.fileUrl != null), isTrue);
+      final chip = tester.widget<ActionChip>(find.byType(ActionChip).first);
+      chip.onPressed!();
+      expect(bridge.opened.length, 1);
+      chat.value = 'bob@xmpp.test';
+      await tester.pump();
+      chip.onPressed!();
+      expect(bridge.opened.length, 1);
+      chat.value = 'carol@xmpp.test';
+      await tester.pump();
+      final fileMessage = alice.xmppChats.chats['carol@xmpp.test']!.messages.firstWhere((m) => m.fileUrl != null);
+      await tester.runAsync(() => alice.xmppChatClient!.retract('carol@xmpp.test', fileMessage.id));
+      chip.onPressed!();
+      expect(bridge.opened.length, 1);
       final damaged = File('${directory.path}/damaged.jpg');
       damaged.writeAsBytesSync([0xff, 0xd8, 0xff, 0xe1]);
       final consent = Completer<Object?>();

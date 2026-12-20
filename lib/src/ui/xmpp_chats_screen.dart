@@ -736,6 +736,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   ) {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
+    final token = _viewToken;
     final outgoing = message.outgoing;
     final state = switch (message.state) {
       XmppMessageState.sending => Icons.schedule,
@@ -806,9 +807,22 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  onPressed: () => widget.controller.openExternalUrl(
-                    Uri.parse(message.fileUrl!),
-                  ),
+                  onPressed: () {
+                    if (!context.mounted || !_currentComposer(token)) return;
+                    final lifecycle = WidgetsBinding.instance.lifecycleState;
+                    final currentChat = widget.controller.xmppChats.chats[widget.jid];
+                    final currentMessage = currentChat?.messages.where((m) => m.id == message.id).firstOrNull;
+                    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+                        !allContainingRoutesCurrent(context) || !TickerMode.valuesOf(context).enabled ||
+                        currentChat == null || !identical(currentChat.incarnation, chat.incarnation) ||
+                        currentMessage == null || currentMessage.retracted ||
+                        currentMessage.security == XmppSecurity.unreadable ||
+                        !identical(currentMessage.revision, message.revision) ||
+                        currentMessage.fileUrl != message.fileUrl) {
+                      return;
+                    }
+                    widget.controller.openExternalUrl(Uri.parse(message.fileUrl!));
+                  },
                 )
               else
                 LinkedText(
