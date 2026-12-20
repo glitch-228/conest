@@ -436,6 +436,28 @@ void main() {
       });
     }
 
+    test('invalid edit date cannot change a cached Telegram row', () async {
+      final (client, engine) = await signedIn();
+      await client.openChat(10);
+      final before = client.visibleMessage(10, 101)!;
+      engine.emit({
+        '@type': 'updateMessageEdited',
+        'chat_id': 10,
+        'message_id': 101,
+        'edit_date': 8640000000001,
+      });
+      await pump(0);
+      expect(client.visibleMessage(10, 101), same(before));
+      engine.emit({
+        '@type': 'updateMessageEdited',
+        'chat_id': 10,
+        'message_id': 101,
+        'edit_date': 123,
+      });
+      await pump(0);
+      expect(client.visibleMessage(10, 101)!.editedAt!.millisecondsSinceEpoch, 123000);
+    });
+
     test('later content cannot restore a deleted Telegram notice', () async {
       final (client, engine) = await signedIn();
       await client.openChat(10);
@@ -2548,6 +2570,15 @@ void main() {
       expect(TgContent.parse({'@type': 'messagePoll'}).typeName, 'messagePoll');
       expect(tdInt('9007199254740993'), 9007199254740993);
       expect(tdText('a' * 500, 10).length, 10);
+    });
+
+    test('out-of-range message and edit dates are rejected', () {
+      final message = FakeTdEngine.message(id: 1, chatId: 10, text: 'safe');
+      expect(TgMessage.parse({...message, 'date': 8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'date': -8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'date': 8640000000000}), isNotNull);
+      expect(TgMessage.parse({...message, 'edit_date': 8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'edit_date': 0})!.editedAt, isNull);
     });
 
     test('reactions are bounded', () {
