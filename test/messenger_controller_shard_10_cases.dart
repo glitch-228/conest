@@ -1337,8 +1337,9 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      for (final saved in [false, true]) {
       test(
-        'mixed bundle rechecks preference after an attachment wait',
+        'mixed bundle rechecks preference after an attachment wait ${saved ? 'saved' : 'large direct'}',
         () async {
           final root = await Directory.systemTemp.createTemp('category-wait-');
           addTearDown(() async {
@@ -1347,7 +1348,7 @@ void registerMessengerControllerShard10() {
           MessengerController? receiver;
           var armed = false;
           var changed = false;
-          final (alice, bob, phone, _, _, _) = await linkedPair(
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
             aliceAttachmentRoot: () async => root,
             aliceStorageCapacity: (_) async {
               if (armed) {
@@ -1370,6 +1371,127 @@ void registerMessengerControllerShard10() {
           receiver = alice;
           final aliceId = alice.identity!.deviceId;
           final bobId = bob.identity!.deviceId;
+          final chat = saved ? aliceId : bobId;
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final haveBefore = alice.queuedSyncForTesting('have_q', phone.identity!.deviceId);
+          final file = AttachmentDescriptor(
+            id: 'category-wait-file',
+            fileName: 'test.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: saved ? 3 : 512 * 1024,
+            chunkSize: 128 * 1024,
+            chunkCount: saved ? 1 : 4,
+            chunkHashes: const [],
+            fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+            encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+            noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+            createdAt: DateTime.now().toUtc(),
+          );
+          armed = true;
+          await phone.sendAccountSyncBatchForTesting(aliceId, [
+            {
+              'type': saved ? 'sent' : 'rx',
+              'chat': chat,
+              if (!saved) 'from': bobId,
+              'id': 'before-wait',
+              'payload': 'file',
+              'attachment': {'descriptor': file.toJson()},
+            },
+            {
+              'type': 'sent',
+              'chat': chat,
+              'id': 'after-wait',
+              'payload': 'must not import',
+            },
+            {
+              'type': 'reach',
+              'heard': {'wait-sentinel': 123},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(
+                  phone.identity!.deviceId,
+                )?['wait-sentinel'] ==
+                123;
+          }, reason: 'mixed bundle did not finish');
+          expect(
+            alice.messagesFor(chat).any((m) => m.id == 'before-wait'),
+            isTrue,
+          );
+          expect(
+            changed,
+            isTrue,
+            reason: 'attachment preparation must perform the policy change',
+          );
+          expect(
+            network.envelopes.where((e) => e.kind == 'attachment_chunk_request' && e.senderDeviceId == aliceId),
+            isEmpty,
+          );
+          expect(alice.queuedSyncForTesting('have_q', phone.identity!.deviceId), haveBefore);
+          expect(
+            alice.attachmentAwaitingAcceptance('category-wait-file'),
+            isTrue,
+            reason: 'opt-out during preparation must stop automatic handoff',
+          );
+          expect(
+            alice.messagesFor(chat).any((m) => m.id == 'after-wait'),
+            isFalse,
+          );
+        },
+      );
+      }
+
+      for (final (optOut, seed) in [(true, true), (false, true), (false, false)]) {
+      test(
+        optOut ? 'opt-out during preparation preserves an existing partial file' :
+          seed ? 'authorized collision preserves an existing partial file' :
+          'authorized fresh linked attachment is accepted',
+        () async {
+          final root = await Directory.systemTemp.createTemp('category-wait-');
+          addTearDown(() async {
+            if (await root.exists()) await root.delete(recursive: true);
+          });
+          MessengerController? receiver;
+          var armed = false;
+          var changed = false;
+          var duplicateChecked = false;
+          String? senderId;
+          String? sourceChat;
+          final (alice, bob, phone, _, _, _) = await linkedPair(
+            aliceAttachmentRoot: () async => root,
+            aliceStorageCapacity: (_) async {
+              if (armed && optOut) {
+                armed = false;
+                await receiver!.updateGlobalConnectivity(
+                  receiver.identity!.connectivity.copyWith(
+                    ownDeviceSync: OwnDeviceSyncPrefs.forMode(
+                      OwnDeviceSyncMode.independent,
+                    ),
+                  ),
+                );
+                changed = true;
+              }
+              if (armed && !optOut && !seed) {
+                armed = false;
+                await receiver!.fetchOwnAttachmentForTesting(
+                  senderId!, sourceChat!, 'before-wait', detailsOnly: true,
+                );
+                expect(receiver!.attachmentAwaitingAcceptance('category-wait-file'), isFalse);
+                duplicateChecked = true;
+              }
+              return const StorageCapacity(
+                freeBytes: 100 * 1024 * 1024 * 1024,
+                totalBytes: 200 * 1024 * 1024 * 1024,
+              );
+            },
+          );
+          receiver = alice;
+          final aliceId = alice.identity!.deviceId;
+          final bobId = bob.identity!.deviceId;
+          senderId = phone.identity!.deviceId;
+          sourceChat = bobId;
           final file = AttachmentDescriptor(
             id: 'category-wait-file',
             fileName: 'test.jpg',
@@ -1383,6 +1505,9 @@ void registerMessengerControllerShard10() {
             noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
             createdAt: DateTime.now().toUtc(),
           );
+          final existing = File(p.join(root.path, 'partial', '${attachmentStorageKey(file.id)}.part'));
+          await existing.parent.create(recursive: true);
+          if (seed) await existing.writeAsBytes([1, 2, 3, 4, 5]);
           armed = true;
           await phone.sendAccountSyncBatchForTesting(aliceId, [
             {
@@ -1415,19 +1540,17 @@ void registerMessengerControllerShard10() {
             alice.messagesFor(bobId).any((m) => m.id == 'before-wait'),
             isTrue,
           );
-          expect(
-            changed,
-            isTrue,
-            reason: 'attachment preparation must perform the policy change',
-          );
-          // Previously admitted files still need their own cancellation gate.
-          expect(alice.attachmentTransferProgress('category-wait-file'), isNotNull);
+          expect(changed, optOut);
+          if (!optOut && !seed) expect(duplicateChecked, isTrue);
+          expect(await existing.readAsBytes(), seed ? [1, 2, 3, 4, 5] : [0, 0, 0]);
+          expect(alice.attachmentAwaitingAcceptance(file.id), seed);
           expect(
             alice.messagesFor(bobId).any((m) => m.id == 'after-wait'),
-            isFalse,
+            optOut ? isFalse : isTrue,
           );
         },
       );
+      }
 
       Future<void> outboundPrefs(
         MessengerController sender,

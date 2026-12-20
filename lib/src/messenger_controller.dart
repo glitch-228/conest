@@ -1187,6 +1187,8 @@ class MessengerController extends ChangeNotifier {
   // the last chunk arrives. Cleared once assembled bytes are surfaced.
   final Map<String, _InboundAttachmentState> _inboundAttachments =
       <String, _InboundAttachmentState>{};
+  final Map<String, Object> _ownAttachmentPreparations = {};
+  static const int _maxOwnAttachmentPreparations = 64;
   // Download acceptance can involve allocating a large sparse partial file
   // and persisting its journal. Track it separately so the UI acknowledges
   // the tap immediately and duplicate taps cannot race two truncations.
@@ -12884,6 +12886,7 @@ class MessengerController extends ChangeNotifier {
   /// of the display-name screen. Failures inside the hook are swallowed;
   /// the user can manually restart the app if needed.
   Future<void> resetIdentity({Future<void> Function()? onPostReset}) async {
+    _ownAttachmentPreparations.clear();
     _debugFileTimings.clear();
     envelopeStageTimings.clear();
     // What went wrong before belongs to the old identity: gone with it.
@@ -23154,6 +23157,8 @@ class MessengerController extends ChangeNotifier {
     DebugAttachmentTestSpec? debugTest,
     bool fromOwnDevice = false,
     bool detailsOnly = false,
+    bool Function()? mayPrepareOwnFile,
+    bool Function()? mayPublishOwnFile,
   }) async {
     // Decode + cache the video poster (if any) so the bubble can render
     // a thumbnail before the full bytes finish transferring.
@@ -23184,19 +23189,27 @@ class MessengerController extends ChangeNotifier {
         debugTest == null &&
         (!autoDownload || (requiresLan && !directAvailable));
     final preparation = awaitingAcceptance
-        ? (path: null, error: null, reserveBlocked: false)
+        ? (path: null, error: null, reserveBlocked: false, refused: false)
         : await _measureEnvelopeStage(
             EnvelopeStage.attachmentPrepare,
-            () => _createInboundPartialFile(descriptor),
+            () => _createInboundPartialFile(descriptor, mayPrepare: mayPrepareOwnFile),
           );
+    // A refused preflight has not created a file, so a retired turn can
+    // safely stop here. After legacy creation starts, ownership and recovery
+    // remain the separately held design; do not abandon an unowned partial.
+    if (preparation.path == null && mayPublishOwnFile != null &&
+        !mayPublishOwnFile()) {
+      return;
+    }
     final partialPath = preparation.path;
+    final deferred = awaitingAcceptance || preparation.refused;
     final inboundState = _InboundAttachmentState(
       messageId: message.id,
       peerDeviceId: sender.deviceId,
       descriptor: descriptor,
       partialPath: partialPath,
-      awaitingAcceptance: awaitingAcceptance || partialPath == null,
-      accepted: !awaitingAcceptance && partialPath != null,
+      awaitingAcceptance: deferred || partialPath == null,
+      accepted: !deferred && partialPath != null,
       debugTest: debugTest,
       chatDeviceId: fromOwnDevice ? chatId : null,
       now: _now,
@@ -23207,7 +23220,7 @@ class MessengerController extends ChangeNotifier {
         id: descriptor.id,
         attachment: descriptor,
         peerDeviceIds: <String>[sender.deviceId],
-        state: awaitingAcceptance
+        state: deferred
             ? TransferState.pending
             : partialPath == null
             ? TransferState.waitingForStorage
@@ -23236,21 +23249,23 @@ class MessengerController extends ChangeNotifier {
     // Active transfer just started — boost the poll cadence so chunk
     // envelopes that fall back to relay polling get picked up in 1 s
     // instead of the idle 15 s.
-    if (wasIdle) _reschedulePolling();
+    if (wasIdle && (!fromOwnDevice || partialPath != null)) _reschedulePolling();
     // Schedule a retry timer that re-requests the next missing chunk if no
     // chunk arrives within 5 s. Caps at 12 retries before giving up.
-    if (partialPath != null && !awaitingAcceptance) {
+    if (partialPath != null && !deferred) {
       _scheduleAttachmentRetry(descriptor.id);
     }
     notifyListeners();
-    _lookForOtherSources(inboundState);
+    if (!fromOwnDevice || (partialPath != null && !deferred)) {
+      _lookForOtherSources(inboundState);
+    }
     // Prime the chunk-request window as a microtask so it lands AFTER the
     // current `_processEnvelopes` batch commits its state. Without this,
     // back-to-back offers (multi-file send) could race: file 1's chunk
     // request could fire before file 1's `_outboundAttachments` entry on
     // the sender side was visible to the chunk-request handler that
     // bounces through the local-relay loopback.
-    if (partialPath != null && !awaitingAcceptance) {
+    if (partialPath != null && !deferred) {
       Future.microtask(() => _startInboundRequestWindow(inboundState, sender));
     } else if (debugTest != null) {
       Future.microtask(
@@ -23333,13 +23348,17 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  Future<({String? path, String? error, bool reserveBlocked})>
+  Future<({String? path, String? error, bool reserveBlocked, bool refused})>
   _createInboundPartialFile(
     AttachmentDescriptor descriptor, {
     bool ignoreStorageReserve = false,
+    bool Function()? mayPrepare,
   }) async {
+    const refused = (path: null, error: null, reserveBlocked: false, refused: true);
     final root = await _attachmentRoot();
+    if (mayPrepare != null && !mayPrepare()) return refused;
     final capacity = await _storageCapacityProvider(root.path);
+    if (mayPrepare != null && !mayPrepare()) return refused;
     final reserve = ignoreStorageReserve ? 0.0 : _storageReserveFraction;
     if (capacity == null ||
         !capacity.canAllocate(descriptor.sizeBytes, reserveFraction: reserve)) {
@@ -23353,13 +23372,40 @@ class MessengerController extends ChangeNotifier {
           ? 'Not enough storage is available while keeping the 10% free-space reserve.'
           : 'Not enough free storage for this file. Free up space and try again.';
       _setTransientStatus(error);
-      return (path: null, error: error, reserveBlocked: reserveBlocked);
+      return (path: null, error: error, reserveBlocked: reserveBlocked, refused: false);
     }
     final partialDir = Directory(p.join(root.path, 'partial'));
-    await partialDir.create(recursive: true);
+    if (mayPrepare != null) {
+      try {
+        final rootType = await FileSystemEntity.type(root.path, followLinks: false);
+        if (!mayPrepare() || rootType != FileSystemEntityType.directory) {
+          return refused;
+        }
+        await partialDir.create(recursive: true);
+      } on FileSystemException {
+        return refused;
+      }
+    } else {
+      await partialDir.create(recursive: true);
+    }
+    if (mayPrepare != null && !mayPrepare()) return refused;
     final file = File(
       p.join(partialDir.path, '${attachmentStorageKey(descriptor.id)}.part'),
     );
+    if (mayPrepare != null) {
+      try {
+        final rootType = await FileSystemEntity.type(root.path, followLinks: false);
+        final dirType = await FileSystemEntity.type(partialDir.path, followLinks: false);
+        final fileType = await FileSystemEntity.type(file.path, followLinks: false);
+        if (!mayPrepare() || rootType != FileSystemEntityType.directory ||
+            dirType != FileSystemEntityType.directory ||
+            fileType != FileSystemEntityType.notFound) {
+          return refused;
+        }
+      } on FileSystemException {
+        return refused;
+      }
+    }
     await file.create(recursive: true);
     await restrictFileToOwner(file);
     final handle = await file.open(mode: FileMode.write);
@@ -23369,7 +23415,7 @@ class MessengerController extends ChangeNotifier {
     } finally {
       await handle.close();
     }
-    return (path: file.path, error: null, reserveBlocked: false);
+    return (path: file.path, error: null, reserveBlocked: false, refused: false);
   }
 
   bool _anyInboundWithoutFileRoute = false;
@@ -41036,15 +41082,82 @@ class MessengerController extends ChangeNotifier {
         _outboundAttachments.containsKey(descriptor.id)) {
       return;
     }
-    await _startInboundAttachment(
-      sender: source,
-      chatId: chat,
-      message: message,
-      descriptor: descriptor,
-      fromOwnDevice: true,
-      detailsOnly: detailsOnly,
-    );
+    final key = attachmentStorageKey(descriptor.id);
+    if (_ownAttachmentPreparations.containsKey(key) ||
+        _transferSessionById(descriptor.id) != null) {
+      return;
+    }
+    if (detailsOnly) {
+      await _startInboundAttachment(sender: source, chatId: chat, message: message,
+          descriptor: descriptor, fromOwnDevice: true, detailsOnly: true);
+      return;
+    }
+    final me = identity;
+    final cert = accountDevices?.deviceFor(source.deviceId);
+    if (me == null || cert == null) return;
+    final token = Object();
+    final descriptorJson = jsonEncode(descriptor.toJson());
+    bool current({bool requireToken = true}) {
+      final identityNow = identity;
+      final devices = accountDevices;
+      final peer = _contactByDeviceId(source.deviceId);
+      final currentCert = devices?.deviceFor(source.deviceId);
+      final currentMessage = _messageById(chat, message.id);
+      return !_disposed && (!requireToken || identical(_ownAttachmentPreparations[key], token)) &&
+          identityNow != null && identityNow.deviceId == me.deviceId &&
+          identityNow.accountId == me.accountId &&
+          identityNow.accountKeyPublicBase64 == me.accountKeyPublicBase64 &&
+          peer != null && peer.ownDevice && peer.canSendOutbound &&
+          _sameKeys(peer, source) && !isOwnDeviceUnconfirmed(peer) &&
+          currentCert != null && !devices!.revoked.containsKey(source.deviceId) &&
+          currentCert.linkedAt.isAtSameMomentAs(cert.linkedAt) &&
+          currentCert.encryptionKeyBase64 == cert.encryptionKeyBase64 &&
+          currentCert.signingKeyBase64 == cert.signingKeyBase64 &&
+          currentMessage != null && !currentMessage.deleted &&
+          currentMessage.attachment != null &&
+          jsonEncode(currentMessage.attachment!.toJson()) == descriptorJson &&
+          !_inboundAttachments.containsKey(descriptor.id) &&
+          !_outboundAttachments.containsKey(descriptor.id) &&
+          !_locallyAvailableAttachments.contains(descriptor.id) &&
+          _transferSessionById(descriptor.id) == null;
+    }
+    if (_ownAttachmentPreparations.length >= _maxOwnAttachmentPreparations) {
+      if (current(requireToken: false)) {
+        await _startInboundAttachment(sender: source, chatId: chat, message: message,
+            descriptor: descriptor, fromOwnDevice: true, detailsOnly: true);
+      }
+      return;
+    }
+    _ownAttachmentPreparations[key] = token;
+    bool allowed() => current() && _ownSyncAllowsChat(chat) &&
+        _fileSyncPermission.allowed &&
+        (descriptor.sizeBytes <= maxAttachmentSizeBytes ||
+            _hasUsableLargeDirectTransport(_contactByDeviceId(source.deviceId)!)) &&
+        (identity!.connectivity.autoDownloadPreset).allows(
+          mimeType: descriptor.mimeType, sizeBytes: descriptor.sizeBytes,
+          network: _networkCostClass,
+          verifiedContact: message.outbound || chat == identity!.deviceId ||
+              (_contactByDeviceId(chat)?.canSendOutbound ?? false),
+        );
+    try {
+      await _startInboundAttachment(sender: source, chatId: chat, message: message,
+          descriptor: descriptor, fromOwnDevice: true,
+          mayPrepareOwnFile: allowed, mayPublishOwnFile: () => current());
+    } finally {
+      if (identical(_ownAttachmentPreparations[key], token)) {
+        _ownAttachmentPreparations.remove(key);
+      }
+    }
   }
+
+  @visibleForTesting
+  Future<void> fetchOwnAttachmentForTesting(
+    String sourceId, String chat, String messageId, {bool detailsOnly = false}
+  ) => _fetchFileFromOwnDevice(
+    _contactByDeviceId(sourceId)!, chat,
+    _conversationFor(chat).messages.firstWhere((message) => message.id == messageId),
+    detailsOnly: detailsOnly,
+  );
 
   @visibleForTesting
   bool ownServingHeldForTesting(String deviceId, String attachmentId) =>
@@ -44970,6 +45083,7 @@ class MessengerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
     _cancelHistoryPages();
