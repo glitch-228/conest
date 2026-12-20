@@ -1171,8 +1171,28 @@ void _groupAccountsControllerTests() {
       'the writer',
       timeout: const Timeout(Duration(minutes: 3)),
       () async {
-        final t = await joinedPhone(ownerWrites: false);
-        final carol = t.carol.identity!;
+        // This assertion counts the entire pending set. A linked member
+        // announcing its own upgrade must not race Carol's single request.
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        final peer = await _createController(
+          relayClient: relay,
+          displayName: 'Carol',
+        );
+        addTearDown(peer.dispose);
+        alice.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        await _pairControllers(alice, peer);
+        final group = await alice.createGroup(
+          title: 'Single pending upgrade',
+          members: alice.contacts,
+        );
+        final groupId = group.groupId;
+        final carol = peer.identity!;
+        expect(alice.pendingUpgradeCountForTesting(groupId), 0);
         final keys = await AccountKeys.generate();
         final upgrade = await AccountUpgrade.create(
           accountId: carol.accountId,
@@ -1214,20 +1234,43 @@ void _groupAccountsControllerTests() {
             await impostorCert(
               keys,
               carol.accountId,
-              t.alice.identity!.deviceId,
+              alice.identity!.deviceId,
             ),
           ],
           issuedAt: fixtureEpoch,
         );
-        t.alice.notePendingUpgradeForTesting(
-          t.groupId,
+        alice.notePendingUpgradeForTesting(
+          groupId,
           upgrade,
           list,
           DateTime.now().toUtc(),
         );
-        expect(t.alice.pendingUpgradeCountForTesting(t.groupId), 1);
-        await t.alice.runOwnerWriterForTesting(t.groupId);
-        expect(t.alice.pendingUpgradeCountForTesting(t.groupId), 0);
+        expect(alice.pendingUpgradeCountForTesting(groupId), 1);
+        await alice.runOwnerWriterForTesting(groupId);
+        expect(alice.pendingUpgradeCountForTesting(groupId), 0);
+        expect(alice.groups.single.membershipVersion, group.membershipVersion);
+        expect(alice.groups.single.memberAccounts, isEmpty);
+
+        // A subsequent clean list for this exact device still folds.
+        final clean = await AccountDeviceList.issue(
+          account: keys,
+          accountId: carol.accountId,
+          version: 2,
+          devices: [own],
+          issuedAt: fixtureEpoch,
+        );
+        alice.notePendingUpgradeForTesting(
+          groupId,
+          upgrade,
+          clean,
+          DateTime.now().toUtc(),
+        );
+        expect(alice.pendingUpgradeCountForTesting(groupId), 1);
+        await alice.runOwnerWriterForTesting(groupId);
+        expect(alice.pendingUpgradeCountForTesting(groupId), 0);
+        final folded = alice.groups.single.memberAccounts.single;
+        expect(folded.accountId, carol.accountId);
+        expect(folded.accountKeyBase64, keys.publicKeyBase64);
       },
     );
 
