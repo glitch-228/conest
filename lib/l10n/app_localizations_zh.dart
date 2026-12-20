@@ -6547,4 +6547,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get cableLinksOff => '关闭';
+
+  @override
+  String get profileImportTelegramName => '从 Telegram 导入名称';
 }

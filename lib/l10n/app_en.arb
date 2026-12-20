@@ -10050,5 +10050,9 @@
   "cableLinksOff": "Off",
   "@cableLinksOff": {
     "description": "Cable and USB page: the switch is off."
+  },
+  "profileImportTelegramName": "Import name from Telegram",
+  "@profileImportTelegramName": {
+    "description": "Settings button to preview the current Telegram display name before importing it."
   }
 }

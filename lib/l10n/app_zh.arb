@@ -1823,5 +1823,6 @@
   "cableLinksHelpPlug": "插上网线或开启 USB 共享网络。Conest 会自动找到联系人，无需路由器和互联网。",
   "cableLinksHelpLinux": "在没有路由器的 Linux 上，请在两端的网络设置中选择“仅本地链路”。",
   "cableLinksHelpWindows": "Windows 可能会询问是否允许 Conest 使用此网络：请选择“是”。",
-  "cableLinksOff": "关闭"
+  "cableLinksOff": "关闭",
+  "profileImportTelegramName": "从 Telegram 导入名称"
 }

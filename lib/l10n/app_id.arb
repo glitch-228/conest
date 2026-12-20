@@ -1823,5 +1823,6 @@
   "cableLinksHelpPlug": "Colokkan kabel atau aktifkan tethering USB. Conest menemukan kontak Anda sendiri, tanpa router dan tanpa internet.",
   "cableLinksHelpLinux": "Di Linux tanpa router, pilih \"Hanya link-local\" di pengaturan jaringan kedua ujung.",
   "cableLinksHelpWindows": "Windows mungkin menanyakan apakah Conest boleh memakai jaringan ini: pilih ya.",
-  "cableLinksOff": "Mati"
+  "cableLinksOff": "Mati",
+  "profileImportTelegramName": "Impor nama dari Telegram"
 }

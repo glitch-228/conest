@@ -15823,7 +15823,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                                 ? null
                                                 : _importTelegramName,
                                             child: Text(
-                                              'Telegram · ${l10nOf(context).uiImportD6FBC9}',
+                                              l10nOf(context).profileImportTelegramName,
                                             ),
                                           ),
                                   ),
