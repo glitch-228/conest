@@ -41272,8 +41272,10 @@ class MessengerController extends ChangeNotifier {
               message.groupFile == null &&
               message.createdAt.isAfter(since))
             message,
-      ]..sort(_historyOrder);
+      ];
       if (ids.isEmpty) continue;
+      // The digest itself sorts IDs. History order matters only for truncation.
+      if (ids.length > 200) ids.sort(_historyOrder);
       digests[chat] = ChatDigest.of(ids.take(200).map((m) => m.id));
     }
     _digestCache = (at, digests, messages, saved);
