@@ -615,6 +615,9 @@ void registerMessengerControllerShard11() {
       UserMode mode, {
       required Size size,
       PlatformBridge? platformBridge,
+      bool canary = false,
+      bool autoDispose = true,
+      bool lanOff = false,
     }) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
@@ -626,9 +629,25 @@ void registerMessengerControllerShard11() {
           platformBridge: platformBridge,
         ),
       ))!;
-      addTearDown(alice.dispose);
+      if (autoDispose) addTearDown(alice.dispose);
       await tester.runAsync(() => alice.setUserMode(mode));
-      final updates = _createUpdateService();
+      if (lanOff) {
+        await tester.runAsync(() => alice.updateGlobalConnectivity(
+          alice.identity!.connectivity.copyWith(lanEnabled: false, transportPolicies: {
+            ...alice.identity!.connectivity.transportPolicies,
+            TransportKind.lan: TransportPolicy.preferred,
+          }),
+        ));
+      }
+      final updates = canary
+          ? UpdateService(
+              buildInfo: ConestBuildInfo(appName: 'Conest', packageName: 'test', version: '1', buildNumber: '1', channel: UpdateChannel.canary, isDebugBuild: true),
+              targetPlatform: UpdateTargetPlatform.unsupported,
+              applicationSupportDirectoryProvider: () async => Directory.systemTemp,
+              tempDirectoryProvider: () async => Directory.systemTemp,
+              exitCallback: (_) {},
+            )
+          : _createUpdateService();
       final theme = app.ConestThemeController.memory();
       addTearDown(updates.dispose);
       addTearDown(theme.dispose);
@@ -707,7 +726,7 @@ void registerMessengerControllerShard11() {
     testWidgets('advanced settings show the transport policies', (
       tester,
     ) async {
-      await settingsFor(tester, UserMode.advanced, size: const Size(1200, 900));
+      final alice = await settingsFor(tester, UserMode.advanced, size: const Size(1200, 900));
       await tester.tap(
         find.byKey(const ValueKey('settings-category-Connectivity')),
       );
@@ -715,6 +734,45 @@ void registerMessengerControllerShard11() {
       await tester.ensureVisible(find.text('Transport policy'));
       expect(find.text('Transport policy'), findsOneWidget);
       expect(find.byKey(const ValueKey('carrier-settings-links')), findsNothing);
+      expect(find.byKey(const ValueKey('lan-policy-near-switch')), findsNothing);
+      expect(find.byType(DropdownButton<TransportPolicy>), findsNWidgets(alice.configurableTransports.length));
+    });
+
+    testWidgets('canary LAN policy sits beside switch and rejects stale callback', (tester) async {
+      final alice = await settingsFor(tester, UserMode.advanced,
+          size: const Size(1200, 900), canary: true, autoDispose: false);
+      await tester.tap(find.byKey(const ValueKey('settings-category-Connectivity')));
+      await tester.pump();
+      final selector = find.byKey(const ValueKey('lan-policy-near-switch'));
+      expect(selector, findsOneWidget);
+      expect(find.byType(DropdownButton<TransportPolicy>), findsNWidgets(alice.configurableTransports.length));
+      final dropdown = find.descendant(of: selector, matching: find.byType(DropdownButton<TransportPolicy>));
+      final captured = tester.widget<DropdownButton<TransportPolicy>>(dropdown).onChanged!;
+      captured(TransportPolicy.preferred);
+      await tester.pump();
+      expect(alice.identity!.connectivity.transportPolicies[TransportKind.lan], TransportPolicy.preferred);
+      await tester.runAsync(() => alice.updateDisplayName('Updated'));
+      captured(TransportPolicy.disabled);
+      await tester.pump();
+      expect(alice.identity!.connectivity.transportPolicies[TransportKind.lan], TransportPolicy.preferred);
+      await tester.pumpWidget(const SizedBox.shrink());
+      alice.dispose();
+      await tester.pump();
+    });
+
+    testWidgets('disabled LAN keeps its stored policy visible', (tester) async {
+      final alice = await settingsFor(tester, UserMode.advanced,
+          size: const Size(1200, 900), canary: true, lanOff: true);
+      await tester.tap(find.byKey(const ValueKey('settings-category-Connectivity')));
+      await tester.pump();
+      final selector = find.byKey(const ValueKey('lan-policy-near-switch'));
+      final dropdown = tester.widget<DropdownButton<TransportPolicy>>(
+        find.descendant(of: selector, matching: find.byType(DropdownButton<TransportPolicy>)),
+      );
+      expect(dropdown.value, TransportPolicy.preferred);
+      expect(dropdown.onChanged, isNull);
+      expect(alice.identity!.connectivity.lanEnabled, isFalse);
+      expect(alice.identity!.connectivity.transportPolicies[TransportKind.lan], TransportPolicy.preferred);
     });
 
     for (final width in [430.0, 1200.0]) {

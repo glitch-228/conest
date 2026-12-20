@@ -15609,6 +15609,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final settingsController = widget.controller;
     final identity = widget.controller.identity;
     final report = widget.controller.relayCapabilityReport;
     final configuredRelays = widget.controller.configuredRelays;
@@ -16242,6 +16243,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 l10nOf(context).uiSameNetworkListenerPairingBeacons5CF0A2,
                               ),
                             ),
+                            if (links != null &&
+                                settingsController.configurableTransports.contains(TransportKind.lan))
+                              _TransportPolicySelector(
+                                key: const ValueKey('lan-policy-near-switch'),
+                                kind: TransportKind.lan,
+                                value: identity.connectivity.transportPolicies[TransportKind.lan] ??
+                                    TransportPolicy.disabled,
+                                enabled: !_busy && identity.connectivity.lanEnabled,
+                                onChanged: (value) {
+                                  if (!mounted ||
+                                      !identical(widget.controller, settingsController) ||
+                                      !identical(settingsController.identity, identity) ||
+                                      !settingsController.userMode.showsNetworkDetail ||
+                                      !widget.updateService.buildInfo.canaryFeatures ||
+                                      !identity.connectivity.lanEnabled || _busy) {
+                                    return;
+                                  }
+                                  _setGlobalTransportPolicy(TransportKind.lan, value);
+                                },
+                              ),
                             SwitchListTile.adaptive(
                               value: identity.connectivity.onlineEnabled,
                               contentPadding: EdgeInsets.zero,
@@ -16527,6 +16548,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               const SizedBox(height: 6),
                               for (final kind
                                   in widget.controller.configurableTransports)
+                                if (links == null || kind != TransportKind.lan)
                                 _TransportPolicySelector(
                                   kind: kind,
                                   value: identity.connectivity.policyFor(kind),
@@ -19839,6 +19861,7 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
 
 class _TransportPolicySelector extends StatelessWidget {
   const _TransportPolicySelector({
+    super.key,
     required this.kind,
     required this.value,
     required this.enabled,
