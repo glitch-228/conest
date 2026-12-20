@@ -5,6 +5,20 @@ import 'package:conest/src/temporary_vault_key.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('invalid expiry leaves the key with its caller', () async {
+    final key = TemporaryVaultKey();
+    addTearDown(key.clear);
+    expect(
+      () => TemporarySessionLifecycle(
+        key: key,
+        expiresAt: Duration.zero,
+        now: () => Duration.zero,
+      ),
+      throwsArgumentError,
+    );
+    expect(await key.readOrCreateKey(), hasLength(32));
+  });
+
   test(
     'expiry retires admission, drains held work, then clears the key',
     () async {
