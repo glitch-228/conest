@@ -499,13 +499,7 @@ class XmppChatClient {
       final id = message.attr('id');
       final peer = bareJid(from);
       if (id != null && peer != null) {
-        _update(
-          (chats) => chats.updateMessage(
-            peer,
-            (m) => m.outgoing && m.id == id,
-            (m) => m.copyWith(state: XmppMessageState.failed),
-          ),
-        );
+        _markFailed(peer, id);
       }
       return;
     }
@@ -1036,6 +1030,23 @@ class XmppChatClient {
   void _send(XmppElement stanza) =>
       unawaited(session.send(stanza).catchError((Object _) {}));
 
+  void _markFailed(String jid, String id) {
+    // A peer receipt can precede a transport failure or a late stanza error.
+    // Once confirmed, a message must not be offered for retry.
+    _update(
+      (chats) => chats.updateMessage(
+        jid,
+        (m) =>
+            m.outgoing &&
+            !m.retracted &&
+            m.id == id &&
+            (m.state == XmppMessageState.sending ||
+                m.state == XmppMessageState.sent),
+        (m) => m.copyWith(state: XmppMessageState.failed),
+      ),
+    );
+  }
+
   XmppChat _chat(String jid) {
     final chat = chats.chats[jid];
     if (chat == null) throw StateError('No such XMPP chat.');
@@ -1124,13 +1135,7 @@ class XmppChatClient {
         ),
       );
     } catch (error) {
-      _update(
-        (chats) => chats.updateMessage(
-          jid,
-          (m) => m.outgoing && m.id == id,
-          (m) => m.copyWith(state: XmppMessageState.failed),
-        ),
-      );
+      _markFailed(jid, id);
       rethrow;
     }
     return id;
