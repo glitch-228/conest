@@ -19,6 +19,7 @@ import 'composer_keys.dart';
 import '../platform_bridge.dart';
 import 'link_cleaning.dart';
 import 'linked_text.dart';
+import 'route_visibility.dart';
 
 /// Asks for a Matrix ID, opens (or creates) the direct chat with it and
 /// shows the room.
@@ -96,9 +97,14 @@ class MatrixRoomScreen extends StatefulWidget {
   State<MatrixRoomScreen> createState() => _MatrixRoomScreenState();
 }
 
-class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
+class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBindingObserver {
   final _composer = TextEditingController();
   final _scroll = ScrollController();
+  final _viewportKey = GlobalKey();
+  final _newestKey = GlobalKey();
+  MatrixTimelineItem? _renderedNewest;
+  int? _renderedRevision;
+  bool _readScheduled = false;
   MatrixTimelineItem? _replyTo;
   MatrixTimelineItem? _editing;
   int? _editingRevision;
@@ -127,6 +133,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     _replyRevision = null;
     _targetRoom = null;
     _lastRead = null;
+    _renderedNewest = null;
+    _renderedRevision = null;
     _partnerState = null;
     _partnerStateFor = null;
     _partnerStateRoom = null;
@@ -204,6 +212,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     _boundSession = widget.client.sessionIncarnation;
     _boundRoom = widget.client.roomIncarnation(widget.roomId);
     _client.addListener(_changed);
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_scheduleRead);
     unawaited(_checkPartner());
     if (_currentView && _client.timeline(widget.roomId).items.isEmpty) {
       unawaited(_loadOlder());
@@ -230,6 +240,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _scroll.removeListener(_scheduleRead);
     _boundClient.removeListener(_changed);
     _composer.dispose();
     _scroll.dispose();
@@ -261,7 +273,41 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         !_loadingOlder) {
       unawaited(_loadOlder());
     }
-    _markRead();
+    _scheduleRead();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRead();
+  }
+
+  void _scheduleRead() {
+    if (!mounted || _readScheduled) return;
+    _readScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScheduled = false;
+      if (mounted) _markRead();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _newestFullyVisible() {
+    final viewport = _viewportKey.currentContext?.findRenderObject();
+    final newest = _newestKey.currentContext?.findRenderObject();
+    if (viewport is! RenderBox ||
+        newest is! RenderBox ||
+        !viewport.hasSize ||
+        !newest.hasSize ||
+        viewport.size.isEmpty ||
+        newest.size.isEmpty) {
+      return false;
+    }
+    final viewportRect = viewport.localToGlobal(Offset.zero) & viewport.size;
+    final newestRect = newest.localToGlobal(Offset.zero) & newest.size;
+    return viewportRect.contains(newestRect.topLeft) &&
+        viewportRect.contains(
+          newestRect.bottomRight - const Offset(0.01, 0.01),
+        );
   }
 
   void _markRead() {
@@ -270,20 +316,31 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
     final items = _client.timeline(widget.roomId).items;
     final room = _client.room(widget.roomId);
     if (items.isEmpty || room == null || room.invited) return;
-    // Only what is on screen: not while the app is hidden.
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (lifecycle != null &&
-        lifecycle != AppLifecycleState.resumed &&
-        lifecycle != AppLifecycleState.inactive) {
+    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        !allContainingRoutesCurrent(context) ||
+        !TickerMode.valuesOf(context).enabled ||
+        !_scroll.hasClients ||
+        _scroll.position.extentBefore > 0 ||
+        _scroll.position.viewportDimension <= 0 ||
+        !_newestFullyVisible()) {
       return;
     }
-    final last = items.last.eventId;
+    final rendered = _renderedNewest;
+    if (rendered == null ||
+        !identical(rendered, items.last) ||
+        rendered.contentRevision != _renderedRevision) {
+      return;
+    }
+    final last = rendered.eventId;
     if (last == _lastRead) return;
     _lastRead = last;
     unawaited(
       _client.markRead(widget.roomId, last).catchError((Object _) {
         // Tried again on the next change (sync brings one soon).
-        if (identical(generation, _viewGeneration) && _lastRead == last) _lastRead = null;
+        if (identical(generation, _viewGeneration) && _lastRead == last) {
+          _lastRead = null;
+        }
       }),
     );
   }
@@ -306,7 +363,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
         setState(() => _loadingOlder = false);
       }
     }
-    if (mounted && identical(generation, _viewGeneration)) _markRead();
+    if (mounted && identical(generation, _viewGeneration)) _scheduleRead();
   }
 
   Future<void> _send() async {
@@ -527,6 +584,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
       _client.timeline(widget.roomId).items,
       showMembership: _client.showMembershipEvents,
     );
+    _renderedNewest = items.isEmpty ? null : items.last.last;
+    _renderedRevision = _renderedNewest?.contentRevision;
+    if (allContainingRoutesCurrent(context)) _scheduleRead();
     return Scaffold(
       backgroundColor: palette.appBackground,
       appBar: AppBar(
@@ -607,49 +667,58 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> {
               },
             ),
           Expanded(
-            child: ListView.builder(
-              controller: _scroll,
-              reverse: true,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: items.length + 1,
-              itemBuilder: (context, index) {
-                if (index == items.length) {
-                  if (!_client.hasOlder(widget.roomId)) {
-                    return const SizedBox(height: 8);
-                  }
-                  return Center(
-                    child: TextButton(
-                      onPressed: _loadingOlder ? null : _loadOlder,
-                      child: Text(
-                        _loadingOlder
-                            ? l10nOf(context).uiLoading33CE41
-                            : l10nOf(context).uiLoadEarlierMessages4AC08D,
+            child: SizedBox.expand(
+              key: _viewportKey,
+              child: ListView.builder(
+                controller: _scroll,
+                reverse: true,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                itemCount: items.length + 1,
+                itemBuilder: (context, index) {
+                  if (index == items.length) {
+                    if (!_client.hasOlder(widget.roomId)) {
+                      return const SizedBox(height: 8);
+                    }
+                    return Center(
+                      child: TextButton(
+                        onPressed: _loadingOlder ? null : _loadOlder,
+                        child: Text(
+                          _loadingOlder
+                              ? l10nOf(context).uiLoading33CE41
+                              : l10nOf(context).uiLoadEarlierMessages4AC08D,
+                        ),
                       ),
+                    );
+                  }
+                  final row = items[items.length - 1 - index];
+                  if (row.length > 1 ||
+                      row.single.kind == MatrixItemKind.membership) {
+                    final summary = _MembershipSummary(items: row);
+                    return index == 0
+                        ? KeyedSubtree(key: _newestKey, child: summary)
+                        : summary;
+                  }
+                  final item = row.single;
+                  final bubble = _MatrixBubble(
+                    item: item,
+                    mine: item.sender == _client.userId,
+                    quoted: item.replyToEventId == null
+                        ? null
+                        : _client.timeline(widget.roomId)[item.replyToEventId!],
+                    client: _client,
+                    palette: palette,
+                    onLongPress: () => unawaited(_actions(item)),
+                    onReact: (key) => unawaited(
+                      _client
+                          .toggleReaction(widget.roomId, item.eventId, key)
+                          .catchError((Object error) => _show('$error')),
                     ),
                   );
-                }
-                final row = items[items.length - 1 - index];
-                if (row.length > 1 ||
-                    row.single.kind == MatrixItemKind.membership) {
-                  return _MembershipSummary(items: row);
-                }
-                final item = row.single;
-                return _MatrixBubble(
-                  item: item,
-                  mine: item.sender == _client.userId,
-                  quoted: item.replyToEventId == null
-                      ? null
-                      : _client.timeline(widget.roomId)[item.replyToEventId!],
-                  client: _client,
-                  palette: palette,
-                  onLongPress: () => unawaited(_actions(item)),
-                  onReact: (key) => unawaited(
-                    _client
-                        .toggleReaction(widget.roomId, item.eventId, key)
-                        .catchError((Object error) => _show('$error')),
-                  ),
-                );
-              },
+                  return index == 0
+                      ? KeyedSubtree(key: _newestKey, child: bubble)
+                      : bubble;
+                },
+              ),
             ),
           ),
           if (_replyTo != null || _editing != null)
