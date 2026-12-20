@@ -1,5 +1,31 @@
 part of 'messenger_controller_test.dart';
 
+class _HeldChatEngine extends FakeTdEngine {
+  _HeldChatEngine() : super(loggedIn: true);
+
+  String? hold;
+  bool refuseReads = false;
+  final entered = Completer<void>();
+  final released = Completer<void>();
+  int count(String type) => requests.where((r) => r['@type'] == type).length;
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final answer = await super.send(request, timeout: timeout);
+    if (request['@type'] == hold && !entered.isCompleted) {
+      entered.complete();
+      await released.future;
+    }
+    if (refuseReads && request['@type'] == 'viewMessages') {
+      throw StateError('read refused');
+    }
+    return answer;
+  }
+}
+
 /// The Telegram bot carrier (M30) inside the controller.
 void _telegramControllerTests() {
   group('Telegram bot carrier', () {
@@ -529,6 +555,335 @@ void _telegramControllerTests() {
         find.byKey(const ValueKey('telegram-client-switch')),
         findsNothing,
       );
+    });
+
+    Future<(MessengerController, _HeldChatEngine)> openFixture(
+      WidgetTester tester, {
+      String? hold,
+      _HeldChatEngine? replacement,
+    }) async {
+      final engine = _HeldChatEngine()..hold = hold;
+      var created = false;
+      engine.addChat(
+        11,
+        'Second',
+        messages: [
+          FakeTdEngine.message(id: 200, chatId: 11, text: 'another chat'),
+        ],
+      );
+      engine.addChat(
+        10,
+        'Channel',
+        type: 'channel',
+        unread: 1,
+        messages: [FakeTdEngine.message(id: 100, chatId: 10, text: 'first')],
+      );
+      engine.sponsored.add({
+        '@type': 'sponsoredMessage',
+        'message_id': 9,
+        'title': 'Brand',
+        'content': {
+          '@type': 'messageText',
+          'text': {'text': 'Sponsored text'},
+        },
+      });
+      final controller = (await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('tg-held-open-');
+        addTearDown(() => dir.delete(recursive: true));
+        final c = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          telegramApiKeys: keys,
+          telegramDirectory: () async => dir,
+          tdEngineFactory: () {
+            if (created) return replacement;
+            created = true;
+            return engine;
+          },
+        );
+        addTearDown(c.dispose);
+        await c.telegram.enable();
+        await _waitForIroh(
+          () => c.telegram.client?.chats.containsKey(10) == true,
+        );
+        return c;
+      }))!;
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(controller: controller, chatId: 10),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return (controller, engine);
+    }
+
+    for (final held in [
+      'openChat',
+      'getChatHistory',
+      'getChatSponsoredMessages',
+    ]) {
+      testWidgets('Telegram dismissed chat drops a delayed $held result', (
+        tester,
+      ) async {
+        final (_, engine) = await openFixture(tester, hold: held);
+        expect(engine.entered.isCompleted, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        final reads = engine.count('viewMessages');
+        engine.released.complete();
+        await tester.pump();
+        expect(engine.count('closeChat'), 1);
+        expect(engine.count('viewSponsoredMessage'), 0);
+        expect(engine.count('viewMessages'), reads);
+        if (held == 'getChatHistory') {
+          expect(engine.count('getChatSponsoredMessages'), 0);
+        }
+        if (held == 'openChat') {
+          expect(engine.count('getChatHistory'), 0);
+          expect(engine.count('getChatSponsoredMessages'), 0);
+        }
+      });
+    }
+
+    testWidgets('Telegram reads the visible newest row once across refreshes', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester);
+      final client = owner.telegram.client!;
+      expect(engine.count('viewMessages'), 1);
+      expect(engine.count('viewSponsoredMessage'), 1);
+      for (var i = 0; i < 6; i++) {
+        client.refresh();
+        await tester.pump();
+      }
+      expect(engine.count('viewMessages'), 1);
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(id: 101, chatId: 10, text: 'next'),
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('next'), findsOneWidget);
+      expect(engine.count('viewMessages'), 2);
+      expect(
+        engine.requests.lastWhere(
+          (r) => r['@type'] == 'viewMessages',
+        )['message_ids'],
+        [101],
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+      'Telegram replacing the session never opens or closes the old chat there',
+      (tester) async {
+        final next = _HeldChatEngine();
+        next.addChat(10, 'Replacement');
+        final (owner, engine) = await openFixture(
+          tester,
+          hold: 'openChat',
+          replacement: next,
+        );
+        await tester.runAsync(() async {
+          await owner.telegram.stop();
+          await owner.telegram.start();
+          await _waitForIroh(
+            () => owner.telegram.client?.chats.containsKey(10) == true,
+          );
+        });
+        await tester.pump();
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Replacement'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (final type in [
+          'openChat',
+          'getChatHistory',
+          'viewMessages',
+          'closeChat',
+        ]) {
+          expect(next.count(type), 0, reason: type);
+        }
+        expect(engine.count('getChatHistory'), 0);
+      },
+    );
+
+    testWidgets('Telegram changing chats retires a delayed open', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, hold: 'openChat');
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(controller: owner, chatId: 11),
+        ),
+      );
+      await tester.pumpAndSettle();
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('another chat'), findsOneWidget);
+      expect(
+        engine.requests
+            .where((r) => r['@type'] == 'closeChat')
+            .map((r) => r['chat_id']),
+        [10],
+      );
+      expect(
+        engine.requests
+            .where((r) => r['@type'] == 'viewMessages')
+            .map((r) => r['chat_id']),
+        [11],
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram a covered route waits to read until visible', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester, hold: 'openChat');
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute(builder: (_) => const Scaffold()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 0);
+      expect(engine.count('viewSponsoredMessage'), 0);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 1);
+      expect(engine.count('viewSponsoredMessage'), 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram defers background reads and avoids a retry loop', (
+      tester,
+    ) async {
+      final (owner, engine) = await openFixture(tester, hold: 'openChat');
+      final binding = tester.binding;
+      addTearDown(
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 0);
+      expect(engine.count('viewSponsoredMessage'), 0);
+      engine.refuseReads = true;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 2));
+      expect(engine.count('viewMessages'), 1);
+      engine.refuseReads = false;
+      owner.telegram.client!.refresh();
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+      'Telegram defers the next visible row until outstanding read completes',
+      (tester) async {
+        final (owner, engine) = await openFixture(tester, hold: 'viewMessages');
+        expect(engine.entered.isCompleted, isTrue);
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: 101, chatId: 10, text: 'next'),
+        });
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), 1);
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), 2);
+        owner.telegram.mods.hiddenWords = ['hide'];
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: 102, chatId: 10, text: 'hide'),
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('hide'), findsNothing);
+        expect(engine.count('viewMessages'), 2);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Telegram actor change retires the open even if the ID returns',
+      (tester) async {
+        final (owner, engine) = await openFixture(tester, hold: 'openChat');
+        final client = owner.telegram.client!;
+        final actor = client.selfUserId;
+        client.selfUserId = actor + 1;
+        client.refresh();
+        client.selfUserId = actor;
+        client.refresh();
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(engine.count('getChatHistory'), 0);
+        expect(engine.count('viewMessages'), 0);
+        expect(find.text('Channel'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(engine.count('closeChat'), 0);
+      },
+    );
+
+    testWidgets('Telegram waits while the chat is scrolled away from newest', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester);
+      for (var i = 101; i <= 125; i++) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: i, chatId: 10, text: 'row $i'),
+        });
+      }
+      await tester.pumpAndSettle();
+      final list = tester.widget<ListView>(find.byType(ListView));
+      final scroll = list.controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(scroll.offset, greaterThan(0));
+      final before = engine.count('viewMessages');
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(id: 126, chatId: 10, text: 'latest'),
+      });
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), before);
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(engine.count('viewMessages'), before + 1);
+      expect(
+        engine.requests.lastWhere(
+          (r) => r['@type'] == 'viewMessages',
+        )['message_ids'],
+        [126],
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram rejects a stale list row before push and before build', (tester) async {
+      final (owner, engine) = await openFixture(tester);
+      final client = owner.telegram.client!;
+      final actor = client.selfUserId;
+      final row = TelegramChatSource(owner).chats().firstWhere((c) => c.id == '11');
+      final context = tester.element(find.byType(TelegramChatScreen));
+      final navigator = Navigator.of(context);
+      client.selfUserId = actor + 1;
+      row.open(context);
+      expect(navigator.canPop(), isFalse);
+      client.selfUserId = actor;
+      row.open(context);
+      expect(navigator.canPop(), isTrue);
+      client.selfUserId = actor + 1;
+      await tester.pumpAndSettle();
+      expect(engine.count('openChat'), 1);
+      expect(engine.count('viewMessages'), 1);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     testWidgets('a chat sends, shows deletions and sponsored messages', (
