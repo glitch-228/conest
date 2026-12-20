@@ -99,6 +99,36 @@ class TelegramClient extends ChangeNotifier {
   bool _closed = false;
   int _startupGeneration = 0;
   final Set<int> _fullyLoaded = {};
+  final _unreadCaptureOwners = <int, Object>{};
+  final _unreadAnchors =
+      <int, ({TgChat chat, int actor, int marker, int id})>{};
+
+  /// Only a single ordered latest-history page containing the exact inbox
+  /// marker can prove an anchor. Sparse cached IDs cannot.
+  int? firstUnreadAnchor(int chatId) {
+    final anchor = _unreadAnchors[chatId];
+    if (anchor == null) return null;
+    final chat = chats[chatId];
+    if (identical(anchor.chat, chat) &&
+        auth == TgAuth.ready &&
+        selfUserId == anchor.actor &&
+        chat!.unread > 0 &&
+        chat.currentInboxMarker == anchor.marker) {
+      final message = visibleMessage(chatId, anchor.id);
+      if (message != null &&
+          !message.outgoing &&
+          message.content.kind != TgContentKind.deleted) {
+        return anchor.id;
+      }
+    }
+    _unreadAnchors.remove(chatId);
+    return null;
+  }
+
+  void _noteHistoryChange(int chatId) {
+    _unreadCaptureOwners.remove(chatId);
+    _unreadAnchors.remove(chatId);
+  }
 
   /// Messages of [chatId], oldest first, without those mods hide.
   List<TgMessage> messagesOf(int chatId) => [
@@ -142,6 +172,8 @@ class TelegramClient extends ChangeNotifier {
 
   Future<void> close() async {
     _closed = true;
+    _unreadCaptureOwners.clear();
+    _unreadAnchors.clear();
     await _subscription?.cancel();
     await engine.close();
   }
@@ -258,7 +290,10 @@ class TelegramClient extends ChangeNotifier {
         }
       case 'updateChatReadInbox':
         final chat = chats[tdInt(update['chat_id'])];
-        if (chat != null && chat.applyInbox(update)) notifyListeners();
+        if (chat != null && chat.applyInbox(update)) {
+          _noteHistoryChange(chat.id);
+          notifyListeners();
+        }
       case 'updateChatPermissions':
         final chat = chats[tdInt(update['chat_id'])];
         final permissions = update['permissions'];
@@ -349,6 +384,8 @@ class TelegramClient extends ChangeNotifier {
   void _onAuthState(Object? state) {
     if (state is! Map) return;
     _ownName = null;
+    _unreadCaptureOwners.clear();
+    _unreadAnchors.clear();
     final generation = ++_startupGeneration;
     switch (state['@type']) {
       case 'authorizationStateWaitTdlibParameters':
@@ -387,6 +424,8 @@ class TelegramClient extends ChangeNotifier {
     userNames.clear();
     files.clear();
     _fullyLoaded.clear();
+    _unreadCaptureOwners.clear();
+    _unreadAnchors.clear();
     folders = const [];
     selfUserId = 0;
     selfName = '';
@@ -470,11 +509,14 @@ class TelegramClient extends ChangeNotifier {
         ..sort(
           (a, b) => (a.orders['main'] ?? 0).compareTo(b.orders['main'] ?? 0),
         );
-      chats.remove(oldest.first.id);
+      final removed = oldest.first.id;
+      chats.remove(removed);
+      _noteHistoryChange(removed);
     }
     if (chat.kind == TgChatKind.saved && chat.title.isEmpty) {
       chat.title = 'Saved Messages';
     }
+    _noteHistoryChange(chat.id);
     chats[chat.id] = chat;
     notifyListeners();
   }
@@ -485,6 +527,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _addMessage(TgMessage message, {bool live = false}) {
+    _noteHistoryChange(message.chatId);
     final list = _messages.putIfAbsent(message.chatId, () => []);
     final index = list.indexWhere((m) => m.id == message.id);
     if (index >= 0) {
@@ -515,6 +558,7 @@ class TelegramClient extends ChangeNotifier {
     if (list == null) return;
     final index = list.indexWhere((m) => m.id == messageId);
     if (index < 0) return;
+    if (chatId != null) _noteHistoryChange(chatId);
     list[index] = change(list[index]);
     final chat = chats[chatId];
     if (chat?.lastMessage?.id == messageId) chat!.lastMessage = list[index];
@@ -525,6 +569,7 @@ class TelegramClient extends ChangeNotifier {
     // Only deletions that really happened; a cache eviction is not one.
     if (update['is_permanent'] != true || update['from_cache'] == true) return;
     final chatId = tdInt(update['chat_id']);
+    if (chatId != null) _noteHistoryChange(chatId);
     final list = chatId == null ? null : _messages[chatId];
     final ids = {for (final id in _list(update['message_ids'])) tdInt(id)};
     if (list == null) return;
@@ -578,11 +623,137 @@ class TelegramClient extends ChangeNotifier {
 
   // Chats.
 
-  Future<void> openChat(int chatId, {bool Function()? stillCurrent}) async {
+  /// False keeps automatic read-through disabled for this open turn. A
+  /// partially valid page can still supply independently valid display rows.
+  Future<bool> openChat(
+    int chatId, {
+    bool Function()? stillCurrent,
+    bool captureUnread = false,
+  }) async {
+    final generation = _startupGeneration;
+    final actor = selfUserId;
+    final chat = chats[chatId];
     await engine.send({'@type': 'openChat', 'chat_id': chatId});
-    if (stillCurrent != null && !stillCurrent()) return;
-    if ((_messages[chatId] ?? const []).isEmpty) {
+    if (_closed || !(stillCurrent?.call() ?? true)) return false;
+    if (captureUnread &&
+        (generation != _startupGeneration ||
+            selfUserId != actor ||
+            !identical(chat, chats[chatId]))) {
+      return false;
+    }
+    final marker = chat?.currentInboxMarker;
+    if (captureUnread &&
+        chat != null &&
+        chat.unread > 0 &&
+        actor > 0 &&
+        marker != null &&
+        marker > 0 &&
+        auth == TgAuth.ready) {
+      return _captureUnread(chat, actor, marker, stillCurrent);
+    } else if ((_messages[chatId] ?? const []).isEmpty) {
       await loadOlder(chatId, stillCurrent: stillCurrent);
+    }
+    return true;
+  }
+
+  Future<bool> _captureUnread(
+    TgChat chat,
+    int actor,
+    int marker,
+    bool Function()? stillCurrent,
+  ) async {
+    const limit = 50;
+    final id = chat.id;
+    final turn = Object();
+    _unreadCaptureOwners[id] = turn;
+    _unreadAnchors.remove(id);
+    try {
+      final answer = await engine.send({
+        '@type': 'getChatHistory',
+        'chat_id': id,
+        'from_message_id': 0,
+        'offset': 0,
+        'limit': limit,
+        'only_local': false,
+      });
+      final page = answer['messages'];
+      if (answer['@type'] != 'messages' ||
+          page is! List ||
+          page.isEmpty ||
+          page.length > limit) {
+        return false;
+      }
+      final rows = <TgMessage>[];
+      var orderedPage = true;
+      for (final json in page) {
+        if (json is! Map ||
+            json['is_outgoing'] is! bool ||
+            tdDecimalInt(json['chat_id']) != id) {
+          orderedPage = false;
+          continue;
+        }
+        final rowId = tdDecimalInt(json['id']);
+        final message = TgMessage.parse(json);
+        if (rowId == null ||
+            rowId <= 0 ||
+            message == null ||
+            message.chatId != id ||
+            message.id != rowId) {
+          orderedPage = false;
+          continue;
+        }
+        if (rows.isNotEmpty && rowId >= rows.last.id) orderedPage = false;
+        rows.add(message);
+      }
+      if (rows.isEmpty ||
+          !(stillCurrent?.call() ?? true) ||
+          _closed ||
+          !identical(_unreadCaptureOwners[id], turn) ||
+          auth != TgAuth.ready ||
+          selfUserId != actor ||
+          !identical(chats[id], chat) ||
+          chat.currentInboxMarker != marker ||
+          chat.unread <= 0) {
+        return false;
+      }
+
+      // Publish a single non-live history batch. Do not relay any rows or
+      // let observers act on a partial page. Keep the same newest-first cap.
+      final byId = <int, TgMessage>{
+        for (final row in _messages[id] ?? const <TgMessage>[]) row.id: row,
+        for (final row in rows) row.id: row,
+      };
+      final merged = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
+      if (merged.length > maxTelegramMessagesPerChat) {
+        merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
+      }
+      _messages[id] = merged;
+      for (final row in rows) {
+        if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
+      }
+      final markerIndex = orderedPage
+          ? rows.indexWhere((message) => message.id == marker)
+          : -1;
+      for (var i = markerIndex - 1; i >= 0; i--) {
+        final candidate = rows[i];
+        if (candidate.outgoing) continue;
+        if (candidate.content.kind != TgContentKind.deleted &&
+            visibleMessage(id, candidate.id) != null) {
+          _unreadAnchors[id] = (
+            chat: chat,
+            actor: actor,
+            marker: marker,
+            id: candidate.id,
+          );
+        }
+        break;
+      }
+      notifyListeners();
+      return orderedPage && identical(_unreadCaptureOwners[id], turn);
+    } finally {
+      if (identical(_unreadCaptureOwners[id], turn)) {
+        _unreadCaptureOwners.remove(id);
+      }
     }
   }
 
@@ -878,6 +1049,8 @@ class TelegramClient extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    _unreadCaptureOwners.clear();
+    _unreadAnchors.clear();
     _subscription?.cancel();
     super.dispose();
   }

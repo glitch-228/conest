@@ -1562,7 +1562,11 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
               },
               home: _controllerReady
                   ? _controllerMatrixOnly
-                        ? clientOnlyHome(widget.controller, palette)!
+                        ? clientOnlyHome(
+                            widget.controller,
+                            palette,
+                            canaryFeatures: widget.buildInfo.canaryFeatures,
+                          )!
                         : _controllerHasIdentity && _controllerNeedsMode
                         ? UserModeScreen(controller: widget.controller)
                         : _controllerHasIdentity
@@ -3693,6 +3697,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 key: _courierKey,
                                 controller: widget.controller,
                                 palette: palette,
+                                canaryFeatures: widget.buildInfo.canaryFeatures,
                                 selectedContactId: _selectedContactId,
                                 selectedGroupId: _selectedGroupId,
                                 lanLobbySelected: lanLobbySelected,
@@ -4517,6 +4522,7 @@ class _CourierHome extends StatefulWidget {
     super.key,
     required this.controller,
     required this.palette,
+    required this.canaryFeatures,
     required this.selectedContactId,
     required this.selectedGroupId,
     required this.lanLobbySelected,
@@ -4534,6 +4540,7 @@ class _CourierHome extends StatefulWidget {
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
   final String? selectedContactId;
   final String? selectedGroupId;
   final bool lanLobbySelected;
@@ -5089,6 +5096,7 @@ class _CourierHomeState extends State<_CourierHome> {
       for (final source in networkChatSources(
         widget.controller,
         widget.palette,
+        canaryFeatures: widget.canaryFeatures,
       ))
         if (source.active && widget.controller.showsChatNetwork(source.id))
           source,

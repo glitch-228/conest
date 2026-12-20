@@ -77,13 +77,14 @@ abstract class NetworkChatSource {
 /// The networks available to [controller], whether shown or not.
 List<NetworkChatSource> networkChatSources(
   MessengerController controller,
-  ConestPalette palette,
-) => [
+  ConestPalette palette, {
+  bool canaryFeatures = false,
+}) => [
   MatrixChatSource(controller, palette),
   NostrChatSource(controller),
   DeltaChatSource(controller),
   XmppChatSource(controller),
-  TelegramChatSource(controller),
+  TelegramChatSource(controller, canaryFeatures: canaryFeatures),
   DiscordChatSource(controller),
   TelegramBridgeChatSource(controller),
   BitchatChatSource(controller),
@@ -330,9 +331,10 @@ class DiscordChatSource extends NetworkChatSource {
 
 /// The user's Telegram chats (M30), when the client is signed in.
 class TelegramChatSource extends NetworkChatSource {
-  const TelegramChatSource(this.controller);
+  const TelegramChatSource(this.controller, {this.canaryFeatures = false});
 
   final MessengerController controller;
+  final bool canaryFeatures;
 
   @override
   String get id => 'telegram';
@@ -369,6 +371,7 @@ class TelegramChatSource extends NetworkChatSource {
             chat.id,
             client: client,
             actor: actor,
+            canaryFeatures: canaryFeatures,
           ),
         ),
     ];

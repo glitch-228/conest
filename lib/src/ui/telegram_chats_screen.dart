@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../app_locales.dart';
@@ -44,6 +45,7 @@ void openTelegramChat(
   int chatId, {
   required TelegramClient client,
   required int actor,
+  bool canaryFeatures = false,
 }) {
   bool current() =>
       actor > 0 &&
@@ -56,7 +58,11 @@ void openTelegramChat(
     Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (context) => current()
-            ? TelegramChatScreen(controller: controller, chatId: chatId)
+            ? TelegramChatScreen(
+                controller: controller,
+                chatId: chatId,
+                canaryFeatures: canaryFeatures,
+              )
             : _chatGone(context),
       ),
     ),
@@ -188,16 +194,19 @@ class TelegramChatScreen extends StatelessWidget {
     super.key,
     required this.controller,
     required this.chatId,
+    this.canaryFeatures = false,
   });
 
   final MessengerController controller;
   final int chatId;
+  final bool canaryFeatures;
 
   @override
   Widget build(BuildContext context) => _ChatSession(
     key: ValueKey((controller, chatId)),
     controller: controller,
     chatId: chatId,
+    canaryFeatures: canaryFeatures,
   );
 }
 
@@ -208,10 +217,12 @@ class _ChatSession extends StatefulWidget {
     super.key,
     required this.controller,
     required this.chatId,
+    required this.canaryFeatures,
   });
 
   final MessengerController controller;
   final int chatId;
+  final bool canaryFeatures;
 
   @override
   State<_ChatSession> createState() => _TelegramChatScreenState();
@@ -224,11 +235,18 @@ class _TelegramChatScreenState extends State<_ChatSession>
   TgMessage? _editing;
   bool _busy = false;
   final _scroll = ScrollController();
+  final _viewportKey = GlobalKey();
+  final _newestKey = GlobalKey();
   late final _service = widget.controller.telegram;
   late final TelegramClient? _opened;
   late final int? _actor;
   bool _retired = false;
   bool _ready = false;
+  int? _initialUnreadAnchor;
+  bool _anchorPositioned = false;
+  bool _blockAutoRead = false;
+  bool _scrollingHistory = false;
+  TgMessage? _userReached;
   bool _reportedAds = false;
   bool _scheduled = false;
   bool _reading = false;
@@ -273,9 +291,19 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   Future<void> _open(TelegramClient client) async {
     try {
-      await client.openChat(widget.chatId, stillCurrent: _current);
+      final admitted = await client.openChat(
+        widget.chatId,
+        stillCurrent: _current,
+        captureUnread: widget.canaryFeatures,
+      );
       if (!_current()) return;
-      setState(() => _ready = true);
+      setState(() {
+        _initialUnreadAnchor = admitted && widget.canaryFeatures
+            ? client.firstUnreadAnchor(widget.chatId)
+            : null;
+        _blockAutoRead = !admitted || _initialUnreadAnchor != null;
+        _ready = true;
+      });
       final ads = await client.sponsoredFor(widget.chatId);
       if (!_current() || ads.isEmpty) return;
       setState(() => _sponsored = ads);
@@ -312,7 +340,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
     _scheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scheduled = false;
-      if (_current()) _markVisible();
+      if (_current()) {
+        _anchorPositioned = true;
+        _markVisible();
+      }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
@@ -323,9 +354,31 @@ class _TelegramChatScreenState extends State<_ChatSession>
         (ModalRoute.isCurrentOf(context) ?? false);
   }
 
+  bool _historyScroll(ScrollNotification notification) {
+    if (!_blockAutoRead || notification.depth != 0) return false;
+    if (notification is UserScrollNotification) {
+      _scrollingHistory = notification.direction != ScrollDirection.idle;
+    } else if (notification is ScrollUpdateNotification && _scrollingHistory) {
+      _userReached = notification.metrics.extentBefore == 0 && _visible
+          ? _renderedNewest
+          : null;
+    }
+    return false;
+  }
+
   void _markVisible() {
     final client = _client;
+    final reached = _userReached != null && identical(_userReached, _renderedNewest);
+    _userReached = null;
     if (client == null || !_visible || !_scroll.hasClients) return;
+    final visibleAtAnchor =
+        _blockAutoRead &&
+        (reached ||
+            (_initialUnreadAnchor != null &&
+                client.firstUnreadAnchor(widget.chatId) ==
+                    _initialUnreadAnchor)) &&
+        _newestFullyVisible();
+    if (_blockAutoRead && !visibleAtAnchor) return;
     final chat = widget.chatId;
     if (!client.chats.containsKey(chat)) return;
     if (!_reportedAds && _sponsored.isNotEmpty) {
@@ -338,11 +391,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (_reading ||
         row == null ||
         _seen == row.id ||
-        _scroll.position.extentBefore > 0 ||
+        (_scroll.position.extentBefore > 0 && !visibleAtAnchor) ||
         _scroll.position.viewportDimension <= 0 ||
         !identical(client.readTarget(chat), row)) {
       return;
     }
+    if (reached) _blockAutoRead = false;
     _reading = true;
     unawaited(() async {
       try {
@@ -355,6 +409,21 @@ class _TelegramChatScreenState extends State<_ChatSession>
         if (_current() && _renderedNewest?.id != row.id) _scheduleVisible();
       }
     }());
+  }
+
+  bool _newestFullyVisible() {
+    final viewport = _viewportKey.currentContext?.findRenderObject();
+    final row = _newestKey.currentContext?.findRenderObject();
+    if (viewport is! RenderBox ||
+        row is! RenderBox ||
+        !viewport.hasSize ||
+        !row.hasSize) {
+      return false;
+    }
+    final bounds = viewport.localToGlobal(Offset.zero) & viewport.size;
+    final rowBounds = row.localToGlobal(Offset.zero) & row.size;
+    return bounds.contains(rowBounds.topLeft) &&
+        bounds.contains(rowBounds.bottomRight - const Offset(0.01, 0.01));
   }
 
   void _toast(Object error) {
@@ -717,8 +786,150 @@ class _TelegramChatScreenState extends State<_ChatSession>
       return _chatGone(context);
     }
     final messages = client.messagesOf(widget.chatId).reversed.toList();
+    if (!_anchorPositioned &&
+        _initialUnreadAnchor != null &&
+        client.firstUnreadAnchor(widget.chatId) != _initialUnreadAnchor) {
+      _initialUnreadAnchor = null;
+    }
     _renderedNewest = messages.firstOrNull;
     if (ModalRoute.isCurrentOf(context) == true) _scheduleVisible();
+    final anchorIndex = _initialUnreadAnchor == null
+        ? -1
+        : messages.indexWhere((message) => message.id == _initialUnreadAnchor);
+    if (anchorIndex < 0 && _initialUnreadAnchor != null) {
+      _initialUnreadAnchor = null;
+      _userReached = null;
+      _scrollingHistory = false;
+    }
+    Widget messageRow(BuildContext context, int index) {
+      if (index == messages.length) {
+        return client.historyComplete(widget.chatId)
+            ? const SizedBox(height: 8)
+            : TextButton(
+                key: const ValueKey('telegram-load-older'),
+                onPressed: () => _run(
+                  () => client.loadOlder(widget.chatId, stillCurrent: _current),
+                ),
+                child: Text(l10n.telegramLoadOlder),
+              );
+      }
+      final message = messages[index];
+      final mine = message.outgoing;
+      final replyId = message.replyToId;
+      final quoted = replyId == null
+          ? null
+          : client.visibleMessage(widget.chatId, replyId);
+      return Align(
+        key: widget.canaryFeatures && index == 0 ? _newestKey : null,
+        alignment: mine
+            ? AlignmentDirectional.centerEnd
+            : AlignmentDirectional.centerStart,
+        child: GestureDetector(
+          onLongPress: message.content.kind == TgContentKind.deleted
+              ? null
+              : () => _menu(message),
+          child: Container(
+            key: ValueKey('telegram-message-${message.id}'),
+            margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            padding: const EdgeInsets.all(10),
+            constraints: const BoxConstraints(maxWidth: 520),
+            decoration: BoxDecoration(
+              color: mine
+                  ? theme.colorScheme.primaryContainer
+                  : theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (!mine &&
+                    chat.kind != TgChatKind.private &&
+                    client.nameOf(message.senderId).isNotEmpty)
+                  Text(
+                    client.nameOf(message.senderId),
+                    style: theme.textTheme.labelSmall,
+                  ),
+                if (quoted != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      telegramPreview(context, quoted),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.hintColor,
+                      ),
+                    ),
+                  ),
+                _content(message, theme),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (message.reactions.isNotEmpty)
+                      Text(
+                        message.reactions.entries
+                            .map((e) => '${e.key} ${e.value}')
+                            .join('  '),
+                      ),
+                    if (message.editedAt != null)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Text(
+                          l10n.xmppEdited,
+                          style: theme.textTheme.labelSmall,
+                        ),
+                      ),
+                    if (message.sendState == TgSendState.sending)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 6),
+                        child: Icon(Icons.schedule, size: 12),
+                      ),
+                    if (message.sendState == TgSendState.failed)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Icon(
+                          Icons.error_outline,
+                          size: 14,
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final history = anchorIndex < 0
+        ? ListView.builder(
+            controller: _scroll,
+            reverse: true,
+            itemCount: messages.length + 1,
+            itemBuilder: messageRow,
+          )
+        : CustomScrollView(
+            controller: _scroll,
+            reverse: true,
+            center: const ValueKey('telegram-unread-center'),
+            slivers: [
+              SliverList(
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) =>
+                      messageRow(context, anchorIndex - 1 - index),
+                  childCount: anchorIndex,
+                ),
+              ),
+              SliverList(
+                key: const ValueKey('telegram-unread-center'),
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) => messageRow(context, anchorIndex + index),
+                  childCount: messages.length + 1 - anchorIndex,
+                ),
+              ),
+            ],
+          );
     return Scaffold(
       appBar: AppBar(
         title: Text(telegramChatTitle(context, chat)),
@@ -755,116 +966,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
       body: Column(
         children: [
           Expanded(
-            child: ListView.builder(
-              controller: _scroll,
-              reverse: true,
-              itemCount: messages.length + 1,
-              itemBuilder: (context, index) {
-                if (index == messages.length) {
-                  return client.historyComplete(widget.chatId)
-                      ? const SizedBox(height: 8)
-                      : TextButton(
-                          key: const ValueKey('telegram-load-older'),
-                          onPressed: () => _run(
-                            () => client.loadOlder(
-                              widget.chatId,
-                              stillCurrent: _current,
-                            ),
-                          ),
-                          child: Text(l10n.telegramLoadOlder),
-                        );
-                }
-                final message = messages[index];
-                final mine = message.outgoing;
-                final replyId = message.replyToId;
-                final quoted = replyId == null
-                    ? null
-                    : client.visibleMessage(widget.chatId, replyId);
-                return Align(
-                  alignment: mine
-                      ? AlignmentDirectional.centerEnd
-                      : AlignmentDirectional.centerStart,
-                  child: GestureDetector(
-                    onLongPress: message.content.kind == TgContentKind.deleted
-                        ? null
-                        : () => _menu(message),
-                    child: Container(
-                      key: ValueKey('telegram-message-${message.id}'),
-                      margin: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 3,
-                      ),
-                      padding: const EdgeInsets.all(10),
-                      constraints: const BoxConstraints(maxWidth: 520),
-                      decoration: BoxDecoration(
-                        color: mine
-                            ? theme.colorScheme.primaryContainer
-                            : theme.colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (!mine &&
-                              chat.kind != TgChatKind.private &&
-                              client.nameOf(message.senderId).isNotEmpty)
-                            Text(
-                              client.nameOf(message.senderId),
-                              style: theme.textTheme.labelSmall,
-                            ),
-                          if (quoted != null)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 4),
-                              child: Text(
-                                telegramPreview(context, quoted),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.hintColor,
-                                ),
-                              ),
-                            ),
-                          _content(message, theme),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (message.reactions.isNotEmpty)
-                                Text(
-                                  message.reactions.entries
-                                      .map((e) => '${e.key} ${e.value}')
-                                      .join('  '),
-                                ),
-                              if (message.editedAt != null)
-                                Padding(
-                                  padding: const EdgeInsets.only(left: 6),
-                                  child: Text(
-                                    l10n.xmppEdited,
-                                    style: theme.textTheme.labelSmall,
-                                  ),
-                                ),
-                              if (message.sendState == TgSendState.sending)
-                                const Padding(
-                                  padding: EdgeInsets.only(left: 6),
-                                  child: Icon(Icons.schedule, size: 12),
-                                ),
-                              if (message.sendState == TgSendState.failed)
-                                Padding(
-                                  padding: const EdgeInsets.only(left: 6),
-                                  child: Icon(
-                                    Icons.error_outline,
-                                    size: 14,
-                                    color: theme.colorScheme.error,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
+            child: !widget.canaryFeatures
+                ? history
+                : SizedBox.expand(
+                    key: _viewportKey,
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: _historyScroll,
+                      child: history,
                     ),
                   ),
-                );
-              },
-            ),
           ),
           for (final ad in _sponsored)
             Container(

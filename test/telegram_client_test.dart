@@ -70,6 +70,48 @@ class _DelayedStartupEngine extends FakeTdEngine {
   }
 }
 
+class _HeldUnreadEngine extends FakeTdEngine {
+  _HeldUnreadEngine() : super(loggedIn: true);
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == 'getChatHistory') {
+      entered.complete();
+      await release.future;
+    }
+    return result;
+  }
+}
+
+class _MalformedUnreadEngine extends FakeTdEngine {
+  _MalformedUnreadEngine(this.mode) : super(loggedIn: true);
+  final String mode;
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] != 'getChatHistory') return result;
+    final rows = [
+      for (final row in result['messages'] as List)
+        Map<String, dynamic>.from(row as Map),
+    ];
+    if (mode == 'direction') rows.first.remove('is_outgoing');
+    if (mode == 'hex') rows.first['id'] = '0x65';
+    if (mode == 'foreign') rows.first['chat_id'] = 999;
+    if (mode == 'order') return {...result, 'messages': rows.reversed.toList()};
+    return {...result, 'messages': rows};
+  }
+}
+
 /// A signed-in client with two chats loaded.
 Future<(TelegramClient, FakeTdEngine)> signedIn({
   TelegramMods? mods,
@@ -414,12 +456,170 @@ void main() {
       expect(markerNotifications, 1);
       await read(102, 2, 0);
       expect(client.chats[11]!.unread, 0);
-      expect(engine.requests.where((r) => r['@type'] == 'viewMessages'), isEmpty);
+      expect(
+        engine.requests.where((r) => r['@type'] == 'viewMessages'),
+        isEmpty,
+      );
+    });
+
+    test(
+      'first unread requires the marker inside the returned history page',
+      () async {
+        final (client, engine) = await signedIn();
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 100,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        var publications = 0;
+        void published() => publications++;
+        client.addListener(published);
+        await client.openChat(10, captureUnread: true);
+        client.removeListener(published);
+        expect(publications, 1);
+        expect(client.firstUnreadAnchor(10), 101);
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 101,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.firstUnreadAnchor(10), isNull);
+        await client.openChat(10, captureUnread: true);
+        expect(client.firstUnreadAnchor(10), isNull);
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 99,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.firstUnreadAnchor(10), isNull);
+      },
+    );
+
+    test(
+      'a held history page cannot restore an anchor after a live deletion',
+      () async {
+        final engine = _HeldUnreadEngine();
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        final opening = client.openChat(10, captureUnread: true);
+        await engine.entered.future;
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 10,
+          'message_ids': [101],
+          'is_permanent': true,
+          'from_cache': false,
+        });
+        await Future<void>.delayed(Duration.zero);
+        engine.release.complete();
+        await opening;
+        expect(client.firstUnreadAnchor(10), isNull);
+        expect(client.visibleMessage(10, 101), isNull);
+      },
+    );
+
+    test(
+      'a held unread page cannot cross an authorization transition',
+      () async {
+        final engine = _HeldUnreadEngine();
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        final opening = client.openChat(10, captureUnread: true);
+        await engine.entered.future;
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateClosed'},
+        });
+        await until(() => client.chats.isEmpty);
+        engine.release.complete();
+        await opening;
+        expect(client.firstUnreadAnchor(10), isNull);
+        expect(client.visibleMessage(10, 101), isNull);
+      },
+    );
+
+    for (final mode in ['direction', 'hex', 'order', 'foreign']) {
+      test('malformed $mode history cannot prove an unread anchor', () async {
+        final engine = _MalformedUnreadEngine(mode);
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        await client.openChat(10, captureUnread: true);
+        expect(client.firstUnreadAnchor(10), isNull);
+      });
+    }
+
+    test('a negative Telegram chat ID can have a proved anchor', () async {
+      final engine = FakeTdEngine(loggedIn: true);
+      const id = -100123;
+      final chat = engine.addChat(
+        id,
+        'Group',
+        type: 'group',
+        unread: 2,
+        messages: [
+          FakeTdEngine.message(id: 100, chatId: id, text: 'read'),
+          FakeTdEngine.message(id: 101, chatId: id, text: 'unread'),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 100;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(id),
+      );
+      await client.openChat(id, captureUnread: true);
+      expect(client.firstUnreadAnchor(id), 101);
     });
 
     test('Telegram inbox snapshots respect the chat lifetime', () async {
       final (client, engine) = await signedIn();
-      Future<void> snapshot(int id, int marker, int unread, String title) async {
+      Future<void> snapshot(
+        int id,
+        int marker,
+        int unread,
+        String title,
+      ) async {
         engine.emit({
           '@type': 'updateNewChat',
           'chat': {

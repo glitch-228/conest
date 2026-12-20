@@ -17,7 +17,7 @@ int? tdInt(Object? value) => switch (value) {
 };
 
 // int.tryParse also accepts hex and whitespace, including spellings of zero.
-int? _decimalInt(Object? value) {
+int? tdDecimalInt(Object? value) {
   if (value is int) return value;
   if (value is! String || value.length > 20) return null;
   final parsed = int.tryParse(value);
@@ -293,10 +293,10 @@ class TgMessage {
     if (reply is Map && reply['@type'] == 'messageReplyToMessage') {
       // A foreign message ID can also identify an unrelated local message.
       final source = reply.containsKey('chat_id')
-          ? _decimalInt(reply['chat_id'])
+          ? tdDecimalInt(reply['chat_id'])
           : 0;
       if (source == 0 || source == chatId) {
-        replyId = _decimalInt(reply['message_id']);
+        replyId = tdDecimalInt(reply['message_id']);
       }
     }
     final edit = tdInt(json['edit_date']);
@@ -348,6 +348,11 @@ class TgChat {
   final int userId;
   int unread;
   int? _lastInboxMarker;
+  bool _markerCurrent = false;
+
+  /// A marker supplied with a valid current unread summary, not inferred
+  /// from the cached message IDs or unread count.
+  int? get currentInboxMarker => _markerCurrent ? _lastInboxMarker : null;
   bool canPost;
   TgMessage? lastMessage;
   bool muted;
@@ -360,15 +365,19 @@ class TgChat {
   /// Keep an ordering floor for explicit inbox updates in this chat lifetime.
   /// A legacy count without a marker cannot establish a history boundary.
   bool applyInbox(Map update) {
-    final count = _decimalInt(update['unread_count']);
+    final count = tdDecimalInt(update['unread_count']);
     if (count == null || count < 0) return false;
     var changed = false;
     const key = 'last_read_inbox_message_id';
     if (update.containsKey(key)) {
-      final marker = _decimalInt(update[key]);
+      final marker = tdDecimalInt(update[key]);
       if (marker == null || marker < (_lastInboxMarker ?? 0)) return false;
-      changed = marker != _lastInboxMarker;
+      changed = marker != _lastInboxMarker || !_markerCurrent;
       _lastInboxMarker = marker;
+      _markerCurrent = true;
+    } else if (_markerCurrent) {
+      _markerCurrent = false;
+      changed = true;
     }
     if (count == unread) return changed;
     unread = count;
@@ -420,6 +429,7 @@ class TgChat {
     if (previous != null && previous.id == id) {
       chat.unread = previous.unread;
       chat._lastInboxMarker = previous._lastInboxMarker;
+      chat._markerCurrent = previous._markerCurrent;
     }
     chat.applyInbox(json);
     final positions = json['positions'];
