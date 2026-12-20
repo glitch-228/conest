@@ -1857,5 +1857,8 @@
   "linkedHistoryScope": "限制本设备与关联设备交换的私聊和收藏记录的时间范围。已有消息会保留，新消息不受影响。",
   "linkedHistorySaved": "收藏不限制日期",
   "linkedHistoryExpand": "允许本设备与关联设备交换更早的消息吗？",
-  "linkedHistoryFailed": "无法保存聊天记录限制。请检查设置。"
+  "linkedHistoryFailed": "无法保存聊天记录限制。请检查设置。",
+  "savedHistoryRequest": "向我的另一台设备请求收藏记录",
+  "savedHistoryStarted": "已在本设备上开始请求收藏记录。",
+  "savedHistoryBusy": "无法发起请求。请检查同步状态，稍后再试。"
 }

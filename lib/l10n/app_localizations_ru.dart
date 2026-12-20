@@ -7076,4 +7076,16 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get linkedHistoryFailed =>
       'Не удалось сохранить ограничения истории. Проверьте настройки.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Запросить историю «Избранного» с другого моего устройства';
+
+  @override
+  String get savedHistoryStarted =>
+      'На этом устройстве начат запрос истории «Избранного».';
+
+  @override
+  String get savedHistoryBusy =>
+      'Не удалось начать запрос. Проверьте состояние синхронизации и повторите позже.';
 }

@@ -6630,4 +6630,13 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get linkedHistoryFailed => '无法保存聊天记录限制。请检查设置。';
+
+  @override
+  String get savedHistoryRequest => '向我的另一台设备请求收藏记录';
+
+  @override
+  String get savedHistoryStarted => '已在本设备上开始请求收藏记录。';
+
+  @override
+  String get savedHistoryBusy => '无法发起请求。请检查同步状态，稍后再试。';
 }
