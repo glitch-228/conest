@@ -84,13 +84,18 @@ List<NetworkChatSource> networkChatSources(
   ConestPalette palette, {
   bool canaryFeatures = false,
   bool Function()? discordOwnerCurrent,
+  ValueNotifier<Object>? discordView,
 }) => [
   MatrixChatSource(controller, palette),
   NostrChatSource(controller),
   DeltaChatSource(controller),
   XmppChatSource(controller),
   TelegramChatSource(controller, canaryFeatures: canaryFeatures),
-  DiscordChatSource(controller, ownerCurrent: discordOwnerCurrent),
+  DiscordChatSource(
+    controller,
+    ownerCurrent: discordOwnerCurrent,
+    view: discordView,
+  ),
   TelegramBridgeChatSource(controller),
   BitchatChatSource(controller),
   RadioChatSource(
@@ -303,7 +308,9 @@ class TelegramBridgeChatSource extends NetworkChatSource {
 
 /// The user's Discord direct messages (M31), when the opt-in client is on.
 class DiscordChatSource extends NetworkChatSource {
-  const DiscordChatSource(this.controller, {this.ownerCurrent});
+  const DiscordChatSource(this.controller, {this.ownerCurrent, this.view});
+
+  final ValueNotifier<Object>? view;
 
   final bool Function()? ownerCurrent;
 
@@ -323,6 +330,7 @@ class DiscordChatSource extends NetworkChatSource {
     final client = controller.discord.client;
     if (client == null || !active) return const [];
     final actor = client.selfId;
+    final lifetime = view?.value;
     return [
       for (final channel in client.dms)
         NetworkChat(
@@ -335,7 +343,9 @@ class DiscordChatSource extends NetworkChatSource {
             context,
             controller,
             channel,
+            view: view,
             ownerCurrent: () =>
+                identical(view?.value, lifetime) &&
                 identical(controller.discord.client, client) &&
                 client.selfId == actor &&
                 (ownerCurrent?.call() ?? true),

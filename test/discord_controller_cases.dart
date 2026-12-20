@@ -483,6 +483,217 @@ void _discordControllerTests() {
       },
     );
 
+    final composer = find.byKey(const ValueKey('discord-composer'));
+    final sendButton = find.byKey(const ValueKey('discord-send'));
+
+    Future<MessengerController> openChannel(
+      WidgetTester tester,
+      FakeDiscord hub,
+      FakeDiscordAccount me,
+    ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      late MessengerController controller;
+      await tester.runAsync(() async {
+        controller = await launch(hub);
+        await controller.discord.enable(me.token, acceptedRisk: true);
+      });
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: DiscordChatList(
+              controller: controller,
+              client: controller.discord.client!,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('friend'));
+      await tester.pumpAndSettle();
+      return controller;
+    }
+
+    testWidgets(
+      'Discord open channel never sends an old draft through a replacement',
+      (tester) async {
+        final (hub, me) = seeded();
+        final controller = await openChannel(tester, hub, me);
+        await tester.enterText(composer, 'old draft');
+        final send = tester.widget<IconButton>(sendButton).onPressed!;
+        await tester.runAsync(
+          () => controller.discord.enable(me.token, acceptedRisk: true),
+        );
+        send();
+        await tester.pumpAndSettle();
+        expect(me.sent, isEmpty);
+        expect(composer, findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
+    Future<void> menu(WidgetTester tester, FakeDiscord hub) async {
+      await tester.longPress(
+        find.descendant(
+          of: find.byKey(
+            ValueKey(
+              'discord-message-${hub.channels.values.single.single["id"]}',
+            ),
+          ),
+          matching: find.text('friend'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('discord-reply')), findsOneWidget);
+    }
+
+    testWidgets(
+      'Discord open channel stops watching and omits unissued refresh on pop',
+      (tester) async {
+        final (hub, me) = seeded();
+        final controller = await openChannel(tester, hub, me);
+        final gate = Completer<void>();
+        hub.hold = (method, path) async {
+          if (method == 'PUT') await gate.future;
+        };
+        await menu(tester, hub);
+        await tester.tap(find.text('👍'));
+        await tester.pumpAndSettle();
+        expect(hub.calls.last, contains('/reactions/'));
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.byType(DiscordChannelScreen), findsNothing);
+        final before = hub.calls.length;
+        gate.complete();
+        await tester.pump(const Duration(seconds: 5));
+        expect(controller.discord.client, isNotNull);
+        expect(me.sent.single.content, startsWith('REACT '));
+        expect(hub.calls.length, before);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Discord open channel retires when only the initiating view changes',
+      (tester) async {
+        final (hub, me) = seeded();
+        final controller = await openChannel(tester, hub, me);
+        await tester.enterText(composer, 'old view');
+        final send = tester.widget<IconButton>(sendButton).onPressed!;
+        final screen = tester.widget<DiscordChannelScreen>(
+          find.byType(DiscordChannelScreen),
+        );
+        screen.view!.value = Object();
+        final count = hub.calls.length;
+        send();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 5));
+        expect(controller.discord.client, isNotNull);
+        expect(hub.calls.length, count);
+        expect(composer, findsNothing);
+        expect(me.sent, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Discord open channel refuses stale send, history and menu after client replacement',
+      (tester) async {
+        final (hub, me) = seeded();
+        final controller = await openChannel(tester, hub, me);
+        await tester.enterText(composer, 'prior draft');
+        final send = tester.widget<IconButton>(sendButton).onPressed!;
+        final older = tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('discord-load-older')),
+            )
+            .onPressed!;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        send();
+        older();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await menu(tester, hub);
+        send();
+        older();
+        await tester.pump();
+        expect(me.sent, isEmpty);
+        await tester.runAsync(
+          () => controller.discord.enable(me.token, acceptedRisk: true),
+        );
+        final calls = hub.calls.length;
+        send();
+        older();
+        await tester.tap(find.text('👍'));
+        await tester.pumpAndSettle();
+        expect(hub.calls.length, calls);
+        expect(me.sent, isEmpty);
+        expect(composer, findsNothing);
+        expect(find.text('prior draft'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
+    testWidgets(
+      'Discord open channel retains changed draft over held completion and normal refresh',
+      (tester) async {
+        final (hub, me) = seeded();
+        final controller = await openChannel(tester, hub, me);
+        await controller.discord.client!.refreshLists();
+        await tester.pumpAndSettle();
+        final gate = Completer<void>();
+        hub.hold = (method, path) async {
+          if (method == 'POST') await gate.future;
+        };
+        await tester.enterText(composer, 'first');
+        await tester.tap(sendButton);
+        await tester.pump();
+        await tester.enterText(composer, 'later');
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(me.sent.single.content, 'first');
+        expect(tester.widget<TextField>(composer).controller!.text, 'later');
+        await tester.tap(sendButton);
+        await tester.pumpAndSettle();
+        expect(me.sent.last.content, 'later');
+        expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
+    testWidgets(
+      'Discord open channel retires before a held load can subscribe',
+      (tester) async {
+        final (hub, me) = seeded();
+        final gate = Completer<void>();
+        hub.hold = (method, path) async {
+          if (path.endsWith('/messages')) await gate.future;
+        };
+        final controller = await openChannel(tester, hub, me);
+        expect(
+          hub.calls.where((line) => line.endsWith('/messages')),
+          hasLength(1),
+        );
+        await controller.discord.stop();
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(composer, findsNothing);
+        expect(
+          hub.calls.where((line) => line.endsWith('/messages')),
+          hasLength(1),
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
     testWidgets('the panel warns first and the chat list opens a DM', (
       tester,
     ) async {

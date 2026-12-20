@@ -9,6 +9,7 @@ class FakeDiscord {
   final Set<String> botsInChannel = {};
   int _nextId = 1100000000000000000;
   final List<String> calls = [];
+  Future<void> Function(String method, String path)? hold;
 
   String newId() => '${_nextId++}';
 
@@ -104,6 +105,8 @@ class _FakeApi implements DiscordApi {
     Duration timeout = const Duration(seconds: 30),
   }) async {
     hub.calls.add('${auth.name} $method $path');
+    final hold = hub.hold;
+    if (hold != null) await hold(method, path);
     final account = hub._byToken[token];
     if (account == null ||
         account.revoked ||
