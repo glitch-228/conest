@@ -12,6 +12,7 @@ CONTROLLER = "test/messenger_controller_test.dart"
 SHARD = "test/messenger_controller_shard_"
 NATIVE_SUITES = {CONTROLLER, SHARD + "02.dart"}
 HELPERS = {
+    "beam_note_controller": "01",
     "contact_scaling": "05",
     "discord_controller": "01",
     "group_accounts_controller": "01",

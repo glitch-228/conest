@@ -56,6 +56,17 @@ class DevelopmentCheckTest(unittest.TestCase):
         }
         self.assertEqual(select(files, expected | {CONTROLLER}), sorted(expected))
 
+    def test_beam_and_discord_cases_use_the_first_shard_once(self):
+        beam = "test/beam_note_controller_cases.dart"
+        discord = "test/discord_controller_cases.dart"
+        expected = {SMOKE, SHARD + "01.dart"}
+        available = expected | {CONTROLLER, SHARD + "02.dart"}
+        for changed in [{beam}, {discord}, {beam, discord, CONTROLLER}]:
+            with self.subTest(changed=changed):
+                self.assertEqual(select(changed, available), sorted(expected))
+        with self.assertRaises(SystemExit):
+            select({beam}, available - {SHARD + "01.dart"})
+
     def test_cable_link_cases_select_only_the_second_shard(self):
         cases = "test/cable_links_controller_cases.dart"
         expected = {SMOKE, SHARD + "02.dart"}
