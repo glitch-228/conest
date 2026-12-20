@@ -1942,6 +1942,85 @@ void _telegramControllerTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets(
+      'Telegram long list builds visible rows and follows archive changes',
+      (tester) async {
+        final (owner, engine) = await start(
+          tester,
+          loggedIn: true,
+          seed: (fake) {
+            for (var i = 1; i <= 3000; i++) {
+              fake.addChat(i, 'Thread $i', order: i);
+            }
+          },
+        );
+        await tester.runAsync(() async {
+          await owner.telegram.enable();
+          await _waitForIroh(() => owner.telegram.client?.chats.length == 3000);
+        });
+        final client = owner.telegram.client!;
+        final opened = <int>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: TelegramChatList(client: client, open: opened.add),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final list = find.byType(ListView);
+        final delegate = tester.widget<ListView>(list).childrenDelegate;
+        final children = delegate is SliverChildListDelegate
+            ? delegate.children.length
+            : find.byType(ListTile).evaluate().length;
+        expect(
+          children,
+          lessThan(40),
+          reason: 'materializing all chat tiles stalls large account updates',
+        );
+        expect(find.text('Thread 3000'), findsOneWidget);
+        await tester.tap(find.text('Thread 3000'));
+        expect(opened, [3000]);
+        final archive = find.byKey(const ValueKey('telegram-tab-archive'));
+        expect(archive, findsNothing);
+        void move(String type, int order) => engine.emit({
+          '@type': 'updateChatPosition',
+          'chat_id': 1,
+          'position': {
+            'list': {'@type': type},
+            'order': '$order',
+          },
+        });
+        move('chatListMain', 4000);
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(find.text('Thread 1')).dy,
+          lessThan(tester.getTopLeft(find.text('Thread 3000')).dy),
+        );
+        move('chatListArchive', 42);
+        await tester.pumpAndSettle();
+        expect(archive, findsOneWidget);
+        final old = tester
+            .widget<ListTile>(find.byKey(const ValueKey('telegram-chat-3000')))
+            .onTap!;
+        await tester.tap(archive);
+        await tester.pumpAndSettle();
+        old();
+        expect(opened, [3000]);
+        expect(find.text('Thread 1'), findsOneWidget);
+        expect(find.text('Thread 3000'), findsNothing);
+        move('chatListArchive', 0);
+        await tester.pumpAndSettle();
+        expect(archive, findsNothing);
+        expect(find.text('Thread 3000'), findsOneWidget);
+        await tester.tap(find.text('Thread 1'));
+        expect(opened, [3000, 1]);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
     testWidgets('Telegram list listens to the replacement client only', (
       tester,
     ) async {

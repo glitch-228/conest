@@ -122,11 +122,12 @@ class _TelegramChatListState extends State<TelegramChatList> {
     final tabs = <(String, String)>[
       ('main', l10n.telegramAllChats),
       for (final folder in client.folders) (folder.key, folder.title),
-      if (client.chatList('archive').isNotEmpty)
+      if (client.chats.values.any((chat) => chat.orders.containsKey('archive')))
         ('archive', l10n.telegramArchive),
     ];
     if (!tabs.any((tab) => tab.$1 == _list)) _list = 'main';
-    final chats = client.chatList(_list);
+    final list = _list;
+    final chats = client.chatList(list);
     return Column(
       children: [
         if (tabs.length > 1)
@@ -148,40 +149,49 @@ class _TelegramChatListState extends State<TelegramChatList> {
         Expanded(
           child: chats.isEmpty
               ? Center(child: Text(l10n.telegramNoChats))
-              : ListView(
-                  children: [
-                    for (final chat in chats)
-                      ListTile(
-                        key: ValueKey('telegram-chat-${chat.id}'),
-                        leading: CircleAvatar(
-                          child: Icon(switch (chat.kind) {
-                            TgChatKind.saved => Icons.bookmark_outline,
-                            TgChatKind.channel => Icons.campaign_outlined,
-                            TgChatKind.group => Icons.group_outlined,
-                            _ => Icons.person_outline,
-                          }),
-                        ),
-                        title: Text(
-                          telegramChatTitle(context, chat),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          telegramPreview(context, chat.lastMessage),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: chat.unread > 0
-                            ? Badge(
-                                label: Text('${chat.unread}'),
-                                backgroundColor: chat.muted
-                                    ? Theme.of(context).disabledColor
-                                    : null,
-                              )
-                            : null,
-                        onTap: () => widget.open(chat.id),
+              : ListView.builder(
+                  itemCount: chats.length,
+                  itemBuilder: (context, index) {
+                    final chat = chats[index];
+                    return ListTile(
+                      key: ValueKey('telegram-chat-${chat.id}'),
+                      leading: CircleAvatar(
+                        child: Icon(switch (chat.kind) {
+                          TgChatKind.saved => Icons.bookmark_outline,
+                          TgChatKind.channel => Icons.campaign_outlined,
+                          TgChatKind.group => Icons.group_outlined,
+                          _ => Icons.person_outline,
+                        }),
                       ),
-                  ],
+                      title: Text(
+                        telegramChatTitle(context, chat),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        telegramPreview(context, chat.lastMessage),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: chat.unread > 0
+                          ? Badge(
+                              label: Text('${chat.unread}'),
+                              backgroundColor: chat.muted
+                                  ? Theme.of(context).disabledColor
+                                  : null,
+                            )
+                          : null,
+                      onTap: () {
+                        if (mounted &&
+                            list == _list &&
+                            chat.orders.containsKey(list) &&
+                            identical(client, widget.client) &&
+                            identical(client.chats[chat.id], chat)) {
+                          widget.open(chat.id);
+                        }
+                      },
+                    );
+                  },
                 ),
         ),
       ],
