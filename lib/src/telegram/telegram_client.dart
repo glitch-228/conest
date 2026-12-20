@@ -243,6 +243,18 @@ class TelegramClient extends ChangeNotifier {
       case 'updateChatReadInbox':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null && chat.applyInbox(update)) notifyListeners();
+      case 'updateChatPermissions':
+        final chat = chats[tdInt(update['chat_id'])];
+        final permissions = update['permissions'];
+        // A restriction can retire an open composer. Lifting a default
+        // restriction alone does not establish this account's right to post.
+        if (chat != null &&
+            chat.canPost &&
+            permissions is Map &&
+            permissions['can_send_basic_messages'] == false) {
+          chat.canPost = false;
+          notifyListeners();
+        }
       case 'updateChatNotificationSettings':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null) {

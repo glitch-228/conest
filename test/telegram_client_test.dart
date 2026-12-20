@@ -301,6 +301,38 @@ void main() {
       expect(client.chats.length, maxTelegramChats);
     });
 
+    test(
+      'Telegram permission updates can withdraw but never grant posting',
+      () async {
+        final (client, engine) = await signedIn();
+        Future<void> permission(int id, Object allowed) async {
+          engine.emit({
+            '@type': 'updateChatPermissions',
+            'chat_id': id,
+            'permissions': {'can_send_basic_messages': allowed},
+          });
+          await Future<void>.delayed(Duration.zero);
+        }
+
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(11, true);
+        expect(client.chats[11]!.canPost, isFalse);
+        await permission(10, 'false');
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(10, false);
+        expect(client.chats[10]!.canPost, isFalse);
+        await permission(10, true);
+        expect(client.chats[10]!.canPost, isFalse);
+        expect(client.chats[1]!.canPost, isTrue);
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': engine.addChat(10, 'Fresh'),
+        });
+        await until(() => client.chats[10]!.title == 'Fresh');
+        expect(client.chats[10]!.canPost, isTrue);
+      },
+    );
+
     test('Telegram inbox updates retain only valid current counts', () async {
       final (client, engine) = await signedIn();
       Future<void> read(Object? marker, Object count, int expected) async {

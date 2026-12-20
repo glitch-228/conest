@@ -1307,8 +1307,11 @@ void _telegramControllerTests() {
               'chat': engine.addChat(10, 'Replacement'),
             });
           case 'permission':
-            client.chats[10]!.canPost = false;
-            client.refresh();
+            engine.emit({
+              '@type': 'updateChatPermissions',
+              'chat_id': 10,
+              'permissions': {'can_send_basic_messages': false},
+            });
           case 'reply':
             replaceFirst(engine);
           case 'caption':
