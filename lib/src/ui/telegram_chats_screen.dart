@@ -796,7 +796,9 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
   @override
   void initState() {
     super.initState();
-    widget.controller.markBridgedTelegramRead(widget.chatId);
+    if (widget.controller.telegram.client?.auth != TgAuth.ready) {
+      widget.controller.markBridgedTelegramRead(widget.chatId);
+    }
     widget.controller.addListener(_changed);
   }
 
@@ -808,7 +810,9 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
 
   void _changed() {
     if (!mounted) return;
-    widget.controller.markBridgedTelegramRead(widget.chatId);
+    if (widget.controller.telegram.client?.auth != TgAuth.ready) {
+      widget.controller.markBridgedTelegramRead(widget.chatId);
+    }
     setState(() {});
   }
 
@@ -817,7 +821,7 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
     final chat = widget.controller.telegramBridgeInbox.chats[widget.chatId];
-    if (chat == null) {
+    if (chat == null || widget.controller.telegram.client?.auth == TgAuth.ready) {
       return Scaffold(
         appBar: AppBar(),
         body: Center(child: Text(l10n.xmppChatGone)),

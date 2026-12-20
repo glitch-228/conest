@@ -638,9 +638,22 @@ void _telegramControllerTests() {
 
   group('Telegram bridge between own devices', () {
     testWidgets('bridge chat opens and clears its projected unread count', (tester) async {
-      final controller = (await tester.runAsync(() => _createController(
-        relayClient: _FakeRelayClient(), displayName: 'Phone',
-      )))!;
+      final engine = FakeTdEngine(loggedIn: true, selfId: 99);
+      final root = Directory.systemTemp.createTempSync('tg-bridge-ui-');
+      addTearDown(() => root.delete(recursive: true));
+      final controller = (await tester.runAsync(() async {
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(), displayName: 'Phone',
+          telegramApiKeys: TelegramApiKeys.parse('424242', 'abcdef0123456789abcdef0123456789'),
+          tdEngineFactory: () => engine, telegramDirectory: () async => root,
+        );
+        await controller.telegram.enable();
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.ready);
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.waitPhone);
+        return controller;
+      }))!;
       addTearDown(controller.dispose);
       expect(controller.telegramBridgeInbox.accept({
         'chat': '10', 'id': '1', 'title': 'Bridge chat', 'from': 'Bob',
@@ -649,6 +662,7 @@ void _telegramControllerTests() {
       }), isTrue);
       final source = TelegramBridgeChatSource(controller);
       expect(source.chats().single.unread, 1);
+      final stale = source.chats().single;
       await tester.pumpWidget(MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
@@ -662,7 +676,42 @@ void _telegramControllerTests() {
       expect(find.byType(TelegramBridgedChatScreen), findsOneWidget);
       expect(find.text('A message'), findsOneWidget);
       expect(source.chats().single.unread, 0);
+      await tester.runAsync(() async {
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.ready);
+      });
+      await tester.pump();
+      expect(find.text('A message'), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      stale.open(tester.element(find.text('Open bridge')));
+      await tester.pumpAndSettle();
+      expect(find.byType(TelegramBridgedChatScreen), findsNothing);
+      await tester.runAsync(() async {
+        engine.emit({'@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'}});
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.waitPhone);
+      });
+      await tester.pump();
+      stale.open(tester.element(find.text('Open bridge')));
+      await tester.pumpAndSettle();
+      expect(find.text('A message'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      controller.telegramBridgeInbox.chats.remove('10');
+      expect(controller.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '2', 'title': 'New bridge', 'text': 'New copy',
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      stale.open(tester.element(find.text('Open bridge')));
+      await tester.pumpAndSettle();
+      expect(find.byType(TelegramBridgedChatScreen), findsNothing);
+      source.chats().single.open(tester.element(find.text('Open bridge')));
+      await tester.pumpAndSettle();
+      expect(find.text('New copy'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
     });
 
     test('relays chosen chats as text to a device without Telegram', () async {

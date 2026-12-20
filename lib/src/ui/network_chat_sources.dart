@@ -274,16 +274,22 @@ class TelegramBridgeChatSource extends NetworkChatSource {
         at: chat.messages.lastOrNull?.at.toLocal(),
         unread: chat.unread,
         searchText: () => chat.messages.map((m) => m.text).join('\n'),
-        open: (context) => unawaited(
-          Navigator.of(context).push<void>(
-            MaterialPageRoute(
-              builder: (_) => TelegramBridgedChatScreen(
-                controller: controller,
-                chatId: chat.id,
+        open: (context) {
+          if (!active ||
+              !identical(controller.telegramBridgeInbox.chats[chat.id], chat)) {
+            return;
+          }
+          unawaited(
+            Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) => TelegramBridgedChatScreen(
+                  controller: controller,
+                  chatId: chat.id,
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
   ];
 }
