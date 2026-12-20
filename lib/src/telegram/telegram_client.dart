@@ -81,6 +81,7 @@ class TelegramClient extends ChangeNotifier {
   final Map<int, TgFile> files = {};
   StreamSubscription<Map<String, dynamic>>? _subscription;
   bool _closed = false;
+  int _startupGeneration = 0;
   final Set<int> _fullyLoaded = {};
 
   /// Messages of [chatId], oldest first, without those mods hide.
@@ -319,6 +320,7 @@ class TelegramClient extends ChangeNotifier {
 
   void _onAuthState(Object? state) {
     if (state is! Map) return;
+    final generation = ++_startupGeneration;
     switch (state['@type']) {
       case 'authorizationStateWaitTdlibParameters':
         _set(TgAuth.starting);
@@ -340,7 +342,7 @@ class TelegramClient extends ChangeNotifier {
         _set(TgAuth.noAccount);
       case 'authorizationStateReady':
         _set(TgAuth.ready);
-        unawaited(_afterReady());
+        unawaited(_afterReady(generation));
       case 'authorizationStateLoggingOut':
         _set(TgAuth.loggedOut);
       case 'authorizationStateClosing':
@@ -361,10 +363,15 @@ class TelegramClient extends ChangeNotifier {
     selfName = '';
   }
 
-  Future<void> _afterReady() async {
+  Future<void> _afterReady(int generation) async {
+    bool current() =>
+        !_closed && generation == _startupGeneration && auth == TgAuth.ready;
+    if (!current()) return;
     try {
       final me = await engine.send({'@type': 'getMe'});
+      if (!current()) return;
       _putUser(me);
+      if (!current()) return;
       selfUserId = tdInt(me['id']) ?? 0;
       selfName = nameOf(selfUserId);
       for (final list in const ['chatListMain', 'chatListArchive']) {
@@ -378,10 +385,11 @@ class TelegramClient extends ChangeNotifier {
               // TDLib answers 404 once everything is loaded.
               return <String, dynamic>{};
             });
+        if (!current()) return;
       }
       notifyListeners();
     } catch (error) {
-      log?.call('Telegram: loading chats failed: $error');
+      if (current()) log?.call('Telegram: loading chats failed: $error');
     }
   }
 
