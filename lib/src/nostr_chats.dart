@@ -246,7 +246,9 @@ class NostrChats {
 
   /// Deletes chat [key]; what was written before [now] stays out.
   NostrChats withoutChat(String key, DateTime now) {
-    final next = {...deleted, key: now};
+    final previous = deleted[key];
+    final cutoff = previous != null && previous.isAfter(now) ? previous : now;
+    final next = {...deleted, key: cutoff};
     if (next.length > maxDeleted) {
       final oldest = next.entries.reduce(
         (a, b) => a.value.isBefore(b.value) ? a : b,
