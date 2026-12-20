@@ -724,17 +724,20 @@ class _HistoryRetryIndex {
 /// and route changes do not create a new authored revision.
 class _HistoryRowCheck {
   _HistoryRowCheck(this.offset, this.message)
-    : hashes = message.attachment?.chunkHashes.toList(growable: false),
+    : thumbnail = message.linkPreview?.image?.sublist(0),
+      hashes = message.attachment?.chunkHashes.toList(growable: false),
       waveform = message.attachment?.voiceMetadata?.waveform
           .take(256)
           .toList(growable: false);
   final int offset;
   final ChatMessage message;
+  final List<int>? thumbnail;
   final List<ChunkHash>? hashes;
   final List<int>? waveform;
 
   bool current(List<ChatMessage> held) =>
       identical(message, held[offset]) &&
+      listEquals(thumbnail, message.linkPreview?.image) &&
       listEquals(hashes, message.attachment?.chunkHashes) &&
       listEquals(waveform, message.attachment?.voiceMetadata?.waveform);
 
@@ -775,6 +778,16 @@ class _HistoryRowCheck {
         ? value == null
         : value is String &&
               DateTime.tryParse(value)?.isAtSameMomentAs(current) == true;
+    // Bound encoding and the thumbnail snapshot by the actual queued
+    // image. In total the whole page is capped at _historyPageChars.
+    final image = m.linkPreview?.image;
+    if (image != null) {
+      final preview = row['linkPreview'];
+      final encoded = preview is Map ? preview['image'] : null;
+      if (encoded is! String || encoded.length != (image.length + 2) ~/ 3 * 4) {
+        return false;
+      }
+    }
     final attachment = m.attachment;
     if (attachment != null) {
       final queued = row['attachment'];
@@ -801,6 +814,7 @@ class _HistoryRowCheck {
         m.replySenderDisplayName == row['replySenderDisplayName'] &&
         sameTime(m.createdAt, row['createdAt']) &&
         sameTime(m.editedAt, row['editedAt']) &&
+        _sameDescriptor(m.linkPreview?.toJson(), row['linkPreview']) &&
         _sameDescriptor(attachment?.toJson(), row['attachment']);
   }
 }
