@@ -12569,42 +12569,151 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  /// Adds a relay from its installer's link, with its identity key pinned
-  /// before the first answer (no trust on first use).
+  /// Only the installer link supplies trust during discovery. No TOFU,
+  /// inherited health or new cache entry until this owner accepts the reply.
   Future<void> addRelayFromLink(String text) async {
     final link = RelayLink.tryParse(text);
-    if (link == null) {
-      throw ArgumentError('Not a Conest relay link.');
+    if (link == null) throw ArgumentError('Not a Conest relay link.');
+    final me = _requireIdentity();
+    final key = link.identityKeyBase64;
+    final hidden = link.hiddenAddress == null
+        ? null
+        : PeerEndpoint.normalized(
+            kind: PeerRouteKind.relay,
+            host: link.hiddenAddress!,
+            port: 443,
+          );
+
+    bool compatible(String? pin) => pin == null || pin == key;
+    void requireCurrent() {
+      if (_disposed || !identical(identity, me)) {
+        throw StateError('Relay settings changed. Open the link again.');
+      }
+      if (!compatible(_snapshot.pinnedRelayIdentityKeys[link.relayId]) ||
+          (hidden != null && !compatible(_pinnedIdentityKeyForRoute(hidden)))) {
+        throw StateError(
+          'This relay is known with a different identity key. Check the link '
+          'with its operator.',
+        );
+      }
     }
-    final pinned = _snapshot.pinnedRelayIdentityKeys[link.relayId];
-    if (pinned != null && pinned != link.identityKeyBase64) {
-      throw StateError(
-        'This relay is known with a different identity key. Check the link '
-        'with its operator.',
-      );
+
+    requireCurrent();
+    final candidates = await _relayRoutesFromInput(
+      host: link.host,
+      port: link.port,
+    );
+    requireCurrent();
+    final probes = await Future.wait(
+      candidates
+          .where((route) => compatible(_pinnedIdentityKeyForRoute(route)))
+          .map((route) => _inspectInstallerRoute(route, link)),
+    );
+    requireCurrent();
+    final accepted = probes.nonNulls.toList(growable: false);
+    if (accepted.isEmpty) {
+      throw ArgumentError('No relay answered with the identity in this link.');
     }
+    for (final result in accepted) {
+      if (!compatible(_pinnedIdentityKeyForRoute(result.route))) {
+        throw StateError(
+          'Relay identity changed. Check the link with its operator.',
+        );
+      }
+    }
+    final routes = [for (final result in accepted) result.route, ?hidden];
     _snapshot = _snapshot.copyWith(
+      identity: me.copyWith(
+        configuredRelays: dedupePeerEndpoints([
+          ...me.configuredRelays,
+          ...routes,
+        ]),
+      ),
       pinnedRelayIdentityKeys: {
         ..._snapshot.pinnedRelayIdentityKeys,
-        link.relayId: link.identityKeyBase64,
+        link.relayId: key,
+        for (final route in routes) route.routeKey: key,
       },
+      defaultRelayRouteKeys: _snapshot.defaultRelayRouteKeys.difference(
+        routes.map((route) => route.routeKey).toSet(),
+      ),
+      defaultRelayHosts: _snapshot.defaultRelayHosts.difference(
+        routes.map((route) => '${route.host}:${route.port}').toSet(),
+      ),
     );
-    await addRelay(host: link.host, port: link.port);
-    // Its hidden address too, when the link carries one (M38-A).
-    if (link.hiddenAddress case final hidden?) {
-      // Pinned to the link's identity before it is ever dialled.
-      final route = PeerEndpoint.normalized(
-        kind: PeerRouteKind.relay,
-        host: hidden,
-        port: 443,
+    for (final result in accepted) {
+      for (final publish in result.hints) {
+        publish();
+      }
+      final route = result.route;
+      _recordRelayAttemptFromShim(
+        host: route.host,
+        port: route.port,
+        protocol: route.protocol,
+        success: true,
+        latency: result.latency,
+        at: result.at,
       );
-      _snapshot = _snapshot.copyWith(
-        pinnedRelayIdentityKeys: {
-          ..._snapshot.pinnedRelayIdentityKeys,
-          route.routeKey: link.identityKeyBase64,
+      _routeHealthTracker.recordSuccess(
+        route,
+        latency: result.latency,
+        relayInstanceId: link.relayId,
+        at: result.at,
+      );
+    }
+    await _announcePairingAvailabilityIfNeeded();
+    _markRuntimeActivity();
+    await _persist(
+      'Relay ${link.host}:${link.port} added for ${_protocolSummary(routes)}.',
+    );
+  }
+
+  Future<
+    ({
+      PeerEndpoint route,
+      Duration latency,
+      DateTime at,
+      List<void Function()> hints,
+    })?
+  >
+  _inspectInstallerRoute(PeerEndpoint route, RelayLink link) async {
+    final hints = <void Function()>[];
+    var pending = true;
+    final timer = Stopwatch()..start();
+    _healthCallCount++;
+    try {
+      final reply = await _relayClient.inspectHealth(
+        host: route.host,
+        port: route.port,
+        protocol: route.protocol,
+        timeout: const Duration(seconds: 3),
+        expectedIdentityPublicKeyBase64: link.identityKeyBase64,
+        stageHealth: (publish) {
+          if (!pending) return;
+          // At most a verified TLS certificate and one session hint.
+          if (hints.length >= 2) {
+            throw StateError('Unexpected relay health data.');
+          }
+          hints.add(publish);
         },
       );
-      await addRelay(host: hidden, port: 443);
+      if (!reply.ok ||
+          !reply.signatureVerified ||
+          reply.pinnedKeyMismatch ||
+          reply.relayInstanceId != link.relayId ||
+          reply.identityPublicKeyBase64 != link.identityKeyBase64) {
+        return null;
+      }
+      return (
+        route: route,
+        latency: timer.elapsed,
+        at: _now().toUtc(),
+        hints: hints,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      pending = false;
     }
   }
 
@@ -45987,7 +46096,10 @@ class _ScoringRelayClient implements RelayClient {
   /// Until when the relay at [host]:[port] is left alone, or null. A wait
   /// longer than the longest one means the clock went back: it is over.
   DateTime? rateLimitedUntil(String host, int port, [String? identity]) {
-    final key = _pauseKey(host, port, identity);
+    return _limitedUntil(_pauseKey(host, port, identity));
+  }
+
+  DateTime? _limitedUntil(String key) {
     final limited = _rateLimited[key];
     if (limited == null) return null;
     final now = nowProvider();
@@ -46005,19 +46117,27 @@ class _ScoringRelayClient implements RelayClient {
     required PeerRouteProtocol protocol,
     required Future<T> Function() action,
     String? identity,
+    bool provisionalHealth = false,
   }) async {
-    final key = _pauseKey(host, port, identity);
-    final limited = _rateLimited[key];
-    if (limited != null && rateLimitedUntil(host, port, identity) != null) {
+    // An installer candidate cannot replace the address's known identity
+    // or bypass its pause. Its own identity may already be paused elsewhere.
+    final key = provisionalHealth && identity != null
+        ? 'id:$identity'
+        : _pauseKey(host, port, identity);
+    final until =
+        _limitedUntil(key) ??
+        (provisionalHealth ? rateLimitedUntil(host, port) : null);
+    if (until != null) {
       throw StateError(
         'Relay $host waits out its rate limit (until '
-        '${limited.until.toUtc().toIso8601String()}).',
+        '${until.toUtc().toIso8601String()}).',
       );
     }
     final stopwatch = Stopwatch()..start();
     try {
       final result = await action();
       stopwatch.stop();
+      if (provisionalHealth) return result;
       _rateLimited.remove(key);
       onAttempt(
         host: host,
@@ -46043,6 +46163,7 @@ class _ScoringRelayClient implements RelayClient {
                   : last.wait * 2);
         _rateLimited[key] = (until: nowProvider().add(wait), wait: wait);
       }
+      if (provisionalHealth) rethrow;
       onAttempt(
         host: host,
         port: port,
@@ -46319,13 +46440,16 @@ class _ScoringRelayClient implements RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) {
     return _track(
+      provisionalHealth: stageHealth != null,
       identity: expectedIdentityPublicKeyBase64,
       host: host,
       port: port,
       protocol: protocol,
       action: () => inner.inspectHealth(
+        stageHealth: stageHealth,
         host: host,
         port: port,
         protocol: protocol,

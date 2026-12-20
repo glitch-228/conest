@@ -1,9 +1,263 @@
 part of 'messenger_controller_test.dart';
 
+class _InstallerRelay extends _FakeRelayClient {
+  final key = base64Encode(List<int>.filled(32, 7));
+  final other = base64Encode(List<int>.filled(32, 9));
+  final probes = <String?>[];
+  final published = <String>[];
+  final entered = Completer<void>();
+  Completer<void>? gate;
+  String mode = 'match';
+
+  String link({String? id, String? pin, String? hidden}) => Uri(
+    scheme: 'conest-relay',
+    host: 'installer.test',
+    port: 7667,
+    queryParameters: {
+      'id': id ?? 'relay-1',
+      'key': pin ?? key,
+      'wss': ?hidden,
+    },
+  ).toString();
+
+  @override
+  Future<RelayHealthInfo> inspectHealth({
+    required String host,
+    required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+    Duration timeout = const Duration(seconds: 4),
+    String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
+  }) async {
+    if (host != 'installer.test') {
+      return super.inspectHealth(
+        host: host,
+        port: port,
+        protocol: protocol,
+        timeout: timeout,
+        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+      );
+    }
+    probes.add(expectedIdentityPublicKeyBase64);
+    stageHealth?.call(() => published.add('${protocol.name}:$port'));
+    if (!entered.isCompleted) entered.complete();
+    if (gate != null) await gate!.future;
+    return RelayHealthInfo(
+      ok: mode != 'offline',
+      signatureVerified: mode != 'unsigned',
+      pinnedKeyMismatch: mode == 'conflict',
+      relayInstanceId:
+          mode == 'id' || (mode == 'mixed' && protocol != PeerRouteProtocol.udp)
+          ? 'relay-2'
+          : 'relay-1',
+      identityPublicKeyBase64: mode == 'key' ? other : key,
+    );
+  }
+}
+
 void registerMessengerControllerShard06() {
+  for (final failure in ['id', 'key', 'conflict', 'unsigned', 'offline']) {
+    test(
+      'installer link refuses $failure without learning pins or health',
+      () async {
+        final relay = _InstallerRelay()..mode = failure;
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        final before = alice.pinnedRelayIdentityKeys;
+        await expectLater(
+          alice.addRelayFromLink(relay.link()),
+          throwsArgumentError,
+        );
+        expect(relay.probes, isNotEmpty);
+        expect(relay.probes, everyElement(relay.key));
+        expect(alice.pinnedRelayIdentityKeys, before);
+        expect(
+          alice.identity!.configuredRelays.map((r) => r.host),
+          isNot(contains('installer.test')),
+        );
+        expect(
+          alice.relayHealthScores.keys.where(
+            (k) => k.contains('installer.test'),
+          ),
+          isEmpty,
+        );
+        expect(relay.published, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'installer link commits only the verified route after held discovery',
+    () async {
+      final relay = _InstallerRelay()
+        ..mode = 'mixed'
+        ..gate = Completer<void>();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+      final pending = alice.addRelayFromLink(relay.link());
+      await relay.entered.future;
+      expect(alice.pinnedRelayIdentityKeys, isNot(contains('relay-1')));
+      expect(relay.published, isEmpty);
+      relay.gate!.complete();
+      await pending;
+      final route = alice.identity!.configuredRelays.singleWhere(
+        (r) => r.host == 'installer.test',
+      );
+      expect(route.protocol, PeerRouteProtocol.udp);
+      expect(relay.probes, everyElement(relay.key));
+      expect(relay.published, ['udp:7667']);
+      expect(alice.pinnedRelayIdentityKeys[route.routeKey], relay.key);
+      expect(alice.pinnedRelayIdentityKeys['relay-1'], relay.key);
+      expect(alice.pinnedRelayIdentityKeys, isNot(contains('relay-2')));
+    },
+  );
+
+  test(
+    'installer link does not overwrite identity changed during probes',
+    () async {
+      final relay = _InstallerRelay()..gate = Completer<void>();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+      );
+      addTearDown(alice.dispose);
+      final pending = alice.addRelayFromLink(relay.link());
+      await relay.entered.future;
+      await alice.updateDisplayName('Changed');
+      relay.gate!.complete();
+      await expectLater(pending, throwsStateError);
+      expect(alice.identity!.displayName, 'Changed');
+      expect(alice.pinnedRelayIdentityKeys, isNot(contains('relay-1')));
+      expect(relay.published, isEmpty);
+    },
+  );
+
+  test('installer link preserves conflicting hidden route pin', () async {
+    final relay = _InstallerRelay();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+    await alice.addRelayFromLink(
+      relay.link(hidden: 'wss://hidden.test/first-token'),
+    );
+    final pins = alice.pinnedRelayIdentityKeys;
+    final count = relay.probes.length;
+    await expectLater(
+      alice.addRelayFromLink(
+        relay.link(
+          id: 'relay-2',
+          pin: relay.other,
+          hidden: 'wss://hidden.test/next-token',
+        ),
+      ),
+      throwsStateError,
+    );
+    expect(alice.pinnedRelayIdentityKeys, pins);
+    expect(relay.probes.length, count);
+  });
+
+  test('overlapping installer links admit one current owner', () async {
+    final relay = _InstallerRelay()..gate = Completer<void>();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    addTearDown(alice.dispose);
+    final held = relay.gate!;
+    final stale = alice.addRelayFromLink(relay.link());
+    await relay.entered.future;
+    relay.gate = null;
+    await alice.addRelayFromLink(relay.link());
+    final accepted = [...relay.published];
+    expect(accepted, isNotEmpty);
+    final owner = alice.identity;
+    held.complete();
+    await expectLater(stale, throwsStateError);
+    expect(alice.identity, same(owner));
+    expect(relay.published, accepted);
+  });
+
+  for (final target in [
+    'relay-1',
+    'relay:wss:hidden.test:443',
+    'relay:tcp:installer.test:7667',
+  ]) {
+    test(
+      'installer link preserves a changed $target pin after discovery',
+      () async {
+        final relay = _InstallerRelay()..gate = Completer<void>();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        final current = alice.identity;
+        final pending = alice.addRelayFromLink(
+          relay.link(hidden: 'wss://hidden.test/first-token'),
+        );
+        await relay.entered.future;
+        await alice.rotateRelayIdentityKey(
+          relayId: target,
+          newKeyBase64: relay.other,
+        );
+        expect(alice.identity, same(current));
+        relay.gate!.complete();
+        await expectLater(pending, throwsStateError);
+        expect(alice.identity, same(current));
+        expect(alice.pinnedRelayIdentityKeys[target], relay.other);
+        expect(relay.published, isEmpty);
+      },
+    );
+  }
+
+  test('installer probe cannot bypass a current address pause', () async {
+    final relay = _FakeRelayClient()
+      ..storeErrorFor = (_) => StateError('rate limit exceeded');
+    final scoring = scoringRelayClientForTesting(
+      relay,
+      () => DateTime.utc(2026, 1, 1),
+    );
+    await expectLater(
+      scoring.client.inspectHealth(
+        host: 'installer.test',
+        port: 7667,
+        expectedIdentityPublicKeyBase64: 'existing',
+      ),
+      throwsStateError,
+    );
+    final until = scoring.pausedUntil('installer.test', 7667);
+    expect(until, isNotNull);
+    relay.storeErrorFor = null;
+    await expectLater(
+      scoring.client.inspectHealth(
+        host: 'installer.test',
+        port: 7667,
+        expectedIdentityPublicKeyBase64: 'candidate',
+        stageHealth: (_) {},
+      ),
+      throwsStateError,
+    );
+    expect(scoring.pausedUntil('installer.test', 7667), until);
+    expect(relay.inspectHealthAttempts, hasLength(1));
+  });
+
   test('a relay added from its installer link has its key pinned', () async {
     final alice = await _createController(
-      relayClient: _FakeRelayClient(),
+      relayClient: _FakeRelayClient(
+        relayInstanceIds: const {
+          'relay.link.test:7667': 'relay-1',
+          'relay.link.test:80': 'relay-1',
+          'relay.link.test:443': 'relay-1',
+        },
+      ),
       displayName: 'Alice',
     );
     addTearDown(alice.dispose);
@@ -29,7 +283,13 @@ void registerMessengerControllerShard06() {
 
   test('a hidden address from a relay link is pinned to the link key', () async {
     final alice = await _createController(
-      relayClient: _FakeRelayClient(),
+      relayClient: _FakeRelayClient(
+        relayInstanceIds: const {
+          'relay.link.test:7667': 'relay-1',
+          'relay.link.test:80': 'relay-1',
+          'relay.link.test:443': 'relay-1',
+        },
+      ),
       displayName: 'Alice',
     );
     addTearDown(alice.dispose);

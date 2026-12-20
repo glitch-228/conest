@@ -321,7 +321,12 @@ class RelayClient {
     return (host: host, port: port, sni: sni);
   }
 
-  static Future<void> _recordTlsCert(Object? v2, String identity) async {
+  static Future<void> _recordTlsCert(
+    Object? v2,
+    String identity,
+    void Function(void Function())? stageHealth,
+    Map<String, List<int>>? previousCerts,
+  ) async {
     if (v2 is! Map<String, dynamic>) return;
     final cert = v2['tls_cert'];
     if (cert is! Map<String, dynamic>) return;
@@ -353,10 +358,24 @@ class RelayClient {
         signature: signature,
       )) {
         final key = '$identity|$host';
-        if (_tlsCerts.length >= 64 && !_tlsCerts.containsKey(key)) {
-          _tlsCerts.remove(_tlsCerts.keys.first);
+        final previous = previousCerts?[key];
+        void publish() {
+          if (stageHealth != null &&
+              (!identical(_tlsCerts[key], previous) ||
+                  expires <= DateTime.now().millisecondsSinceEpoch)) {
+            return;
+          }
+          if (_tlsCerts.length >= 64 && !_tlsCerts.containsKey(key)) {
+            _tlsCerts.remove(_tlsCerts.keys.first);
+          }
+          _tlsCerts[key] = hash;
         }
-        _tlsCerts[key] = hash;
+
+        if (stageHealth == null) {
+          publish();
+        } else {
+          stageHealth(publish);
+        }
       }
     } on Object {
       // Not a certificate hash we can use.
@@ -873,8 +892,15 @@ class RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
+    // Installer discovery holds hints until the owner admits this route.
+    final previous = stageHealth == null ? null : sessionInfoFor(host, port);
+    // The signed TLS name may differ from the probed host. At most 64
+    // references, only for a user-initiated installer check.
+    final previousCerts = stageHealth == null ? null : Map.of(_tlsCerts);
     final result = await _sendRequest(
+      stageHealth: stageHealth != null,
       host: host,
       port: port,
       protocol: protocol,
@@ -895,6 +921,16 @@ class RelayClient {
         host: endpoint.host,
         port: endpoint.port,
         stats: stats,
+        previousCerts: previousCerts,
+        stageHealth: stageHealth == null
+            ? null
+            : (publish) {
+                stageHealth(() {
+                  if (identical(sessionInfoFor(host, port), previous)) {
+                    publish();
+                  }
+                });
+              },
         identityPublicKeyBase64: vouched,
       );
     }
@@ -914,6 +950,7 @@ class RelayClient {
     required Duration timeout,
     required Map<String, dynamic> request,
     String? expectedIdentityPublicKeyBase64,
+    bool stageHealth = false,
   }) async {
     final endpoint = _validateEndpoint(host: host, port: port);
     // Per-request nonce binds the signature to this exchange. 16 bytes is
@@ -960,6 +997,7 @@ class RelayClient {
             isHiddenRouteProtocol(protocol)) &&
         _hasExpectedPin(expectedIdentityPublicKeyBase64)) {
       final viaSession = await _trySession(
+        stageHealth: stageHealth,
         host: endpoint.host,
         port: endpoint.port,
         protocol: protocol,
@@ -1204,6 +1242,10 @@ class RelayClient {
     List<int> sha256,
   ) => _tlsCerts['$identity|$host'] = sha256;
 
+  @visibleForTesting
+  static bool debugHasTlsCert(String identity, String host) =>
+      _tlsCerts.containsKey('$identity|$host');
+
   /// Borrowed-handshake relay addresses: the site they play, by host and
   /// port (M38-D).
   static final Map<String, String> _borrowedSites = {};
@@ -1345,6 +1387,7 @@ class RelayClient {
     required Map<String, dynamic> request,
     required String expectedIdentityPublicKeyBase64,
     required int maxResponseBytes,
+    required bool stageHealth,
   }) async {
     final hostPort = '$host:$port';
     final known = _v2Known[hostPort];
@@ -1460,7 +1503,8 @@ class RelayClient {
     if (body['ok'] == false) {
       throw StateError(body['error'] as String? ?? 'Relay request failed.');
     }
-    if (request['action'] == 'health' &&
+    if (!stageHealth &&
+        request['action'] == 'health' &&
         body['stats'] is Map<String, dynamic>) {
       await _recordSessionInfo(
         host: host,
@@ -1486,11 +1530,18 @@ class RelayClient {
     required int port,
     required Map<String, dynamic> stats,
     required String identityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
+    Map<String, List<int>>? previousCerts,
   }) async {
     final key = '$host:$port';
     List<int>? noiseKey;
     final v2 = stats['v2'];
-    await _recordTlsCert(v2, identityPublicKeyBase64);
+    await _recordTlsCert(
+      v2,
+      identityPublicKeyBase64,
+      stageHealth,
+      previousCerts,
+    );
     if (v2 is Map<String, dynamic> &&
         v2['sessions'] == 1 &&
         v2['noise'] == relayV2NoiseProtocol &&
@@ -1512,10 +1563,7 @@ class RelayClient {
         noiseKey = null;
       }
     }
-    if (_v2Known.length >= 256 && !_v2Known.containsKey(key)) {
-      _v2Known.remove(_v2Known.keys.first);
-    }
-    _v2Known[key] = RelayV2Info(
+    final info = RelayV2Info(
       identityPublicKeyBase64: identityPublicKeyBase64,
       noiseKey: noiseKey,
       learnedAt: DateTime.now(),
@@ -1534,6 +1582,18 @@ class RelayClient {
         'closed',
       }),
     );
+    void publish() {
+      if (_v2Known.length >= 256 && !_v2Known.containsKey(key)) {
+        _v2Known.remove(_v2Known.keys.first);
+      }
+      _v2Known[key] = info;
+    }
+
+    if (stageHealth == null) {
+      publish();
+    } else {
+      stageHealth(publish);
+    }
   }
 
   /// Validates the relay's signature over the response body. Resolution:

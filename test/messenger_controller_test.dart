@@ -1152,6 +1152,7 @@ class _FakeRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     inspectHealthAttempts.add('$host:$port');
     if (storeErrorFor?.call(host) case final error?) throw error;
@@ -1398,6 +1399,7 @@ class _HostScopedFakeRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     final ok = await health(
       host: host,
@@ -2378,9 +2380,11 @@ class _GatedRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     _check(host);
     return shared.inspectHealth(
+      stageHealth: stageHealth,
       host: host,
       port: port,
       protocol: protocol,
