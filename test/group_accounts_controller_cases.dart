@@ -1274,6 +1274,104 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    for (final variant in [
+      'exact',
+      'changed signature',
+      'changed timestamp',
+      'no proof',
+      'owner replacement',
+      'pending replacement',
+    ]) {
+      test('a folded account announces its upgrade again ($variant)', () async {
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        addTearDown(alice.dispose);
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+        );
+        addTearDown(bob.dispose);
+        alice.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        await _pairControllers(alice, bob);
+        final group = await alice.createGroup(
+          title: 'Late upgrade',
+          members: alice.contacts,
+        );
+        final id = group.groupId;
+        await bob.createAccount(deviceName: 'Laptop');
+        final sender = bob.identity!;
+        final upgrade = sender.accountUpgrade!;
+        Future<void> announce(Map<String, Object?> proof) =>
+            alice.handleGroupDevicesForTesting(id, sender.deviceId, {
+              'version': 1,
+              'groupId': id,
+              'type': 'devices',
+              'lists': [bob.accountDevices!.toJson()],
+              'upgrade': proof,
+            });
+        await announce(upgrade);
+        expect(alice.pendingUpgradeCountForTesting(id), 1);
+        await alice.runOwnerWriterForTesting(id);
+        expect(alice.pendingUpgradeCountForTesting(id), 0);
+        expect(alice.groups.single.memberAccounts.single.upgrade, upgrade);
+
+        if (variant == 'no proof') {
+          await alice.setConfirmNewDevices(id, true);
+          await alice.setConfirmNewDevices(id, false);
+        }
+        final before = alice.groups.single.signedView;
+        await announce({
+          ...upgrade,
+          if (variant == 'changed signature')
+            'accountSignature': upgrade['deviceSignature'],
+          if (variant == 'changed timestamp')
+            'issuedAt': fixtureEpoch.toUtc().toIso8601String(),
+        });
+        expect(alice.pendingUpgradeCountForTesting(id), 1);
+        final held = await alice.currentSignedGroupForTesting(id);
+        expect(
+          held!.memberAccounts.single.upgrade,
+          variant == 'no proof' ? isNull : equals(upgrade),
+        );
+        var reads = 0;
+        await alice.runOwnerWriterForTesting(id, beforePendingRead: () async {
+          reads++;
+          if (variant == 'owner replacement') {
+            final owner = alice.identity;
+            await alice.updateDisplayName('Alice renamed');
+            expect(alice.identity, isNot(same(owner)));
+          }
+          if (variant == 'pending replacement') {
+            alice.notePendingUpgradeForTesting(
+              id,
+              AccountUpgrade.fromJson(upgrade)!,
+              bob.accountDevices!,
+              DateTime.now().toUtc(),
+            );
+          }
+        });
+        expect(reads, 1);
+        expect(
+          alice.pendingUpgradeCountForTesting(id),
+          variant == 'exact' ? 0 : 1,
+        );
+        final after = alice.groups.single.signedView;
+        expect(after.membershipVersion, before.membershipVersion);
+        expect(
+          after.memberAccounts.single.toJson(),
+          before.memberAccounts.single.toJson(),
+        );
+        if (variant == 'exact') {
+          await alice.runOwnerWriterForTesting(id, beforePendingRead: () async {
+            fail('An empty queue does not need another membership read.');
+          });
+        }
+      });
+    }
+
     test(
       'on slow routes one device of an account gets a message and passes it '
       'on to the other',

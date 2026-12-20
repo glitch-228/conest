@@ -539,6 +539,18 @@ class GroupHistoryCoordinator {
   Future<GroupMembershipRecord?> currentMembership(String id) =>
       _write(id, () async => (await _replica(id)).membership.current);
 
+  /// Use the accepted head synchronously while this group's writes are
+  /// serialized. The visitor must not await or re-enter the group writer.
+  Future<void> visitCurrentMembership(
+    String id,
+    void Function(GroupMembershipRecord) visit,
+  ) => _write(id, () async {
+    final replica = await _replica(id);
+    if (_closed || replica.behind) return;
+    final head = replica.membership.current;
+    if (head != null) visit(head);
+  });
+
   /// [deviceLists]: the lists the record pins (they travel beside the proof).
   /// Missing lists are not an error: the caller parks the record.
   Future<GroupMembershipImport> importMembership(

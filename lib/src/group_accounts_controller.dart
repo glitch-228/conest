@@ -316,8 +316,14 @@ extension GroupAccountsController on MessengerController {
   }
 
   @visibleForTesting
-  Future<void> runOwnerWriterForTesting(String groupId) =>
-      _runOwnerWriter(groupId);
+  Future<void> runOwnerWriterForTesting(
+    String groupId, {
+    Future<void> Function()? beforePendingRead,
+  }) => _runOwnerWriter(groupId, beforePendingRead: beforePendingRead);
+
+  @visibleForTesting
+  Future<GroupRecord?> currentSignedGroupForTesting(String groupId) async =>
+      (await _groupHistory.currentMembership(groupId))?.group;
 
   @visibleForTesting
   Future<void> runDeputyForTesting(String groupId) => _runDeputy(groupId);
@@ -1432,7 +1438,69 @@ extension GroupAccountsController on MessengerController {
     }
   }
 
-  Future<void> _runOwnerWriter(String groupId) async {
+  // A later record omits the original fold proof, even if the local
+  // projection retains it. Only a current signed proof permits removal.
+  Future<void> _retireFoldedUpgrades(
+    GroupRecord group,
+    IdentityRecord owner,
+    Future<void> Function()? beforePendingRead,
+  ) async {
+    final id = group.groupId;
+    final pending = _pendingUpgrades[id];
+    bool current() =>
+        !_disposed &&
+        identical(owner, identity) &&
+        identical(group, _groupById(id)) &&
+        identical(pending, _pendingUpgrades[id]);
+    if (pending == null || !current()) return;
+    final captured = Map.of(pending);
+    final history = _groupHistory;
+    if (beforePendingRead != null) await beforePendingRead();
+    await history.visitCurrentMembership(id, (record) {
+      if (!current() || !identical(history, _groupHistoryService)) return;
+      final held = record.group;
+      if (held.groupId != id ||
+          held.ownerDeviceId != owner.deviceId ||
+          held.membershipVersion != group.membershipVersion) {
+        return;
+      }
+      final accounts = {for (final a in held.memberAccounts) a.accountId: a};
+      final profiles = {for (final p in held.memberProfiles) p.deviceId: p};
+      if (accounts.length != held.memberAccounts.length ||
+          profiles.length != held.memberProfiles.length) {
+        return;
+      }
+      final active = held.activeMemberDeviceIds.toSet()
+        ..retainAll(group.activeMemberDeviceIds);
+      for (final entry in captured.entries) {
+        final device = entry.key;
+        final now = pending[device];
+        final (upgrade, list, at) = entry.value;
+        final account = accounts[upgrade.accountId];
+        final profile = profiles[device];
+        if (now == null ||
+            !identical(now.$1, upgrade) ||
+            !identical(now.$2, list) ||
+            !identical(now.$3, at) ||
+            !active.contains(device) ||
+            upgrade.deviceId != device ||
+            account == null ||
+            profile == null ||
+            account.accountKeyBase64 != upgrade.accountKeyBase64 ||
+            profile.accountId != upgrade.accountId ||
+            profile.signingPublicKeyBase64 != upgrade.deviceSigningKeyBase64 ||
+            !mapEquals(account.upgrade, upgrade.toJson())) {
+          continue;
+        }
+        pending.remove(device);
+      }
+    });
+  }
+
+  Future<void> _runOwnerWriter(
+    String groupId, {
+    Future<void> Function()? beforePendingRead,
+  }) async {
     final me = _snapshot.identity;
     final group = _groupById(groupId);
     if (me == null ||
@@ -1705,6 +1773,10 @@ extension GroupAccountsController on MessengerController {
     if (!changed) {
       if (wakeAt != null) {
         _scheduleOwnerWriter(groupId, after: wakeAt.difference(now));
+      }
+      if (signed.memberAccounts.isNotEmpty &&
+          (_pendingUpgrades[groupId]?.isNotEmpty ?? false)) {
+        await _retireFoldedUpgrades(group, me, beforePendingRead);
       }
       return;
     }
