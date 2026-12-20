@@ -172,7 +172,9 @@ class GroupCallService {
   bool _disposed = false;
   bool _disposing = false;
   Future<void>? _pendingMediaClose;
-  bool get mediaBusy => _activeGroup != null || _pendingMediaClose != null;
+  bool _recoveryCloseFailed = false;
+  bool get mediaBusy =>
+      _activeGroup != null || _pendingMediaClose != null || _recoveryCloseFailed;
   int _outboundFrames = 0;
   int _inboundFrames = 0;
   int _controlJobs = 0;
@@ -440,6 +442,9 @@ class GroupCallService {
   }
 
   Future<void> _open(GroupCallRoom room) async {
+    if (_recoveryCloseFailed) {
+      throw StateError('The previous audio device could not be closed.');
+    }
     if (mediaBusy || !media.available || canOpenMedia?.call() == false) {
       throw StateError('Another call is active.');
     }
@@ -498,12 +503,51 @@ class GroupCallService {
     return room;
   }
 
+  // The timeout releases the serialized call queue, not the hardware.
+  // Disposal may also reach its fallback before the platform returns.
+  Future<void> _openRecoveryDevice(String groupId) {
+    final settled = Completer<void>();
+    _pendingMediaClose = settled.future;
+    var expired = false;
+
+    Future<void> open() async {
+      var opened = false;
+      try {
+        await media.open(groupId);
+        opened = true;
+      } finally {
+        if (!opened || expired || _disposing || _disposed) {
+          try {
+            await media.close();
+          } catch (_) {
+            _recoveryCloseFailed = true;
+          }
+        }
+        if (identical(_pendingMediaClose, settled.future)) {
+          _pendingMediaClose = null;
+        }
+        settled.complete();
+      }
+    }
+
+    return open().timeout(
+      const Duration(seconds: 10),
+      onTimeout: () {
+        expired = true;
+        throw TimeoutException('Group call audio did not reopen.');
+      },
+    );
+  }
+
   /// The audio device went away mid-call: opens the current one, keeping
   /// the call, its mute, noise suppression and who is heard.
   Future<void> reopenMedia() {
     final room = active;
     final admission = room?.admission;
     return _serial(() async {
+      if (_pendingMediaClose != null || _recoveryCloseFailed) {
+        throw StateError('The previous audio device is not released.');
+      }
       if (room == null || admission == null) {
         throw StateError('No joined call to move.');
       }
@@ -521,7 +565,7 @@ class GroupCallService {
       requireCurrent();
       await media.close();
       requireCurrent();
-      await media.open(room.groupId).timeout(const Duration(seconds: 10));
+      await _openRecoveryDevice(room.groupId);
       requireCurrent();
       await media.setNoiseSuppression(noiseSuppressionEnabled);
       requireCurrent();
@@ -1204,6 +1248,8 @@ class GroupCallService {
         room == null ||
         !room.connected ||
         room.microphoneMuted ||
+        _pendingMediaClose != null ||
+        _recoveryCloseFailed ||
         _member(room.groupId, localDeviceId)?.canJoin != true ||
         opus.isEmpty ||
         opus.length > 1096 ||
@@ -1231,7 +1277,10 @@ class GroupCallService {
           room.ended ||
           !room.connected ||
           !identical(active, room) ||
-          (payload[0] == 0 && room.microphoneMuted) ||
+          (payload[0] == 0 &&
+              (room.microphoneMuted ||
+                  _pendingMediaClose != null ||
+                  _recoveryCloseFailed)) ||
           _member(room.groupId, localDeviceId)?.canJoin != true) {
         return;
       }
