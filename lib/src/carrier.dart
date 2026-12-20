@@ -503,6 +503,10 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   static const int _maxUnconfirmedFrames = 512;
   StreamSubscription<({int frameId, bool ok})>? _frameAckSubscription;
 
+  // A detach may still be cancelling its ACK listener when the same
+  // managed radio is attached again. Never retain a retired radio here.
+  final _managedAttachments = Expando<Object>();
+
   /// When each envelope stopped being worth sending (its receipt came), by
   /// [carrierSendId]: sends that started before then stop.
   final Map<String, DateTime> _cancelled = {};
@@ -560,6 +564,9 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     _channel = channel;
     _lastError = null;
     final generation = _generation = Object();
+    if (channel is ManagedCarrierChannel) {
+      _managedAttachments[channel] = generation;
+    }
     if (changed) {
       unawaited(_retireFrameAcks());
       // A stream's onCancel/onListen can synchronously install another radio.
@@ -586,10 +593,14 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   Future<void> detach() async {
     _generation = Object();
     final previous = _channel;
+    final attachment = previous is ManagedCarrierChannel
+        ? _managedAttachments[previous]
+        : null;
     _channel = null;
     await _retireFrameAcks();
-    if (previous case final ManagedCarrierChannel managed) {
-      await managed.stop();
+    if (previous is ManagedCarrierChannel &&
+        identical(attachment, _managedAttachments[previous])) {
+      await previous.stop();
     }
     _held.clear();
     _emitStatus();

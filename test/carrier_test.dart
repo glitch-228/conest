@@ -732,6 +732,31 @@ void main() {
       expect(current.hasListener, isFalse);
     });
 
+    for (final change in ['same', 'double detach', 'different']) {
+      test('managed radio stop after ACK cancellation and $change', () async {
+        final first = _ManagedCancelRadio(channel.localAddress);
+        final second = change == 'different'
+            ? _ManagedRadio(channel.localAddress)
+            : first;
+        adapter.attach(first);
+        await adapter.start();
+        final pending = adapter.detach();
+        await first.entered.future;
+        adapter.attach(second);
+        if (change == 'double detach') await adapter.detach();
+        first.release.complete();
+        await pending;
+        expect(first.stops, change == 'same' ? 0 : 1);
+        if (change != 'double detach') {
+          expect(second.hasListener, isTrue);
+          expect(second.stops, 0);
+          await adapter.detach();
+          expect(second.stops, 1);
+        }
+        expect(second.hasListener, isFalse);
+      });
+    }
+
     test('a radio receipt comes once every frame is confirmed', () async {
       final radio = _AckingChannel('npub-me|wss://relay.one');
       final tracked = CarrierTransportAdapter(
@@ -1800,7 +1825,28 @@ class _ManagedRadio extends _AckingChannel implements ManagedCarrierChannel {
   @override
   void start() => starts++;
   @override
-  Future<void> stop() async {}
+  Future<void> stop() async {
+    stops++;
+  }
+
+  int stops = 0;
+}
+
+class _ManagedCancelRadio extends _ManagedRadio {
+  _ManagedCancelRadio(super.localAddress);
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  late final _first = StreamController<({int frameId, bool ok})>(
+    onCancel: () {
+      entered.complete();
+      return release.future;
+    },
+  );
+
+  @override
+  Stream<({int frameId, bool ok})> get frameAcks =>
+      entered.isCompleted ? super.frameAcks : _first.stream;
 }
 
 class _DelayedCancelRadio extends _AckingChannel {
