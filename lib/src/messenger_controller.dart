@@ -42512,6 +42512,8 @@ class MessengerController extends ChangeNotifier {
   void _requestHistoryFrom(String deviceId) {
     if (_historyInactive) return;
     _cancelHistoryWaits(deviceId: deviceId);
+    _historyTimers.remove(deviceId)?.cancel();
+    _historyAskedAt.remove(deviceId);
     _historyQueue[deviceId] = _historyChats;
     _historyAsked[deviceId] = {};
     _pumpHistory(deviceId);
@@ -42531,7 +42533,25 @@ class MessengerController extends ChangeNotifier {
       _cancelHistoryWait(deviceId, chat);
       asked.add(chat);
       _askHistory(deviceId, chat);
+      if (!identical(_historyAsked[deviceId], asked)) return;
     }
+    // A pump can immediately fill the vacated slot. Stop only when no
+    // ordinary requests remain, keeping both the empty set and long waits.
+    if (asked.isEmpty) {
+      _historyTimers.remove(deviceId)?.cancel();
+      _historyAskedAt.remove(deviceId);
+    }
+  }
+
+  void _armHistoryTimer(String deviceId) {
+    if (_historyTimers.containsKey(deviceId)) return;
+    late final Timer timer;
+    timer = Timer(historyAskTimeout, () {
+      if (identical(_historyTimers[deviceId], timer)) {
+        _checkHistoryAsks(deviceId);
+      }
+    });
+    _historyTimers[deviceId] = timer;
   }
 
   void _askHistory(
@@ -42547,18 +42567,18 @@ class MessengerController extends ChangeNotifier {
     }
     final asks = _historyAsked[deviceId];
     final now = _now();
-    if (cursor != null && !chat.startsWith('group:') &&
-        (_historyInactive || asks == null || !asks.contains(chat) ||
-            !identical(asks, _historyAsked[deviceId]) ||
-            !_ownSyncAllowsHistory(chat))) {
+    if (_historyInactive || asks == null || !asks.contains(chat) ||
+        !identical(asks, _historyAsked[deviceId])) {
+      return;
+    }
+    if (!_ownSyncAllowsHistory(chat)) {
+      asks.remove(chat);
+      _historyAskedAt[deviceId]?.remove(chat);
       return;
     }
     (_historyAskedAt[deviceId] ??= {})[chat] = (now, cursor, tries);
     historyAsksForTesting++;
-    _historyTimers[deviceId] ??= Timer(
-      historyAskTimeout,
-      () => _checkHistoryAsks(deviceId),
-    );
+    _armHistoryTimer(deviceId);
     _syncToOwnDevices({
       'type': 'history_req',
       'chats': [
@@ -42574,7 +42594,11 @@ class MessengerController extends ChangeNotifier {
     final asked = _historyAsked[deviceId];
     final at = _historyAskedAt[deviceId];
     if (_historyInactive || asked == null || at == null) return;
+    bool current() => !_historyInactive &&
+        identical(asked, _historyAsked[deviceId]) &&
+        identical(at, _historyAskedAt[deviceId]);
     final now = _now();
+    if (!current()) return;
     for (final chat in [...asked]) {
       if (!_ownSyncAllowsHistory(chat)) {
         asked.remove(chat);
@@ -42585,18 +42609,14 @@ class MessengerController extends ChangeNotifier {
       if (now.difference(askedAt) < historyAskTimeout) continue;
       if (tries < _historyAskTries) {
         _askHistory(deviceId, chat, cursor: cursor, tries: tries + 1);
+        if (!current()) return;
       } else {
         asked.remove(chat);
         at.remove(chat);
       }
     }
     _pumpHistory(deviceId);
-    if (asked.isNotEmpty) {
-      _historyTimers[deviceId] ??= Timer(
-        historyAskTimeout,
-        () => _checkHistoryAsks(deviceId),
-      );
-    }
+    if (current() && asked.isNotEmpty) _armHistoryTimer(deviceId);
   }
 
   /// The messages of [chat] (a history name) held here, if this device may
@@ -42838,6 +42858,7 @@ class MessengerController extends ChangeNotifier {
     if (held == null) {
       _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
+      _historyAskedAt[sender.deviceId]?.remove(chat);
       _pumpHistory(sender.deviceId);
       return false;
     }

@@ -1503,6 +1503,67 @@ void registerMessengerControllerShard10() {
         expect(alice.messagesFor(chat).where((m) => m.id == 'legacy-row'), hasLength(1));
       });
 
+      for (final change in ['completion', 'replacement', 'during timeout']) {
+        test('ordinary history retry ownership after $change', () async {
+          void Function()? interrupt;
+          final (alice, bob, phone, _, _, advance) = await linkedPair(onClock: () {
+            final callback = interrupt;
+            interrupt = null;
+            callback?.call();
+          });
+          final peer = phone.identity!.deviceId;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          alice.forgetHistoryAsksForTesting();
+          alice.expireHistoryAsksForTesting(peer);
+          final timers = <Timer>[];
+          final callbacks = <void Function()>[];
+          void request() => runZoned(
+            () => alice.askHistoryForTesting(peer),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (self, parent, zone, delay, callback) {
+                final created = parent.createTimer(zone, delay, callback);
+                if (delay == MessengerController.historyAskTimeout) {
+                  timers.add(created);
+                  callbacks.add(callback);
+                }
+                return created;
+              },
+            ),
+          );
+          request();
+          expect(timers, hasLength(1));
+          final first = timers.single;
+          final original = alice.historyAsksForTesting;
+          final count = alice.ownSyncStatus().peers.single.asked;
+          expect(count, 2);
+          if (change == 'completion') {
+            for (final chat in ['saved', bob.identity!.deviceId]) {
+              alice.importHistoryPageForTesting(peer, {
+                'chat': chat, 'messages': [], 'more': false,
+              });
+              expect(first.isActive, chat == 'saved');
+            }
+            expect(alice.ownSyncStatus().peers.single.asked, 0);
+          }
+          advance(MessengerController.historyAskTimeout);
+          if (change == 'during timeout') {
+            interrupt = request;
+            alice.expireHistoryAsksForTesting(peer);
+          } else {
+            request();
+          }
+          expect(first.isActive, isFalse);
+          expect(timers, hasLength(2));
+          expect(alice.historyAsksForTesting, original + count);
+          advance(MessengerController.historyAskTimeout);
+          callbacks.first();
+          expect(alice.historyAsksForTesting, original + count);
+          expect(timers.last.isActive, isTrue);
+          alice.expireHistoryAsksForTesting(peer);
+          expect(alice.historyAsksForTesting, original + count * 2);
+        });
+      }
+
       test('ordinary history retry preserves another linked peer', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
         final tablet = await _createController(
