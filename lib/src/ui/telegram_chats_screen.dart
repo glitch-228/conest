@@ -235,7 +235,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   int? _seen;
   TgMessage? _renderedNewest;
   List<TgSponsored> _sponsored = const [];
-  final Map<int, String> _translated = {};
+  // Do not keep translated text alive after its source leaves the cache.
+  final _translated = Expando<({DateTime? editedAt, String text})>();
 
   static const _quickReactions = ['👍', '❤', '😂', '😮', '😢', '🎉'];
 
@@ -368,7 +369,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     try {
       await action();
     } catch (error) {
-      _toast(error);
+      if (_current()) _toast(error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -440,19 +441,63 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   Future<void> _attach() async {
     final client = _client;
-    if (client == null) return;
-    final picked = await FilePicker.pickFiles();
-    final path = picked?.files.single.path;
-    if (path == null) return;
-    await _run(
-      () => client.sendFile(
-        widget.chatId,
-        path,
-        caption: _text.text.trim(),
-        replyTo: _replyTo?.id,
-      ),
-    );
-    _text.clear();
+    final id = widget.chatId;
+    final chat = client?.chats[id];
+    if (client == null ||
+        chat == null ||
+        !chat.canPost ||
+        _busy ||
+        _editing != null ||
+        !_visible) {
+      return;
+    }
+    final reply = _replyTo;
+    if (reply != null && !client.hasCurrentTarget(reply)) {
+      _toast(StateError(l10nOf(context).telegramStaleTarget));
+      return;
+    }
+    final caption = _text.text;
+    // The system picker may change focus and selection without editing text.
+    var changed = false;
+    void trackCaption() {
+      if (_text.text != caption) changed = true;
+    }
+
+    bool sameDraft() =>
+        _current() &&
+        identical(chat, client.chats[id]) &&
+        chat.canPost &&
+        !changed &&
+        _editing == null &&
+        identical(reply, _replyTo);
+
+    _text.addListener(trackCaption);
+    try {
+      await _run(() async {
+        final picked = await FilePicker.pickFiles();
+        if (!mounted || !_current() || picked == null) return;
+        final path = picked.files.single.path;
+        if (path == null || path.isEmpty) return;
+        // A platform result can precede the app's resumed notification.
+        if (ModalRoute.isCurrentOf(context) != true) return;
+        if (!sameDraft() ||
+            (reply != null && !client.hasCurrentTarget(reply))) {
+          _toast(StateError(l10nOf(context).uiNotSentBE2B9D));
+          return;
+        }
+        await client.sendFile(
+          id,
+          path,
+          caption: caption.trim(),
+          replyTo: reply?.id,
+        );
+        if (!sameDraft()) return;
+        _text.clear();
+        setState(() => _replyTo = null);
+      });
+    } finally {
+      _text.removeListener(trackCaption);
+    }
   }
 
   Future<void> _export() async {
@@ -542,8 +587,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
       ),
     );
     if (!mounted || action == null || !_current()) return;
-    if ((action == 'reply' || action == 'edit') &&
-        !client.hasCurrentTarget(message)) {
+    if (!client.hasCurrentTarget(message)) {
       _toast(StateError(l10nOf(context).telegramStaleTarget));
       return;
     }
@@ -564,7 +608,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
       case 'translate':
         await _run(() async {
           final result = await client.translate(text);
-          if (mounted) setState(() => _translated[message.id] = result);
+          if (!_current() || !client.hasCurrentTarget(message)) return;
+          setState(() {
+            _translated[message.content] = (
+              editedAt: message.editedAt,
+              text: result,
+            );
+          });
         });
       case 'edit':
         setState(() {
@@ -645,9 +695,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
         if (content.text.isNotEmpty) SelectableText(content.text),
-        if (_translated[message.id] case final translation?)
+        if (_translated[content] case final translation?
+            when translation.editedAt == message.editedAt)
           Text(
-            translation,
+            translation.text,
             style: theme.textTheme.bodySmall?.copyWith(
               fontStyle: FontStyle.italic,
             ),
@@ -734,7 +785,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       ? AlignmentDirectional.centerEnd
                       : AlignmentDirectional.centerStart,
                   child: GestureDetector(
-                    onLongPress: () => _menu(message),
+                    onLongPress: message.content.kind == TgContentKind.deleted
+                        ? null
+                        : () => _menu(message),
                     child: Container(
                       key: ValueKey('telegram-message-${message.id}'),
                       margin: const EdgeInsets.symmetric(
@@ -879,7 +932,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 children: [
                   IconButton(
                     tooltip: l10n.xmppAttach,
-                    onPressed: _busy ? null : _attach,
+                    onPressed: _busy || _editing != null ? null : _attach,
                     icon: const Icon(Icons.attach_file),
                   ),
                   Expanded(
