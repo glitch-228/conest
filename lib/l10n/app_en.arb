@@ -9328,6 +9328,8 @@
   "@discordDirectMessages": {
     "description": "Discord client: the direct messages section."
   },
+  "discordListSearch": "Search DMs, servers and loaded channels",
+  "@discordListSearch": {"description":"Search titles already loaded by the Discord chat list."},
   "discordNoChats": "No Discord chats yet",
   "@discordNoChats": {
     "description": "Discord client: nothing to show."

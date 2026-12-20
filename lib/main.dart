@@ -5102,10 +5102,13 @@ class _CourierHomeState extends State<_CourierHome> {
             VoidCallback onTap,
           })
         >[];
+    final networkOwner = widget.controller;
     final networks = [
       for (final source in networkChatSources(
-        widget.controller,
+        networkOwner,
         widget.palette,
+        discordOwnerCurrent: () =>
+            mounted && identical(widget.controller, networkOwner),
         canaryFeatures: widget.canaryFeatures,
       ))
         if (source.active && widget.controller.showsChatNetwork(source.id))

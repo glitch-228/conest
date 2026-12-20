@@ -32,6 +32,7 @@ Widget? clientOnlyHome(
     canaryFeatures: canaryFeatures,
   ),
   AppMode.discordOnly => DiscordHomeScreen(
+    canaryFeatures: canaryFeatures,
     controller: controller,
     palette: palette,
   ),
@@ -278,10 +279,12 @@ class DiscordHomeScreen extends StatelessWidget {
     super.key,
     required this.controller,
     required this.palette,
+    this.canaryFeatures = false,
   });
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
 
   @override
   Widget build(BuildContext context) {
@@ -322,7 +325,11 @@ class DiscordHomeScreen extends StatelessWidget {
             ],
           ),
           body: ready
-              ? DiscordChatList(controller: controller, client: client!)
+              ? DiscordChatList(
+                  controller: controller,
+                  client: client!,
+                  canaryFeatures: canaryFeatures,
+                )
               : SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
                   child: settings(),

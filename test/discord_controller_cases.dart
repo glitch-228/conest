@@ -266,9 +266,227 @@ void _discordControllerTests() {
       },
     );
 
+    testWidgets(
+      'Discord local list loads visible rows and searches loaded titles only',
+      (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final (hub, me) = seeded();
+        final firstGuild = hub.newId();
+        final secondGuild = hub.newId();
+        me.guilds[firstGuild] = 'Orchard';
+        me.guilds[secondGuild] = 'Lantern';
+        final channelId = hub.addChannel(members: [me]);
+        me.guildChannels[firstGuild] = [
+          {'id': channelId, 'name': 'Night shift', 'type': 0},
+        ];
+        me.guildChannels[secondGuild] = [
+          {'id': hub.newId(), 'name': 'Night patrol', 'type': 0},
+        ];
+        late MessengerController alice;
+        await tester.runAsync(() async {
+          alice = await launch(hub);
+          await alice.discord.enable(me.token, acceptedRisk: true);
+        });
+        addTearDown(alice.dispose);
+        Widget home({bool search = true}) => MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: DiscordChatList(
+              controller: alice,
+              client: alice.discord.client!,
+              canaryFeatures: search,
+            ),
+          ),
+        );
+        final field = find.byKey(const ValueKey('discord-list-search'));
+        await tester.pumpWidget(home(search: false));
+        expect(field, findsNothing);
+        expect(find.text('friend'), findsOneWidget);
+        await tester.pumpWidget(home());
+        await tester.tap(find.text('Orchard'));
+        await tester.pumpAndSettle();
+        expect(find.text('#Night shift'), findsOneWidget);
+        await tester.tap(find.text('Orchard'));
+        await tester.pumpAndSettle();
+        expect(find.text('#Night shift'), findsNothing);
+        final count = hub.calls.length;
+        await tester.enterText(field, '  niGht  ');
+        await tester.pumpAndSettle();
+        expect(find.text('#Night shift'), findsOneWidget);
+        expect(find.text('#Night patrol'), findsNothing);
+        expect(find.text('Lantern'), findsNothing);
+        expect(find.text('Orchard'), findsOneWidget);
+        final stale = tester
+            .widget<ListTile>(find.widgetWithText(ListTile, '#Night shift'))
+            .onTap!;
+        await tester.enterText(field, 'lanTern');
+        await tester.pumpAndSettle();
+        stale();
+        expect(find.text('Lantern'), findsOneWidget);
+        expect(find.text('Orchard'), findsNothing);
+        await tester.enterText(field, 'no matches here');
+        await tester.pumpAndSettle();
+        expect(find.byType(ListTile), findsNothing);
+        await tester.enterText(field, 'frie');
+        await tester.pumpAndSettle();
+        expect(find.text('friend'), findsOneWidget);
+        expect(hub.calls.length, count);
+        var owner = true;
+        final row = DiscordChatSource(
+          alice,
+          ownerCurrent: () => owner,
+        ).chats().single;
+        final context = tester.element(field);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        row.open(context);
+        await tester.pumpAndSettle();
+        expect(find.byType(DiscordChannelScreen), findsNothing);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (_) => const AlertDialog(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        row.open(context);
+        await tester.pumpAndSettle();
+        expect(find.byType(DiscordChannelScreen), findsNothing);
+        Navigator.of(context).pop();
+        await tester.pumpAndSettle();
+        row.open(context);
+        owner = false;
+        await tester.pumpAndSettle();
+        expect(find.byType(DiscordChannelScreen), findsNothing);
+        expect(hub.calls.length, count);
+        expect(find.byType(BackButton), findsOneWidget);
+        Navigator.of(context).pop();
+        await tester.pumpAndSettle();
+        final staleDm = tester
+            .widget<ListTile>(find.widgetWithText(ListTile, 'friend'))
+            .onTap!;
+        await tester.runAsync(
+          () => alice.discord.enable(me.token, acceptedRisk: true),
+        );
+        final after = hub.calls.length;
+        staleDm();
+        await tester.pumpWidget(home());
+        await tester.pumpAndSettle();
+        expect(hub.calls.length, after);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        expect(find.byType(DiscordChannelScreen), findsNothing);
+        expect(find.text('#Night shift'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Discord local list bounds visible work and cancels older searches',
+      (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        tester.view.physicalSize = const Size(320, 540);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final (hub, me) = seeded();
+        for (var i = 1; i < 1000; i++) {
+          me.dms.add({'id': hub.newId(), 'name': 'Contact $i', 'type': 1});
+        }
+        for (var i = 0; i < 200; i++) {
+          final server = hub.newId();
+          me.guilds[server] = 'Server $i';
+          if (i < 10) {
+            me.guildChannels[server] = [
+              for (var j = 0; j < 1000; j++)
+                {'id': hub.newId(), 'name': 'Channel $i:$j', 'type': 0},
+            ];
+          }
+        }
+        late MessengerController alice;
+        await tester.runAsync(() async {
+          alice = await launch(hub);
+          await alice.discord.enable(me.token, acceptedRisk: true);
+          for (final id in me.guildChannels.keys) {
+            await alice.discord.client!.loadChannels(id);
+          }
+        });
+        addTearDown(alice.dispose);
+        final client = alice.discord.client!;
+        final reads = _ReadCountList(client.dms);
+        client.dms = reads;
+        final before = hub.calls.length;
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: const Locale('ar'),
+            home: Scaffold(
+              body: MediaQuery(
+                data: const MediaQueryData(textScaler: TextScaler.linear(1.6)),
+                child: DiscordChatList(
+                  controller: alice,
+                  client: client,
+                  canaryFeatures: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(reads.reads, greaterThan(0));
+        expect(reads.reads, lessThan(40));
+        expect(find.byType(ListTile).evaluate().length, lessThan(20));
+        final field = find.byKey(const ValueKey('discord-list-search'));
+        await tester.enterText(field, 'channel');
+        await tester.pump();
+        await tester.enterText(field, '#channel 9:999');
+        await tester.pumpAndSettle();
+        expect(find.text('#Channel 9:999'), findsOneWidget);
+        expect(find.text('#Channel 1:999'), findsNothing);
+        expect(find.text('Server 9'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.clear));
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        expect(hub.calls.length, before);
+        await tester.enterText(field, 'server 9');
+        await tester.pumpAndSettle();
+        expect(find.text('#Channel 9:0'), findsNothing);
+        final oldGuild = tester
+            .widget<ListTile>(find.widgetWithText(ListTile, 'Server 9'))
+            .onTap!;
+        await tester.tap(find.text('Server 9'));
+        await tester.pumpAndSettle();
+        expect(hub.calls.length, before + 1);
+        expect(tester.widget<TextField>(field).controller!.text, 'server 9');
+        expect(find.text('#Channel 9:0'), findsOneWidget);
+        expect(find.byType(ListTile).evaluate().length, lessThan(20));
+        me.guilds.remove(me.guildChannels.keys.last);
+        await client.refreshLists();
+        await tester.pumpAndSettle();
+        final refreshed = hub.calls.length;
+        oldGuild();
+        await tester.pumpAndSettle();
+        expect(hub.calls.length, refreshed);
+        expect(find.text('#Channel 9:0'), findsNothing);
+        expect(find.text('Server 9'), findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
     testWidgets('the panel warns first and the chat list opens a DM', (
       tester,
     ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       final (hub, me) = seeded();
       late MessengerController alice;
       await tester.runAsync(() async => alice = await launch(hub));

@@ -6340,6 +6340,10 @@ class AppLocalizationsId extends AppLocalizations {
   String get discordDirectMessages => 'Pesan langsung';
 
   @override
+  String get discordListSearch =>
+      'Cari pesan pribadi, server, dan kanal yang dimuat';
+
+  @override
   String get discordNoChats => 'Belum ada obrolan Discord';
 
   @override

@@ -1675,6 +1675,7 @@
   "discordTokenHelp": "Cari di alat pengembang Discord di peramban (tab Network, header Authorization). Jangan bagikan.",
   "discordSignedInAs": "Masuk sebagai {name}",
   "discordDirectMessages": "Pesan langsung",
+  "discordListSearch": "Cari pesan pribadi, server, dan kanal yang dimuat",
   "discordNoChats": "Belum ada obrolan Discord",
   "discordServers": "Server",
   "discordLoadOlder": "Muat pesan lebih lama",

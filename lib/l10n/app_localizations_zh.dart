@@ -6069,6 +6069,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get discordDirectMessages => '私信';
 
   @override
+  String get discordListSearch => '搜索私信、服务器和已加载的频道';
+
+  @override
   String get discordNoChats => '还没有 Discord 聊天';
 
   @override

@@ -1675,6 +1675,7 @@
   "discordTokenHelp": "可在浏览器的 Discord 开发者工具（Network 标签，Authorization 请求头）中找到。切勿分享。",
   "discordSignedInAs": "已登录为 {name}",
   "discordDirectMessages": "私信",
+  "discordListSearch": "搜索私信、服务器和已加载的频道",
   "discordNoChats": "还没有 Discord 聊天",
   "discordServers": "服务器",
   "discordLoadOlder": "加载更早的消息",
