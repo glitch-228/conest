@@ -42703,9 +42703,11 @@ class MessengerController extends ChangeNotifier {
 
   /// Whether [message], from a page of [chat], is what that chat can hold:
   /// the same checks a passed-on message gets.
-  bool _historyMessageFits(String chat, ChatMessage message) {
-    final me = identity!;
-    final own = {me.deviceId, for (final device in ownDevices) device.deviceId};
+  bool _historyMessageFits(
+    String chat,
+    ChatMessage message,
+    _DirectHistoryParticipants participants,
+  ) {
     if (message.id.isEmpty ||
         message.id.length > 160 ||
         message.groupFile != null ||
@@ -42715,6 +42717,8 @@ class MessengerController extends ChangeNotifier {
     }
     if (chat == 'saved') return message.outbound;
     if (chat.startsWith('group:')) {
+      final me = identity!;
+      final own = {me.deviceId, for (final device in ownDevices) device.deviceId};
       final group = _groupById(chat.substring(6));
       if (group == null || message.conversationId != group.groupId) {
         return false;
@@ -42724,18 +42728,16 @@ class MessengerController extends ChangeNotifier {
           : group.memberProfileFor(message.senderDeviceId) != null ||
                 group.removedDeviceIds.contains(message.senderDeviceId);
     }
-    final contact = _contactByDeviceId(chat);
+    final contact = participants.contact;
     if (contact == null) return false;
     if (contact.revivedAt case final revived?
         when message.createdAt.isBefore(revived)) {
       return false;
     }
     return message.outbound
-        ? own.contains(message.senderDeviceId)
+        ? participants.owns(message.senderDeviceId)
         : message.senderDeviceId == chat ||
-              linkedDevicesOf(
-                chat,
-              ).any((device) => device.deviceId == message.senderDeviceId);
+              participants.linked(message.senderDeviceId);
   }
 
   /// A page of [chat]'s history from [sender], when asked for: what is not
@@ -42779,6 +42781,7 @@ class MessengerController extends ChangeNotifier {
     }
     final known = {for (final message in held) message.id};
     final now = _now().toUtc();
+    var participants = _DirectHistoryParticipants(this, chat);
     final imported = <ChatMessage>[];
     for (final item in raw.take(historyPageMessages * 2)) {
       if (item is! String || item.length > _historyPageChars) continue;
@@ -42794,13 +42797,17 @@ class MessengerController extends ChangeNotifier {
       } catch (_) {
         continue;
       }
-      if (known.contains(message.id) || !_historyMessageFits(chat, message)) {
+      if (known.contains(message.id) ||
+          !_historyMessageFits(chat, message, participants)) {
         continue;
       }
       // A file in history is shown with its details; the bytes wait for the
       // user (and only come if the other device still has the file).
       final attached = message.attachment;
       if (attached != null) {
+        // Validation consults the injected clock. Never carry cached contact
+        // lookups across a callback.
+        participants = _DirectHistoryParticipants(this, chat);
         try {
           // Saved keeps everything, however old.
           _validateIncomingAttachmentDescriptor(

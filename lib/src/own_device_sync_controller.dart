@@ -1082,6 +1082,41 @@ typedef _PausedSavedIntent = ({
 
 typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
 
+// Consumed synchronously during one history page parse. Saved needs no
+// contact lookup and ordinary inbound messages need no sibling lookup.
+class _DirectHistoryParticipants {
+  _DirectHistoryParticipants(this.owner, this.chat);
+
+  final MessengerController owner;
+  final String chat;
+  late final contact = owner._contactByDeviceId(chat);
+  late final _own = _ids((device) => device.ownDevice);
+  late final _linked = _ids((device) => device.accountAnchorDeviceId == chat);
+
+  Set<String>? _ids(bool Function(ContactRecord) matches) {
+    final ids = <String>{};
+    for (final device in owner._snapshot.contacts) {
+      if (!matches(device)) continue;
+      ids.add(device.deviceId);
+      // Preserve older overfull profiles without inferring an answer
+      // from only the first matching records.
+      if (ids.length > maxAccountDevices) return null;
+    }
+    return ids;
+  }
+
+  bool owns(String id) =>
+      owner.identity!.deviceId == id ||
+      (_own?.contains(id) ??
+          owner._snapshot.contacts.any((d) => d.ownDevice && d.deviceId == id));
+
+  bool linked(String id) =>
+      _linked?.contains(id) ??
+      owner._snapshot.contacts.any(
+        (d) => d.accountAnchorDeviceId == chat && d.deviceId == id,
+      );
+}
+
 // A distinct lifetime even when a restored certificate has the same keys.
 class _HistoryLink {
   _HistoryLink(this.cert);
