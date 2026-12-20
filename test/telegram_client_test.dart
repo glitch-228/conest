@@ -42,6 +42,34 @@ Future<TelegramClient> startClient(
   return client;
 }
 
+class _DelayedStartupEngine extends FakeTdEngine {
+  _DelayedStartupEngine(this.target) : super(loggedIn: true);
+
+  final String target;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  int get loads => requests.where((r) => r['@type'] == 'loadChats').length;
+
+  void transition(String state) => emit({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {'@type': state},
+  });
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == target && !entered.isCompleted) {
+      entered.complete();
+      await release.future;
+      if (target == 'getMe') return {...result, 'id': 42};
+    }
+    return result;
+  }
+}
+
 /// A signed-in client with two chats loaded.
 Future<(TelegramClient, FakeTdEngine)> signedIn({
   TelegramMods? mods,
@@ -88,6 +116,48 @@ void main() {
   });
 
   group('sign-in', () {
+    for (final event in ['closed', 'replaced', 'disposed', 'archive']) {
+      test(
+        'Telegram retired startup ignores delayed result after $event',
+        () async {
+          final engine = _DelayedStartupEngine(
+            event == 'archive' ? 'loadChats' : 'getMe',
+          );
+          final client = TelegramClient(
+            engine: engine,
+            keys: _keys,
+            databaseDirectory: '/tmp/fake/db',
+            filesDirectory: '/tmp/fake/files',
+            databaseKey: _dbKey,
+          );
+          if (event != 'disposed') addTearDown(client.dispose);
+          await client.start();
+          await engine.entered.future;
+          if (event == 'disposed') {
+            client.dispose();
+          } else {
+            engine.transition('authorizationStateClosed');
+            await until(() => client.auth == TgAuth.loggedOut);
+            if (event == 'replaced') {
+              engine.transition('authorizationStateReady');
+              await until(
+                () => client.selfUserId == engine.selfId && engine.loads == 2,
+              );
+            }
+          }
+          final before = engine.loads;
+          var notifications = 0;
+          if (event != 'disposed') client.addListener(() => notifications++);
+          engine.release.complete();
+          await Future<void>.delayed(Duration.zero);
+          expect(client.userNames.containsKey(42), isFalse);
+          expect(client.selfUserId, event == 'replaced' ? engine.selfId : 0);
+          expect(engine.loads, before);
+          expect(notifications, 0);
+        },
+      );
+    }
+
     test('phone, code, then the 2FA password', () async {
       final engine = FakeTdEngine(password: 'secret');
       final client = await startClient(engine);
@@ -230,6 +300,38 @@ void main() {
       await until(() => client.chats.containsKey(5000 + maxTelegramChats + 19));
       expect(client.chats.length, maxTelegramChats);
     });
+
+    test(
+      'Telegram permission updates can withdraw but never grant posting',
+      () async {
+        final (client, engine) = await signedIn();
+        Future<void> permission(int id, Object allowed) async {
+          engine.emit({
+            '@type': 'updateChatPermissions',
+            'chat_id': id,
+            'permissions': {'can_send_basic_messages': allowed},
+          });
+          await Future<void>.delayed(Duration.zero);
+        }
+
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(11, true);
+        expect(client.chats[11]!.canPost, isFalse);
+        await permission(10, 'false');
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(10, false);
+        expect(client.chats[10]!.canPost, isFalse);
+        await permission(10, true);
+        expect(client.chats[10]!.canPost, isFalse);
+        expect(client.chats[1]!.canPost, isTrue);
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': engine.addChat(10, 'Fresh'),
+        });
+        await until(() => client.chats[10]!.title == 'Fresh');
+        expect(client.chats[10]!.canPost, isTrue);
+      },
+    );
 
     test('Telegram inbox updates retain only valid current counts', () async {
       final (client, engine) = await signedIn();
