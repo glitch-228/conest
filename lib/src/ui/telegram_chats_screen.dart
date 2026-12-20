@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -785,21 +784,22 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   Future<void> _export() async {
     final client = _client;
-    if (client == null) return;
+    if (client == null || !_current() || !_visible) return;
+    final chat = client.chats[widget.chatId];
+    if (chat == null) return;
     final bytes = utf8.encode(client.exportChat(widget.chatId));
     try {
-      final path = await FilePicker.saveFile(
+      await FilePicker.saveFile(
         fileName: 'telegram-chat-${widget.chatId}.json',
         bytes: bytes,
       );
-      if (path != null &&
-          !Platform.isLinux &&
-          !Platform.isMacOS &&
-          !Platform.isWindows) {
-        await File(path).writeAsBytes(bytes);
-      }
     } catch (error) {
-      _toast(error);
+      if (_current() &&
+          _visible &&
+          identical(_client, client) &&
+          identical(client.chats[widget.chatId], chat)) {
+        _toast(error);
+      }
     }
   }
 
