@@ -8840,25 +8840,26 @@ class MessengerController extends ChangeNotifier {
 
   void _onMeshCoreAck(int code) {
     final chats = meshCoreChats;
-    for (final MapEntry(key: key, value: messages) in chats.chats.entries) {
-      final waiting = messages
-          .where(
-            (m) =>
-                m.outgoing &&
-                m.state == RadioMessageState.sent &&
-                m.id.startsWith('ack:$code:'),
-          )
-          .firstOrNull;
-      if (waiting != null) {
-        unawaited(
-          _saveRadioChats(
-            TransportKind.meshCore,
-            chats.markDelivered(key, waiting.id),
-          ).catchError((Object _) {}),
-        );
-        return;
+    final prefix = 'ack:$code:';
+    String? chat;
+    String? id;
+    // A code can repeat. Even a delivered row can be the source of a
+    // replayed confirmation, so only one retained outgoing row may match.
+    for (final entry in chats.chats.entries) {
+      for (final message in entry.value) {
+        if (!message.outgoing || !message.id.startsWith(prefix)) continue;
+        if (id != null || message.state != RadioMessageState.sent) return;
+        chat = entry.key;
+        id = message.id;
       }
     }
+    if (chat == null || id == null) return;
+    unawaited(
+      _saveRadioChats(
+        TransportKind.meshCore,
+        chats.markDelivered(chat, id),
+      ).catchError((Object _) {}),
+    );
   }
 
   /// The radio's node number is its address: save it, and tell contacts
