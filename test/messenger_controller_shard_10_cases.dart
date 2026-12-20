@@ -1906,6 +1906,184 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      // Exercise the real linked request and outgoing queue, but release
+      // the paced callback only after the mutation has finished.
+      Future<void Function()> holdPage(
+        MessengerController alice,
+        MessengerController phone,
+        Map<String, Object?> request,
+      ) async {
+        final turns = <void Function()>[];
+        alice.historyPageTimerForTesting = (wait, fire) {
+          final timer = Timer(const Duration(days: 1), fire);
+          turns.add(() {
+            if (!timer.isActive) return;
+            timer.cancel();
+            fire();
+          });
+          return timer;
+        };
+        final id = phone.identity!.deviceId;
+        final served = alice.historyPagesServedForTesting(id);
+        await phone.sendAccountSyncBatchForTesting(alice.identity!.deviceId, [
+          {
+            'type': 'history_req',
+            'chats': [
+              // Prime the real pacer with a large Saved message.
+              {'chat': 'saved'},
+              request,
+            ],
+          },
+          {'type': 'reach', 'heard': {'held-page': 123}},
+        ]);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.ownReachForTesting(id)?['held-page'] == 123;
+        }, reason: 'paced request not handled');
+        expect(turns, isNotEmpty);
+        expect(alice.historyPagesServedForTesting(id), served + 2);
+        return () {
+          final charged = alice.historyPagesServedForTesting(id);
+          turns.last();
+          expect(alice.historyPagesServedForTesting(id), charged);
+        };
+      }
+
+      Future<void> queueBarrier(MessengerController alice, String id) async {
+        alice.queueOwnSyncForTesting(id, {
+          'type': 'reach',
+          'heard': {'barrier': 1},
+        });
+        await _waitForIroh(() => alice.queuedSyncEventsForTesting('reach', id)
+            .any((event) => event['heard']?['barrier'] == 1),
+            reason: 'control did not reach blocked outbound queue');
+      }
+
+      for (final change in ['unchanged', 'edit', 'delete', 'opt out', 'grow']) {
+        test('paced history page regenerates after $change', () async {
+          final (alice, _, phone, network, relay, _) = await linkedPair();
+          final aliceId = alice.identity!.deviceId;
+          final id = phone.identity!.deviceId;
+          final saved = alice.savedMessagesContact!;
+          final body = 'x' * 32000;
+          await alice.sendMessage(contact: saved, body: body);
+          final msg = alice.messagesFor(aliceId).singleWhere((m) => m.body == body);
+          final cursor = {
+            'at': msg.createdAt.toUtc().toIso8601String(),
+            'id': '${msg.id}z',
+          };
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final request = {'chat': 'saved', 'cursor': cursor};
+          final resume = await holdPage(alice, phone, request);
+          List<Map<String, dynamic>> pages() => alice
+              .queuedSyncEventsForTesting('history_page', id)
+              .where((e) => e['chat'] == 'saved')
+              .toList();
+          await _waitForIroh(() => pages().isNotEmpty, reason: 'immediate control not queued');
+          final before = pages().length;
+          final reserved = utf8.encode(jsonEncode(pages().last)).length;
+          final updated = change == 'grow' ? 'Ж' * 30000 : 'replacement';
+          if (change == 'delete') {
+            await alice.deleteMessage(contact: saved, messageId: msg.id);
+            expect(alice.messagesFor(aliceId).any((m) => m.id == msg.id && !m.deleted), isFalse);
+          } else if (change != 'unchanged') {
+            await alice.editMessage(contact: saved, messageId: msg.id, body: updated);
+            expect(alice.messagesFor(aliceId).singleWhere((m) => m.id == msg.id).body, updated);
+          }
+          if (change == 'opt out') {
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off));
+          }
+          resume();
+          expect(alice.historyPageTimersForTesting, 0);
+          if (change == 'opt out') {
+            await queueBarrier(alice, id);
+            expect(pages(), hasLength(before));
+            return;
+          }
+          if (change == 'grow') {
+            await _waitForIroh(() => alice.queuedSyncEventsForTesting('history_wait', id)
+                .any((e) => (e['chats'] as List).any((c) => c['chat'] == 'saved' && c['cursor']?['id'] == cursor['id'] && c['cursor']?['at'] == cursor['at'])),
+                reason: 'UTF-8 growth must defer at the original cursor');
+            expect(pages(), hasLength(before));
+            return;
+          }
+          await _waitForIroh(() => pages().length > before, reason: 'current page missing');
+          final page = pages().last;
+          expect(utf8.encode(jsonEncode(page)).length, lessThanOrEqualTo(reserved));
+          expect(page['more'], isFalse);
+          if (change == 'delete') {
+            expect(page['messages'], isEmpty);
+            expect(page.containsKey('cursor'), isFalse);
+          } else {
+            expect(page['cursor'], {'at': cursor['at'], 'id': msg.id});
+            final row = jsonDecode((page['messages'] as List).single as String);
+            expect(row['id'], msg.id);
+            expect(row['body'] == (change == 'unchanged' ? body : updated), isTrue);
+          }
+        });
+      }
+
+      test('paced history page trims growth and resumes at a tied cursor', () async {
+        final (alice, _, phone, network, relay, _) = await linkedPair();
+        final me = alice.identity!.deviceId;
+        final id = phone.identity!.deviceId;
+        final saved = alice.savedMessagesContact!;
+        for (final marker in ['a', 'b', 'c']) {
+          await alice.sendMessage(contact: saved, body: marker * 12000);
+        }
+        final rows = alice.messagesFor(me).where((m) => m.body.length == 12000).toList()
+          ..sort((a, b) => b.id.compareTo(a.id));
+        expect(rows.map((m) => m.createdAt).toSet(), hasLength(1));
+        final at = rows.first.createdAt.toUtc().toIso8601String();
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        final resume = await holdPage(alice, phone, {
+          'chat': 'saved', 'cursor': {'at': at, 'id': rows.first.id},
+        });
+        await alice.editMessage(contact: saved, messageId: rows[1].id, body: 'y' * 18000);
+        resume();
+        List<Map<String, dynamic>> pages() => alice.queuedSyncEventsForTesting('history_page', id);
+        await _waitForIroh(() => pages().any((e) => e['more'] == true),
+            reason: 'must trim before exceeding reservation');
+        final part = pages().singleWhere((e) => e['more'] == true);
+        expect(part['cursor'], {'at': at, 'id': rows[1].id});
+        expect(jsonDecode((part['messages'] as List).single as String)['id'], rows[1].id);
+        alice.historyPageTimerForTesting = null;
+        await phone.sendAccountSyncForTesting(me, {
+          'type': 'history_req',
+          'chats': [{'chat': 'saved', 'cursor': part['cursor']}],
+        });
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return pages().any((e) => e['more'] == false &&
+              (e['messages'] as List).length == 1 &&
+              jsonDecode(e['messages'][0] as String)['id'] == rows.last.id);
+        }, reason: 'the remaining tied row must still be served');
+      });
+
+      test('paced history page is not sent after leaving a group', () async {
+        final (alice, bob, phone, network, relay, _) = await linkedPair();
+        final id = phone.identity!.deviceId;
+        final group = await bob.createGroup(title: 'History', members: [bob.contacts.single]);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.groups.any((g) => g.groupId == group.groupId);
+        }, reason: 'Alice not in group');
+        await alice.sendGroupMessage(groupId: group.groupId, body: 'before leaving');
+        await alice.sendMessage(contact: alice.savedMessagesContact!, body: 'x' * 32000);
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        final chat = 'group:${group.groupId}';
+        final resume = await holdPage(alice, phone, {'chat': chat});
+        await alice.leaveGroup(group.groupId);
+        expect(alice.isActiveInGroup(alice.groups.firstWhere((g) => g.groupId == group.groupId)), isFalse);
+        resume();
+        expect(alice.historyPageTimersForTesting, 0);
+        await queueBarrier(alice, id);
+        expect(alice.queuedSyncEventsForTesting('history_page', id).where((e) => e['chat'] == chat), isEmpty);
+      });
+
       test('paced history page preserves cursor on bounded pause refusal', () async {
         final (alice, _, phone, network, relay, _) = await linkedPair();
         final aliceId = alice.identity!.deviceId;

@@ -41520,6 +41520,9 @@ class MessengerController extends ChangeNotifier {
   final Map<Timer, String> _historyPageTimers = {};
 
   @visibleForTesting
+  Timer Function(Duration, void Function())? historyPageTimerForTesting;
+
+  @visibleForTesting
   int get historyPageTimersForTesting => _historyPageTimers.length;
 
   @visibleForTesting
@@ -41765,61 +41768,16 @@ class MessengerController extends ChangeNotifier {
         }, only: sender.deviceId);
         continue;
       }
-      final cursor = item['cursor'];
-      final before = cursor is Map && cursor['at'] is String
-          ? DateTime.tryParse(cursor['at'] as String)
-          : null;
-      final beforeId = cursor is Map && cursor['id'] is String
-          ? cursor['id'] as String
-          : '';
-      final oldest = chat == 'saved' ? null : now.subtract(_historyWindow);
-      final candidates = [
-        for (final message in held)
-          if (message.groupFile == null &&
-              message.poll == null &&
-              !message.deleted &&
-              (oldest == null || message.createdAt.isAfter(oldest)) &&
-              (before == null ||
-                  message.createdAt.isBefore(before) ||
-                  (message.createdAt.isAtSameMomentAs(before) &&
-                      message.id.compareTo(beforeId) < 0)))
-            message,
-      ]..sort(_historyOrder);
-      final page = <String>[];
-      var chars = 0;
-      var considered = 0;
-      ChatMessage? last;
-      for (final message in candidates) {
-        if (page.length >= historyPageMessages) break;
-        final json = jsonEncode(message.toJson(forSync: true));
-        // One too large for any page is left out (the cursor moves past
-        // it); one that only overfills this page starts the next.
-        if (json.length <= _historyPageChars) {
-          if (chars + json.length > _historyPageChars) break;
-          page.add(json);
-          chars += json.length;
-        }
-        considered++;
-        last = message;
-      }
-      final pageEvent = <String, Object?>{
-        'type': 'history_page',
-        'chat': chat,
-        'messages': page,
-        'more': considered < candidates.length,
-        if (last != null)
-          'cursor': {
-            'at': last.createdAt.toUtc().toIso8601String(),
-            'id': last.id,
-          },
-      };
-      // At the pace the speed policy allows.
-      final wait = _syncPacer.reserve(chars, permission.bytesPerSecond);
+      final page = _currentHistoryPage(item, held, now)!;
+      final wait = _syncPacer.reserve(
+        page.reservation.bytes,
+        permission.bytesPerSecond,
+      );
       served.add(now);
       if (wait <= Duration.zero) {
-        _syncToOwnDevices(pageEvent, only: sender.deviceId);
+        _syncToOwnDevices(page.event, only: sender.deviceId);
       } else {
-        _sendHistoryPageLater(sender, chat, item, pageEvent, wait);
+        _sendHistoryPageLater(sender, chat, item, page.reservation, wait);
       }
     }
     _historyPagesServed[sender.deviceId] = served;
