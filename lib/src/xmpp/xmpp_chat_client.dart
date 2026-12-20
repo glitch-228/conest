@@ -1211,13 +1211,21 @@ class XmppChatClient {
 
   /// Retracts this account's message [id] (XEP-0424).
   Future<void> retract(String jid, String id) async {
+    if (!_started) throw StateError('The XMPP client is unavailable.');
     final chat = _chat(jid);
     final original = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (original == null || !original.outgoing) {
+    if (original == null || !original.outgoing || original.retracted) {
       throw StateError('Only your own messages can be retracted.');
     }
     final target = chat.room ? original.stanzaId : original.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final revision = original.revision;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
     final retraction = _message(chat, session.newId())
       ..add(
         XmppElement(
@@ -1247,11 +1255,34 @@ class XmppChatClient {
       retraction,
       mustEncrypt: original.security != XmppSecurity.plain,
     );
+    bool stillAvailable(XmppChatMessage m) =>
+        identical(m.revision, revision) &&
+        m.id == id &&
+        m.outgoing &&
+        !m.retracted &&
+        (!room || m.stanzaId == target);
+    bool current() {
+      final live = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          live != null &&
+          identical(live.incarnation, chatIdentity) &&
+          live.room == room &&
+          live.nick == nick &&
+          live.request == request &&
+          live.encryption == encryption &&
+          live.messages.any(stillAvailable);
+    }
+
+    if (!current()) {
+      throw StateError('The XMPP message is no longer available.');
+    }
     await session.send(retraction);
+    if (!current()) return;
     _update(
       (chats) => chats.updateMessage(
         jid,
-        (m) => m.id == id && m.outgoing,
+        stillAvailable,
         (m) => m.copyWith(retracted: true, text: ''),
       ),
     );
