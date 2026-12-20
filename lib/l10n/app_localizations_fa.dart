@@ -44,6 +44,12 @@ class AppLocalizationsFa extends AppLocalizations {
   String get groupAccountUnknown => 'وضعیت حساب در دسترس نیست';
 
   @override
+  String get jumpToCarrierSettings => 'رفتن به تنظیمات انتقال';
+
+  @override
+  String get savedCarrierSettings => 'تنظیمات ذخیره شده';
+
+  @override
   String get modeChooseTitle => 'Conest چطور نمایش داده شود؟';
 
   @override

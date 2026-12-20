@@ -10,6 +10,8 @@
   "groupAwaitingDevices": "بعض الأجهزة بانتظار الموافقة.",
   "groupUnverifiedDevices": "تعذّر التحقق من بعض الأجهزة.",
   "groupAccountUnknown": "حالة الحساب غير متاحة",
+  "jumpToCarrierSettings": "الانتقال إلى إعدادات النقل",
+  "savedCarrierSettings": "الإعدادات محفوظة",
   "modeChooseTitle": "كيف تريد أن يبدو Conest؟",
   "modeChangeLater": "يمكنك تغيير ذلك في أي وقت من الإعدادات.",
   "modeSimple": "بسيط",

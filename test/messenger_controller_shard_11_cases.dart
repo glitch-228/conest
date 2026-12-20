@@ -459,7 +459,102 @@ void registerMessengerControllerShard11() {
       await tester.pump();
       await tester.ensureVisible(find.text('Transport policy'));
       expect(find.text('Transport policy'), findsOneWidget);
+      expect(find.byKey(const ValueKey('carrier-settings-links')), findsNothing);
     });
+
+    for (final width in [430.0, 1200.0]) {
+      testWidgets(
+        'carrier shortcuts jump to saved settings without resuming them at $width',
+        (tester) async {
+          tester.view.physicalSize = Size(width, 900);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          final hub = FakeTelegramBots();
+          final bot = hub.addBot('local_fixture_bot');
+          final alice = (await tester.runAsync(() async {
+            final c = await _createController(
+              relayClient: _FakeRelayClient(),
+              displayName: 'Owner',
+              telegramNetwork: hub.network,
+            );
+            await c.setUserMode(UserMode.advanced);
+            await c.enableTelegramCarrier(bot.token);
+            await c.setCarrierPaused(TransportKind.telegram, true);
+            return c;
+          }))!;
+          addTearDown(alice.dispose);
+          final theme = app.ConestThemeController.memory();
+          addTearDown(theme.dispose);
+          final updates = UpdateService(
+            buildInfo: ConestBuildInfo(
+              appName: 'Conest',
+              packageName: 'dev.conest.conest',
+              version: '0.1.0',
+              buildNumber: '1',
+              channel: UpdateChannel.debug,
+              isDebugBuild: true,
+            ),
+            targetPlatform: UpdateTargetPlatform.unsupported,
+            applicationSupportDirectoryProvider: () async => Directory.systemTemp,
+            tempDirectoryProvider: () async => Directory.systemTemp,
+            exitCallback: (_) {},
+          );
+          addTearDown(updates.dispose);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: app.SettingsDialog(
+                  fullscreenOnMobile: true,
+                  controller: alice,
+                  updateService: updates,
+                  themeController: theme,
+                  palette: app.ConestPalette(),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(
+            find.byKey(const ValueKey('settings-category-Connectivity')),
+          );
+          await tester.pump();
+          final channelBefore = alice.telegramChannel;
+          final jump = find.byKey(const ValueKey('carrier-settings-links'));
+          final target = find.byKey(const ValueKey('telegram-carrier-switch'));
+          expect(target.hitTestable(), findsNothing);
+          await tester.ensureVisible(jump);
+          await tester.tap(jump);
+          await tester.pumpAndSettle();
+          final dialog = find.byType(SimpleDialog);
+          final items = find.descendant(
+            of: dialog,
+            matching: find.byType(SimpleDialogOption),
+          );
+          expect(
+            tester.widget(items.first).key,
+            const ValueKey('carrier-jump-telegram'),
+          );
+          expect(find.text('Telegram · Settings saved · Paused'), findsOneWidget);
+          expect(
+            find.descendant(of: dialog, matching: find.textContaining(bot.token)),
+            findsNothing,
+          );
+          expect(
+            find.descendant(
+              of: dialog,
+              matching: find.textContaining(bot.username),
+            ),
+            findsNothing,
+          );
+          await tester.tap(items.first);
+          await tester.pumpAndSettle();
+          expect(target.hitTestable(), findsOneWidget);
+          expect(alice.isCarrierPaused(TransportKind.telegram), isTrue);
+          expect(alice.telegramBotConfig!.token, bot.token);
+          expect(alice.telegramChannel, same(channelBefore));
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
 
     testWidgets('a carrier switched off is paused, not forgotten', (
       tester,

@@ -44,6 +44,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get groupAccountUnknown => '无法获取账号状态';
 
   @override
+  String get jumpToCarrierSettings => '跳转到传输设置';
+
+  @override
+  String get savedCarrierSettings => '已保存设置';
+
+  @override
   String get modeChooseTitle => '你希望 Conest 如何显示？';
 
   @override

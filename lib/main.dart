@@ -90,6 +90,7 @@ import 'src/ui/message_times.dart';
 import 'l10n/app_localizations.dart';
 import 'src/app_locales.dart';
 import 'src/ui/calls_list.dart';
+import 'src/ui/carrier_settings_links.dart';
 import 'src/ui/devices_panel.dart';
 import 'src/ui/group_accounts_summary.dart';
 import 'src/ui/connections_screen.dart';
@@ -15318,6 +15319,7 @@ class SettingsDialog extends StatefulWidget {
 }
 
 class _SettingsDialogState extends State<SettingsDialog> {
+  final _carrierLinks = CarrierSettingsLinks();
   String _settingsCategory = 'Personal / Preferences';
 
   /// Phones: a category's page is open (otherwise the list of pages).
@@ -15571,6 +15573,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
     // Every category is a page: a sidebar on wide windows, a list of
     // pages on phones. The simplest mode keeps one short page.
     final categorized = !simple;
+    final links = widget.updateService.buildInfo.canaryFeatures &&
+            widget.controller.userMode.showsNetworkDetail
+        ? _carrierLinks
+        : null;
     final wide = MediaQuery.sizeOf(context).width >= 700;
     return AdaptiveChatDialog(
       fullscreenOnMobile: widget.fullscreenOnMobile,
@@ -16138,6 +16144,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   widget.controller,
                                 ),
                               ),
+                            if (links != null)
+                              TextButton.icon(
+                                key: const ValueKey('carrier-settings-links'),
+                                icon: const Icon(Icons.shortcut),
+                                label: Text(l10nOf(context).jumpToCarrierSettings),
+                                onPressed: () => links.open(context, widget.controller),
+                              ),
                             SwitchListTile.adaptive(
                               value: identity.connectivity.lanEnabled,
                               contentPadding: EdgeInsets.zero,
@@ -16374,33 +16387,59 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               MatrixAccountPanel(controller: widget.controller),
                             const SizedBox(height: 12),
                             CableLinksPanel(controller: widget.controller),
-                            NostrCarrierPanel(controller: widget.controller),
+                            NostrCarrierPanel(
+                              key: links?.anchor(TransportKind.nostr),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
                             NostrDirectPanel(controller: widget.controller),
                             const SizedBox(height: 12),
-                            EmailCarrierPanel(controller: widget.controller),
+                            EmailCarrierPanel(
+                              key: links?.anchor(TransportKind.deltaChat),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
                             DeltaChatPanel(controller: widget.controller),
                             const SizedBox(height: 12),
                             ReticulumCarrierPanel(
+                              key: links?.anchor(TransportKind.reticulum),
                               controller: widget.controller,
                             ),
                             const SizedBox(height: 12),
                             MeshtasticCarrierPanel(
+                              key: links?.anchor(TransportKind.meshtastic),
                               controller: widget.controller,
                             ),
                             const SizedBox(height: 12),
-                            MeshCoreCarrierPanel(controller: widget.controller),
+                            MeshCoreCarrierPanel(
+                              key: links?.anchor(TransportKind.meshCore),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            BitchatCarrierPanel(controller: widget.controller),
+                            BitchatCarrierPanel(
+                              key: links?.anchor(TransportKind.bitchat),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            TorCarrierPanel(controller: widget.controller),
+                            TorCarrierPanel(
+                              key: links?.anchor(TransportKind.tor),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            XmppCarrierPanel(controller: widget.controller),
+                            XmppCarrierPanel(
+                              key: links?.anchor(TransportKind.xmpp),
+                              controller: widget.controller,
+                            ),
                             XmppChatsPanel(controller: widget.controller),
-                            TelegramCarrierPanel(controller: widget.controller),
+                            TelegramCarrierPanel(
+                              key: links?.anchor(TransportKind.telegram),
+                              controller: widget.controller,
+                            ),
                             TelegramClientPanel(controller: widget.controller),
-                            DiscordCarrierPanel(controller: widget.controller),
+                            DiscordCarrierPanel(
+                              key: links?.anchor(TransportKind.discord),
+                              controller: widget.controller,
+                            ),
                             DiscordClientPanel(controller: widget.controller),
                             if (widget
                                 .controller

@@ -45,6 +45,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get groupAccountUnknown => 'Account status unavailable';
 
   @override
+  String get jumpToCarrierSettings => 'Jump to carrier settings';
+
+  @override
+  String get savedCarrierSettings => 'Settings saved';
+
+  @override
   String get modeChooseTitle => 'How should Conest look?';
 
   @override

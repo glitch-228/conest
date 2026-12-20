@@ -10,6 +10,8 @@
   "groupAwaitingDevices": "Некоторые устройства ожидают одобрения.",
   "groupUnverifiedDevices": "Не удалось проверить некоторые устройства.",
   "groupAccountUnknown": "Статус аккаунтов недоступен",
+  "jumpToCarrierSettings": "Перейти к настройкам транспорта",
+  "savedCarrierSettings": "Настройки сохранены",
   "modeChooseTitle": "Как должен выглядеть Conest?",
   "modeChangeLater": "Это можно изменить в любой момент в настройках.",
   "modeSimple": "Простой",

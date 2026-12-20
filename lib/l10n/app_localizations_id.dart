@@ -46,6 +46,12 @@ class AppLocalizationsId extends AppLocalizations {
   String get groupAccountUnknown => 'Status akun tidak tersedia';
 
   @override
+  String get jumpToCarrierSettings => 'Buka pengaturan jalur pengiriman';
+
+  @override
+  String get savedCarrierSettings => 'Pengaturan tersimpan';
+
+  @override
   String get modeChooseTitle => 'Bagaimana tampilan Conest yang kamu inginkan?';
 
   @override
