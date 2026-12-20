@@ -6940,4 +6940,16 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get linkedHistoryFailed =>
       'ذخیرهٔ محدودیت‌های تاریخچه انجام نشد. تنظیمات را بررسی کنید.';
+
+  @override
+  String get savedHistoryRequest =>
+      'درخواست تاریخچهٔ پیام‌های ذخیره‌شده از دستگاه دیگرم';
+
+  @override
+  String get savedHistoryStarted =>
+      'درخواست تاریخچهٔ پیام‌های ذخیره‌شده در این دستگاه آغاز شد.';
+
+  @override
+  String get savedHistoryBusy =>
+      'درخواست آغاز نشد. وضعیت همگام‌سازی را بررسی کنید و بعداً دوباره تلاش کنید.';
 }

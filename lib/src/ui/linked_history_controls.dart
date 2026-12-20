@@ -49,7 +49,8 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
     var days = editor.days;
     var saved = editor.savedAll;
     try {
-      final save = await showDialog<(int, bool)>(
+      final source = editor.savedSource;
+      final save = await showDialog<({int days, bool all, bool request})>(
         context: context,
         builder: (dialog) => StatefulBuilder(
           builder: (_, update) => AlertDialog(
@@ -81,6 +82,18 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
                   value: saved,
                   onChanged: (value) => update(() => saved = value),
                 ),
+                if (source != null)
+                  TextButton(
+                    key: const ValueKey('linked-history-request'),
+                    onPressed: days == editor.days && saved == editor.savedAll
+                        ? () => _close(dialog, (
+                            days: days,
+                            all: saved,
+                            request: true,
+                          ))
+                        : null,
+                    child: Text(l.savedHistoryRequest),
+                  ),
               ],
             ),
             actions: [
@@ -92,7 +105,11 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
                 key: const ValueKey('linked-history-save'),
                 onPressed: days == editor.days && saved == editor.savedAll
                     ? null
-                    : () => _close(dialog, (days, saved)),
+                    : () => _close(dialog, (
+                        days: days,
+                        all: saved,
+                        request: false,
+                      )),
                 child: Text(l.actionSave),
               ),
             ],
@@ -100,7 +117,20 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
         ),
       );
       if (save == null || !mounted || !active()) return;
-      final expands = editor.expands(save.$1, save.$2);
+      if (save.request) {
+        final started = source?.start() == true;
+        if (mounted && active()) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                started ? l.savedHistoryStarted : l.savedHistoryBusy,
+              ),
+            ),
+          );
+        }
+        return;
+      }
+      final expands = editor.expands(save.days, save.all);
       if (expands) {
         final allowed = await showDialog<bool>(
           context: context,
@@ -109,8 +139,8 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
             title: Text(l.linkedHistoryExpand),
             content: Text(
               [
-                l.uiValueDaysEE919A(save.$1),
-                if (save.$2) l.linkedHistorySaved,
+                l.uiValueDaysEE919A(save.days),
+                if (save.all) l.linkedHistorySaved,
               ].join('\n'),
             ),
             actions: [
@@ -129,7 +159,7 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
         if (allowed != true || !active()) return;
       }
       try {
-        await editor.save(save.$1, save.$2, confirmed: expands);
+        await editor.save(save.days, save.all, confirmed: expands);
       } catch (_) {
         if (mounted && active()) {
           ScaffoldMessenger.of(

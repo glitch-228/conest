@@ -143,3 +143,102 @@ extension LinkedHistoryPreferences on MessengerController {
         : choice;
   }
 }
+
+// Only offer a single, unambiguous other device. Neither displaying this
+// choice nor saving the date limits asks the peer for anything.
+extension SavedHistorySource on LinkedHistoryEditor {
+  SavedHistoryRequest? get savedSource {
+    if (!current) return null;
+    final c = _controller;
+    final me = c.identity!;
+    final list = c.accountDevices!;
+    final peers = list.devices.where(
+      (d) => d.deviceId != me.deviceId && !list.revoked.containsKey(d.deviceId),
+    );
+    if (peers.length != 1) return null;
+    final peer = peers.single;
+    final epoch = c._historyPeerEpochs[peer.deviceId];
+    final asked = c._historyAsked[peer.deviceId];
+    if (epoch == null || !epoch.matches(peer) || asked == null) return null;
+    return SavedHistoryRequest._(this, peer, epoch, asked);
+  }
+}
+
+/// Explicit local admission only. Existing history requests have no response
+/// ID and admission does not imply a transport accepted the request.
+final class SavedHistoryRequest {
+  SavedHistoryRequest._(this._editor, this._peer, this._epoch, this._asked);
+  final LinkedHistoryEditor _editor;
+  final DeviceCert _peer;
+  final _HistoryLink _epoch;
+  final Set<String> _asked;
+  bool get _inScope {
+    final c = _editor._controller;
+    return _editor.current &&
+        c._historyPeerCurrent(_peer.deviceId, _epoch) &&
+        identical(c._historyAsked[_peer.deviceId], _asked) &&
+        _asked.contains('saved');
+  }
+
+  bool start() {
+    final c = _editor._controller;
+    final peer = _peer.deviceId;
+    if (!_editor.current) return false;
+    final snapshot = c._snapshot;
+    final now = c._now();
+    final owner = c._historyOwner(peer, account: c.identity?.accountId);
+    final permit = c._historySyncPermission.allowed && !c._liveSyncHeld;
+    final cooldown = c._lastSavedRequest;
+    // Run all callback-bearing checks before relying on the snapshot.
+    if (!permit ||
+        !c.conestActive ||
+        owner == null ||
+        !_editor.current ||
+        !identical(snapshot, c._snapshot) ||
+        !c._historyPeerCurrent(peer, _epoch) ||
+        !_epoch.matches(c.accountDevices?.deviceFor(peer)) ||
+        (cooldown != null && cooldown.elapsed < const Duration(minutes: 30)) ||
+        !c._ownSyncAllowsHistory('saved') ||
+        snapshot.contacts.where((d) => d.deviceId == peer).length != 1 ||
+        c._outgoingHistoryRequests != 0 ||
+        !identical(c._historyAsked[peer], _asked) ||
+        _asked.isNotEmpty ||
+        c._historyQueue[peer]?.isEmpty != true ||
+        c._historyAskedAt.containsKey(peer) ||
+        c._historyTimers.containsKey(peer) ||
+        c._deferredReplies.containsKey(peer) ||
+        c._historyWaits.isNotEmpty ||
+        c._historyAsked.values.any((asks) => asks.contains('saved')) ||
+        c._historyQueue.values.any((queue) => queue.contains('saved')) ||
+        (c._historyTaken['saved'] ?? 0) +
+                MessengerController.historyPageMessages * 2 >
+            MessengerController._historyMaxSaved) {
+      return false;
+    }
+    // Never make room by dropping work, or collide with a replayable ask.
+    bool pending(PendingAckDelivery entry) =>
+        entry.targetDeviceId == peer &&
+        entry.kind == PendingAckKind.accountSync;
+    if (snapshot.pendingAckDeliveries.any(pending) ||
+        c._sendingSync.any(pending) ||
+        c._activeSyncRetryEntries.any(pending)) {
+      return false;
+    }
+    final cutoff = now.subtract(const Duration(minutes: 30));
+    for (final (entry, at)
+        in c._recentControls[peer] ??
+            const <(PendingAckDelivery, DateTime)>[]) {
+      if (!pending(entry) || at.isBefore(cutoff)) continue;
+      final text = entry.payload?.plaintext;
+      if (text == null || text.length > 4096) return false;
+      Map<String, dynamic>? single;
+      MessengerController._queuedSyncEvent(entry, onSingle: (e) => single = e);
+      final kind = single?['type'];
+      if (kind is! String || kind == 'history_req') return false;
+    }
+    c._lastSavedRequest = Stopwatch()..start();
+    _asked.add('saved');
+    c._askHistory(peer, 'saved', manual: this, sampled: now);
+    return _inScope;
+  }
+}

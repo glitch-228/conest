@@ -7061,4 +7061,15 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get linkedHistoryFailed => 'تعذر حفظ حدود السجل. تحقق من الإعدادات.';
+
+  @override
+  String get savedHistoryRequest => 'طلب سجل الرسائل المحفوظة من جهازي الآخر';
+
+  @override
+  String get savedHistoryStarted =>
+      'بدأ طلب سجل الرسائل المحفوظة على هذا الجهاز.';
+
+  @override
+  String get savedHistoryBusy =>
+      'تعذر بدء الطلب. تحقق من حالة المزامنة وحاول لاحقًا.';
 }

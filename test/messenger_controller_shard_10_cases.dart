@@ -971,6 +971,7 @@ void registerMessengerControllerShard10() {
       >
       linkedPair({
         bool useRatchet = false,
+        bool oldSaved = false,
         PlatformBridge? phoneBridge,
         PlatformBridge? aliceBridge,
         VaultStore? aliceVault,
@@ -1021,6 +1022,14 @@ void registerMessengerControllerShard10() {
         final bob = await make('Bob');
         final phone = await make('Phone', phoneBridge);
         await _pairControllers(alice, bob);
+        if (oldSaved) {
+          now = now.subtract(const Duration(days: 10));
+          await alice.sendMessage(contact: alice.savedMessagesContact!, body: 'Older saved note');
+          now = now.add(const Duration(days: 10));
+          await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy.withWindowDays(7)
+                .withCategory(SyncCategory.saved, SyncAmount.recent)));
+        }
         final qr = await phone.startLinkAsNewDevice();
         await alice.startLinkFromQrCode(qr);
         await _waitForIroh(
@@ -1595,6 +1604,7 @@ void registerMessengerControllerShard10() {
         await _waitForIroh(() => tablet.linkState == LinkState.linked);
         final kept = phone.identity!.deviceId;
         final removed = tablet.identity!.deviceId;
+        expect(alice.linkedHistoryEditor!.savedSource, isNull);
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
         alice.forgetHistoryAsksForTesting();
         for (final peer in [kept, removed]) {
@@ -5307,6 +5317,208 @@ void registerMessengerControllerShard10() {
           expect(sent.any(hasOld), isTrue);
         });
       }
+
+      Future<void> idleHistory(MessengerController alice, MessengerController phone) =>
+          _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            return phone.ownSyncStatus().peers.single.asked == 0 &&
+                phone.ownSyncStatus().peers.single.queued == 0;
+          }, reason: 'initial history incomplete');
+
+      for (final change in ['paused', 'unconfirmed', 'restart', 'clock', 'cap', 'off', 'pending', 'queued', 'replay', 'reset']) {
+        test('explicit Saved request refuses $change without disturbing other asks', () async {
+          late MessengerController current;
+          var armed = false;
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            oldSaved: true, useRatchet: change == 'replay', onClock: () {
+              if (armed) {
+                armed = false;
+                current.forgetHistoryAsksForTesting();
+              }
+            });
+          current = phone;
+          final peer = alice.identity!.deviceId;
+          await idleHistory(alice, phone);
+          final source = phone.linkedHistoryEditor!.savedSource!;
+          if (change == 'paused') {
+            await phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          } else if (change == 'unconfirmed') {
+            advance(const Duration(days: 31));
+          } else if (change == 'restart') {
+            phone.forgetHistoryAsksForTesting();
+            expect(phone.linkedHistoryEditor!.savedSource, isNull);
+          } else if (change == 'clock') {
+            armed = true;
+          } else if (change == 'cap') {
+            for (var n = 0; n < 50; n++) {
+              phone.importHistoryPageForTesting(peer, {
+                'chat':'saved','messages':List.filled(100,null),'more':false,
+              });
+            }
+          } else if (change == 'off') {
+            await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
+              ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off)));
+          } else if (change == 'reset') {
+            await phone.resetIdentity();
+          } else if (change == 'queued') {
+            network.blockedPairs.add((phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+            relay.shouldFailStore = (_, _, _, _, _) => true;
+            phone.sendSyncStatusForTesting(peer);
+            await _waitForIroh(() => phone.queuedSyncEventsForTesting('reach', peer).isNotEmpty,
+                reason: 'control already pending');
+          } else if (change == 'pending') {
+            network.blockedPairs.add((phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+            relay.shouldFailStore = (_, _, _, _, _) => true;
+            phone.askHistoryForTesting(peer);
+            await _waitForIroh(() => phone.queuedSyncEventsForTesting('history_req', peer).isNotEmpty,
+                reason: 'pending request missing');
+          }
+          final before = phone.historyAsksForTesting;
+          final queued = phone.queuedSyncEventsForTesting('history_req', peer);
+          expect(source.start(), isFalse);
+          expect(armed, isFalse);
+          expect(phone.historyAsksForTesting, before);
+          expect(phone.queuedSyncEventsForTesting('history_req', peer), queued);
+          if (change == 'replay') {
+            advance(const Duration(minutes: 31));
+            expect(source.start(), isTrue);
+          }
+          if (change == 'pending') {
+            expect(phone.linkedHistoryEditor!.savedSource!.start(), isFalse);
+            expect(phone.historyAsksForTesting, before);
+          }
+        });
+      }
+
+      test('explicit Saved request preserves a long wait after ordinary timeout', () async {
+        final (alice, _, phone, network, relay, advance) = await linkedPair();
+        await idleHistory(alice, phone);
+        final id = alice.identity!.deviceId;
+        network.blockedPairs.add((phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, to, _) => to == id;
+        phone.askHistoryForTesting(id);
+        await alice.sendAccountSyncForTesting(phone.identity!.deviceId, {
+          'type': 'history_wait', 'seconds': 3600, 'chats': [{'chat':'saved'}],
+        });
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.pendingHistoryWaitsForTesting == 1;
+        }, reason: 'wait not recorded');
+        for (var n = 0; n < 3; n++) {
+          advance(MessengerController.historyAskTimeout);
+          phone.expireHistoryAsksForTesting(id);
+        }
+        expect(phone.ownSyncStatus().peers.single.asked, 0);
+        final before = phone.historyAsksForTesting;
+        expect(phone.linkedHistoryEditor!.savedSource!.start(), isFalse);
+        expect(phone.historyAsksForTesting, before);
+        expect(phone.pendingHistoryWaitsForTesting, 1);
+      });
+
+      test('explicit Saved request refuses a locally revoked device', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair();
+        await idleHistory(alice, phone);
+        final id = phone.identity!.deviceId;
+        alice.askHistoryForTesting(id);
+        await idleHistory(phone, alice);
+        final source = alice.linkedHistoryEditor!.savedSource!;
+        final before = alice.historyAsksForTesting;
+        await alice.revokeAccountDevice(id);
+        expect(source.start(), isFalse);
+        expect(alice.linkedHistoryEditor, isNull);
+        expect(alice.historyAsksForTesting, before);
+      });
+
+      testWidgets('explicit Saved request is opt-in and bound to the displayed controller', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final (alice, _, phone, _, _, _) = (await tester.runAsync(() => linkedPair(oldSaved: true)))!;
+        await tester.runAsync(() => idleHistory(alice, phone));
+        final before = phone.historyAsksForTesting;
+        Future<void> panel(MessengerController c) => tester.pumpWidget(MaterialApp(
+          home: Scaffold(body: SingleChildScrollView(child:
+            DevicesPanel(controller: c, canaryFeatures: true)))));
+        Future<void> tap(String name) async {
+          final f = find.byKey(ValueKey('linked-history$name'));
+          await tester.ensureVisible(f);
+          await tester.pumpAndSettle();
+          await tester.tap(f);
+          await tester.pumpAndSettle();
+        }
+        await panel(phone);
+        await tap('');
+        await tap('-saved');
+        expect(tester.widget<TextButton>(find.byKey(const ValueKey('linked-history-request'))).onPressed, isNull);
+        await tap('-saved');
+        await panel(alice);
+        await tap('-request');
+        expect(phone.historyAsksForTesting, before);
+        await panel(phone);
+        await tap('');
+        expect(phone.historyAsksForTesting, before);
+        await tap('-request');
+        expect(find.textContaining('Started a request for Saved history'), findsOneWidget);
+        expect(phone.historyAsksForTesting, before + 1);
+        // Simulate process teardown before the request can time out.
+        phone.forgetHistoryAsksForTesting();
+        phone.expireHistoryAsksForTesting(alice.identity!.deviceId);
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      test('explicit Saved request preserves newer notes and follows the ordinary cursor', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair(oldSaved: true);
+        final self = phone.identity!.deviceId;
+        await idleHistory(alice, phone);
+        await alice.sendMessage(contact: alice.savedMessagesContact!, body: 'Recent saved note');
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.messagesFor(self).any((m) => m.body == 'Recent saved note');
+        }, reason: 'live note not synced');
+        await idleHistory(alice, phone);
+        final size = MessengerController.historyPageMessages;
+        addTearDown(() => MessengerController.historyPageMessages = size);
+        MessengerController.historyPageMessages = 1;
+        expect(await phone.linkedHistoryEditor!.save(7, true, confirmed: true), isTrue);
+        final requests = phone.historyAsksForTesting;
+        expect(phone.linkedHistoryEditor!.savedSource!.start(), isTrue);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.messagesFor(self).any((m) => m.body == 'Older saved note');
+        }, reason: 'second Saved page did not arrive');
+        expect(phone.messagesFor(self).map((m) => m.body), unorderedEquals([
+          'Older saved note', 'Recent saved note',
+        ]));
+        expect(phone.historyAsksForTesting, requests + 2);
+      });
+
+      test('explicit Saved request recovers an older missing note without asking other chats', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair(oldSaved: true);
+        final self = phone.identity!.deviceId;
+        final device = alice.identity!.deviceId;
+        bool hasNote(ChatMessage m) => m.body == 'Older saved note';
+        expect(alice.messagesFor(device).where(hasNote), hasLength(1));
+        expect(alice.chatDigestsForTesting().containsKey('saved'), isFalse);
+        await idleHistory(alice, phone);
+        expect(phone.messagesFor(self).where(hasNote), isEmpty);
+        final before = phone.historyAsksForTesting;
+        final old = phone.linkedHistoryEditor!.savedSource!;
+        expect(await phone.linkedHistoryEditor!.save(7, true, confirmed: true), isTrue);
+        expect(old.start(), isFalse);
+        expect(phone.historyAsksForTesting, before);
+        final source = phone.linkedHistoryEditor!.savedSource!;
+        expect(source.start(), isTrue);
+        expect(source.start(), isFalse);
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.messagesFor(self).any(hasNote);
+        }, reason: 'missing Saved note');
+        expect(phone.messagesFor(self).where(hasNote), hasLength(1));
+        expect(phone.linkedHistoryEditor!.savedSource!.start(), isFalse);
+        expect(phone.historyAsksForTesting, before + 1);
+      });
 
       test('history controls preserve off, imported windows, modes and unrelated categories', () async {
         final vault = _MemoryVaultStore();

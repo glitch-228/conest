@@ -22240,6 +22240,8 @@ class MessengerController extends ChangeNotifier {
   // inbox. An intervening replacement retires it even if the owner returns.
   Object _directInboxOwner = Object();
   _PendingHistoryLimits? _pendingHistoryLimits;
+  Stopwatch? _lastSavedRequest;
+  int _outgoingHistoryRequests = 0;
 
   bool _directInboxCurrent(Object owner, RelayEnvelope envelope) =>
       !_historyInactive &&
@@ -30026,6 +30028,7 @@ class MessengerController extends ChangeNotifier {
     int settingsEpoch, {
     bool allowPausedRefusal = false,
     _DeferredReply? deferred,
+    SavedHistoryRequest? manual,
     bool Function()? historyCurrent,
   }) async {
     _pausedSavedIntents?[entry] = null;
@@ -30068,7 +30071,8 @@ class MessengerController extends ChangeNotifier {
               !current.ownDevice ||
               !current.canSendOutbound ||
               !_sameKeys(current, contact) ||
-              isOwnDeviceUnconfirmed(current)) {
+              isOwnDeviceUnconfirmed(current) ||
+              (manual != null && !manual._inScope)) {
             throw const TransportSendCancelled('Sync update no longer valid.');
           }
         },
@@ -30214,6 +30218,7 @@ class MessengerController extends ChangeNotifier {
     required PendingAckKind kind,
     bool syncSent = false,
     _DeferredReply? deferred,
+    SavedHistoryRequest? manual,
   }) async {
     assert(
       kind.carriesEnvelope,
@@ -30263,7 +30268,9 @@ class MessengerController extends ChangeNotifier {
     final unconfirmed =
         currentSyncContact != null &&
         isOwnDeviceUnconfirmed(currentSyncContact);
-    if (kind == PendingAckKind.accountSync && (_liveSyncHeld || unconfirmed)) {
+    final mustWait = kind == PendingAckKind.accountSync && (_liveSyncHeld || unconfirmed);
+    if (manual != null && (mustWait || !manual._inScope)) return;
+    if (mustWait) {
       final type = _queuedSyncEvent(entry)?['type'];
       if (OwnDeviceSyncController._droppedWhilePaused.contains(type)) return;
       if (type != 'history_wait' || unconfirmed) {
@@ -30289,6 +30296,7 @@ class MessengerController extends ChangeNotifier {
           settingsEpoch,
           allowPausedRefusal: _liveSyncHeld,
           deferred: deferred,
+          manual: manual,
         );
       } else {
         await _deliverToContact(
@@ -41030,6 +41038,7 @@ class MessengerController extends ChangeNotifier {
     Map<String, Object?> event, {
     ChatMessage? pausedNote,
     _DeferredReply? deferred,
+    SavedHistoryRequest? manual,
     String? only,
     bool Function(ContactRecord device)? to,
   }) {
@@ -41044,6 +41053,7 @@ class MessengerController extends ChangeNotifier {
     if (devices.isEmpty) return;
     // A history refusal lets a peer stop asking while we are paused.
     final held = _liveSyncHeld && event['type'] != 'history_wait';
+    if (manual != null && (held || !manual._inScope)) return;
     final plaintext = jsonEncode({
       'events': [event],
     });
@@ -41129,6 +41139,7 @@ class MessengerController extends ChangeNotifier {
         createdAt: _now().toUtc(),
       );
       final unconfirmed = isOwnDeviceUnconfirmed(device);
+      if (manual != null && (unconfirmed || !manual._inScope)) return;
       if (held || unconfirmed) {
         final dropped = unconfirmed
             ? bulky
@@ -41151,15 +41162,19 @@ class MessengerController extends ChangeNotifier {
         }
         continue;
       }
-      unawaited(
-        _enqueueAndDeliverEnvelope(
-          contact: device,
-          payload: payload,
-          kind: PendingAckKind.accountSync,
-          syncSent: event['type'] == 'sent',
-          deferred: deferred,
-        ).catchError((Object _) {}),
-      );
+      final request = event['type'] == 'history_req';
+      if (request) _outgoingHistoryRequests++;
+      final delivery = _enqueueAndDeliverEnvelope(
+        contact: device,
+        payload: payload,
+        kind: PendingAckKind.accountSync,
+        syncSent: event['type'] == 'sent',
+        deferred: deferred,
+        manual: manual,
+      ).catchError((Object _) {});
+      unawaited(request
+          ? delivery.whenComplete(() { _outgoingHistoryRequests--; })
+          : delivery);
     }
   }
 
@@ -41657,6 +41672,7 @@ class MessengerController extends ChangeNotifier {
   void _retireInboxAndSyncBatches() {
     _directInboxOwner = Object();
     _pendingHistoryLimits = null;
+    _lastSavedRequest = null;
     _earlySyncStates.clear();
     final timer = _seenTimer;
     _seenTimer = null;
@@ -42663,6 +42679,8 @@ class MessengerController extends ChangeNotifier {
     String chat, {
     Object? cursor,
     int tries = 1,
+    SavedHistoryRequest? manual,
+    DateTime? sampled,
   }) {
     if (_historyInactive || !_ownSyncAllowsHistory(chat)) {
       _historyAsked[deviceId]?.remove(chat);
@@ -42671,7 +42689,7 @@ class MessengerController extends ChangeNotifier {
     }
     _deferredReplies.remove(deviceId);
     final asks = _historyAsked[deviceId];
-    final now = _now();
+    final now = sampled ?? _now();
     if (_historyInactive || asks == null || !asks.contains(chat) ||
         !identical(asks, _historyAsked[deviceId])) {
       return;
@@ -42689,7 +42707,7 @@ class MessengerController extends ChangeNotifier {
       'chats': [
         {'chat': chat, 'cursor': ?cursor},
       ],
-    }, only: deviceId);
+    }, only: deviceId, manual: manual);
   }
 
   /// Chats asked of [deviceId] with no page back in time: asked again, or

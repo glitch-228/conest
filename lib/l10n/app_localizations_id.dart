@@ -6940,4 +6940,16 @@ class AppLocalizationsId extends AppLocalizations {
   @override
   String get linkedHistoryFailed =>
       'Batas riwayat gagal disimpan. Periksa pengaturan.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Minta riwayat pesan tersimpan dari perangkat saya yang lain';
+
+  @override
+  String get savedHistoryStarted =>
+      'Permintaan riwayat pesan tersimpan dimulai di perangkat ini.';
+
+  @override
+  String get savedHistoryBusy =>
+      'Permintaan tidak dapat dimulai. Periksa status sinkronisasi dan coba lagi nanti.';
 }

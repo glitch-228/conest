@@ -6936,4 +6936,16 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get linkedHistoryFailed =>
       'Could not save history limits. Check your settings.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Request Saved history from my other device';
+
+  @override
+  String get savedHistoryStarted =>
+      'Started a request for Saved history on this device.';
+
+  @override
+  String get savedHistoryBusy =>
+      'Could not start the request. Check sync status and try again later.';
 }

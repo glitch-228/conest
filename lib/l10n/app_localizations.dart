@@ -11222,6 +11222,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not save history limits. Check your settings.'**
   String get linkedHistoryFailed;
+
+  /// Devices panel. Request Saved history from my other device
+  ///
+  /// In en, this message translates to:
+  /// **'Request Saved history from my other device'**
+  String get savedHistoryRequest;
+
+  /// Devices panel. Started a request for Saved history on this device.
+  ///
+  /// In en, this message translates to:
+  /// **'Started a request for Saved history on this device.'**
+  String get savedHistoryStarted;
+
+  /// Devices panel. Could not start the request. Check sync status and try again later.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not start the request. Check sync status and try again later.'**
+  String get savedHistoryBusy;
 }
 
 class _AppLocalizationsDelegate

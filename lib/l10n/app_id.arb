@@ -1857,5 +1857,8 @@
   "linkedHistoryScope": "Batasi rentang riwayat obrolan pribadi dan pesan tersimpan yang dipertukarkan dengan perangkat tertaut. Pesan lama tetap ada. Pesan baru tidak terpengaruh.",
   "linkedHistorySaved": "Tanpa batas waktu untuk pesan tersimpan",
   "linkedHistoryExpand": "Izinkan pertukaran pesan yang lebih lama dengan perangkat tertaut?",
-  "linkedHistoryFailed": "Batas riwayat gagal disimpan. Periksa pengaturan."
+  "linkedHistoryFailed": "Batas riwayat gagal disimpan. Periksa pengaturan.",
+  "savedHistoryRequest": "Minta riwayat pesan tersimpan dari perangkat saya yang lain",
+  "savedHistoryStarted": "Permintaan riwayat pesan tersimpan dimulai di perangkat ini.",
+  "savedHistoryBusy": "Permintaan tidak dapat dimulai. Periksa status sinkronisasi dan coba lagi nanti."
 }

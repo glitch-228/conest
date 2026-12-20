@@ -10138,5 +10138,17 @@
   "linkedHistoryFailed": "Could not save history limits. Check your settings.",
   "@linkedHistoryFailed": {
     "description": "Devices panel. Could not save history limits. Check your settings."
+  },
+  "savedHistoryRequest": "Request Saved history from my other device",
+  "@savedHistoryRequest": {
+    "description": "Devices panel. Request Saved history from my other device"
+  },
+  "savedHistoryStarted": "Started a request for Saved history on this device.",
+  "@savedHistoryStarted": {
+    "description": "Devices panel. Started a request for Saved history on this device."
+  },
+  "savedHistoryBusy": "Could not start the request. Check sync status and try again later.",
+  "@savedHistoryBusy": {
+    "description": "Devices panel. Could not start the request. Check sync status and try again later."
   }
 }
