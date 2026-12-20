@@ -406,6 +406,7 @@ class TelegramClient extends ChangeNotifier {
           tdInt(update['message_id']),
           (message) =>
               message.copyWith(content: TgContent.parse(update['new_content'])),
+          previewContent: true,
         );
       case 'updateMessageEdited':
         final date = tdInt(update['edit_date']);
@@ -654,14 +655,31 @@ class TelegramClient extends ChangeNotifier {
   void _changeMessage(
     int? chatId,
     int? messageId,
-    TgMessage Function(TgMessage message) change,
-  ) {
+    TgMessage Function(TgMessage message) change, {
+    bool previewContent = false,
+  }) {
     // A changed row may be on the pending page but outside the cache.
     if (chatId != null) _historyTurns.remove(chatId);
     final list = chatId == null ? null : _messages[chatId];
-    if (list == null) return;
-    final index = list.indexWhere((m) => m.id == messageId);
-    if (index < 0) return;
+    final index = list?.indexWhere((m) => m.id == messageId) ?? -1;
+    if (list == null || index < 0) {
+      // Unopened chats have a preview independent of the history window.
+      if (!previewContent || auth != TgAuth.ready || selfUserId <= 0) return;
+      final chat = chats[chatId];
+      final last = chat?.lastMessage;
+      if (last == null ||
+          last.chatId != chatId ||
+          last.id != messageId ||
+          last.content.kind == TgContentKind.deleted) {
+        return;
+      }
+      chat!.lastMessage = change(last);
+      notifyListeners();
+      return;
+    }
+    if (previewContent && list[index].content.kind == TgContentKind.deleted) {
+      return;
+    }
     if (chatId != null) _noteHistoryChange(chatId);
     _fileLocations.clear();
     list[index] = change(list[index]);
@@ -678,9 +696,12 @@ class TelegramClient extends ChangeNotifier {
     final list = chatId == null ? null : _messages[chatId];
     _fileLocations.clear();
     final ids = {for (final id in _list(update['message_ids'])) tdInt(id)};
-    if (list == null) return;
-    for (var i = 0; i < list.length; i++) {
+    final chat = chats[chatId];
+    final last = chat?.lastMessage;
+    var cachedLast = false;
+    for (var i = 0; list != null && i < list.length; i++) {
       if (!ids.contains(list[i].id)) continue;
+      if (last?.id == list[i].id) cachedLast = true;
       if (mods.deletedNotice && !list[i].outgoing) {
         // A notice only: the content is dropped, not kept.
         list[i] = list[i].copyWith(content: TgContent.deleted);
@@ -688,9 +709,20 @@ class TelegramClient extends ChangeNotifier {
         list.removeAt(i--);
       }
     }
-    final chat = chats[chatId];
-    if (chat?.lastMessage != null && ids.contains(chat!.lastMessage!.id)) {
-      chat.lastMessage = list.lastOrNull;
+    if (cachedLast) {
+      chat!.lastMessage = list!.lastOrNull;
+    } else if (last != null &&
+        last.chatId == chatId &&
+        auth == TgAuth.ready &&
+        selfUserId > 0 &&
+        ids.contains(last.id) &&
+        last.content.kind != TgContentKind.deleted) {
+      // An incomplete cache cannot prove which older row is now latest.
+      chat!.lastMessage = mods.deletedNotice && !last.outgoing
+          ? last.copyWith(content: TgContent.deleted)
+          : null;
+    } else if (list == null) {
+      return;
     }
     notifyListeners();
   }

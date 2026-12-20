@@ -346,6 +346,122 @@ void main() {
   });
 
   group('chats', () {
+    for (final scenario in [
+      'edit',
+      'notice',
+      'remove',
+      'outgoing',
+      'replacement',
+    ]) {
+      test('unopened Telegram preview follows $scenario', () async {
+        final mods = TelegramMods()..deletedNotice = scenario != 'remove';
+        final (client, engine) = await signedIn(
+          mods: mods,
+          seed: (fake) => fake.addChat(
+            -42,
+            'Group',
+            type: 'group',
+            unread: 2,
+            messages: [
+              FakeTdEngine.message(
+                id: 713,
+                chatId: -42,
+                text: 'Original',
+                outgoing: scenario == 'outgoing',
+              ),
+            ],
+          ),
+        );
+        await until(() => client.chats[-42] != null);
+        final chat = client.chats[-42]!;
+        final before = chat.lastMessage!;
+        final requests = engine.requests.length;
+        expect(client.messagesOf(-42), isEmpty);
+        var changes = 0;
+        client.addListener(() => changes++);
+        void remove({bool permanent = true, bool cached = false}) =>
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': -42,
+              'message_ids': [713],
+              'is_permanent': permanent,
+              'from_cache': cached,
+            });
+        void edit(int chat, int id) => engine.emit({
+          '@type': 'updateMessageContent',
+          'chat_id': chat,
+          'message_id': id,
+          'new_content': FakeTdEngine.message(
+            id: id,
+            chatId: chat,
+            text: 'Edited',
+          )['content'],
+        });
+        edit(10, 713);
+        edit(-42, 714);
+        remove(permanent: false);
+        remove(cached: true);
+        await pump(0);
+        expect(chat.lastMessage, same(before));
+        expect(changes, 0);
+        if (scenario == 'replacement') {
+          engine.emit({
+            '@type': 'updateChatLastMessage',
+            'chat_id': -42,
+            'last_message': FakeTdEngine.message(
+              id: 715,
+              chatId: -42,
+              text: 'New',
+            ),
+          });
+        }
+        if (scenario != 'edit') remove();
+        edit(-42, 713);
+        await pump(0);
+        expect(changes, 1);
+        switch (scenario) {
+          case 'edit':
+            expect(chat.lastMessage!.content.text, 'Edited');
+          case 'notice':
+            expect(chat.lastMessage!.content.kind, TgContentKind.deleted);
+            expect(chat.lastMessage!.content.text, isEmpty);
+          case 'replacement':
+            expect(chat.lastMessage!.content.text, 'New');
+          default:
+            expect(chat.lastMessage, isNull);
+        }
+        expect(chat.unread, 2);
+        expect(client.messagesOf(-42), isEmpty);
+        expect(engine.requests, hasLength(requests));
+      });
+    }
+
+    test('later content cannot restore a deleted Telegram notice', () async {
+      final (client, engine) = await signedIn();
+      await client.openChat(10);
+      engine.emit({
+        '@type': 'updateDeleteMessages',
+        'chat_id': 10,
+        'message_ids': [101],
+        'is_permanent': true,
+      });
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 101,
+        'new_content': FakeTdEngine.message(
+          id: 101,
+          chatId: 10,
+          text: 'Late',
+        )['content'],
+      });
+      await pump(0);
+      final row = client.visibleMessage(10, 101)!;
+      expect(row.content.kind, TgContentKind.deleted);
+      expect(row.content.text, isEmpty);
+      expect(client.chats[10]!.lastMessage!.id, 102);
+    });
+
     test('lists come newest first, with Saved Messages and folders', () async {
       final (client, _) = await signedIn();
       expect(client.chatList().map((c) => c.title), [

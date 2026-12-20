@@ -2053,6 +2053,58 @@ void _telegramControllerTests() {
       },
     );
 
+    testWidgets('Telegram list refreshes an unopened edited and deleted preview', (tester) async {
+      final (owner, engine) = await start(
+        tester,
+        loggedIn: true,
+        seed: (fake) => fake.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [FakeTdEngine.message(id: 5, chatId: 10, text: 'Old preview')],
+        ),
+      );
+      await tester.runAsync(() async {
+        await owner.telegram.enable();
+        await _waitForIroh(() => owner.telegram.client?.selfUserId == 1 &&
+            owner.telegram.client?.chats[10] != null);
+      });
+      final client = owner.telegram.client!;
+      final requests = engine.requests.length;
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(body: TelegramChatList(
+          client: client,
+          open: (_) => fail('The preview should not open a chat'),
+        )),
+      ));
+      expect(find.text('Old preview'), findsOneWidget);
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 5,
+        'new_content': FakeTdEngine.message(
+          id: 5, chatId: 10, text: 'New preview',
+        )['content'],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('New preview'), findsOneWidget);
+      engine.emit({
+        '@type': 'updateDeleteMessages',
+        'chat_id': 10,
+        'message_ids': [5],
+        'is_permanent': true,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Old preview'), findsNothing);
+      expect(find.text('New preview'), findsNothing);
+      expect(client.chats[10]!.unread, 2);
+      expect(client.messagesOf(10), isEmpty);
+      expect(engine.requests, hasLength(requests));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     for (final rtl in [false, true]) {
       testWidgets(
         'Telegram canary search filters only the selected folder rtl=$rtl',
