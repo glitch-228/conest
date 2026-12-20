@@ -1504,7 +1504,7 @@ void registerMessengerControllerShard10() {
                 await receiver!.fetchOwnAttachmentForTesting(
                   senderId!, sourceChat!, 'before-wait', detailsOnly: true,
                 );
-                expect(receiver!.attachmentAwaitingAcceptance('category-wait-file'), isFalse);
+                expect(receiver.attachmentAwaitingAcceptance('category-wait-file'), isFalse);
                 duplicateChecked = true;
               }
               return const StorageCapacity(
