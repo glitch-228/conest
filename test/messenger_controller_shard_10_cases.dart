@@ -4609,6 +4609,161 @@ void registerMessengerControllerShard10() {
         expect(alice.queuedSyncEventsForTesting('history_page', id).where((e) => e['chat'] == chat), isEmpty);
       });
 
+      for (final scenario in ['direct', 'saved', 'unaccepted', 'opt-out',
+          'expiry', 'new ask', 'cap', 'revoke', 'reset', 'more', 'empty', 'clock']) {
+        test('deferred history response after ordinary timeout: $scenario', () async {
+          void Function()? interrupt;
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(onClock: () {
+            final callback = interrupt;
+            interrupt = null;
+            callback?.call();
+          });
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final saved = scenario == 'saved';
+          final direct = saved ? 'saved' : bob.identity!.deviceId;
+          final local = saved ? me : direct;
+          final outbound = (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!);
+          network.blockedPairs.add(outbound);
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          alice.forgetHistoryAsksForTesting();
+          alice.askHistoryForTesting(peer);
+          const id = 'deferred-row';
+          final now = DateTime.now().toUtc();
+          final row = jsonEncode(ChatMessage(
+            id: id, conversationId: 'conv', senderDeviceId: saved ? peer : direct,
+            recipientDeviceId: peer, body: 'deferred', outbound: saved,
+            state: DeliveryState.delivered, createdAt: now.subtract(const Duration(days: 9))).toJson());
+          expect(phone.importHistoryPageForTesting(me, {
+            'chat': direct, 'messages': [row], 'more': false,
+          }), isTrue);
+          void Function()? fire;
+          alice.historyWaitTimerForTesting = (delay, callback) {
+            expect(delay, const Duration(hours: 1));
+            final timer = Timer(delay, callback);
+            fire = () { timer.cancel(); callback(); };
+            return timer;
+          };
+          await phone.sendAccountSyncForTesting(me, {
+            'type': 'history_wait', 'seconds': 3600,
+            'chats': [{'chat': direct}],
+          });
+          await _waitForIroh(() => fire != null, reason: 'wait not scheduled');
+          for (var i = 0; i < 3; i++) {
+            advance(MessengerController.historyAskTimeout);
+            alice.expireHistoryAsksForTesting(peer);
+          }
+          expect(alice.ownSyncStatus().peers.single.asked, 0);
+          await _waitForIroh(() => alice.queuedSyncEventsForTesting('history_req', peer)
+              .where((event) => (event['chats'] as List).single['chat'] == direct).length == 3,
+            reason: 'ordinary attempts not finished');
+          advance(const Duration(minutes: 51));
+          expect(alice.messagesFor(local).map((m) => m.id), isNot(contains(id)));
+          expect(phone.chatDigestsForTesting().containsKey(direct), isFalse);
+          final before = alice.historyAsksForTesting;
+          final served = phone.historyPagesServedForTesting(me);
+          if (scenario == 'cap') {
+            for (var n = 0; n < 10; n++) {
+              alice.importHistoryPageForTesting(peer, {
+                'chat': direct, 'messages': List.filled(50, 'invalid'), 'more': false,
+              });
+            }
+          }
+          final positive = scenario == 'direct' || saved;
+          final reverse = (outbound.$2, outbound.$1);
+          if (!positive) network.droppedPairs.add(reverse);
+          if (scenario != 'unaccepted') network.blockedPairs.remove(outbound);
+          fire!();
+          fire!();
+          if (scenario == 'unaccepted') {
+            await _waitForIroh(() => alice.queuedSyncEventsForTesting('history_req', peer)
+                .where((event) => (event['chats'] as List).single['chat'] == direct).length == 4);
+          } else {
+            await _waitForIroh(() => phone.historyPagesServedForTesting(me) > served,
+                reason: 'actual deferred request was not served');
+          }
+          expect(alice.historyAsksForTesting, before);
+          if (positive) {
+            await _waitForIroh(() => alice.messagesFor(local).any((m) => m.id == id),
+                timeout: const Duration(seconds: 3), reason: 'deferred page was discarded');
+            expect(alice.historyAsksForTesting, before);
+            expect(alice.ownSyncStatus().peers.single.asked, 0);
+            expect(phone.historyPagesServedForTesting(me), served + 1);
+            return;
+          }
+          network.blockedPairs.add(outbound);
+          if (scenario == 'opt-out') {
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.messages, SyncAmount.off));
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          } else if (scenario == 'expiry') {
+            advance(MessengerController.historyAskTimeout);
+          } else if (scenario == 'new ask') {
+            alice.askHistoryForTesting(peer);
+            for (var i = 0; i < 3; i++) {
+              advance(MessengerController.historyAskTimeout);
+              alice.expireHistoryAsksForTesting(peer);
+            }
+          }
+          network.droppedPairs.remove(reverse);
+          final attempts = alice.historyAsksForTesting;
+          Future<void>? changed;
+          if (scenario == 'clock') {
+            alice.afterOwnSyncDecryptionForTesting = (type) async {
+              if (type == 'history_page') {
+                interrupt = () {
+                  final prefs = OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.messages, SyncAmount.off);
+                  changed = alice.updateGlobalConnectivity(alice.identity!.connectivity.copyWith(ownDeviceSync: prefs));
+                };
+              }
+            };
+          }
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          if (scenario == 'revoke' || scenario == 'reset') {
+            alice.afterOwnSyncDecryptionForTesting = (type) async {
+              if (type != 'history_page' || entered.isCompleted) return;
+              entered.complete();
+              await release.future;
+            };
+          }
+          await phone.sendAccountSyncBatchForTesting(me, [
+            if (scenario == 'empty')
+              {'type': 'history_page', 'chat': direct, 'messages': [], 'more': false},
+            {
+              'type': 'history_page', 'chat': direct, 'messages': [row],
+              'more': scenario == 'more',
+              'cursor': {'at': now.toIso8601String(), 'id': id},
+            },
+            {'type': 'reach', 'heard': {'deferred-done': 1}},
+          ]);
+          if (scenario == 'revoke' || scenario == 'reset') {
+            try {
+              await entered.future.timeout(const Duration(seconds: 3));
+              if (scenario == 'reset') {
+                await alice.resetIdentity();
+              } else {
+                await alice.revokeAccountDevice(peer);
+              }
+            } finally {
+              release.complete();
+            }
+            await alice.pollNow();
+          } else {
+            await _waitForIroh(() => alice.ownReachForTesting(peer)?['deferred-done'] == 1);
+          }
+          if (scenario == 'clock') {
+            expect(changed, isNotNull);
+            await changed;
+          }
+          if (scenario == 'reset') {
+            expect(alice.identity, isNull);
+            await alice.createIdentity(displayName: 'Replacement');
+          }
+          expect(alice.messagesFor(local).map((m) => m.id), isNot(contains(id)));
+          expect(alice.historyAsksForTesting, attempts);
+        });
+      }
+
       for (final change in [
         'finish', 'advance', 'new run', 'expiry', 'pause', 'category',
         'revoke', 'reset', 'dispose',
