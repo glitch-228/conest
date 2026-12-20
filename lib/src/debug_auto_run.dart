@@ -74,6 +74,10 @@ import 'nostr_carrier.dart';
 import 'nostr/route_diagnostics.dart';
 import 'receipt_diagnostics.dart';
 
+class _DebugStepSuperseded {
+  const _DebugStepSuperseded();
+}
+
 class DebugRunRequest {
   const DebugRunRequest({
     required this.what,
@@ -471,6 +475,8 @@ Future<String> _runDebugRequest(
         onTimeout: () => throw TimeoutException('step took over $_stepLimit'),
       );
       steps.add({'step': name, 'ok': true, 'result': ?result});
+    } on _DebugStepSuperseded {
+      steps.add({'step': name, 'ok': false, 'status': 'superseded'});
     } catch (error) {
       steps.add({'step': name, 'ok': false, 'error': '$error'});
       controller.recordError('test', 'Lab step $name failed: $error');
@@ -661,7 +667,9 @@ Future<String> _runDebugRequest(
         await Future<void>(() async {
           switch (carrier) {
             case 'nostr':
-              await controller.enableNostrCarrier();
+              if (!await controller.enableNostrCarrier()) {
+                throw const _DebugStepSuperseded();
+              }
             case 'tor':
               await controller.enableTorCarrier();
             case 'email':
