@@ -651,17 +651,19 @@ extension OwnDeviceSyncController on MessengerController {
 
     final source = WeakReference(held);
     final length = held.length;
-    final first = chat == 'saved' ? null : oldest;
+    final first = oldest;
     final owner = identity?.deviceId;
     var contacts = WeakReference(_snapshot.contacts);
     var conversations = WeakReference(_snapshot.conversations);
     return () {
       final current = source.target;
+      var window = _historyServingWindow(chat);
+      final sampled = first != null && window != null ? _now() : null;
+      if (sampled != null) window = _historyServingWindow(chat);
       if (current == null ||
           current.length != length ||
           identity?.deviceId != owner ||
-          (first != null &&
-              _now().difference(first) >= MessengerController._historyWindow)) {
+          (first != null && window != null && sampled != null && sampled.difference(first) >= window)) {
         return false;
       }
       // The vault replaces these lists on mutation. Avoid another contact
@@ -694,9 +696,8 @@ extension OwnDeviceSyncController on MessengerController {
     final cursor = request['cursor'];
     final before = cursor is Map ? DateTime.parse(cursor['at'] as String) : null;
     final beforeId = cursor is Map ? cursor['id'] as String? ?? '' : '';
-    final oldest = chat == 'saved'
-        ? null
-        : now.subtract(MessengerController._historyWindow);
+    final window = _historyServingWindow(chat);
+    final oldest = window == null ? null : now.subtract(window);
     final limit = MessengerController.historyPageMessages;
     final candidates = SplayTreeSet<ChatMessage>(MessengerController._historyOrder);
     for (final message in held) {

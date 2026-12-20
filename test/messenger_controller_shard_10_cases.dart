@@ -963,6 +963,7 @@ void registerMessengerControllerShard10() {
         StorageCapacityProvider? aliceStorageCapacity,
         EnergyPolicy? aliceEnergyPolicy,
         bool Function()? aliceStopped,
+        void Function()? onClock,
       }) async {
         final network = _InProcessIrohNetwork();
         final relay = _FakeRelayClient();
@@ -976,7 +977,7 @@ void registerMessengerControllerShard10() {
             relayClient: relay,
             displayName: name,
             transportRegistryFactory: network.registry,
-            nowProvider: () => now,
+            nowProvider: () { onClock?.call(); return now; },
             platformBridge: bridge,
             vaultStore: name == 'Alice' ? aliceVault : null,
             attachmentRootProvider: name == 'Alice'
@@ -3389,6 +3390,7 @@ void registerMessengerControllerShard10() {
         'voice',
         'preview',
         'preview changed',
+        'window',
       ]) {
         test('queued history page at carrier handoff after $change', () async {
           final vault = _MemoryVaultStore();
@@ -3456,6 +3458,11 @@ void registerMessengerControllerShard10() {
           final message = alice
               .messagesFor(target.deviceId)
               .singleWhere((m) => m.body == body);
+          if (change == 'window') {
+            advance(const Duration(days: 8));
+            await alice.confirmOwnDevice(device);
+            await phone.confirmOwnDevice(me);
+          }
           network.blockedPairs.add((
             alice.identity!.irohEndpointId!,
             phone.identity!.irohEndpointId!,
@@ -3500,6 +3507,9 @@ void registerMessengerControllerShard10() {
             );
           } else if (change == 'delete') {
             await alice.deleteMessage(contact: target, messageId: message.id);
+          } else if (change == 'window') {
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy
+                .withCategory(SyncCategory.saved, SyncAmount.recent).withWindowDays(7));
           } else if (change == 'preview changed') {
             message.linkPreview!.image![0] ^= 1;
           } else if (change == 'waveform') {
@@ -4801,6 +4811,116 @@ void registerMessengerControllerShard10() {
           phone.messagesFor(bobId).where((m) => m.body == 'not here'),
           isEmpty,
         );
+      });
+
+      for (final scope in ['Saved', 'direct']) {
+      test('narrowed $scope page holds old retry and permits a fresh page', () async {
+        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final saved = scope == 'Saved';
+        final target = saved ? alice.savedMessagesContact! : alice.contacts.single;
+        final chat = saved ? 'saved' : bob.identity!.deviceId;
+        await alice.sendMessage(contact: target, body: 'old-window');
+        advance(const Duration(days: 8));
+        final device = phone.identity!.deviceId;
+        final owner = alice.identity!.deviceId;
+        await alice.confirmOwnDevice(device);
+        await phone.confirmOwnDevice(owner);
+        await alice.sendMessage(contact: target, body: 'new-window');
+        network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, to, _) => to == device;
+        Future<void> request() => phone.sendAccountSyncBatchForTesting(owner, [
+          {'type': 'history_req', 'chats': [{'chat': chat}]},
+        ]);
+        bool containsBody(Map<String, dynamic>? event, String body) =>
+            event?['type'] == 'history_page' && (event!['messages'] as List)
+                .any((row) => jsonDecode(row)['body'] == body);
+        await request();
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.queuedSyncEventsForTesting('history_page', device)
+              .any((event) => containsBody(event, 'old-window') && containsBody(event, 'new-window'));
+        }, reason: 'initial mixed page was not queued');
+        await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy
+            .withCategory(saved ? SyncCategory.saved : SyncCategory.messages, SyncAmount.recent).withWindowDays(7));
+        await request();
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          final pages = alice.queuedSyncEventsForTesting('history_page', device);
+          return pages.any((event) => containsBody(event, 'new-window') && !containsBody(event, 'old-window'));
+        }, reason: 'fresh permitted page was not queued');
+        final dispatched = <Map<String, dynamic>?>[];
+        alice.onOwnSyncRetrySendForTesting = dispatched.add;
+        network.blockedPairs.clear();
+        relay.shouldFailStore = null;
+        await alice.retryUnacknowledgedMessagesNow();
+        expect(dispatched.any((event) => containsBody(event, 'old-window')), isFalse);
+        expect(dispatched.any((event) => containsBody(event, 'new-window')), isTrue);
+      });
+      }
+
+      test('history admission rechecks settings after the clock callback', () async {
+        var armed = false;
+        var calls = 0;
+        late MessengerController phone;
+        Future<void>? changed;
+        final (alice, bob, target, _, _, _) = await linkedPair(onClock: () {
+          if (armed && ++calls == 2) {
+            armed = false;
+            final prefs = phone.identity!.connectivity.ownDeviceSync
+                .withCategory(SyncCategory.messages, SyncAmount.recent).withWindowDays(7);
+            changed = phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(ownDeviceSync: prefs));
+          }
+        });
+        phone = target;
+        final chat = bob.identity!.deviceId;
+        final now = DateTime.now().toUtc();
+        String row(String id, int days) => jsonEncode(ChatMessage(
+          id: id, conversationId: 'conv', senderDeviceId: chat,
+          recipientDeviceId: phone.identity!.deviceId, body: id, outbound: false,
+          state: DeliveryState.delivered, createdAt: now.subtract(Duration(days: days))).toJson());
+        armed = true;
+        phone.importHistoryPageForTesting(alice.identity!.deviceId, {
+          'chat': chat, 'messages': [row('clock-new', 1), row('clock-old', 8)], 'more': false,
+        });
+        expect(changed, isNotNull);
+        await changed;
+        final ids = phone.messagesFor(chat).map((m) => m.id).toSet();
+        expect(ids, contains('clock-new'));
+        expect(ids, isNot(contains('clock-old')));
+      });
+
+      test('recent seven-day policy refuses older direct and Saved history', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final prefs = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.full)
+            .withCategory(SyncCategory.saved, SyncAmount.recent)
+            .withWindowDays(7);
+        await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(ownDeviceSync: prefs));
+        final now = DateTime.now().toUtc();
+        String row(String id, String sender, bool outgoing, int days) => jsonEncode(
+          ChatMessage(id: id, conversationId: 'conv', senderDeviceId: sender,
+            recipientDeviceId: phone.identity!.deviceId, body: id, outbound: outgoing,
+            state: DeliveryState.delivered, createdAt: now.subtract(Duration(days: days))).toJson());
+        final direct = bob.identity!.deviceId;
+        final owner = phone.identity!.deviceId;
+        final sender = alice.identity!.deviceId;
+        phone.importHistoryPageForTesting(sender, {'chat': direct, 'messages': [
+          row('new-direct', direct, false, 1), row('old-direct', direct, false, 8),
+        ], 'more': false});
+        phone.importHistoryPageForTesting(sender, {'chat': 'saved', 'messages': [
+          row('new-saved', owner, true, 1), row('old-saved', owner, true, 8),
+        ], 'more': false});
+        final directIds = phone.messagesFor(direct).map((m) => m.id).toSet();
+        final savedIds = phone.messagesFor(owner).map((m) => m.id).toSet();
+        expect(directIds, contains('new-direct'));
+        expect(savedIds, contains('new-saved'));
+        expect({if (directIds.contains('old-direct')) 'old-direct', if (savedIds.contains('old-saved')) 'old-saved'}, isEmpty);
+        final all = prefs.withCategory(SyncCategory.messages, SyncAmount.all)
+            .withCategory(SyncCategory.saved, SyncAmount.all);
+        await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(ownDeviceSync: all));
+        phone.importHistoryPageForTesting(sender, {'chat': direct, 'messages': [row('all-direct', direct, false, 8)], 'more': false});
+        phone.importHistoryPageForTesting(sender, {'chat': 'saved', 'messages': [row('all-saved', owner, true, 8)], 'more': false});
+        expect(phone.messagesFor(direct).map((m) => m.id), contains('all-direct'));
+        expect(phone.messagesFor(owner).map((m) => m.id), contains('all-saved'));
       });
 
       test('a history page takes only what the chat can hold, and leaves '

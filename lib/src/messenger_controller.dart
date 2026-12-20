@@ -42724,6 +42724,36 @@ class MessengerController extends ChangeNotifier {
     return _importHistoryPage(_contactByDeviceId(fromDeviceId)!, event);
   }
 
+  // Existing serving limits remain upper bounds. The explicit local recent
+  // choice may narrow direct or Saved history but never changes group scope.
+  Duration? _historyServingWindow(String chat) {
+    if (chat.startsWith('group:')) return _historyWindow;
+    final me = identity;
+    if (me == null) return Duration.zero;
+    final saved = chat == 'saved' || chat == me.deviceId;
+    final prefs = me.connectivity.ownDeviceSync;
+    final amount = prefs.amount(saved ? SyncCategory.saved : SyncCategory.messages);
+    if (amount == SyncAmount.off) return Duration.zero;
+    if (amount != SyncAmount.recent) return saved ? null : _historyWindow;
+    final selected = Duration(days: prefs.windowDays);
+    return saved || selected < _historyWindow ? selected : _historyWindow;
+  }
+
+  // Restrict imported direct and Saved history to the local choice. This
+  // does not change group history, outbound pages or the legacy page cap.
+  bool _withinLocalHistoryWindow(String chat, ChatMessage message, DateTime now) {
+    if (chat.startsWith('group:')) return true;
+    final me = identity;
+    if (me == null) return false;
+    final category = chat == 'saved' || chat == me.deviceId
+        ? SyncCategory.saved : SyncCategory.messages;
+    final prefs = me.connectivity.ownDeviceSync;
+    final amount = prefs.amount(category);
+    if (amount == SyncAmount.off) return false;
+    return amount != SyncAmount.recent ||
+        message.createdAt.isAfter(now.subtract(Duration(days: prefs.windowDays)));
+  }
+
   /// Whether [message], from a page of [chat], is what that chat can hold:
   /// the same checks a passed-on message gets.
   bool _historyMessageFits(
@@ -42796,6 +42826,7 @@ class MessengerController extends ChangeNotifier {
       return false;
     }
     final held = _historyMessages(chat);
+    final historyOwner = _contactApprovalOwner;
     if (held == null) {
       _cancelHistoryWait(sender.deviceId, chat);
       asked.remove(chat);
@@ -42845,6 +42876,24 @@ class MessengerController extends ChangeNotifier {
       final arrived = message.receivedAt ?? message.createdAt;
       imported.add(
         message.copyWith(receivedAt: arrived.isAfter(now) ? now : arrived),
+      );
+    }
+    // Descriptor validation can consult external state. Recheck the current
+    // preference after parsing the entire page, immediately before admission.
+    if (imported.isNotEmpty && !chat.startsWith('group:')) {
+      final admissionTime = _now().toUtc();
+      final currentHeld = _historyMessages(chat);
+      final current = identity;
+      if (_historyInactive || historyOwner == null ||
+          !identical(historyOwner, _contactApprovalOwner) || current == null ||
+          current.deviceId != me.deviceId || current.accountId != me.accountId ||
+          current.accountKeyPublicBase64 != me.accountKeyPublicBase64 ||
+          !identical(_historyAsked[sender.deviceId], asked) || !asked.contains(chat) ||
+          !identical(currentHeld, held)) {
+        return false;
+      }
+      imported.removeWhere(
+        (message) => !_withinLocalHistoryWindow(chat, message, admissionTime),
       );
     }
     final appended = _appendDirectHistoryBatch(chat, me, held, imported);
