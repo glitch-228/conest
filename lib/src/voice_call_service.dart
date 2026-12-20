@@ -213,6 +213,10 @@ class VoiceCallService {
   int _outgoingCallSequence = 0;
   int _pendingMediaOperations = 0;
   bool _reopeningMedia = false;
+  bool _recoveryMutePending = false;
+
+  /// A newly opened device may start capturing before mute is restored.
+  bool get recoveryMutePending => _recoveryMutePending;
   bool _disposed = false;
 
   /// Includes cleanup after a timed-out/ended prepare or open. Other call
@@ -243,6 +247,7 @@ class VoiceCallService {
       outgoing: true,
       startedAt: _now().toUtc(),
     );
+    _recoveryMutePending = false;
     _set(session);
     _startRingExpiry(session, issuedAt: session.startedAt);
     try {
@@ -349,6 +354,7 @@ class VoiceCallService {
       outgoing: false,
       startedAt: signal.issuedAt,
     );
+    _recoveryMutePending = false;
     _set(session);
     _startRingExpiry(session, issuedAt: signal.issuedAt);
     return true;
@@ -422,12 +428,17 @@ class VoiceCallService {
   /// The audio device went away mid-call (a headset disconnected, the
   /// default output changed): opens the current one, keeping the call,
   /// its mute and its noise suppression.
-  Future<void> reopenMedia() async {
+  Future<void> reopenMedia({
+    bool Function()? stillRecovering,
+    bool Function()? pushToTalkMuted,
+  }) async {
     final session = _active;
     if (_disposed ||
         _reopeningMedia ||
         session == null ||
-        session.state != VoiceCallState.connected ||
+        (session.state != VoiceCallState.connected &&
+            !(session.state == VoiceCallState.reconnecting &&
+                stillRecovering?.call() == true)) ||
         _mediaOwnerCallId != session.callId) {
       throw StateError('No connected call to move.');
     }
@@ -436,6 +447,7 @@ class VoiceCallService {
       final live = _active;
       // Waiting for fresh network audio does not retire the microphone.
       return !_disposed &&
+          stillRecovering?.call() != false &&
           _mediaOwnerCallId == session.callId &&
           live != null &&
           live.callId == session.callId &&
@@ -450,7 +462,9 @@ class VoiceCallService {
       if (!current()) throw StateError('The call ended during audio recovery.');
     }
 
+    bool effectiveMute() => _active!.muted || pushToTalkMuted?.call() == true;
     _reopeningMedia = true;
+    _recoveryMutePending = true;
     var issuedOpen = false;
     try {
       await media.close();
@@ -461,10 +475,34 @@ class VoiceCallService {
         outgoing: session.outgoing,
       );
       requireCurrent();
+      final muted = effectiveMute();
+      await media.setMuted(muted);
+      requireCurrent();
       await media.setNoiseSuppression(noiseSuppressionEnabled);
       requireCurrent();
-      if (_active!.muted) await media.setMuted(true);
-      requireCurrent();
+      if (_active!.speakerphoneEnabled) {
+        var restored = false;
+        try {
+          restored = await media.setSpeakerphoneEnabled(true);
+        } catch (_) {
+          // A refused optional route must not end a working voice call.
+        }
+        requireCurrent();
+        if (!restored && _active!.speakerphoneEnabled) {
+          _set(_active!.copyWith(speakerphoneEnabled: false));
+        }
+      }
+      // A key release or a mute command may have arrived during setup.
+      // Correct once, then leave capture blocked for the normal retry.
+      final desired = effectiveMute();
+      if (muted != desired) {
+        await media.setMuted(desired);
+        requireCurrent();
+        if (desired != effectiveMute()) {
+          throw StateError('Microphone state changed during recovery.');
+        }
+      }
+      _recoveryMutePending = false;
     } finally {
       // Hangup may have closed the device before this open finished.
       // No new owner is safe until that late acquisition is closed too.

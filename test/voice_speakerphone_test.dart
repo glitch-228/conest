@@ -31,6 +31,9 @@ void main() {
     response = true;
     await service.toggleSpeakerphone();
     expect(service.active!.speakerphoneEnabled, isTrue);
+    await service.reopenMedia();
+    expect(requests, [true, true]);
+    requests.clear();
     response = false;
     await service.toggleSpeakerphone();
     expect(service.active!.speakerphoneEnabled, isFalse);
@@ -42,7 +45,7 @@ void main() {
     response = null;
     await expectLater(service.toggleSpeakerphone(), throwsStateError);
     expect(service.active!.speakerphoneEnabled, isTrue);
-    expect(requests, [true, false, true, true, false, false]);
+    expect(requests, [false, true, true, false, false]);
     messenger.setMockMethodCallHandler(channel, (_) async {
       throw PlatformException(code: 'audio_not_open');
     });
@@ -55,8 +58,11 @@ void main() {
       throw MissingPluginException();
     });
     await expectLater(service.toggleSpeakerphone(), throwsStateError);
-    messenger.setMockMethodCallHandler(channel, null);
     expect(service.active!.speakerphoneEnabled, isTrue);
+    await service.reopenMedia();
+    expect(service.active!.speakerphoneEnabled, isFalse);
+    expect(service.recoveryMutePending, isFalse);
+    messenger.setMockMethodCallHandler(channel, null);
     await service.dispose();
   });
 }
@@ -76,6 +82,8 @@ class _Bridge extends PlatformBridge {
     required String peerDeviceId,
     required bool outgoing,
   }) async => true;
+  @override
+  Future<void> setVoiceCallMuted(bool muted) async {}
   @override
   Future<void> setVoiceCallNoiseSuppression(bool enabled) async {}
   @override
