@@ -152,11 +152,11 @@ extension OwnDeviceSyncController on MessengerController {
         continue;
       }
       final current = at[chat];
-      if (current == null || !_sameHistoryCursor(current.$2, item['cursor'])) {
+      if (current == null || !_sameHistoryCursor(current.cursor, item['cursor'])) {
         continue;
       }
       // Only retain the bounded fields from the actual local request.
-      final cursor = current.$2;
+      final cursor = current.cursor;
       requests[chat] = {
         'chat': chat,
         if (cursor is Map)

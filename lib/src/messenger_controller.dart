@@ -180,6 +180,7 @@ part 'group_call/group_call_controller.dart';
 part 'own_device_settings_controller.dart';
 part 'own_device_sync_controller.dart';
 part 'linked_history_editor.dart';
+part 'history_continuation.dart';
 part 'voice_settings_controller.dart';
 
 /// Receiving in the background on Android: in every build since v0.4.2
@@ -42542,7 +42543,7 @@ class MessengerController extends ChangeNotifier {
   /// When each asked chat was last asked for, from which cursor, and how
   /// often: a request or page lost on the way is asked for again, and a
   /// chat that never answers is given up, so the others go on.
-  final Map<String, Map<String, (DateTime, Object?, int)>> _historyAskedAt = {};
+  final Map<String, Map<String, _HistoryAsk>> _historyAskedAt = {};
   final Map<String, Timer> _historyTimers = {};
   final Map<(String, String), Timer> _historyWaits = {};
   final Map<String, _DeferredReply> _deferredReplies = {};
@@ -42699,7 +42700,13 @@ class MessengerController extends ChangeNotifier {
       _historyAskedAt[deviceId]?.remove(chat);
       return;
     }
-    (_historyAskedAt[deviceId] ??= {})[chat] = (now, cursor, tries);
+    final turns = _historyAskedAt[deviceId] ??= {};
+    final prior = turns[chat];
+    final turn = _HistoryAsk(now, cursor, tries);
+    if (tries > 1 && prior?.dirty != null && identical(prior!.cursor, cursor)) {
+      turn.dirty = Object();
+    }
+    turns[chat] = turn;
     historyAsksForTesting++;
     _armHistoryTimer(deviceId);
     _syncToOwnDevices({
@@ -42728,7 +42735,11 @@ class MessengerController extends ChangeNotifier {
         at.remove(chat);
         continue;
       }
-      final (askedAt, cursor, tries) = at[chat] ?? (now, null, 1);
+      final turn = at[chat];
+      if (turn == null) continue;
+      final askedAt = turn.sentAt;
+      final cursor = turn.cursor;
+      final tries = turn.tries;
       if (now.difference(askedAt) < historyAskTimeout) continue;
       if (tries < _historyAskTries) {
         _askHistory(deviceId, chat, cursor: cursor, tries: tries + 1);
@@ -42947,7 +42958,9 @@ class MessengerController extends ChangeNotifier {
   /// A page of [chat]'s history from [sender], when asked for: what is not
   /// here yet is added, already read; the next page is asked for while
   /// there is more (through pages that were all here already, too).
-  bool _importHistoryPage(ContactRecord sender, Map<String, dynamic> event) {
+  bool _importHistoryPage(ContactRecord sender, Map<String, dynamic> event, {
+    void Function(_HistoryAdvance)? afterWrite,
+  }) {
     final me = identity;
     final chat = event['chat'];
     final raw = event['messages'];
@@ -42989,6 +43002,7 @@ class MessengerController extends ChangeNotifier {
       }
     }
     final historyOwner = _contactApprovalOwner;
+    final slot = _historyAskedAt[sender.deviceId]?[chat];
     final held = _historyMessages(chat);
     if (held == null) {
       if (deferred != null) return false;
@@ -43103,10 +43117,27 @@ class MessengerController extends ChangeNotifier {
     // The existing raw lifetime cap still wins, including for duplicate rows.
     if (event['more'] == true && cursor is Map && taken < limit) {
       final active = _historyAskedAt[sender.deviceId]?[chat];
-      final previous = active?.$2;
+      final previous = active?.cursor;
       final next = chat.startsWith('group:')
           ? cursor
           : _olderHistoryCursor(cursor, previous);
+      if (afterWrite != null && !chat.startsWith('group:') &&
+          !identical(slot, active)) {
+        return imported.isNotEmpty;
+      }
+      if (active != null && afterWrite != null && !chat.startsWith('group:')) {
+        if (historyOwner == null) return imported.isNotEmpty;
+        if (imported.isNotEmpty) active.dirty = Object();
+        if (active.dirty != null && next != null) {
+          final page = _HistoryAdvance(chat, active,
+              _historyWaits[(sender.deviceId, chat)], next, historyOwner,
+              me.connectivity.ownDeviceSync,
+              chat == 'saved' ? null : _contactByDeviceId(chat));
+          active.dirty = page.marker;
+          afterWrite(page);
+          return imported.isNotEmpty;
+        }
+      }
       if (next != null) {
         if (!_sameHistoryCursor(previous, next)) {
           _cancelHistoryWait(sender.deviceId, chat);
@@ -43223,6 +43254,7 @@ class MessengerController extends ChangeNotifier {
     // validated lookup before any other handler can await or mutate state.
     IdentityRecord? verifiedIdentity;
     List<ContactRecord>? verifiedContacts;
+    List<_HistoryAdvance>? advances;
     var changed = false;
     for (final event in events.take(_maxSyncEvents)) {
       if (event is! Map<String, dynamic>) continue;
@@ -43269,7 +43301,10 @@ class MessengerController extends ChangeNotifier {
             _answerHistoryRequest(sender, event['chats']);
             continue;
           case 'history_page':
-            if (_importHistoryPage(sender, event)) changed = true;
+            if (_importHistoryPage(sender, event,
+                afterWrite: (page) => (advances ??= []).add(page))) {
+              changed = true;
+            }
             continue;
           case 'history_wait':
             _historyWait(sender, event);
@@ -43503,7 +43538,18 @@ class MessengerController extends ChangeNotifier {
           );
       }
     }
-    if (changed) await _saveSnapshotSilently(notify: true);
+    final pages = advances;
+    if (pages != null) {
+      final write = _HistoryWrite(_snapshot);
+      await _saveSnapshotSilently(notify: changed, historyWrite: write);
+      if (write.captured) {
+        for (final page in pages) {
+          _advancePersistedHistory(sender.deviceId, page, currentLink);
+        }
+      }
+    } else if (changed) {
+      await _saveSnapshotSilently(notify: true);
+    }
   }
 
   /// Applies a contact's account statement (their account key and device
@@ -45640,7 +45686,7 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  Future<void> _writeCurrentSnapshot() async {
+  Future<void> _writeCurrentSnapshot({_HistoryWrite? historyWrite}) async {
     if (_networkHistoryChanged) {
       _networkHistoryChanged = false;
       _snapshot = _snapshot.copyWith(
@@ -45648,6 +45694,7 @@ class MessengerController extends ChangeNotifier {
         reportedLinks: _reportedLinksJson(),
       );
     }
+    historyWrite?.observe(_snapshot);
     final write = _vaultStore.save(_snapshot);
     _activeSnapshotWrites.add(write);
     try {
@@ -45660,6 +45707,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> _saveSnapshotSilently({
     bool notify = true,
     bool debounce = false,
+    _HistoryWrite? historyWrite,
   }) async {
     _prunePendingRouteUpdateProbes();
     _pruneRelayHealthScores();
@@ -45710,7 +45758,7 @@ class MessengerController extends ChangeNotifier {
     _pendingSaveTimer = null;
     _pendingSaveCompleter = null;
     try {
-      await _writeCurrentSnapshot();
+      await _writeCurrentSnapshot(historyWrite: historyWrite);
       _vaultSaveCount++;
       _lastVaultSaveAt = _now();
       if (pendingCompleter != null && !pendingCompleter.isCompleted) {
