@@ -1,0 +1,124 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+
+import 'provider.dart';
+
+/// Dormant, single-use GET. A fresh reader requires fresh authorization.
+/// Cancel on revocation. No slot URL or partial bytes enter a checkpoint.
+final class XmppSlotRead {
+  XmppSlotRead(this._newClient, {required this.allows, required this.nowMs});
+
+  /// Match the exact authenticated descriptor and entire slot including
+  /// query to the current account, recipient, membership, retention consent,
+  /// approved origin and current discovered limit. In-memory checks only.
+  final bool Function(Uri slot, ProviderDescriptor descriptor) allows;
+  final int Function() nowMs;
+
+  /// Dedicated client without cookies or upload credentials.
+  final HttpClient Function() _newClient;
+  HttpClient? _client;
+  final _stop = Completer<void>();
+  bool _started = false;
+
+  void cancel() {
+    if (!_stop.isCompleted) _stop.complete();
+    _close();
+  }
+
+  void _close() {
+    final client = _client;
+    _client = null;
+    client?.close(force: true);
+  }
+
+  static const _timeout = Duration(seconds: 20);
+
+  Future<Uint8List?> fetch(
+    Uri slot, {
+    required ProviderDescriptor descriptor,
+    required int advertisedLimit,
+  }) async {
+    if (_started || _stop.isCompleted) return null;
+    _started = true;
+    final remaining = descriptor.expiresAtMs - nowMs();
+    if (slot.scheme != 'https' ||
+        slot.host.isEmpty ||
+        slot.userInfo.isNotEmpty ||
+        slot.hasFragment ||
+        slot.toString().length > 8192 ||
+        descriptor.length > advertisedLimit ||
+        remaining <= 0) {
+      return null;
+    }
+
+    bool authorized() =>
+        !_stop.isCompleted &&
+        allows(slot, descriptor) &&
+        nowMs() < descriptor.expiresAtMs &&
+        !_stop.isCompleted;
+
+    final deadline = Timer(
+      Duration(milliseconds: remaining.clamp(1, _timeout.inMilliseconds)),
+      cancel,
+    );
+    try {
+      if (!authorized()) return null;
+      final bytes = await Future.any<Uint8List?>([
+        _read(slot, descriptor, authorized),
+        _stop.future.then((_) => null),
+      ]);
+      return bytes != null && authorized() ? bytes : null;
+    } on Exception {
+      // Transport failures may contain private slot addresses.
+      return null;
+    } finally {
+      deadline.cancel();
+      cancel();
+    }
+  }
+
+  Future<Uint8List?> _read(
+    Uri slot,
+    ProviderDescriptor descriptor,
+    bool Function() authorized,
+  ) async {
+    final client = _client = _newClient();
+    if (_stop.isCompleted) return null;
+    client.autoUncompress = false;
+    if (!authorized()) return null;
+    final request = await client.getUrl(slot);
+    if (_stop.isCompleted) return null;
+    request.followRedirects = false;
+    if (!authorized()) return null;
+    final response = await request.close();
+    if (!authorized() || response.statusCode != HttpStatus.ok) return null;
+    final length = descriptor.length;
+    final size = response.contentLength;
+    if (size != -1 && size != length) return null;
+
+    final bytes = Uint8List(length);
+    var offset = 0;
+    await for (final chunk in response) {
+      if (!authorized() || chunk.isEmpty || chunk.length > length - offset) {
+        return null;
+      }
+      bytes.setRange(offset, offset + chunk.length, chunk);
+      offset += chunk.length;
+    }
+    if (!authorized() || offset != length) return null;
+    _close();
+    final hash = length <= 64 * 1024
+        ? _hash(bytes)
+        : await _backgroundHash(bytes);
+    return hash == descriptor.digest ? bytes : null;
+  }
+
+  static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
+
+  static Future<String> _backgroundHash(Uint8List bytes) =>
+      Isolate.run(() => _hash(bytes));
+}
