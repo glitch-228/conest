@@ -49,6 +49,7 @@ import 'src/iroh_ffi_bridge.dart';
 import 'src/iroh_transport.dart';
 import 'src/media_picker_sheet.dart';
 import 'src/ui/file_metadata_consent.dart';
+import 'src/ui/voice_call_status.dart';
 import 'src/ui/voice_settings_panel.dart';
 import 'src/ui/quiet_hours_settings.dart';
 import 'src/voice_settings.dart';
@@ -4035,41 +4036,6 @@ class _VoiceCallOverlay extends StatefulWidget {
 }
 
 class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
-  Timer? _clock;
-
-  @override
-  void initState() {
-    super.initState();
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _clock?.cancel();
-    super.dispose();
-  }
-
-  String get _stateLabel => switch (widget.call.state) {
-    VoiceCallState.idle => l10nOf(context).uiPreparingCallE86D6C,
-    VoiceCallState.ringing =>
-      widget.call.outgoing
-          ? l10nOf(context).uiCallingACD4A6
-          : l10nOf(context).uiIncomingVoiceCallF68FD3,
-    VoiceCallState.connecting => l10nOf(context).uiConnectingFD3E79,
-    VoiceCallState.connected => _connectedTime(),
-    VoiceCallState.reconnecting => l10nOf(context).uiReconnecting8A8B95,
-    VoiceCallState.ended =>
-      widget.call.failureReason ?? l10nOf(context).uiCallEnded9933A4,
-  };
-
-  String _connectedTime() {
-    final elapsed = DateTime.now().difference(widget.call.startedAt);
-    final seconds = elapsed.inSeconds.clamp(0, 24 * 60 * 60);
-    return l10nOf(context).voiceConnected('${(seconds ~/ 60).toString().padLeft(2, '0')}:${(seconds % 60).toString().padLeft(2, '0')}');
-  }
-
   void _run(Future<void> Function() operation) {
     unawaited(operation().catchError((Object error) {
       widget.controller.setStatus('Voice call: $error');
@@ -4122,9 +4088,8 @@ class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 10),
-                    Text(
-                      _stateLabel,
-                      textAlign: TextAlign.center,
+                    VoiceCallStatus(
+                      call: call,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: widget.palette.inkSoft,
                       ),
