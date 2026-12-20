@@ -4414,6 +4414,71 @@ void registerMessengerControllerShard04() {
     expect(alice.messagesFor(saved.deviceId).single.body, 'updated');
   });
 
+  for (final action in ['retain', 'delete', 'cancel']) {
+    test('held retry with another peer deletion and local $action', () async {
+      final localDelete = action != 'retain';
+      final relay = _FakeRelayClient();
+      Future<MessengerController> make(String name) async {
+        final c = await _createController(relayClient: relay, displayName: name);
+        addTearDown(c.dispose);
+        return c;
+      }
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final carol = await make('Carol');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      final destination = alice.contactByDeviceId(carol.identity!.deviceId)!;
+      relay.shouldFailStore = (_, _, _, _, e) => e.kind == 'direct_message';
+      await alice.sendMessage(contact: destination, body: 'still owed', outgoingMessageId: 'live-id');
+      final original = alice.messagesFor(destination.deviceId).single;
+      expect(original.state, DeliveryState.pending);
+      final crypto = CryptoService(identityProvider: () => bob.identity!);
+      final control = await crypto.encryptPayloadEnvelope(
+        kind: 'message_delete', messageId: 'bob-delete',
+        conversationId: crypto.conversationIdFor(alice.identity!.deviceId),
+        senderDeviceId: bob.identity!.deviceId, senderAccountId: bob.identity!.accountId,
+        recipientDeviceId: alice.identity!.deviceId, contact: bob.contacts.single,
+        plaintext: jsonEncode({'targetMessageId': 'live-id'}),
+      );
+      relay.shouldFailStore = null;
+      relay.storedEnvelopes.clear();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'direct_message') return null;
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      final retry = alice.retryUnacknowledgedMessagesNow();
+      await entered.future.timeout(const Duration(seconds: 5));
+      try {
+        expect(await alice.processEnvelopesForTesting([control]), 1);
+        expect(identical(alice.messagesFor(destination.deviceId).single, original), isTrue);
+        if (localDelete) {
+          if (action == 'cancel') {
+            await alice.cancelPendingMessage(contact: destination, messageId: original.id);
+          } else {
+            await alice.deleteMessage(contact: destination, messageId: original.id);
+          }
+          expect(alice.messagesFor(destination.deviceId), isEmpty);
+        }
+      } finally {
+        release.complete();
+      }
+      await retry;
+      final sent = relay.storedEnvelopes.where((e) => e.recipientDeviceId == destination.deviceId);
+      expect(sent.where((e) => e.kind == 'direct_message'), hasLength(1));
+      expect(sent.where((e) => e.kind == 'message_delete'), hasLength(localDelete ? 1 : 0));
+      if (!localDelete) {
+        expect(alice.messagesFor(destination.deviceId).single.state, DeliveryState.pending);
+      }
+      await carol.pollNow();
+      expect(carol.messagesFor(alice.identity!.deviceId).map((m) => m.body),
+          localDelete ? isEmpty : ['still owed']);
+    });
+  }
+
   test('a restored impossible edit date cannot block a new edit', () async {
     final vault = _MemoryVaultStore();
     final relay = _FakeRelayClient();
