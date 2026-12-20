@@ -41129,6 +41129,9 @@ class MessengerController extends ChangeNotifier {
     final groups = <String>{};
     final allowed = <String>{};
     for (final chat in chats) {
+      // A malformed contact may occupy either Saved name. Apply the same
+      // permission as history pages without refilling its capped slot.
+      if (!_ownSyncAllowsHistory(chat)) continue;
       if (chat == 'saved') {
         allowed.add(chat);
       } else if (chat.startsWith('group:')) {
