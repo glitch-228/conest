@@ -950,6 +950,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Notification actions that came before the vault was open.
   final List<NotificationAction> _notificationActionsBeforeReady = [];
+  bool _discardPendingNotificationActions = false;
   Timer? _transferNotificationTimer;
   final bool _longPollEnabled;
   final bool _pairingBeaconEnabled;
@@ -5293,13 +5294,22 @@ class MessengerController extends ChangeNotifier {
   /// Replies and "Mark as read" chosen on notifications while Conest was
   /// not running yet, or still opening its vault.
   Future<void> _runNotificationActionsFromBeforeStart() async {
+    final generation = _contactApprovalGeneration;
     final early = [..._notificationActionsBeforeReady];
     _notificationActionsBeforeReady.clear();
-    final pending = [
-      ...early,
-      ...await _platformBridge.takePendingNotificationActions(),
-    ];
+    final native = await _platformBridge.takePendingNotificationActions();
+    if (_disposed || !identical(generation, _contactApprovalGeneration)) {
+      await _platformBridge.notificationActionsDone();
+      return;
+    }
+    if (_discardPendingNotificationActions) {
+      _discardPendingNotificationActions = false;
+      await _platformBridge.notificationActionsDone();
+      return;
+    }
+    final pending = [...early, ...native];
     for (final action in pending) {
+      if (_disposed || !identical(generation, _contactApprovalGeneration)) break;
       await _handleNotificationAction(action, finish: false);
     }
     await _platformBridge.notificationActionsDone();
@@ -13107,6 +13117,8 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
     _contactApprovalOwner = null;
+    _notificationActionsBeforeReady.clear();
+    if (!_ready) _discardPendingNotificationActions = true;
     _ownAttachmentPreparations.clear();
     _debugFileTimings.clear();
     envelopeStageTimings.clear();
@@ -13246,6 +13258,9 @@ class MessengerController extends ChangeNotifier {
     _outboundRetryTimers.clear();
     _peerLanDirect.clear();
     _cable?.reset();
+    if (!_disposed && _contactApprovalResets == 0 && identity == null) {
+      _ready = true;
+    }
     notifyListeners();
     if (onPostReset != null) {
       try {
@@ -13273,6 +13288,8 @@ class MessengerController extends ChangeNotifier {
     }
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _notificationActionsBeforeReady.clear();
+    if (!_ready) _discardPendingNotificationActions = true;
     final algorithm = X25519();
     final keyPair = await algorithm.newKeyPair();
     final keyPairData = await keyPair.extract();
@@ -13334,7 +13351,7 @@ class MessengerController extends ChangeNotifier {
         !identical(approvalGeneration, _contactApprovalGeneration)) {
       throw StateError('Identity creation was superseded.');
     }
-    _contactApprovalGeneration = Object();
+    final publishedGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = Object();
     _relayOwner = Object();
     _snapshot = _snapshot.copyWith(identity: withPower, userModeChosen: false);
@@ -13355,6 +13372,12 @@ class MessengerController extends ChangeNotifier {
     await _startConestRuntime();
     await _pollLocalInboxOnly();
     await pollNow();
+    if (!_disposed && _contactApprovalResets == 0 &&
+        identical(publishedGeneration, _contactApprovalGeneration) &&
+        identity?.deviceId == withPower.deviceId && !_ready) {
+      _ready = true;
+      notifyListeners();
+    }
   }
 
   Future<ContactInvite> buildInvite() async {

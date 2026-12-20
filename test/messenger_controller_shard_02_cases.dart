@@ -34,6 +34,18 @@ class _HeldLoadVault extends _DelayedVaultStore {
   }
 }
 
+class _HeldNotificationBridge extends _RecordingPlatformBridge {
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<List<NotificationAction>> takePendingNotificationActions() async {
+    started.complete();
+    await release.future;
+    return super.takePendingNotificationActions();
+  }
+}
+
 void registerMessengerControllerShard02() {
   _cableLinkControllerTests();
   group('contact recovery', () {
@@ -138,8 +150,11 @@ void registerMessengerControllerShard02() {
         final reset = bob.resetIdentity();
         await started.future.timeout(const Duration(seconds: 1));
         expect(bob.identity, isNotNull);
-      await bob.initialize();
-      await expectLater(bob.createIdentity(displayName: 'too early'), throwsStateError);
+        await bob.initialize();
+        await expectLater(
+          bob.createIdentity(displayName: 'too early'),
+          throwsStateError,
+        );
         await expectLater(
           bob.approvePendingContactRequest(request.id),
           throwsStateError,
@@ -535,6 +550,94 @@ void registerMessengerControllerShard02() {
       expect(contactOf(bob, alice)!.remoteRemovedAt, isNull);
     });
   });
+
+  test('first held vault load cannot leave reset controller unready', () async {
+    final vault = _HeldLoadVault();
+    final bridge = _RecordingPlatformBridge();
+    bridge.pendingActions = [
+      (
+        conversationId: 'old-chat',
+        action: PlatformBridge.notificationReply,
+        text: 'old reply',
+        throughMessageId: null,
+      ),
+    ];
+    final started = vault.loadStarted = Completer<void>();
+    final release = vault.loadRelease = Completer<void>();
+    final controller = MessengerController(
+      vaultStore: vault,
+      relayClient: _FakeRelayClient(),
+      localRelayNode: _FakeLocalRelayNode(),
+      enableLongPoll: false,
+      enablePairingBeacon: false,
+      platformBridge: bridge,
+      attachmentRootProvider: () async =>
+          _tempDirRemovedAfterTest('contact-reset-ready-'),
+    );
+    addTearDown(controller.dispose);
+    final loading = controller.initialize();
+    await started.future.timeout(const Duration(seconds: 1));
+    await controller.resetIdentity();
+    expect(controller.isReady, isTrue);
+    release.complete();
+    await loading;
+    expect(controller.isReady, isTrue);
+    expect(controller.identity, isNull);
+    await controller.initialize();
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.pendingActions, isEmpty);
+    expect(bridge.actionsDone, 1);
+  });
+
+  test('new identity superseding first load becomes ready', () async {
+    final vault = _HeldLoadVault();
+    final started = vault.loadStarted = Completer<void>();
+    final release = vault.loadRelease = Completer<void>();
+    final controller = MessengerController(
+      vaultStore: vault,
+      relayClient: _FakeRelayClient(),
+      localRelayNode: _FakeLocalRelayNode(),
+      enableLongPoll: false,
+      enablePairingBeacon: false,
+      attachmentRootProvider: () async =>
+          _tempDirRemovedAfterTest('contact-create-ready-'),
+    );
+    addTearDown(controller.dispose);
+    final loading = controller.initialize();
+    await started.future.timeout(const Duration(seconds: 1));
+    await controller.createIdentity(displayName: 'New owner');
+    expect(controller.isReady, isTrue);
+    final deviceId = controller.identity!.deviceId;
+    release.complete();
+    await loading;
+    expect(controller.isReady, isTrue);
+    expect(controller.identity!.deviceId, deviceId);
+  });
+
+  test(
+    'retired startup notification handoff releases its foreground work',
+    () async {
+      final bridge = _HeldNotificationBridge();
+      final controller = MessengerController(
+        vaultStore: _MemoryVaultStore(),
+        relayClient: _FakeRelayClient(),
+        localRelayNode: _FakeLocalRelayNode(),
+        enableLongPoll: false,
+        enablePairingBeacon: false,
+        platformBridge: bridge,
+        attachmentRootProvider: () async =>
+            _tempDirRemovedAfterTest('contact-notification-ready-'),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      await bridge.started.future.timeout(const Duration(seconds: 1));
+      await controller.resetIdentity();
+      bridge.release.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.actionsDone, 1);
+      expect(controller.identity, isNull);
+    },
+  );
 
   test('a removed contact is added again over Iroh alone', () async {
     // The lab's contacts run: the side that added removes, then asks again
