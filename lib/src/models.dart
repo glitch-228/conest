@@ -3114,24 +3114,28 @@ class ChatMessage {
     List<RouteTrace>? routeTrace,
     Map<String, DateTime>? recipientReadAt,
     this.linkPreview,
-  }) : routeTrace = List.unmodifiable(routeTrace ?? const <RouteTrace>[]),
-       recipientReadAt = Map.unmodifiable(
-         recipientReadAt ?? const <String, DateTime>{},
-       ),
-       recipientStates = Map.unmodifiable(
-         recipientStates ?? const <String, DeliveryState>{},
-       ),
-       reactions = Map.unmodifiable({
-         for (final entry
-             in (reactions ?? const <String, Set<String>>{}).entries)
-           entry.key: Set<String>.unmodifiable(entry.value),
-       }),
-       reactionClocks = Map.unmodifiable(
-         reactionClocks ?? const <String, DateTime>{},
-       ),
-       pollClosedCheckpoint = Map.unmodifiable(
-         pollClosedCheckpoint ?? const <String, String>{},
-       );
+  }) : routeTrace = routeTrace == null || routeTrace.isEmpty
+           ? const <RouteTrace>[]
+           : List.unmodifiable(routeTrace),
+       recipientReadAt = recipientReadAt == null || recipientReadAt.isEmpty
+           ? const <String, DateTime>{}
+           : Map.unmodifiable(recipientReadAt),
+       recipientStates = recipientStates == null || recipientStates.isEmpty
+           ? const <String, DeliveryState>{}
+           : Map.unmodifiable(recipientStates),
+       reactions = reactions == null || reactions.isEmpty
+           ? const <String, Set<String>>{}
+           : Map.unmodifiable({
+               for (final entry in reactions.entries)
+                 entry.key: Set<String>.unmodifiable(entry.value),
+             }),
+       reactionClocks = reactionClocks == null || reactionClocks.isEmpty
+           ? const <String, DateTime>{}
+           : Map.unmodifiable(reactionClocks),
+       pollClosedCheckpoint =
+           pollClosedCheckpoint == null || pollClosedCheckpoint.isEmpty
+           ? const <String, String>{}
+           : Map.unmodifiable(pollClosedCheckpoint);
 
   final String id;
   final String conversationId;
