@@ -8133,6 +8133,12 @@ Future<Object?> _pickForwardDestination(
   ),
 );
 
+@visibleForTesting
+Future<Object?> pickForwardDestinationForTesting(
+  BuildContext context, MessengerController controller, ConestPalette palette,
+) => _pickForwardDestination(context, controller, palette,
+    title: 'Forward', preview: 'Preview');
+
 class _ForwardPickerDialog extends StatefulWidget {
   const _ForwardPickerDialog({
     required this.controller,
@@ -8167,12 +8173,16 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
       (contact) =>
           contact.canSendOutbound &&
           contact.alias.toLowerCase().contains(query),
-    );
+    ).toList(growable: false);
     final groups = widget.controller.visibleGroups.where(
       (group) =>
           widget.controller.isActiveInGroup(group) &&
           group.title.toLowerCase().contains(query),
-    );
+    ).toList(growable: false);
+    final saved = 'saved messages'.contains(query)
+        ? widget.controller.savedMessagesContact
+        : null;
+    final empty = contacts.isEmpty && groups.isEmpty;
     return AlertDialog(
       title: Text(widget.title),
       content: SizedBox(
@@ -8193,22 +8203,28 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
             ),
             const SizedBox(height: 8),
             Expanded(
-              child: ListView(
-                children: [
-                  if (widget.controller.savedMessagesContact case final saved?
-                      when 'saved messages'.contains(query))
-                    ListTile(
-                      key: const ValueKey('forward-to-saved'),
-                      leading: const Icon(Icons.bookmark_outline),
-                      title: Text(l10nOf(context).uiSavedMessagesC0FA7E),
-                      onTap: () => Navigator.pop(context, saved),
-                    ),
-                  if (contacts.isEmpty && groups.isEmpty)
-                    ListTile(
+              child: ListView.builder(
+                itemCount: (saved == null ? 0 : 1) + (empty ? 1 : 0) + contacts.length + groups.length,
+                itemBuilder: (context, index) {
+                  if (saved != null) {
+                    if (index == 0) {
+                      return ListTile(
+                        key: const ValueKey('forward-to-saved'),
+                        leading: const Icon(Icons.bookmark_outline),
+                        title: Text(l10nOf(context).uiSavedMessagesC0FA7E),
+                        onTap: () => Navigator.pop(context, saved),
+                      );
+                    }
+                    index--;
+                  }
+                  if (empty) {
+                    return ListTile(
                       title: Text(l10nOf(context).uiNoAvailableChats1FAA40),
-                    ),
-                  for (final contact in contacts)
-                    ListTile(
+                    );
+                  }
+                  if (index < contacts.length) {
+                    final contact = contacts[index];
+                    return ListTile(
                       leading: SealAvatar(
                         seed: contact.deviceId,
                         label: contact.alias,
@@ -8217,14 +8233,15 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
                       ),
                       title: Text(contact.alias),
                       onTap: () => Navigator.pop(context, contact),
-                    ),
-                  for (final group in groups)
-                    ListTile(
+                    );
+                  }
+                  final group = groups[index - contacts.length];
+                  return ListTile(
                       leading: const Icon(Icons.group_outlined),
                       title: Text(group.title),
                       onTap: () => Navigator.pop(context, group),
-                    ),
-                ],
+                    );
+                },
               ),
             ),
           ],
