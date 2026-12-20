@@ -1,5 +1,27 @@
 part of 'messenger_controller_test.dart';
 
+class _HistoryReadProbe extends ChatMessage {
+  _HistoryReadProbe({
+    required super.id,
+    required super.senderDeviceId,
+    required super.recipientDeviceId,
+    required super.createdAt,
+  }) : super(
+         conversationId: 'existing',
+         body: 'retained',
+         outbound: true,
+         state: DeliveryState.delivered,
+       );
+
+  int reads = 0;
+
+  @override
+  String get id {
+    reads++;
+    return super.id;
+  }
+}
+
 void registerMessengerControllerShard10() {
   group('Accounts with several devices', () {
     Future<
@@ -1525,6 +1547,110 @@ void registerMessengerControllerShard10() {
           );
         },
       );
+
+      for (final scenario in ['direct', 'saved', 'duplicate']) {
+        test('history append keeps order and bounds ID visits $scenario', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final saved = scenario == 'saved';
+          final duplicate = scenario == 'duplicate';
+          final chat = saved ? me : bob.identity!.deviceId;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final now = DateTime.now().toUtc().subtract(const Duration(minutes: 5));
+          final probes = [
+            for (var i = 0; i < 1000; i++)
+              _HistoryReadProbe(
+                id: 'existing-$i',
+                senderDeviceId: me,
+                recipientDeviceId: chat,
+                createdAt: now,
+              ),
+          ];
+          ChatMessage row(String id, String body) => ChatMessage(
+            id: id,
+            conversationId: 'existing',
+            senderDeviceId: saved ? peer : chat,
+            recipientDeviceId: saved ? peer : me,
+            body: body,
+            outbound: saved,
+            state: DeliveryState.delivered,
+            createdAt: now.subtract(const Duration(seconds: 1)),
+          );
+          final prior = [
+            ...probes,
+            if (!saved) row('unread', 'still unread').copyWith(receivedAt: now),
+          ];
+          await alice.flushPendingChanges();
+          vault._snapshot = vault._snapshot.copyWith(conversations: [
+            ConversationRecord(
+              id: 'existing',
+              kind: ConversationKind.direct,
+              peerDeviceId: chat,
+              messages: prior,
+              draft: 'unchanged',
+              pinned: true,
+            ),
+          ]);
+          await alice.initialize();
+          alice.forgetHistoryAsksForTesting();
+          final unread = alice.unreadCountFor(chat);
+          expect(unread, saved ? 0 : 1);
+          final beforeRevision = alice.conversationRevision.value;
+          final beforeDigest = alice.chatDigestsForTesting();
+          final count = duplicate ? 2 : 48;
+          for (final probe in probes) {
+            probe.reads = 0;
+          }
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {
+              'type': 'history_page',
+              'chat': saved ? 'saved' : chat,
+              'messages': [
+                jsonEncode(row('existing-1', 'do not replace').toJson()),
+                for (var i = 0; i < count; i++)
+                  jsonEncode(row('page-$i', 'item $i').toJson()),
+                if (duplicate) jsonEncode(row('page-0', 'last copy').toJson()),
+              ],
+              'more': false,
+            },
+            {
+              'type': 'reach',
+              'heard': {'append-sentinel': 123},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['append-sentinel'] == 123 &&
+                alice.conversationRevision.value > beforeRevision;
+          }, reason: 'page not applied');
+          final visits = probes.fold<int>(0, (n, row) => n + row.reads);
+          await alice.flushPendingChanges();
+          final current = vault._snapshot.conversations.firstWhere(
+            (c) => c.peerDeviceId == chat,
+          );
+          expect(prior, hasLength(saved ? 1000 : 1001));
+          expect(current.pinned, isTrue);
+          expect(current.draft, 'unchanged');
+          expect(current.messages[1].body, 'retained');
+          expect(current.messages.length, prior.length + count);
+          expect(current.messages.skip(prior.length).map((m) => m.body),
+              duplicate ? ['item 1', 'last copy'] : [
+                for (var i = 0; i < count; i++) 'item $i',
+              ]);
+          expect(current.messages.last.receivedAt, now.subtract(const Duration(seconds: 1)));
+          expect(alice.unreadCountFor(chat), unread);
+          expect(identical(alice.chatDigestsForTesting(), beforeDigest), isFalse);
+          if (!duplicate) expect(visits, lessThan(12000));
+        });
+      }
 
       for (final change in ['same profile', 'revoke then restore']) {
         test('history dispatch after decrypt and $change', () async {
