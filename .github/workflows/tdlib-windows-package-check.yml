@@ -1,0 +1,84 @@
+name: Temporary Windows TDLib debug package check
+
+on:
+  push:
+    branches:
+      - maintainer/tdlib-windows-package-check-1220
+    paths:
+      - .github/workflows/tdlib-windows-package-check.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    if: github.repository == 'glitch-228/conest' && github.ref == 'refs/heads/maintainer/tdlib-windows-package-check-1220'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      package-sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run offline guards
+        run: python3 -m unittest -v tool/test_prepare_tdlib_windows_debug_check.py
+      - name: Retrieve exact verified inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          td_run="$(gh api repos/glitch-228/conest/actions/runs/50662522073)"
+          jq -e '.head_sha == "0b9544e3cc02942218d97c8bc6ae36d8138655b4" and .status == "completed" and .conclusion == "success"' <<< "$td_run" > /dev/null
+          td_records="$(gh api repos/glitch-228/conest/actions/runs/50662522073/artifacts)"
+          td_id="$(jq -er '[.artifacts[] | select(.id == 17383400832 and .name == "tdlib-windows-validation-50662522073-1" and .expired == false and .workflow_run.id == 50662522073 and .workflow_run.head_sha == "0b9544e3cc02942218d97c8bc6ae36d8138655b4" and .digest == "sha256:3c5a87c03431287050aa29b1a0d12628da3cfdc4c4d84f81832bcbf6350afdb1")] | if length == 1 then .[0].id else error("TDLib artifact mismatch") end' <<< "$td_records")"
+          [[ "$td_id" =~ ^[0-9]+$ ]]
+          gh api "repos/glitch-228/conest/actions/artifacts/$td_id/zip" > "$RUNNER_TEMP/tdlib.zip"
+          echo '3c5a87c03431287050aa29b1a0d12628da3cfdc4c4d84f81832bcbf6350afdb1  '"$RUNNER_TEMP/tdlib.zip" | sha256sum --check
+          base_run="$(gh api repos/glitch-228/conest/actions/runs/50661620023)"
+          jq -e '.head_sha == "a89a8142f2917abad355304d30e7d78a939d0753" and .run_number == 367 and .status == "completed" and .conclusion == "success"' <<< "$base_run" > /dev/null
+          base="$(gh api repos/glitch-228/conest/actions/artifacts/17380622220)"
+          jq -e '.id == 17380622220 and .name == "conest-debug-windows-x64-367" and .expired == false and .workflow_run.id == 50661620023 and .workflow_run.head_sha == "a89a8142f2917abad355304d30e7d78a939d0753" and .digest == "sha256:19d57d4782ecfbaee3b2512fba4078b496007cde658ade4d9817c742e94341d2"' <<< "$base" > /dev/null
+          gh api repos/glitch-228/conest/actions/artifacts/17380622220/zip > "$RUNNER_TEMP/base-outer.zip"
+          echo '19d57d4782ecfbaee3b2512fba4078b496007cde658ade4d9817c742e94341d2  '"$RUNNER_TEMP/base-outer.zip" | sha256sum --check
+          python3 -c 'import os,zipfile,shutil; from pathlib import Path; p=Path(os.environ["RUNNER_TEMP"]); z=zipfile.ZipFile(p/"base-outer.zip"); entries=z.infolist(); len(entries)==1 and entries[0].filename=="conest-debug-windows-x64-367.zip" or (_ for _ in ()).throw(ValueError("unexpected wrapper")); src=z.open(entries[0]); dst=(p/"base.zip").open("xb"); shutil.copyfileobj(src,dst); dst.close(); src.close(); z.close()'
+          echo '44f10d220ee82dd1622a3b87c17665a577a5b5c9ec9fea72ebc0a092c50df920  '"$RUNNER_TEMP/base.zip" | sha256sum --check
+      - name: Prepare and verify validation-only ZIP
+        id: package
+        run: |
+          python3 tool/prepare_tdlib_windows_debug_check.py "$RUNNER_TEMP/base.zip" "$RUNNER_TEMP/tdlib.zip" "$RUNNER_TEMP/conest-367-tdlib-validation.zip"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/conest-367-tdlib-validation.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tdlib-windows-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/conest-367-tdlib-validation.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  probe:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: tdlib-windows-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tdlib-check
+      - name: Probe only the packaged DLL without login
+        shell: pwsh
+        env:
+          PACKAGE_SHA: ${{ needs.prepare.outputs.package-sha256 }}
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          python tool/probe_tdlib_windows_debug_check.py "$env:RUNNER_TEMP/tdlib-check/conest-367-tdlib-validation.zip" "$env:PACKAGE_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged DLL probe failed' }

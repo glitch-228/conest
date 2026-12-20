@@ -49,7 +49,7 @@ def probe(path, expected):
                 if package.digest(target) != HASHES['tdjson.dll']:
                     raise ValueError('Extracted library mismatch')
                 helper = Path(__file__).with_name('build_tdlib_windows.py').resolve()
-                subprocess.run([sys.executable, str(helper), '--probe', str(target)],
+                subprocess.run([sys.executable, '-I', str(helper), '--probe', str(target)],
                                cwd=tmp, check=True, timeout=30)
 
 
