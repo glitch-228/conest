@@ -4528,35 +4528,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final now = _now();
-    // Talk in a chat or in a shared group counts.
-    final groupTalk = <String, DateTime>{};
-    for (final group in _activeGroups) {
-      for (final message in _groupConversation(group.groupId).messages) {
-        final last = groupTalk[message.senderDeviceId];
-        if (last == null || message.createdAt.isAfter(last)) {
-          groupTalk[message.senderDeviceId] = message.createdAt;
-        }
-      }
-    }
-    DateTime lastTalk(ContactRecord contact) {
-      final direct = lastMessageFor(contact.deviceId)?.createdAt;
-      final inGroups = groupTalk[contact.deviceId];
-      final latest = [?direct, ?inGroups];
-      return latest.isEmpty
-          ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true)
-          : latest.reduce((a, b) => a.isAfter(b) ? a : b);
-    }
-
-    final candidates = [
-      for (final contact in contacts)
-        if (contact.canSendOutbound &&
-            now.difference(lastTalk(contact)) < const Duration(days: 14) &&
-            (_quietRecheckAt[contact.deviceId] == null ||
-                now.difference(_quietRecheckAt[contact.deviceId]!) >=
-                    const Duration(minutes: 10)))
-          contact,
-    ]..sort((a, b) => lastTalk(b).compareTo(lastTalk(a)));
-    final chosen = candidates.take(_maxQuietRecheckContacts).toList();
+    final chosen = _quietRecheckCandidates(now);
     if (chosen.isEmpty) return;
     appendDebugLog(
       'Re-checking routes to ${chosen.length} contacts after $reason.',
@@ -4581,9 +4553,54 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
+  List<ContactRecord> _quietRecheckCandidates(DateTime now) {
+    final visibleContacts = contacts;
+    final useIndex = visibleContacts.where((contact) => contact.canSendOutbound).take(9).length > 8;
+    late final ChatListIndex? index = useIndex ? ChatListIndex(this) : null;
+    // Talk in a chat or in a shared group counts.
+    final groupTalk = <String, DateTime>{};
+    for (final group in _activeGroups) {
+      final messages = index == null
+          ? _groupConversation(group.groupId).messages
+          : index._groups[group.groupId]?.messages ?? const <ChatMessage>[];
+      for (final message in messages) {
+        final last = groupTalk[message.senderDeviceId];
+        if (last == null || message.createdAt.isAfter(last)) {
+          groupTalk[message.senderDeviceId] = message.createdAt;
+        }
+      }
+    }
+    final lastTalkByPeer = <String, DateTime>{};
+    DateTime lastTalk(ContactRecord contact) => lastTalkByPeer.putIfAbsent(contact.deviceId, () {
+      final direct = (index == null
+          ? lastMessageFor(contact.deviceId)
+          : index.lastDirectMessage(contact.deviceId))?.createdAt;
+      final inGroups = groupTalk[contact.deviceId];
+      final latest = [?direct, ?inGroups];
+      return latest.isEmpty
+          ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true)
+          : latest.reduce((a, b) => a.isAfter(b) ? a : b);
+    });
+
+    final candidates = [
+      for (final contact in visibleContacts)
+        if (contact.canSendOutbound &&
+            now.difference(lastTalk(contact)) < const Duration(days: 14) &&
+            (_quietRecheckAt[contact.deviceId] == null ||
+                now.difference(_quietRecheckAt[contact.deviceId]!) >=
+                    const Duration(minutes: 10)))
+          contact,
+    ]..sort((a, b) => lastTalk(b).compareTo(lastTalk(a)));
+    return candidates.take(_maxQuietRecheckContacts).toList();
+  }
+
   /// Contacts whose routes were re-checked quietly (for tests).
   @visibleForTesting
   Set<String> get quietlyRecheckedForTesting => _quietRecheckAt.keys.toSet();
+
+  @visibleForTesting
+  List<String> quietRecheckCandidatesForTesting() =>
+      _quietRecheckCandidates(_now()).map((contact) => contact.deviceId).toList();
 
   // The connection map (M42): how this device's links fare, and what other
   // devices report of theirs.

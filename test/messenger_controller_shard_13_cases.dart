@@ -935,6 +935,42 @@ void registerMessengerControllerShard13() {
     expect(saver.quietlyRecheckedForTesting, isEmpty);
   });
 
+  testWidgets('quiet network recheck follows the latest offline transition', (tester) async {
+    final relay = _FakeRelayClient();
+    var now = DateTime.utc(2026, 1, 1);
+    final pair = (await tester.runAsync(() async {
+      final alice = await _createController(relayClient: relay, displayName: 'Alice',
+          nowProvider: () => now, energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained));
+      final bob = await _createController(relayClient: relay, displayName: 'Bob',
+          nowProvider: () => now, energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained));
+      await _pairControllers(alice, bob);
+      await alice.sendMessage(contact: alice.contacts.single, body: 'recent');
+      return (alice, bob);
+    }))!;
+    final (alice, bob) = pair;
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) {
+        alice.dispose();
+        bob.dispose();
+      }
+    });
+    alice.onConnectivityChanged(interfaceLabel: 'wifi');
+    alice.onConnectivityChanged(interfaceLabel: 'none');
+    await tester.pump(const Duration(seconds: 5));
+    expect(alice.quietlyRecheckedForTesting, isEmpty);
+    now = now.add(const Duration(seconds: 6));
+    alice.onConnectivityChanged(interfaceLabel: 'wifi');
+    await tester.pump(const Duration(seconds: 4));
+    expect(alice.quietlyRecheckedForTesting, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+    expect(alice.quietlyRecheckedForTesting, {bob.identity!.deviceId});
+    alice.dispose();
+    bob.dispose();
+    disposed = true;
+    await tester.pump(const Duration(seconds: 15));
+  });
+
   testWidgets('the connection map shows links reported by group mates, and '
       'nobody else', (tester) async {
     final network = _InProcessIrohNetwork();
