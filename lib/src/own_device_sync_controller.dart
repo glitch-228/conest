@@ -176,6 +176,90 @@ extension OwnDeviceSyncController on MessengerController {
       _historyPageTimers.values.where((id) => id == deviceId).length <
           MessengerController._maxHistoryPageTimersPerDevice;
 
+  // Only an explicit local deletion of the exact current authored row
+  // withdraws its outstanding sent event. A missing row or a bare ID does
+  // not identify a deletion, and another chat can use the same ID.
+  void _withdrawDeletedSent(
+    IdentityRecord owner,
+    String chat,
+    ChatMessage message,
+  ) {
+    if (_disposed ||
+        !message.outbound ||
+        message.deleted ||
+        message.senderDeviceId != owner.deviceId ||
+        message.recipientDeviceId != chat ||
+        message.id.isEmpty ||
+        message.conversationId != _crypto.conversationIdFor(chat) ||
+        chat == 'saved') {
+      return;
+    }
+    // A real direct chat named like the reserved Saved alias is ambiguous.
+    if (chat == owner.deviceId &&
+        _snapshot.conversations.any((c) => c.peerDeviceId == 'saved')) {
+      return;
+    }
+    final targets = {
+      for (final device in ownDevices)
+        if (device.accountId == owner.accountId &&
+            device.deviceId != owner.deviceId)
+          device.deviceId: _crypto.conversationIdFor(device.deviceId),
+    };
+    if (targets.isEmpty) return;
+    final conversation = _snapshot.conversations
+        .where((c) => c.peerDeviceId == chat)
+        .singleOrNull;
+    if (conversation == null ||
+        conversation.kind != ConversationKind.direct ||
+        conversation.id != message.conversationId ||
+        !identical(
+          conversation.messages.where((m) => m.id == message.id).singleOrNull,
+          message,
+        )) {
+      return;
+    }
+    String? encoded() {
+      final event = _sentEvent(chat, message);
+      return event == null
+          ? null
+          : jsonEncode({
+              'events': [event],
+            });
+    }
+
+    late final expected = encoded();
+    bool matches(String target, QueuedEnvelopePayload payload) =>
+        payload.kind == 'account_sync' &&
+        targets[target] == payload.conversationId &&
+        payload.plaintext.startsWith('{"events":[{"type":"sent",') &&
+        payload.plaintext == expected;
+    bool withdraw(PendingAckDelivery entry) {
+      final payload = entry.payload;
+      if (entry.kind != PendingAckKind.accountSync ||
+          payload == null ||
+          payload.messageId != entry.acknowledgedMessageId ||
+          payload.conversationId != entry.conversationId ||
+          !matches(entry.targetDeviceId, payload)) {
+        return false;
+      }
+      _invalidateSyncEntry(entry);
+      return true;
+    }
+
+    _encryptingSent.removeWhere((payload, target) => matches(target, payload));
+    for (final target in targets.keys) {
+      _recentControls[target]?.removeWhere((item) => withdraw(item.$1));
+    }
+    final pending = _snapshot.pendingAckDeliveries;
+    final kept = [
+      for (final entry in pending)
+        if (!withdraw(entry)) entry,
+    ];
+    if (kept.length != pending.length) {
+      _snapshot = _snapshot.copyWith(pendingAckDeliveries: kept);
+    }
+  }
+
   // The queued cursor is an output cursor. It cannot safely be used to
   // regenerate the page. Hold a stale page for normal expiry instead.
   bool Function()? _queuedHistoryGuard(

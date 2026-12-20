@@ -13129,6 +13129,7 @@ class MessengerController extends ChangeNotifier {
     _clearOwnServing();
     _cancelHistoryPages();
     _cancelHistoryWaits();
+    _encryptingSent.clear();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
     _recentControls.clear();
@@ -18933,6 +18934,7 @@ class MessengerController extends ChangeNotifier {
     required ContactRecord contact,
     required String messageId,
   }) async {
+    final owner = identity;
     final message = _messageById(contact.deviceId, messageId);
     if (message == null) {
       throw ArgumentError('Message not found.');
@@ -18951,6 +18953,9 @@ class MessengerController extends ChangeNotifier {
       unawaited(_deleteAttachmentArtifacts(attachmentId));
     }
     _clearOutboundAttempt(contact.deviceId, messageId);
+    if (owner != null && identical(owner, identity)) {
+      _withdrawDeletedSent(owner, contact.deviceId, message);
+    }
     _deleteMessage(contact.deviceId, messageId);
     await _persist('Message deleted locally.');
     if (contact.deviceId == identity?.deviceId) return;
@@ -29696,6 +29701,27 @@ class MessengerController extends ChangeNotifier {
     unawaited(_saveSnapshotSilently(notify: true));
   }
 
+  // Initial sent envelopes have no outbox entry yet. Track only those
+  // actually encrypting, by request identity, without displacing a live
+  // turn or changing legacy delivery when the tracking limit is full.
+  final _encryptingSent = Map<QueuedEnvelopePayload, String>.identity();
+  @visibleForTesting
+  Future<void> Function()? afterSentEncryptionForTesting;
+  @visibleForTesting
+  int? sentTrackingLimitForTesting;
+  @visibleForTesting
+  int get encryptingSentForTesting => _encryptingSent.length;
+
+  @visibleForTesting
+  List<String> recentSentForTesting(String device) => [
+    for (final item in _recentControls[device] ?? const [])
+      if (_queuedSyncEvent(item.$1) case {
+        'type': 'sent',
+        'id': final String id,
+      })
+        id,
+  ];
+
   // Entries captured by active retry passes. Queue mutations invalidate them.
   final Set<PendingAckDelivery> _activeSyncRetryEntries = {};
   int _activeSyncRetryPasses = 0;
@@ -29894,6 +29920,7 @@ class MessengerController extends ChangeNotifier {
     required ContactRecord contact,
     required QueuedEnvelopePayload payload,
     required PendingAckKind kind,
+    bool syncSent = false,
   }) async {
     assert(
       kind.carriesEnvelope,
@@ -29901,7 +29928,23 @@ class MessengerController extends ChangeNotifier {
     );
     final settingsEpoch = _settingsShareEpoch;
     // Encrypt before queueing so an unusable contact still fails the caller.
-    final envelope = await _encryptQueuedPayload(contact, payload);
+    final track =
+        syncSent &&
+        _encryptingSent.length < _maxQueuedSyncEvents &&
+        _encryptingSent.length <
+            (sentTrackingLimitForTesting ?? _maxQueuedSyncEvents);
+    if (track) _encryptingSent[payload] = contact.deviceId;
+    final RelayEnvelope envelope;
+    try {
+      envelope = await _encryptQueuedPayload(contact, payload);
+      if (track) {
+        final hook = afterSentEncryptionForTesting;
+        if (hook != null) await hook();
+        if (!_encryptingSent.containsKey(payload)) return;
+      }
+    } finally {
+      if (track) _encryptingSent.remove(payload);
+    }
     final entry = PendingAckDelivery(
       targetDeviceId: contact.deviceId,
       acknowledgedMessageId: envelope.messageId,
@@ -40783,6 +40826,7 @@ class MessengerController extends ChangeNotifier {
           contact: device,
           payload: payload,
           kind: PendingAckKind.accountSync,
+          syncSent: event['type'] == 'sent',
         ).catchError((Object _) {}),
       );
     }
@@ -40791,14 +40835,19 @@ class MessengerController extends ChangeNotifier {
   /// A message this device sent (or saved), a file with it, shows on the
   /// account's other devices too. Groups follow later.
   void _syncSentMessage(String chatId, ChatMessage message) {
+    final event = _sentEvent(chatId, message);
+    if (event != null) _syncToOwnDevices(event);
+  }
+
+  Map<String, Object?>? _sentEvent(String chatId, ChatMessage message) {
     final me = identity;
-    if (me == null || message.poll != null) return;
+    if (me == null || message.poll != null) return null;
     final attachment = _syncedAttachment(message);
     // A file whose details are not final yet is told when they are.
-    if (message.attachment != null && attachment == null) return;
+    if (message.attachment != null && attachment == null) return null;
     final payload = _crypto.encodeDirectMessagePayload(message);
-    if (payload.length > _maxSyncedPayloadChars) return;
-    _syncToOwnDevices({
+    if (payload.length > _maxSyncedPayloadChars) return null;
+    return {
       'type': 'sent',
       // Saved messages are each device's own chat.
       'chat': chatId == me.deviceId ? 'saved' : chatId,
@@ -40806,7 +40855,7 @@ class MessengerController extends ChangeNotifier {
       'createdAt': message.createdAt.toUtc().toIso8601String(),
       'payload': payload,
       'attachment': ?attachment,
-    });
+    };
   }
 
   // Sync between own devices (M33): speed policies, digests of what each
@@ -45451,6 +45500,7 @@ class MessengerController extends ChangeNotifier {
     _clearOwnServing();
     _cancelHistoryPages();
     _cancelHistoryWaits();
+    _encryptingSent.clear();
     _sendingSync.clear();
     _recentControls.clear();
     final receipts = _receiptDiagnostics;
