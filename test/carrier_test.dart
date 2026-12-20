@@ -222,6 +222,78 @@ void main() {
       },
     );
 
+    for (final same in [false, true]) {
+      test(
+        'carrier discovery ownership survives only unchanged channel same=$same',
+        () async {
+          await adapter.start();
+          final registry = TransportRegistry([adapter]);
+          final replacement = same
+              ? channel
+              : _RecordingChannel(channel.localAddress);
+          var sealed = false;
+          final envelope = TransportEnvelope(
+            id: 'm',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(100),
+            createdAt: DateTime.utc(2026),
+            seal: () async {
+              sealed = true;
+              return pattern(80);
+            },
+          );
+          await expectLater(
+            registry.deliverEnvelope(
+              peer: peer,
+              envelope: envelope,
+              policies: const {},
+              stillWanted: () {
+                adapter.attach(replacement);
+                return true;
+              },
+            ),
+            throwsStateError,
+          );
+          expect(sealed, isFalse);
+          expect(channel.sent, isEmpty);
+          expect(replacement.sent, isEmpty);
+          expect(registry.statsFor(peer.deviceId, adapter.kind), isNull);
+          final result = await registry.deliverEnvelope(
+            peer: peer,
+            envelope: envelope,
+            policies: const {},
+          );
+          expect(result.receipt.accepted, isTrue);
+          expect(replacement.sent, hasLength(1));
+        },
+      );
+    }
+
+    test('carrier discovery ownership rejects a different issuer', () async {
+      final alternate = CarrierTransportAdapter(
+        kind: TransportKind.nostr,
+        sealer: sealer,
+        framing: CarrierFraming.nostr,
+      )..attach(channel);
+      await adapter.start();
+      await alternate.start();
+      final route = (await alternate.discoverRoutes(peer)).single;
+      await expectLater(
+        adapter.sendEnvelope(
+          peer: peer,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'm',
+            recipientDeviceId: peer.deviceId,
+            bytes: pattern(100),
+            createdAt: DateTime.utc(2026),
+          ),
+        ),
+        throwsA(isA<TransportRegistrationRetired>()),
+      );
+      expect(channel.sent, isEmpty);
+    });
+
     test('sends sealed frames and receives them back', () async {
       await adapter.start();
       final inbound = adapter.inboundEnvelopes.first;
