@@ -521,6 +521,98 @@ void main() {
       });
     }
 
+    test('failed outgoing preview updates without opening history', () async {
+      final (client, engine) = await signedIn();
+      final chat = client.chats[10]!;
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': {
+          ...FakeTdEngine.message(
+            id: 9000,
+            chatId: 10,
+            text: 'Pending',
+            outgoing: true,
+            sender: 1,
+          ),
+          'sending_state': {'@type': 'messageSendingStatePending'},
+        },
+      });
+      await pump(0);
+      expect(client.messagesOf(10), isEmpty);
+      expect(chat.lastMessage!.sendState, TgSendState.sending);
+      final requests = engine.requests.length;
+      void fail(int chatId, int id) => engine.emit({
+        '@type': 'updateMessageSendFailed',
+        'chat_id': chatId,
+        'old_message_id': id,
+        'message': FakeTdEngine.message(
+          id: id,
+          chatId: chatId,
+          outgoing: true,
+          sender: 1,
+        ),
+      });
+      fail(11, 9000);
+      fail(10, 8999);
+      engine.emit({
+        '@type': 'updateMessageSendFailed',
+        'chat_id': 10,
+        'old_message_id': 9000,
+        'message': FakeTdEngine.message(
+          id: 9000,
+          chatId: 11,
+          outgoing: true,
+          sender: 1,
+        ),
+      });
+      await pump(0);
+      expect(chat.lastMessage!.sendState, TgSendState.sending);
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage!.sendState, TgSendState.failed);
+      expect(client.messagesOf(10), isEmpty);
+      expect(engine.requests, hasLength(requests));
+      final failed = chat.lastMessage;
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(failed));
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': FakeTdEngine.message(
+          id: 9000,
+          chatId: 10,
+          text: 'Sent',
+          outgoing: true,
+          sender: 1,
+        ),
+      });
+      await pump(0);
+      final sent = chat.lastMessage;
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(sent));
+      expect(chat.lastMessage!.sendState, TgSendState.sent);
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': {
+          ...FakeTdEngine.message(id: 9000, chatId: 10, text: 'Pending', outgoing: true, sender: 1),
+          'sending_state': {'@type': 'messageSendingStatePending'},
+        },
+      });
+      await pump(0);
+      final beforeChallenge = chat.lastMessage;
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateWaitCode'},
+      });
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(beforeChallenge));
+    });
+
     test('lists come newest first, with Saved Messages and folders', () async {
       final (client, _) = await signedIn();
       expect(client.chatList().map((c) => c.title), [

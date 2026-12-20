@@ -475,6 +475,18 @@ class TelegramClient extends ChangeNotifier {
                   : null),
           tdInt(update['old_message_id']),
           (message) => message.copyWith(sendState: TgSendState.failed),
+          previewIf: (message) {
+            if (bridgeLogin == null ||
+                !message.outgoing ||
+                message.sendState != TgSendState.sending) {
+              return false;
+            }
+            final reported = update['message'];
+            final parsed = TgMessage.parse(reported);
+            return parsed != null &&
+                parsed.chatId == message.chatId &&
+                parsed.outgoing;
+          },
         );
       case 'updateFile':
         _onFile(update['file']);
@@ -684,6 +696,7 @@ class TelegramClient extends ChangeNotifier {
     int? messageId,
     TgMessage Function(TgMessage message) change, {
     bool previewContent = false,
+    bool Function(TgMessage)? previewIf,
   }) {
     // A changed row may be on the pending page but outside the cache.
     if (chatId != null) _historyTurns.remove(chatId);
@@ -691,13 +704,18 @@ class TelegramClient extends ChangeNotifier {
     final index = list?.indexWhere((m) => m.id == messageId) ?? -1;
     if (list == null || index < 0) {
       // Unopened chats have a preview independent of the history window.
-      if (!previewContent || auth != TgAuth.ready || selfUserId <= 0) return;
+      if ((!previewContent && previewIf == null) ||
+          auth != TgAuth.ready ||
+          selfUserId <= 0) {
+        return;
+      }
       final chat = chats[chatId];
       final last = chat?.lastMessage;
       if (last == null ||
           last.chatId != chatId ||
           last.id != messageId ||
-          last.content.kind == TgContentKind.deleted) {
+          last.content.kind == TgContentKind.deleted ||
+          (previewIf != null && !previewIf(last))) {
         return;
       }
       chat!.lastMessage = change(last);
