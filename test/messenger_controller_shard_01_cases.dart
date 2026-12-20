@@ -326,6 +326,37 @@ void registerMessengerControllerShard01() {
     );
     expect(alice.unreadCountFor(bobId), 1);
 
+    final missingDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationMarkRead,
+      text: null,
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > missingDone);
+    expect(alice.unreadCountFor(bobId), 1);
+    for (final boundary in ['', 'not-a-message']) {
+      final before = recorder.actionsDone;
+      recorder.actions.add((
+        conversationId: shown.conversationId,
+        action: PlatformBridge.notificationMarkRead,
+        text: null,
+        throughMessageId: boundary,
+      ));
+      await _waitForIroh(() => recorder.actionsDone > before);
+      expect(alice.unreadCountFor(bobId), 1);
+    }
+    final replyDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationReply,
+      text: 'no boundary reply',
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > replyDone);
+    expect(alice.messagesFor(bobId).any((m) => m.outbound && m.body == 'no boundary reply'), isTrue);
+    expect(alice.unreadCountFor(bobId), 1);
+
     final doneBefore = recorder.actionsDone;
     recorder.actions.add((
       conversationId: shown.conversationId,
@@ -341,7 +372,7 @@ void registerMessengerControllerShard01() {
     }
     expect(
       alice.messagesFor(bobId).where((m) => m.outbound).map((m) => m.body),
-      ['yes'],
+      ['no boundary reply', 'yes'],
     );
     for (var i = 0; i < 50 && alice.unreadCountFor(bobId) > 0; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -368,7 +399,7 @@ void registerMessengerControllerShard01() {
       throughMessageId: shown.throughMessageId,
     ));
     await Future<void>.delayed(const Duration(milliseconds: 100));
-    expect(alice.messagesFor(bobId).where((m) => m.outbound), hasLength(1));
+    expect(alice.messagesFor(bobId).where((m) => m.outbound), hasLength(2));
     // A reply that cannot be sent comes back, with its text.
     recorder.actions.add((
       conversationId: 'a-chat-since-removed',
@@ -579,6 +610,15 @@ void registerMessengerControllerShard01() {
     }
     expect(alice.unreadGroupCountFor(group.groupId), 3);
     recorder.dismissed.clear();
+    final missingDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationMarkRead,
+      text: null,
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > missingDone);
+    expect(alice.unreadGroupCountFor(group.groupId), 3);
     recorder.actions.add((
       conversationId: shown.conversationId,
       action: PlatformBridge.notificationMarkRead,

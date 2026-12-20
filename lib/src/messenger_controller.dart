@@ -5281,16 +5281,18 @@ class MessengerController extends ChangeNotifier {
           throw StateError('no such chat');
         }
       }
+      // A legacy action without a shown-message boundary cannot prove that
+      // any currently stored message was visible in the notification.
+      final boundary = action.throughMessageId;
+      if (boundary == null || boundary.isEmpty) return;
       final messages = group != null
           ? _groupConversation(group.groupId).messages
           : contact != null
           ? _conversationFor(contact.deviceId).messages
           : const <ChatMessage>[];
-      final through = action.throughMessageId == null
-          ? _newestInbound(messages)
-          : messages
-                .where((m) => !m.outbound && m.id == action.throughMessageId)
-                .firstOrNull;
+      final through = messages
+          .where((m) => !m.outbound && m.id == boundary)
+          .firstOrNull;
       if (through != null && group != null) {
         await markGroupReadThroughMessage(group.groupId, through);
       } else if (through != null && contact != null) {
