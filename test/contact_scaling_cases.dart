@@ -25,7 +25,90 @@ class _ListTheme extends ConestThemeController {
   final ConestShell shell;
 }
 
+class _ForwardPickerController extends Fake implements MessengerController {
+  _ForwardPickerController(this.entries, {this.rooms = const [], this.saved});
+  final List<ContactRecord> entries;
+  final List<GroupRecord> rooms;
+  final ContactRecord? saved;
+  @override
+  List<ContactRecord> get contacts => entries;
+  @override
+  List<GroupRecord> get visibleGroups => rooms;
+  @override
+  ContactRecord? get savedMessagesContact => saved;
+  @override
+  bool isActiveInGroup(GroupRecord group) => true;
+}
+
 void _registerContactScaling() {
+  testWidgets('forward picker preserves Saved contact and group order', (tester) async {
+    final now = DateTime.utc(2026, 1, 1);
+    ContactRecord contact(String id, String alias) => ContactRecord(
+      accountId: id, deviceId: id, alias: alias, displayName: alias, bio: '',
+      relayCapable: false, publicKeyBase64: _bobInvite().publicKeyBase64,
+      routeHints: const [], safetyNumber: '', trustedAt: now,
+      pairingState: ContactPairingState.accepted);
+    final saved = contact('self', 'Saved');
+    final peer = contact('peer', 'Peer');
+    final group = GroupRecord(groupId: 'group', title: 'Group', ownerDeviceId: 'self',
+      adminDeviceIds: const [], memberDeviceIds: const ['self', 'peer'],
+      removedDeviceIds: const [], membershipVersion: 1, createdAt: now, updatedAt: now);
+    final controller = _ForwardPickerController([peer], rooms: [group], saved: saved);
+    Object? selected;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+      TextButton(onPressed: () async { selected = await app.pickForwardDestinationForTesting(context, controller, app.ConestPalette()); }, child: const Text('Open picker'))))));
+    await tester.tap(find.text('Open picker'));
+    await tester.pump(const Duration(seconds: 1));
+    final savedY = tester.getTopLeft(find.byKey(const ValueKey('forward-to-saved'))).dy;
+    final peerY = tester.getTopLeft(find.widgetWithText(ListTile, 'Peer')).dy;
+    final groupY = tester.getTopLeft(find.widgetWithText(ListTile, 'Group')).dy;
+    expect(savedY, lessThan(peerY));
+    expect(peerY, lessThan(groupY));
+    await tester.tap(find.widgetWithText(ListTile, 'Group'));
+    await tester.pump(const Duration(seconds: 1));
+    expect(selected, same(group));
+    await tester.tap(find.text('Open picker'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.byKey(const ValueKey('forward-to-saved')));
+    await tester.pump(const Duration(seconds: 1));
+    expect(selected, same(saved));
+  });
+  testWidgets('forward picker keeps large contact lists lazy and searchable', (tester) async {
+    tester.view.physicalSize = const Size(1400, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final now = DateTime.utc(2026, 1, 1);
+    const n = 300;
+    final contacts = [for (var i = 0; i < n; i++) ContactRecord(
+      accountId: 'a$i', deviceId: 'd$i', alias: 'Peer ${i.toString().padLeft(3, '0')}',
+      displayName: 'Peer $i', bio: '', relayCapable: false,
+      publicKeyBase64: _bobInvite().publicKeyBase64, routeHints: const [],
+      safetyNumber: '', trustedAt: now, pairingState: ContactPairingState.accepted,
+    )];
+    final controller = _ForwardPickerController(contacts);
+    Object? selected;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+      TextButton(onPressed: () async { selected = await app.pickForwardDestinationForTesting(context, controller, app.ConestPalette()); }, child: const Text('Open picker'))))));
+    await tester.tap(find.text('Open picker'));
+    await tester.pump(const Duration(seconds: 1));
+    final dialog = find.byType(AlertDialog).last;
+    final list = tester.widget<ListView>(find.descendant(of: dialog, matching: find.byType(ListView)));
+    final delegate = list.childrenDelegate;
+    expect(delegate, isA<SliverChildBuilderDelegate>());
+    expect(find.descendant(of: dialog, matching: find.text('Peer 000')), findsOneWidget);
+    expect(find.descendant(of: dialog, matching: find.text('Peer 299')), findsNothing);
+    final search = find.descendant(of: dialog, matching: find.byType(TextField));
+    await tester.enterText(search, 'Peer 299');
+    await tester.pump(const Duration(seconds: 1));
+    final target = find.descendant(of: dialog, matching: find.widgetWithText(ListTile, 'Peer 299'));
+    expect(target, findsOneWidget);
+    await tester.tap(target);
+    await tester.pump(const Duration(seconds: 1));
+    expect((selected as ContactRecord).deviceId, 'd299');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 100));
+  });
   test('History digest selects newest rows before deduplicating IDs', () async {
     final vault = _MemoryVaultStore();
     final relay = _FakeRelayClient();
