@@ -29448,12 +29448,19 @@ class MessengerController extends ChangeNotifier {
     RelayEnvelope envelope,
     int settingsEpoch, {
     bool allowPausedRefusal = false,
+    bool Function()? historyCurrent,
   }) async {
     // Decode at most once per attempt, even on a many-frame carrier.
     final event = _queuedSyncEvent(entry);
     final type = event?['type'];
     if (!_syncContentAllowed(event)) {
       throw const TransportSendCancelled('Sync content is disabled.');
+    }
+    if (type == 'history_page') {
+      historyCurrent ??= _queuedHistoryGuard(event, _HistoryRetryIndex());
+      if (historyCurrent?.call() == false) {
+        throw const TransportSendCancelled('History page changed.');
+      }
     }
     final mayReportPause = allowPausedRefusal && type == 'history_wait';
     bool withdrawn() =>
@@ -29474,6 +29481,7 @@ class MessengerController extends ChangeNotifier {
               (_liveSyncHeld && !mayReportPause) ||
               !_syncTrafficAllowed(type) ||
               !_syncContentAllowed(event) ||
+              historyCurrent?.call() == false ||
               current == null ||
               !current.ownDevice ||
               !current.canSendOutbound ||
@@ -29744,6 +29752,7 @@ class MessengerController extends ChangeNotifier {
       _snapshot.pendingAckDeliveries,
     );
     final unreachableOwnDevices = <String>{};
+    late final historyIndex = _HistoryRetryIndex(pending);
     _activeSyncRetryPasses++;
     _activeSyncRetryEntries.addAll(
       pending.where((entry) => entry.kind == PendingAckKind.accountSync),
@@ -29871,6 +29880,10 @@ class MessengerController extends ChangeNotifier {
         // ciphertext and are re-pushed verbatim. `delivered`/`read` kinds
         // rebuild a fresh `ack` envelope.
         RelayEnvelope envelope;
+        final historyCurrent = syncEvent?['type'] == 'history_page'
+            ? _queuedHistoryGuard(syncEvent, historyIndex)
+            : null;
+        if (historyCurrent?.call() == false) continue;
         bool stillQueued() => _activeSyncRetryEntries.contains(entry);
         final payload = entry.payload;
         if (entry.kind.carriesEnvelope && payload != null) {
@@ -29878,6 +29891,7 @@ class MessengerController extends ChangeNotifier {
             envelope = await _encryptQueuedPayload(contact, payload);
           } catch (_) {
             if (_settingsWithdrawn(entry, settingsEpoch) ||
+                historyCurrent?.call() == false ||
                 (sync && (!_syncRetryAllowed(syncEvent) || !stillQueued()))) {
               continue;
             }
@@ -29935,6 +29949,7 @@ class MessengerController extends ChangeNotifier {
             ? _contactByDeviceId(entry.targetDeviceId)
             : null;
         if (_settingsWithdrawn(entry, settingsEpoch) ||
+            historyCurrent?.call() == false ||
             (sync &&
                 (!_syncRetryAllowed(syncEvent) ||
                     !stillQueued() ||
@@ -29952,7 +29967,13 @@ class MessengerController extends ChangeNotifier {
         _enqueuePendingAckDelivery(attempted);
         try {
           if (sync) {
-            await _deliverQueuedSync(contact, attempted, envelope, settingsEpoch);
+            await _deliverQueuedSync(
+              contact,
+              attempted,
+              envelope,
+              settingsEpoch,
+              historyCurrent: historyCurrent,
+            );
           } else {
             await _deliverToContact(
               contact: contact,

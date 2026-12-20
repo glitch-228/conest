@@ -176,6 +176,70 @@ extension OwnDeviceSyncController on MessengerController {
       _historyPageTimers.values.where((id) => id == deviceId).length <
           MessengerController._maxHistoryPageTimersPerDevice;
 
+  // The queued cursor is an output cursor. It cannot safely be used to
+  // regenerate the page. Hold a stale page for normal expiry instead.
+  bool Function()? _queuedHistoryGuard(
+    Map<String, dynamic>? event,
+    _HistoryRetryIndex index,
+  ) {
+    if (event?['type'] != 'history_page') return null;
+    final chat = event!['chat'];
+    if (chat is String && chat.startsWith('group:')) return null;
+    final rows = event['messages'];
+    if (rows == null || (rows is List && rows.isEmpty)) return null;
+    if (chat is! String || chat.isEmpty) return _denyHistory;
+    final held = _historyMessages(chat);
+    final queued = _HistoryRetryIndex.decode(rows);
+    if (held == null || queued == null) return _denyHistory;
+    final positions = index.positions(chat, held, queued.keys);
+    if (positions == null) return _denyHistory;
+    final checks = <_HistoryRowCheck>[];
+    DateTime? oldest;
+    for (final entry in queued.entries) {
+      final offset = positions[entry.key];
+      if (offset == null || offset < 0 || offset >= held.length) {
+        return _denyHistory;
+      }
+      final message = held[offset];
+      if (!_HistoryRowCheck.matches(message, entry.value)) return _denyHistory;
+      checks.add(_HistoryRowCheck(offset, message));
+      if (oldest == null || message.createdAt.isBefore(oldest)) {
+        oldest = message.createdAt;
+      }
+    }
+
+    final source = WeakReference(held);
+    final length = held.length;
+    final first = chat == 'saved' ? null : oldest;
+    final owner = identity?.deviceId;
+    var contacts = WeakReference(_snapshot.contacts);
+    var conversations = WeakReference(_snapshot.conversations);
+    return () {
+      final current = source.target;
+      if (current == null ||
+          current.length != length ||
+          identity?.deviceId != owner ||
+          (first != null &&
+              _now().difference(first) >= MessengerController._historyWindow)) {
+        return false;
+      }
+      // The vault replaces these lists on mutation. Avoid another contact
+      // and conversation search for every frame on a slow carrier.
+      if (!identical(contacts.target, _snapshot.contacts) ||
+          !identical(conversations.target, _snapshot.conversations)) {
+        if (!identical(_historyMessages(chat), current)) return false;
+        contacts = WeakReference(_snapshot.contacts);
+        conversations = WeakReference(_snapshot.conversations);
+      }
+      for (final check in checks) {
+        if (!check.current(current)) return false;
+      }
+      return true;
+    };
+  }
+
+  static bool _denyHistory() => false;
+
   /// Rebuild a delayed page from its input cursor. Only the next page and
   /// one lookahead row are needed, even for a long Saved conversation.
   ({Map<String, Object?> event, _PageReservation reservation})?
@@ -578,3 +642,165 @@ typedef _HistoryOwner = ({
   String encryption,
   String signing,
 });
+
+/// One pass over a chat, retaining only offsets requested by queued pages.
+/// A replaced list defers further attempts for that chat to the next pass.
+class _HistoryRetryIndex {
+  _HistoryRetryIndex([this.pending = const []]);
+  final List<PendingAckDelivery> pending;
+  final _sources = <String, WeakReference<List<ChatMessage>>>{};
+  late final _requested = _collect();
+
+  static Map<String, Map<String, dynamic>>? decode(Object? rows) {
+    if (rows is! List || rows.length > MessengerController.historyPageMessages) {
+      return null;
+    }
+    final result = <String, Map<String, dynamic>>{};
+    var remaining = MessengerController._historyPageChars;
+    for (final row in rows) {
+      if (row is! String || row.length > remaining) return null;
+      remaining -= row.length;
+      try {
+        final data = jsonDecode(row);
+        if (data is! Map<String, dynamic>) return null;
+        final id = data['id'];
+        if (id is! String || id.isEmpty || result.containsKey(id)) return null;
+        result[id] = data;
+      } on FormatException {
+        return null;
+      }
+    }
+    return result;
+  }
+
+  Map<String, Map<String, int>> _collect() {
+    final requested = <String, Map<String, int>>{};
+    for (final entry in pending) {
+      if (entry.kind != PendingAckKind.accountSync ||
+          !(entry.payload?.plaintext.contains('"history_page"') ?? false)) {
+        continue;
+      }
+      final event = MessengerController._queuedSyncEvent(entry);
+      final chat = event?['chat'];
+      if (event?['type'] != 'history_page' ||
+          chat is! String ||
+          chat.startsWith('group:')) {
+        continue;
+      }
+      final rows = decode(event!['messages']);
+      if (rows == null || rows.isEmpty) continue;
+      final offsets = requested[chat] ??= {};
+      for (final id in rows.keys) {
+        offsets[id] = -1;
+      }
+    }
+    return requested;
+  }
+
+  Map<String, int>? positions(
+    String chat,
+    List<ChatMessage> held,
+    Iterable<String> ids,
+  ) {
+    final positions = _requested[chat] ??= {};
+    for (final id in ids) {
+      positions.putIfAbsent(id, () => -1);
+    }
+    final previous = _sources[chat];
+    if (previous != null) {
+      return identical(previous.target, held) ? positions : null;
+    }
+    _sources[chat] = WeakReference(held);
+    for (var i = 0; i < held.length; i++) {
+      final id = held[i].id;
+      final position = positions[id];
+      if (position != null) positions[id] = position == -1 ? i : -2;
+    }
+    return positions;
+  }
+}
+
+/// Compare authored fields once per attempt. Delivery state, read marks
+/// and route changes do not create a new authored revision.
+class _HistoryRowCheck {
+  _HistoryRowCheck(this.offset, this.message)
+    : hashes = message.attachment?.chunkHashes.toList(growable: false),
+      waveform = message.attachment?.voiceMetadata?.waveform
+          .take(256)
+          .toList(growable: false);
+  final int offset;
+  final ChatMessage message;
+  final List<ChunkHash>? hashes;
+  final List<int>? waveform;
+
+  bool current(List<ChatMessage> held) =>
+      identical(message, held[offset]) &&
+      listEquals(hashes, message.attachment?.chunkHashes) &&
+      listEquals(waveform, message.attachment?.voiceMetadata?.waveform);
+
+  // Walk only the known descriptor shape. The queued page bounds the
+  // number of chunks. Do not encode an arbitrarily large replacement
+  // thumbnail or filename just to reject a stale descriptor.
+  static bool _sameDescriptor(Object? current, Object? queued) {
+    if (current is Map) {
+      if (queued is! Map || current.length != queued.length) return false;
+      for (final entry in current.entries) {
+        if (!queued.containsKey(entry.key) ||
+            !_sameDescriptor(entry.value, queued[entry.key])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (current is List) {
+      if (queued is! List || current.length != queued.length) return false;
+      for (var i = 0; i < current.length; i++) {
+        if (!_sameDescriptor(current[i], queued[i])) return false;
+      }
+      return true;
+    }
+    return current == queued;
+  }
+
+  static bool matches(ChatMessage m, Map<String, dynamic> row) {
+    if (m.deleted ||
+        m.poll != null ||
+        m.groupFile != null ||
+        row['deleted'] == true ||
+        row['poll'] != null ||
+        row['groupFile'] != null) {
+      return false;
+    }
+    bool sameTime(DateTime? current, Object? value) => current == null
+        ? value == null
+        : value is String &&
+              DateTime.tryParse(value)?.isAtSameMomentAs(current) == true;
+    final attachment = m.attachment;
+    if (attachment != null) {
+      final queued = row['attachment'];
+      if (queued is! Map ||
+          queued['chunkHashes'] is! List ||
+          attachment.chunkHashes.length !=
+              (queued['chunkHashes'] as List).length ||
+          (attachment.voiceMetadata?.waveform.length ?? 0) > 256) {
+        return false;
+      }
+    }
+    return m.id == row['id'] &&
+        m.body == row['body'] &&
+        m.senderDeviceId == row['senderDeviceId'] &&
+        m.recipientDeviceId == row['recipientDeviceId'] &&
+        m.conversationId == row['conversationId'] &&
+        m.outbound == row['outbound'] &&
+        m.senderDisplayName == row['senderDisplayName'] &&
+        m.untrusted == (row['untrusted'] ?? false) &&
+        m.albumId == row['albumId'] &&
+        m.replyToMessageId == row['replyToMessageId'] &&
+        m.replySnippet == row['replySnippet'] &&
+        m.replySenderDeviceId == row['replySenderDeviceId'] &&
+        m.replySenderDisplayName == row['replySenderDisplayName'] &&
+        sameTime(m.createdAt, row['createdAt']) &&
+        sameTime(m.editedAt, row['editedAt']) &&
+        _sameDescriptor(attachment?.toJson(), row['attachment']);
+  }
+}
