@@ -125,6 +125,42 @@ void main() {
   });
 
   group('registry lifetime', () {
+    test('default instance lookup binds the existing per-kind adapter', () async {
+      for (final kind in TransportKind.values) {
+        expect(defaultTransportInstance(kind), (kind, 'legacy:${kind.name}'));
+      }
+      final route = _route(TransportKind.telegram, TransportPathKind.storeForward);
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      final registry = TransportRegistry([adapter]);
+      expect(route.instance, (TransportKind.telegram, 'legacy:telegram'));
+      expect(registry.adapterForInstance(route.instance), same(adapter));
+      expect(registry.adapterForInstance((TransportKind.telegram, 'other')), isNull);
+      expect(registry.adapterForInstance((TransportKind.matrix, 'legacy:telegram')), isNull);
+      final result = await registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {});
+      expect(result.receipt.accepted, isTrue);
+      expect(result.receipt.route.instance, route.instance);
+      expect(adapter.sendCount, 1);
+      registry.unregister(TransportKind.telegram);
+      expect(registry.adapterForInstance(route.instance), isNull);
+    });
+
+    test('a candidate cannot redirect to a different instance', () async {
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: _SpoofedInstanceRoute());
+      final registry = TransportRegistry([adapter]);
+      expect(await registry.routesFor(peer, policies: const {}), isEmpty);
+      await expectLater(registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {}), throwsStateError);
+      expect(adapter.sendCount, 0);
+    });
+
+    test('a reentrant instance lookup cannot dispatch a retired adapter', () async {
+      late TransportRegistry registry;
+      final route = _RetiringInstanceRoute(() => registry.unregister(TransportKind.telegram));
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      registry = TransportRegistry([adapter]);
+      await expectLater(registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {}), throwsStateError);
+      expect(adapter.sendCount, 0);
+    });
+
     _FakeAdapter account({Future<void> Function()? discover}) => _FakeAdapter(
       kind: TransportKind.telegram,
       route: _route(TransportKind.telegram, TransportPathKind.storeForward),
@@ -858,6 +894,28 @@ void main() {
       expect(bridge.lastAllowRelay, isFalse);
     },
   );
+}
+
+class _SpoofedInstanceRoute extends RouteCandidate {
+  _SpoofedInstanceRoute() : super(transport: TransportKind.telegram,
+      path: TransportPathKind.storeForward, routeId: 'spoof', label: 'spoof',
+      trust: TransportTrustState.verifiedContact);
+
+  @override
+  TransportInstanceKey get instance => (TransportKind.telegram, 'other');
+}
+
+class _RetiringInstanceRoute extends RouteCandidate {
+  _RetiringInstanceRoute(this.retire) : super(transport: TransportKind.telegram,
+      path: TransportPathKind.storeForward, routeId: 'retire', label: 'retire',
+      trust: TransportTrustState.verifiedContact);
+  final void Function() retire;
+  int reads = 0;
+  @override
+  TransportInstanceKey get instance {
+    if (++reads == 2) retire();
+    return defaultTransportInstance(transport);
+  }
 }
 
 TransportEnvelope _envelope() => TransportEnvelope(
