@@ -179,6 +179,7 @@ part 'group_accounts_controller.dart';
 part 'group_call/group_call_controller.dart';
 part 'own_device_settings_controller.dart';
 part 'own_device_sync_controller.dart';
+part 'linked_history_editor.dart';
 part 'voice_settings_controller.dart';
 
 /// Receiving in the background on Android: in every build since v0.4.2
@@ -22274,6 +22275,7 @@ class MessengerController extends ChangeNotifier {
   // Unlike editor lifetimes, a same-account vault reload preserves the
   // inbox. An intervening replacement retires it even if the owner returns.
   Object _directInboxOwner = Object();
+  _PendingHistoryLimits? _pendingHistoryLimits;
 
   bool _directInboxCurrent(Object owner, RelayEnvelope envelope) =>
       !_historyInactive &&
@@ -41690,6 +41692,7 @@ class MessengerController extends ChangeNotifier {
   // of the same identity keep the batch for the remaining linked devices.
   void _retireInboxAndSyncBatches() {
     _directInboxOwner = Object();
+    _pendingHistoryLimits = null;
     _earlySyncStates.clear();
     final timer = _seenTimer;
     _seenTimer = null;
@@ -42897,7 +42900,7 @@ class MessengerController extends ChangeNotifier {
     final me = identity;
     if (me == null) return Duration.zero;
     final saved = chat == 'saved' || chat == me.deviceId;
-    final prefs = me.connectivity.ownDeviceSync;
+    final prefs = _effectiveHistoryLimits(me);
     final amount = prefs.amount(saved ? SyncCategory.saved : SyncCategory.messages);
     if (amount == SyncAmount.off) return Duration.zero;
     if (amount != SyncAmount.recent) return saved ? null : _historyWindow;
@@ -42913,7 +42916,7 @@ class MessengerController extends ChangeNotifier {
     if (me == null) return false;
     final category = chat == 'saved' || chat == me.deviceId
         ? SyncCategory.saved : SyncCategory.messages;
-    final prefs = me.connectivity.ownDeviceSync;
+    final prefs = _effectiveHistoryLimits(me);
     final amount = prefs.amount(category);
     if (amount == SyncAmount.off) return false;
     return amount != SyncAmount.recent ||

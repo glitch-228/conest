@@ -11192,6 +11192,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Policy after saving: {policy}'**
   String effectiveTransportPolicy(String policy);
+
+  /// Devices panel. Chat history
+  ///
+  /// In en, this message translates to:
+  /// **'Chat history'**
+  String get linkedHistory;
+
+  /// Devices panel. Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.
+  ///
+  /// In en, this message translates to:
+  /// **'Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.'**
+  String get linkedHistoryScope;
+
+  /// Devices panel. No date limit for Saved
+  ///
+  /// In en, this message translates to:
+  /// **'No date limit for Saved'**
+  String get linkedHistorySaved;
+
+  /// Devices panel. Allow linked devices to exchange older messages with this device?
+  ///
+  /// In en, this message translates to:
+  /// **'Allow linked devices to exchange older messages with this device?'**
+  String get linkedHistoryExpand;
+
+  /// Devices panel. Could not save history limits. Check your settings.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save history limits. Check your settings.'**
+  String get linkedHistoryFailed;
 }
 
 class _AppLocalizationsDelegate

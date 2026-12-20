@@ -6918,4 +6918,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return 'Policy after saving: $policy';
   }
+
+  @override
+  String get linkedHistory => 'Chat history';
+
+  @override
+  String get linkedHistoryScope =>
+      'Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.';
+
+  @override
+  String get linkedHistorySaved => 'No date limit for Saved';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Allow linked devices to exchange older messages with this device?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Could not save history limits. Check your settings.';
 }

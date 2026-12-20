@@ -6922,4 +6922,22 @@ class AppLocalizationsFa extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return 'سیاست پس از ذخیره: $policy';
   }
+
+  @override
+  String get linkedHistory => 'تاریخچهٔ گفتگو';
+
+  @override
+  String get linkedHistoryScope =>
+      'بازهٔ تاریخچهٔ گفتگوی خصوصی و پیام‌های ذخیره‌شده را برای تبادل با دستگاه‌های پیوندشده محدود کنید. پیام‌های قبلی باقی می‌مانند و پیام‌های جدید تغییری نمی‌کنند.';
+
+  @override
+  String get linkedHistorySaved => 'بدون محدودیت زمانی برای پیام‌های ذخیره‌شده';
+
+  @override
+  String get linkedHistoryExpand =>
+      'تبادل پیام‌های قدیمی‌تر با دستگاه‌های پیوندشده مجاز باشد؟';
+
+  @override
+  String get linkedHistoryFailed =>
+      'ذخیرهٔ محدودیت‌های تاریخچه انجام نشد. تنظیمات را بررسی کنید.';
 }

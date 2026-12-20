@@ -6922,4 +6922,22 @@ class AppLocalizationsId extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return 'Kebijakan setelah disimpan: $policy';
   }
+
+  @override
+  String get linkedHistory => 'Riwayat obrolan';
+
+  @override
+  String get linkedHistoryScope =>
+      'Batasi rentang riwayat obrolan pribadi dan pesan tersimpan yang dipertukarkan dengan perangkat tertaut. Pesan lama tetap ada. Pesan baru tidak terpengaruh.';
+
+  @override
+  String get linkedHistorySaved => 'Tanpa batas waktu untuk pesan tersimpan';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Izinkan pertukaran pesan yang lebih lama dengan perangkat tertaut?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Batas riwayat gagal disimpan. Periksa pengaturan.';
 }

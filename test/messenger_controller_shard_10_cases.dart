@@ -5262,6 +5262,202 @@ void registerMessengerControllerShard10() {
         expect(ids, isNot(contains('clock-old')));
       });
 
+      for (final saved in [false, true]) {
+        test('history controls keep queued ${saved ? "Saved" : "direct"} pages narrow during a held save', () async {
+          final vault = _DelayedVaultStore();
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(aliceVault: vault);
+          final target = saved ? alice.savedMessagesContact! : alice.contacts.single;
+          final chat = saved ? 'saved' : bob.identity!.deviceId;
+          await alice.sendMessage(contact: target, body: 'old-held');
+          advance(const Duration(days: 8));
+          final device = phone.identity!.deviceId;
+          final owner = alice.identity!.deviceId;
+          await alice.confirmOwnDevice(device);
+          await phone.confirmOwnDevice(owner);
+          network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, to, _) => to == device;
+          await phone.sendAccountSyncBatchForTesting(owner, [
+            {'type': 'history_req', 'chats': [{'chat': chat}]},
+          ]);
+          bool hasOld(Map<String, dynamic>? event) =>
+              event?['type'] == 'history_page' && (event!['messages'] as List)
+                  .any((row) => jsonDecode(row)['body'] == 'old-held');
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.queuedSyncEventsForTesting('history_page', device).any(hasOld);
+          }, reason: 'older page was not queued');
+          expect(await alice.linkedHistoryEditor!.save(7, false), isTrue);
+          final gate = vault.releaseWrite = Completer<void>();
+          final started = vault.writeStarted = Completer<void>();
+          final saving = alice.linkedHistoryEditor!.save(30, true, confirmed: true);
+          await started.future;
+          final sent = <Map<String, dynamic>?>[];
+          alice.onOwnSyncRetrySendForTesting = sent.add;
+          network.blockedPairs.clear();
+          relay.shouldFailStore = null;
+          try {
+            await alice.retryUnacknowledgedMessagesNow();
+            expect(sent.any(hasOld), isFalse);
+            expect(alice.queuedSyncEventsForTesting('history_page', device).any(hasOld), isTrue);
+          } finally {
+            gate.complete();
+          }
+          expect(await saving, isTrue);
+          await alice.retryUnacknowledgedMessagesNow();
+          expect(sent.any(hasOld), isTrue);
+        });
+      }
+
+      test('history controls preserve off, imported windows, modes and unrelated categories', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, _, _, _, _) = await linkedPair(aliceVault: vault);
+        final legacy = OwnDeviceSyncPrefs.legacy;
+        final stale = alice.linkedHistoryEditor!;
+        for (final choice in [
+          legacy.withCategory(SyncCategory.messages, SyncAmount.off),
+          legacy.withCategory(SyncCategory.saved, SyncAmount.off),
+          legacy.withCategory(SyncCategory.files, SyncAmount.recent),
+          legacy.withWindowDays(90),
+          OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.full),
+          OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent),
+        ]) {
+          await alice.updateGlobalConnectivity(alice.identity!.connectivity.copyWith(ownDeviceSync: choice));
+          expect(alice.linkedHistoryEditor, isNull);
+          expect(await stale.save(7, false), isFalse);
+          expect(alice.identity!.connectivity.ownDeviceSync, choice);
+        }
+        final custom = legacy.withCategory(SyncCategory.contacts, SyncAmount.off).withMobileData(true);
+        await alice.updateGlobalConnectivity(alice.identity!.connectivity.copyWith(
+          ownDeviceSync: custom, syncSpeed: SyncSpeed.paused));
+        final editor = alice.linkedHistoryEditor!;
+        final asks = alice.historyAsksForTesting;
+        expect(await editor.save(90, true, confirmed: true), isFalse);
+        expect(await editor.save(7, false), isTrue);
+        expect(alice.historyAsksForTesting, asks);
+        final expected = custom.withWindowDays(7).withCategory(SyncCategory.saved, SyncAmount.recent);
+        expect(alice.identity!.connectivity.ownDeviceSync, expected);
+        final old = alice.linkedHistoryEditor!;
+        await alice.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+        await alice.initialize();
+        expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.paused);
+        expect(alice.identity!.connectivity.ownDeviceSync, expected);
+        expect(await old.save(30, true, confirmed: true), isFalse);
+        final fresh = alice.linkedHistoryEditor!;
+        expect(await fresh.save(30, false), isFalse);
+        expect(await fresh.save(7, true), isFalse);
+        expect(await fresh.save(7, true, confirmed: true), isTrue);
+        expect(alice.identity!.connectivity.ownDeviceSync, custom.withWindowDays(7));
+      });
+
+      test('history controls keep old limits until durable widening, including failure', () async {
+        final vault = _DelayedVaultStore();
+        final (alice, bob, phone, _, _, _) = await linkedPair(aliceVault: vault);
+        final direct = bob.identity!.deviceId;
+        final self = alice.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        bool importOld(String id, bool saved) {
+          final message = ChatMessage(id: id, conversationId: 'conv',
+            senderDeviceId: saved ? self : direct, recipientDeviceId: self,
+            body: id, outbound: saved, state: DeliveryState.delivered,
+            createdAt: DateTime.now().toUtc().subtract(Duration(days: saved ? 40 : 10)));
+          alice.importHistoryPageForTesting(peer, {
+            'chat': saved ? 'saved' : direct, 'messages': [jsonEncode(message.toJson())], 'more': false,
+          });
+          return alice.messagesFor(saved ? self : direct).any((m) => m.id == id);
+        }
+        expect(await alice.linkedHistoryEditor!.save(7, false), isTrue);
+        for (final fail in [true, false]) {
+          final current = alice.linkedHistoryEditor!;
+          final gate = vault.releaseWrite = Completer<void>();
+          final started = vault.writeStarted = Completer<void>();
+          final saving = current.save(30, true, confirmed: true);
+          await started.future;
+          expect(alice.linkedHistoryEditor, isNull);
+          expect(await current.save(30, true, confirmed: true), isFalse);
+          expect(importOld('pending-direct-$fail', false), isFalse);
+          expect(importOld('pending-saved-$fail', true), isFalse);
+          if (fail) {
+            gate.completeError(StateError('simulated failed save'));
+            await expectLater(saving, throwsStateError);
+            expect(alice.linkedHistoryEditor!.days, 7);
+            expect(alice.linkedHistoryEditor!.savedAll, isFalse);
+            expect(importOld('failed-saved', true), isFalse);
+          } else {
+            gate.complete();
+            expect(await saving, isTrue);
+            expect(importOld('ready-direct', false), isTrue);
+            expect(importOld('ready-saved', true), isTrue);
+          }
+        }
+        expect(await alice.linkedHistoryEditor!.save(7, false), isTrue);
+        final gate = vault.releaseWrite = Completer<void>();
+        final started = vault.writeStarted = Completer<void>();
+        final saving = alice.linkedHistoryEditor!.save(30, true, confirmed: true);
+        await started.future;
+        final narrower = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent);
+        await alice.updateGlobalConnectivity(alice.identity!.connectivity.copyWith(ownDeviceSync: narrower));
+        gate.completeError(StateError('retired write'));
+        await expectLater(saving, throwsStateError);
+        expect(alice.identity!.connectivity.ownDeviceSync, narrower);
+        expect(alice.linkedHistoryEditor, isNull);
+      });
+
+      testWidgets('history controls require current canary consent and show save failure', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final vault = (await tester.runAsync(() async => _MemoryVaultStore()))!;
+        final (alice, _, phone, _, _, _) = (await tester.runAsync(() => linkedPair(aliceVault: vault)))!;
+        Future<void> panel(MessengerController c, bool canary) => tester.pumpWidget(
+          MaterialApp(home: Scaffold(body: SingleChildScrollView(
+            child: ListenableBuilder(listenable: c,
+              builder: (_, _) => DevicesPanel(controller: c, canaryFeatures: canary))))));
+        Finder keyed(String id) => find.byKey(ValueKey('linked-history$id'));
+        Future<void> tap(Finder f) async {
+          await tester.ensureVisible(f);
+          await tester.pumpAndSettle();
+          await tester.tap(f);
+          await tester.pumpAndSettle();
+        }
+        Future<void> expand() async {
+          await tap(keyed(''));
+          await tap(keyed('-saved'));
+          await tap(keyed('-save'));
+          expect(keyed('-allow'), findsOneWidget);
+        }
+        await panel(alice, false);
+        expect(keyed(''), findsNothing);
+        await panel(alice, true);
+        await tap(keyed(''));
+        expect(tester.widget<FilledButton>(keyed('-save')).onPressed, isNull);
+        await tap(find.descendant(of: keyed('-days'), matching: find.text('7 days')));
+        await tap(keyed('-saved'));
+        await tap(keyed('-save'));
+        expect(alice.linkedHistoryEditor!.days, 7);
+        expect(alice.linkedHistoryEditor!.savedAll, isFalse);
+        await expand();
+        await tap(find.text('Cancel'));
+        expect(alice.linkedHistoryEditor!.savedAll, isFalse);
+        await expand();
+        await panel(phone, true);
+        await tap(keyed('-allow'));
+        expect(alice.linkedHistoryEditor!.savedAll, isFalse);
+        expect(phone.linkedHistoryEditor!.days, 30);
+        await panel(alice, true);
+        await expand();
+        vault.failSaves = true;
+        await tap(keyed('-allow'));
+        vault.failSaves = false;
+        expect(find.textContaining('Could not save history limits'), findsOneWidget);
+        expect(alice.linkedHistoryEditor!.savedAll, isFalse);
+        await expand();
+        await tap(keyed('-allow'));
+        expect(alice.linkedHistoryEditor!.savedAll, isTrue);
+        expect(alice.linkedHistoryEditor!.days, 7);
+        // Drain the controller's coalesced transfer-foreground notice.
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
       test('recent seven-day policy refuses older direct and Saved history', () async {
         final (alice, bob, phone, _, _, _) = await linkedPair();
         final prefs = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.full)

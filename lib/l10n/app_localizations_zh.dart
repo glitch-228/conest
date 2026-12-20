@@ -6615,4 +6615,19 @@ class AppLocalizationsZh extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return '保存后的策略：$policy';
   }
+
+  @override
+  String get linkedHistory => '聊天记录';
+
+  @override
+  String get linkedHistoryScope => '限制本设备与关联设备交换的私聊和收藏记录的时间范围。已有消息会保留，新消息不受影响。';
+
+  @override
+  String get linkedHistorySaved => '收藏不限制日期';
+
+  @override
+  String get linkedHistoryExpand => '允许本设备与关联设备交换更早的消息吗？';
+
+  @override
+  String get linkedHistoryFailed => '无法保存聊天记录限制。请检查设置。';
 }

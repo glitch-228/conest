@@ -7058,4 +7058,22 @@ class AppLocalizationsRu extends AppLocalizations {
   String effectiveTransportPolicy(String policy) {
     return 'Политика после сохранения: $policy';
   }
+
+  @override
+  String get linkedHistory => 'История чатов';
+
+  @override
+  String get linkedHistoryScope =>
+      'Ограничьте срок обмена историей личных чатов и «Избранного» со связанными устройствами. Уже полученные сообщения останутся. На новые сообщения это не влияет.';
+
+  @override
+  String get linkedHistorySaved => 'Без ограничения по дате для «Избранного»';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Разрешить обмен более ранними сообщениями со связанными устройствами?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Не удалось сохранить ограничения истории. Проверьте настройки.';
 }

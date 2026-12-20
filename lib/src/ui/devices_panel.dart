@@ -8,6 +8,7 @@ import '../link/link_choice.dart';
 import '../messenger_controller.dart';
 import '../transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'link_archive_screen.dart';
+import 'linked_history_controls.dart';
 import 'own_sync_status.dart';
 
 /// Settings → Devices: this account's devices, linking a new one, and
@@ -252,6 +253,7 @@ class DevicesPanel extends StatelessWidget {
             value: me?.connectivity.shareSettings ?? false,
             onChanged: (on) => controller.setShareSettings(on),
           ),
+          if (canaryFeatures) LinkedHistoryControls(controller),
         ],
         if (controller.linkArchives.isNotEmpty)
           ListTile(
