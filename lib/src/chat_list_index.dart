@@ -1,11 +1,14 @@
 part of 'messenger_controller.dart';
 
+typedef _DirectPreview = ({ChatMessage? last, int unread});
+
 /// A single build's lookups. Keep the first match, just like the individual
 /// controller getters, and keep direct peers and groups in separate namespaces.
-/// No index survives a rebuild, vault reset or account change.
+/// Only previews for unchanged decoded histories are reused between builds.
 class ChatListIndex {
   ChatListIndex(this._controller)
-    : _records = _controller._snapshot.reachabilityRecords {
+    : _previews = _controller._directPreviews,
+      _records = _controller._snapshot.reachabilityRecords {
     final snapshot = _controller._snapshot;
     for (final chat in snapshot.conversations) {
       switch (chat.kind) {
@@ -20,6 +23,7 @@ class ChatListIndex {
   }
 
   final MessengerController _controller;
+  final Expando<_DirectPreview> _previews;
   final _direct = <String, ConversationRecord>{};
   final _groups = <String, ConversationRecord>{};
   final List<ContactReachabilityRecord> _records;
@@ -53,10 +57,18 @@ class ChatListIndex {
 
   // Direct timelines sort by timestamp alone. For a unique maximum there
   // is no need to allocate and sort the retained history just for a preview.
-  ({ChatMessage? last, int unread}) _directPreview(
+  _DirectPreview _directPreview(
     ConversationRecord chat, {
     required bool countUnread,
   }) {
+    // A replacement row or read mark creates a new conversation. Only
+    // decoded histories guarantee the contents cannot change in place.
+    final cacheable = chat.hasDecodedDirectHistory;
+    if (cacheable) {
+      final cached = _previews[chat];
+      if (cached != null) return cached;
+    }
+    ActivityCounters.instance.noteRebuild('directChatSummary');
     ChatMessage? last;
     var tied = false;
     var unread = 0;
@@ -78,7 +90,9 @@ class ChatListIndex {
     }
     // Dart sort is unstable. Defer to the actual timeline for equal maxima.
     if (tied) last = MessengerController._orderedMessages(chat).lastOrNull;
-    return (last: last, unread: unread);
+    final preview = (last: last, unread: unread);
+    if (cacheable && countUnread) _previews[chat] = preview;
+    return preview;
   }
 
   ({
