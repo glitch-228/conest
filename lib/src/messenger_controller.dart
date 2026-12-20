@@ -30948,6 +30948,7 @@ class MessengerController extends ChangeNotifier {
     required ChatMessage message,
     bool background = false,
   }) async {
+    final sender = identity;
     final stored = _messageById(contact.deviceId, message.id);
     if (_locallyDeletedMessageIds.contains(message.id) ||
         stored == null ||
@@ -30982,8 +30983,20 @@ class MessengerController extends ChangeNotifier {
       if (route == null) return true;
       // Handing it to a forwarder says nothing about reaching them.
       if (!route.forwarded) _reachability.noteAvailablePath(contact.deviceId);
-      if (_locallyDeletedMessageIds.contains(message.id) ||
-          _messageById(contact.deviceId, message.id) == null) {
+      final current = _messageById(contact.deviceId, message.id);
+      if (_locallyDeletedMessageIds.contains(message.id) || current == null) {
+        // A different chat can acquire this ID during the route await.
+        // A local delete removes its row synchronously. With the exact
+        // original still pending, neither retract it nor start more copies.
+        if (identical(current, message) &&
+            identical(stored, message) &&
+            !message.deleted &&
+            message.recipientDeviceId == contact.deviceId &&
+            identical(sender, identity) &&
+            identical(contact, _contactByDeviceId(contact.deviceId)) &&
+            contact.canSendOutbound) {
+          return true;
+        }
         await _sendMessageDeletion(
           contact: contact,
           targetMessageId: message.id,
