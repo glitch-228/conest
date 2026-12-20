@@ -5254,7 +5254,7 @@ class MessengerController extends ChangeNotifier {
               prior.accountKeyPublicBase64 != next.accountKeyPublicBase64 ||
               prior.publicKeyBase64 != next.publicKeyBase64 ||
               prior.signingPublicKeyBase64 != next.signingPublicKeyBase64)) {
-        _retireHistoryRequests();
+        _retireSyncBatchesAndHistory();
       }
       _snapshot = restored;
       _relayOwner = identity == null ? null : Object();
@@ -13274,7 +13274,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory = null;
     _parkedOwnSync.clear();
     _clearOwnServing();
-    _retireHistoryRequests();
+    _retireSyncBatchesAndHistory();
     _encryptingSent.clear();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
@@ -13502,7 +13502,7 @@ class MessengerController extends ChangeNotifier {
       throw StateError('Identity creation was superseded.');
     }
     _digestCache = null;
-    _retireHistoryRequests();
+    _retireSyncBatchesAndHistory();
     final publishedGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = Object();
     _relayOwner = Object();
@@ -39770,7 +39770,7 @@ class MessengerController extends ChangeNotifier {
     };
     _digestCache = null;
     if (me.accountId != accountId || me.accountKeyPublicBase64 != accountKey) {
-      _retireHistoryRequests();
+      _retireSyncBatchesAndHistory();
     }
     final linkedSnapshot = snapshot.copyWith(
       identity: me.copyWith(
@@ -41605,33 +41605,59 @@ class MessengerController extends ChangeNotifier {
 
   /// Messages from contacts that came here, to tell this account's other
   /// devices (so they need not pass them on): sent together, shortly.
-  final Set<String> _seenToTell = <String>{};
+  Set<String> _seenToTell = <String>{};
   Timer? _seenTimer;
 
+  @visibleForTesting
+  Timer Function(Duration, void Function())? seenTimerForTesting;
+
+  // Only for actual local owner changes. A sibling departure and a reload
+  // of the same identity keep the batch for the remaining linked devices.
+  void _retireSyncBatchesAndHistory() {
+    final timer = _seenTimer;
+    _seenTimer = null;
+    _seenToTell.clear();
+    _seenToTell = <String>{};
+    timer?.cancel();
+    _retireHistoryRequests();
+  }
+
   void _noteSeenForOwnDevices(String chatId, String messageId) {
+    if (_historyInactive) return;
     if (!ownDevices.any((device) => device.canSendOutbound)) return;
     // Bounded: a flood of messages is told about in part (the rest are
     // passed on, which costs only a duplicate).
     if (_seenToTell.length < _maxSeenIds * 4) {
       _seenToTell.add('$chatId|$messageId');
     }
-    _seenTimer ??= Timer(const Duration(seconds: 1), _tellSeen);
+    _armSeenTimer();
   }
 
-  void _tellSeen() {
-    _seenTimer = null;
-    if (_disposed || _seenToTell.isEmpty) return;
-    final ids = _seenToTell.take(_maxSeenIds).toList();
-    _seenToTell.removeAll(ids);
-    _syncToOwnDevices({'type': 'seen', 'ids': ids});
-    final reached = _reachSentAt;
-    if (reached == null ||
-        _now().toUtc().difference(reached) > const Duration(minutes: 2)) {
-      _sendReach();
+  void _armSeenTimer() {
+    if (_seenTimer != null || _seenToTell.isEmpty || _historyInactive) return;
+    final batch = _seenToTell;
+    late final Timer timer;
+    timer = (seenTimerForTesting ?? Timer.new)(const Duration(seconds: 1), () {
+      if (!identical(_seenTimer, timer) || !identical(_seenToTell, batch)) return;
+      _seenTimer = null;
+      if (_historyInactive || batch.isEmpty) return;
+      final ids = batch.take(_maxSeenIds).toList();
+      batch.removeAll(ids);
+      _syncToOwnDevices({'type': 'seen', 'ids': ids});
+      if (!identical(_seenToTell, batch)) return;
+      final reached = _reachSentAt;
+      if ((reached == null ||
+              _now().toUtc().difference(reached) > const Duration(minutes: 2)) &&
+          identical(_seenToTell, batch)) {
+        _sendReach();
+      }
+      if (identical(_seenToTell, batch)) _armSeenTimer();
+    });
+    if (!identical(_seenToTell, batch) || _seenTimer != null) {
+      timer.cancel();
+      return;
     }
-    if (_seenToTell.isNotEmpty) {
-      _seenTimer = Timer(const Duration(seconds: 1), _tellSeen);
-    }
+    _seenTimer = timer;
   }
 
   static const int _maxSeenIds = 64;
@@ -46077,7 +46103,7 @@ class MessengerController extends ChangeNotifier {
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
-    _retireHistoryRequests();
+    _retireSyncBatchesAndHistory();
     _encryptingSent.clear();
     _sendingSync.clear();
     _recentControls.clear();
@@ -46135,8 +46161,6 @@ class MessengerController extends ChangeNotifier {
     _routeReceiptTimers.clear();
     _linkExpiry?.cancel();
     _linkExpiry = null;
-    _seenTimer?.cancel();
-    _seenTimer = null;
     _lanAdvertiseTimer?.cancel();
     for (final timer in _lanRecheckTimers) {
       timer.cancel();
