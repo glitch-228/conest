@@ -1,9 +1,21 @@
 part of 'messenger_controller_test.dart';
 
+class _NestedHistoryScroll extends UserScrollNotification {
+  _NestedHistoryScroll(ScrollPosition position, BuildContext context)
+    : super(
+        metrics: position,
+        context: context,
+        direction: ScrollDirection.forward,
+      );
+  @override
+  int get depth => 1;
+}
+
 class _HeldChatEngine extends FakeTdEngine {
   _HeldChatEngine() : super(loggedIn: true);
 
   String? hold;
+  bool malformedHistory = false;
   bool refuseReads = false;
   bool refuseAttachments = false;
   final entered = Completer<void>();
@@ -26,6 +38,15 @@ class _HeldChatEngine extends FakeTdEngine {
     }
     if (refuseReads && request['@type'] == 'viewMessages') {
       throw StateError('read refused');
+    }
+    if (malformedHistory && request['@type'] == 'getChatHistory') {
+      return {
+        ...answer,
+        'messages': [
+          FakeTdEngine.message(id: 152, chatId: 11, text: 'foreign row'),
+          ...answer['messages'] as List,
+        ],
+      };
     }
     return answer;
   }
@@ -643,6 +664,9 @@ void _telegramControllerTests() {
       WidgetTester tester, {
       String? hold,
       bool writable = false,
+      bool canary = false,
+      int? inboxMarker,
+      List<Map<String, dynamic>>? rows,
       _HeldChatEngine? replacement,
     }) async {
       final engine = _HeldChatEngine()..hold = hold;
@@ -654,23 +678,28 @@ void _telegramControllerTests() {
           FakeTdEngine.message(id: 200, chatId: 11, text: 'another chat'),
         ],
       );
-      engine.addChat(
+      final selected = engine.addChat(
         10,
         'Channel',
         type: writable ? 'private' : 'channel',
         unread: 1,
-        messages: [
-          FakeTdEngine.message(id: 100, chatId: 10, text: 'first'),
-          if (writable)
-            FakeTdEngine.message(
-              id: 101,
-              chatId: 10,
-              text: 'mine',
-              outgoing: true,
-              sender: 1,
-            ),
-        ],
+        messages:
+            rows ??
+            [
+              FakeTdEngine.message(id: 100, chatId: 10, text: 'first'),
+              if (writable)
+                FakeTdEngine.message(
+                  id: 101,
+                  chatId: 10,
+                  text: 'mine',
+                  outgoing: true,
+                  sender: 1,
+                ),
+            ],
       );
+      if (inboxMarker != null) {
+        selected['last_read_inbox_message_id'] = inboxMarker;
+      }
       engine.sponsored.add({
         '@type': 'sponsoredMessage',
         'message_id': 9,
@@ -705,7 +734,11 @@ void _telegramControllerTests() {
         MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          home: TelegramChatScreen(controller: controller, chatId: 10),
+          home: TelegramChatScreen(
+            controller: controller,
+            chatId: 10,
+            canaryFeatures: canary,
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -865,6 +898,273 @@ void _telegramControllerTests() {
         });
         await tester.pumpAndSettle();
       }
+      expect(engine.count('viewMessages'), before);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+      'Telegram canary opens at a proved unread row without a premature read',
+      (tester) async {
+        final rows = [
+          for (var id = 100; id <= 130; id++)
+            FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+        ];
+        final (_, engine) = await openFixture(
+          tester,
+          hold: 'getChatHistory',
+          canary: true,
+          inboxMarker: 100,
+          rows: rows,
+        );
+        expect(engine.count('viewMessages'), 0);
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('telegram-message-101')),
+          findsOneWidget,
+        );
+        final viewport = tester.getRect(find.byType(CustomScrollView).last);
+        final anchor = tester.getRect(
+          find.byKey(const ValueKey('telegram-message-101')),
+        );
+        expect(anchor.top, greaterThanOrEqualTo(viewport.top));
+        expect(anchor.bottom, lessThanOrEqualTo(viewport.bottom));
+        expect(
+          find.byKey(const ValueKey('telegram-message-130')),
+          findsNothing,
+        );
+        expect(engine.count('viewMessages'), 0);
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(
+            id: 131,
+            chatId: 10,
+            text: 'message 131',
+          ),
+        });
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), 0);
+        for (var i = 0; i < 5 && engine.count('viewMessages') == 0; i++) {
+          await tester.drag(
+            find.byType(CustomScrollView).last,
+            const Offset(0, -900),
+          );
+          await tester.pumpAndSettle();
+        }
+        expect(
+          find.byKey(const ValueKey('telegram-message-131')),
+          findsOneWidget,
+        );
+        expect(engine.count('viewMessages'), 1);
+        expect(
+          engine.requests.lastWhere(
+            (r) => r['@type'] == 'viewMessages',
+          )['message_ids'],
+          [131],
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    for (final nested in [true, false]) {
+      testWidgets(
+        'Telegram anchor loss after ${nested ? 'nested scroll' : 'partial drag'} preserves unread',
+        (tester) async {
+          final rows = [
+            for (var id = 100; id <= 130; id++)
+              FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+          ];
+          final (_, engine) = await openFixture(
+            tester,
+            canary: true,
+            inboxMarker: 100,
+            rows: rows,
+          );
+          final scroll = find.byType(CustomScrollView).last;
+          if (nested) {
+            final position = tester
+                .widget<CustomScrollView>(scroll)
+                .controller!
+                .position;
+            final context = tester.element(scroll);
+            _NestedHistoryScroll(position, context).dispatch(context);
+          } else {
+            await tester.drag(scroll, const Offset(0, -180));
+            await tester.pumpAndSettle();
+          }
+          expect(engine.count('viewMessages'), 0);
+          engine.emit({
+            '@type': 'updateDeleteMessages',
+            'chat_id': 10,
+            'message_ids': [101],
+            'is_permanent': true,
+            'from_cache': false,
+          });
+          await tester.pumpAndSettle();
+          // A layout correction may expose the newest row without a user gesture.
+          final history = find.byWidgetPredicate(
+            (w) => w is ScrollView && w.controller != null && w.reverse,
+          );
+          final position = tester
+              .widget<ScrollView>(history.last)
+              .controller!
+              .position;
+          position.jumpTo(position.minScrollExtent);
+          await tester.pumpAndSettle();
+          expect(engine.count('viewMessages'), 0);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    testWidgets(
+      'Telegram canary shows valid history without reading a malformed page',
+      (tester) async {
+        final (_, engine) = await openFixture(
+          tester,
+          hold: 'getChatHistory',
+          canary: true,
+          inboxMarker: 100,
+          rows: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        engine.malformedHistory = true;
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('telegram-message-101')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('telegram-message-152')),
+          findsNothing,
+        );
+        expect(engine.count('getChatHistory'), 1);
+        expect(engine.count('viewMessages'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Telegram stable keeps ordinary latest history behavior with a marker',
+      (tester) async {
+        final (_, engine) = await openFixture(
+          tester,
+          inboxMarker: 100,
+          rows: [
+            for (var id = 100; id <= 130; id++)
+              FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+          ],
+        );
+        expect(
+          find.byKey(const ValueKey('telegram-message-130')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('telegram-unread-center')),
+          findsNothing,
+        );
+        expect(engine.count('viewMessages'), 1);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'removing the Telegram anchor cannot mark an unseen newest row',
+      (tester) async {
+        final rows = [
+          for (var id = 100; id <= 130; id++)
+            FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+        ];
+        final (_, engine) = await openFixture(
+          tester,
+          canary: true,
+          inboxMarker: 100,
+          rows: rows,
+        );
+        expect(
+          find.byKey(const ValueKey('telegram-message-101')),
+          findsOneWidget,
+        );
+        expect(engine.count('viewMessages'), 0);
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 10,
+          'message_ids': [101],
+          'is_permanent': true,
+          'from_cache': false,
+        });
+        await tester.pumpAndSettle();
+        expect(engine.count('viewMessages'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'Telegram canary reads newest if it is fully visible at the anchor',
+      (tester) async {
+        final (_, engine) = await openFixture(
+          tester,
+          canary: true,
+          inboxMarker: 100,
+          rows: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        expect(
+          find.byKey(const ValueKey('telegram-message-101')),
+          findsOneWidget,
+        );
+        expect(engine.count('viewMessages'), 1);
+        expect(
+          engine.requests.lastWhere(
+            (r) => r['@type'] == 'viewMessages',
+          )['message_ids'],
+          [101],
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets('Telegram network source carries the canary unread option', (
+      tester,
+    ) async {
+      final rows = [
+        for (var id = 100; id <= 130; id++)
+          FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+      ];
+      final (owner, engine) = await openFixture(
+        tester,
+        inboxMarker: 100,
+        rows: rows,
+      );
+      final source = TelegramChatSource(owner, canaryFeatures: true);
+      final entry = source.chats().firstWhere((chat) => chat.id == '10');
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () => entry.open(context),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final before = engine.count('viewMessages');
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('telegram-message-101')),
+        findsOneWidget,
+      );
       expect(engine.count('viewMessages'), before);
       await tester.pumpWidget(const SizedBox.shrink());
     });

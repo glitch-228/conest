@@ -16,26 +16,27 @@ import 'xmpp_chats_screen.dart';
 
 /// The home screen of a client-only mode (Conest dormant), or null in the
 /// Conest modes.
-Widget? clientOnlyHome(MessengerController controller, ConestPalette palette) =>
-    switch (controller.appMode) {
-      AppMode.matrixOnly => MatrixHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.xmppOnly => XmppHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.telegramOnly => TelegramHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.discordOnly => DiscordHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.conest || AppMode.both => null,
-    };
+Widget? clientOnlyHome(
+  MessengerController controller,
+  ConestPalette palette, {
+  bool canaryFeatures = false,
+}) => switch (controller.appMode) {
+  AppMode.matrixOnly => MatrixHomeScreen(
+    controller: controller,
+    palette: palette,
+  ),
+  AppMode.xmppOnly => XmppHomeScreen(controller: controller, palette: palette),
+  AppMode.telegramOnly => TelegramHomeScreen(
+    controller: controller,
+    palette: palette,
+    canaryFeatures: canaryFeatures,
+  ),
+  AppMode.discordOnly => DiscordHomeScreen(
+    controller: controller,
+    palette: palette,
+  ),
+  AppMode.conest || AppMode.both => null,
+};
 
 /// Onboarding: use the app as a client of another network instead, with no
 /// Conest identity.
@@ -198,10 +199,12 @@ class TelegramHomeScreen extends StatelessWidget {
     super.key,
     required this.controller,
     required this.palette,
+    this.canaryFeatures = false,
   });
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
 
   @override
   Widget build(BuildContext context) {
@@ -248,6 +251,7 @@ class TelegramHomeScreen extends StatelessWidget {
                     id,
                     client: client,
                     actor: actor,
+                    canaryFeatures: canaryFeatures,
                   ),
                 )
               : SingleChildScrollView(
