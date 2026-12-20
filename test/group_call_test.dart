@@ -204,6 +204,19 @@ void main() {
     },
   );
 
+  test('a queued audio recovery cannot reopen a leaving room', () async {
+    final net = await network(2);
+    await net.connect(['p0', 'p1']);
+    final peer = net.peers['p0']!;
+    final before = peer.media.noise.length;
+    final recovery = peer.service.reopenMedia();
+    final leaving = peer.service.leave();
+    await expectLater(recovery, throwsStateError);
+    await leaving;
+    expect(peer.media.noise.length, before);
+    expect(peer.media.opened, isFalse);
+  });
+
   test('a reopened audio device keeps who is heard and the mute', () async {
     final net = await network(3);
     await net.connect(['p0', 'p1', 'p2']);

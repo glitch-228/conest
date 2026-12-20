@@ -1720,7 +1720,23 @@ class MessengerController extends ChangeNotifier {
     await _saveSnapshotSilently(notify: true);
   }
 
-  bool _recoveringCallAudio = false;
+  Object? _recoveringCallAudio;
+
+  // Room membership can change without changing the group or call ID.
+  Object? get _callAudioOwner {
+    if (_disposed) return null;
+    final room = _groupCallService?.active;
+    if (room != null) {
+      if (!room.joined || room.leaving || room.ended || room.admission == null) {
+        return null;
+      }
+      return (_groupCallService, room, room.admission);
+    }
+    final call = _voiceCallService?.active;
+    if (call == null || call.state != VoiceCallState.connected) return null;
+    return (_voiceCallService, call.callId, call.peerDeviceId, call.startedAt);
+  }
+
   // Settings → Voice (voice_settings_controller.dart).
   bool _pushToTalkHeld = false;
   Object? _pushToTalkSession;
@@ -1730,32 +1746,37 @@ class MessengerController extends ChangeNotifier {
   /// device changed): the call moves to the current device, and ends only
   /// when none opens after a few tries.
   Future<void> _recoverCallAudio() async {
-    if (_recoveringCallAudio) return;
-    _recoveringCallAudio = true;
+    final owner = _callAudioOwner;
+    if (owner == null || owner == _recoveringCallAudio) return;
+    _recoveringCallAudio = owner;
+    final group = _groupCallService?.active != null;
+    bool current() => _recoveringCallAudio == owner && _callAudioOwner == owner;
     try {
       for (final wait in callAudioRetryWaits) {
         await Future<void>.delayed(wait);
-        if (_disposed) return;
-        final group = _groupCallService?.active;
-        final call = _voiceCallService?.active;
-        final inCall = call != null && call.state == VoiceCallState.connected;
-        if ((group == null || !group.joined) && !inCall) return;
+        if (!current()) return;
         try {
-          if (group != null && group.joined) {
+          if (group) {
             await _groupCallService!.reopenMedia();
           } else {
             await _voiceCallService!.reopenMedia();
           }
+          if (!current()) return;
           appendDebugLog('Call audio moved to the current device.');
           return;
         } catch (error) {
+          if (!current()) return;
           appendDebugLog('Call audio did not reopen: $error');
         }
       }
-      unawaited(_groupCallService?.leave());
-      unawaited(_voiceCallService?.end(reason: 'Voice audio device stopped.'));
+      if (!current()) return;
+      if (group) {
+        unawaited(_groupCallService!.leave());
+      } else {
+        unawaited(_voiceCallService!.end(reason: 'Voice audio device stopped.'));
+      }
     } finally {
-      _recoveringCallAudio = false;
+      if (_recoveringCallAudio == owner) _recoveringCallAudio = null;
     }
   }
 

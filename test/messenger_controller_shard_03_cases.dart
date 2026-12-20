@@ -856,6 +856,46 @@ void registerMessengerControllerShard03() {
       return (alice, bridge);
     }
 
+    test('an earlier device error cannot reopen a later call', () async {
+      const retry = Duration(seconds: 71);
+      final retries = <void Function()>[];
+      await runZoned(() async {
+        final (alice, bridge) = await connectedCall();
+        MessengerController.callAudioRetryWaits = const [retry];
+        final service = alice.voiceCallService!;
+        final peer = service.active!.peerDeviceId;
+        bridge.frames.addError(StateError('Audio device stream stopped.'));
+        await Future<void>.delayed(Duration.zero);
+        expect(retries, hasLength(1));
+        await service.end();
+        final next = await service.startOutgoing(peer);
+        await service.onAccepted(callId: next.callId);
+        final opened = bridge.opens;
+        bridge.frames.addError(StateError('New call device stopped.'));
+        await Future<void>.delayed(Duration.zero);
+        retries.first();
+        await Future<void>.delayed(Duration.zero);
+        expect(bridge.opens, opened);
+        expect(retries, hasLength(2));
+        bridge.frames.addError(StateError('Same outage repeated.'));
+        await Future<void>.delayed(Duration.zero);
+        expect(retries, hasLength(2));
+        retries.last();
+        await Future<void>.delayed(Duration.zero);
+        expect(bridge.opens, opened + 1);
+        expect(service.active!.callId, next.callId);
+        expect(service.active!.state, VoiceCallState.connected);
+      }, zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          if (duration != retry) {
+            return parent.createTimer(zone, duration, callback);
+          }
+          retries.add(zone.bindCallback(callback));
+          return parent.createTimer(zone, Duration.zero, () {});
+        },
+      ));
+    });
+
     test('moves to the current device and keeps going', () async {
       final (alice, bridge) = await connectedCall();
       final opened = bridge.opens;

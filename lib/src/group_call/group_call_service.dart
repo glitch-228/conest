@@ -500,17 +500,27 @@ class GroupCallService {
 
   /// The audio device went away mid-call: opens the current one, keeping
   /// the call, its mute, noise suppression and who is heard.
-  Future<void> reopenMedia() => _serial(() async {
+  Future<void> reopenMedia() {
     final room = active;
-    if (_disposed || room == null || !room.joined || room.ended) {
-      throw StateError('No joined call to move.');
-    }
-    await media.close();
-    await media.open(room.groupId).timeout(const Duration(seconds: 10));
-    await media.setNoiseSuppression(noiseSuppressionEnabled);
-    await media.setMuted(room.microphoneMuted);
-    _syncMedia(room, const []);
-  });
+    final admission = room?.admission;
+    return _serial(() async {
+      if (_disposed ||
+          room == null ||
+          !identical(room, active) ||
+          admission == null ||
+          room.admission != admission ||
+          !room.joined ||
+          room.leaving ||
+          room.ended) {
+        throw StateError('No joined call to move.');
+      }
+      await media.close();
+      await media.open(room.groupId).timeout(const Duration(seconds: 10));
+      await media.setNoiseSuppression(noiseSuppressionEnabled);
+      await media.setMuted(room.microphoneMuted);
+      _syncMedia(room, const []);
+    });
+  }
 
   void _syncMedia(GroupCallRoom room, List<GroupCallParticipant> previous) {
     if (!room.joined) return;
