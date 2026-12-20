@@ -3236,6 +3236,7 @@ void _telegramControllerTests() {
         '424242',
         'abcdef0123456789abcdef0123456789',
       );
+      final resetGate = _HeldResetBridge();
       final network = _InProcessIrohNetwork();
       final relay = _FakeRelayClient();
       final engine = FakeTdEngine(loggedIn: true)
@@ -3252,6 +3253,7 @@ void _telegramControllerTests() {
       }) async {
         final controller = await _createController(
           relayClient: relay,
+          platformBridge: name == 'Laptop' ? resetGate : null,
           displayName: name,
           transportRegistryFactory: network.registry,
           telegramApiKeys: telegram ? keys : null,
@@ -3349,6 +3351,47 @@ void _telegramControllerTests() {
       await phone.telegram.stop();
       expect(bridge.active, isTrue);
       expect(bridge.chats().map((chat) => chat.id), contains('10'));
+      // Capture the real batch timer, without waiting four seconds inside
+      // the controller's shorter reset deadline. A paused queue makes a
+      // handoff observable without depending on transport completion.
+      final target = phone.identity!.deviceId;
+      await laptop.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      final source = laptop.telegram.client!;
+      void Function() pendingFlush() {
+        late void Function() flush;
+        runZoned(
+          () => source.onLiveMessage!(
+            source.visibleMessage(10, 2)!,
+            source.chats[10]!,
+          ),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, delay, callback) {
+              expect(delay, const Duration(seconds: 4));
+              flush = callback;
+              return parent.createTimer(zone, delay, callback);
+            },
+          ),
+        );
+        return flush;
+      }
+      final before = laptop.queuedSyncForTesting('tgx', target);
+      pendingFlush()();
+      expect(laptop.queuedSyncForTesting('tgx', target), before + 1);
+      final stale = pendingFlush();
+      final entered = resetGate.started = Completer<void>();
+      final release = resetGate.release = Completer<void>();
+      final resetting = laptop.resetIdentity();
+      try {
+        await entered.future.timeout(const Duration(seconds: 5));
+        expect(laptop.identity, isNotNull);
+        expect(laptop.ownDevices.single.deviceId, target);
+        stale();
+        expect(laptop.queuedSyncForTesting('tgx', target), before + 1);
+      } finally {
+        release.complete();
+        await resetting;
+      }
+
       await phone.resetIdentity();
       expect(bridge.active, isFalse);
       expect(bridge.chats(), isEmpty);
