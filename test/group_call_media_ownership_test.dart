@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:conest/src/voice_call_service.dart';
 import 'package:conest/src/feature_models.dart';
@@ -183,6 +184,114 @@ void main() {
     await voice.dispose();
   });
 
+  for (final change in ['success', 'failure', 'dispose', 'failed close']) {
+    test('group recovery retains late open across $change', () async {
+      final timers = <int, void Function()>{};
+      var intercept = false;
+      await runZoned(
+        () async {
+          final hardware = _Hardware();
+          final media = _LateGroupMedia(hardware);
+          final net = FakeCallNetwork();
+          final peer = await net.add('p0', mediaOverride: media);
+          await net.add('p1');
+          await net.connect(['p0', 'p1']);
+          final service = peer.service;
+          addTearDown(net.dispose);
+          addTearDown(() {
+            if (!media.release.isCompleted) media.release.complete();
+          });
+          intercept = true;
+          final voice = VoiceCallService(
+            localDeviceId: 'p0',
+            transport: _Transport(),
+            media: _VoiceMedia(hardware),
+            canOpenMedia: () => !service.mediaBusy,
+          );
+          media.hold = true;
+          final recovery = service.reopenMedia();
+          final failed = expectLater(
+            recovery,
+            throwsA(isA<TimeoutException>()),
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(media.entered, isTrue);
+          final frames = net.datagrams.length;
+          await service.sendAudio(Uint8List.fromList([7]));
+          expect(net.datagrams, hasLength(frames));
+          var disposed = false;
+          final disposing = change == 'dispose'
+              ? service.dispose().whenComplete(() => disposed = true)
+              : null;
+          if (disposing != null) {
+            timers.remove(5)!();
+            await Future<void>.delayed(Duration.zero);
+          }
+          timers.remove(10)!();
+          await failed;
+          if (disposing != null) {
+            expect(disposed, isFalse);
+          } else {
+            await expectLater(service.reopenMedia(), throwsStateError);
+            await service.leave();
+          }
+          expect(service.mediaBusy, isTrue);
+          await expectLater(voice.startOutgoing('p1'), throwsStateError);
+          media.failClose = change == 'failed close';
+          if (change == 'failure') {
+            media.release.completeError(StateError('Open failed'));
+          } else {
+            media.release.complete();
+          }
+          await Future<void>.delayed(Duration.zero);
+          await disposing;
+          if (media.failClose) {
+            expect(service.mediaBusy, isTrue);
+            expect(hardware.owner, 'group');
+            await expectLater(voice.startOutgoing('p1'), throwsStateError);
+            media.failClose = false;
+            await media.close();
+          } else {
+            expect(hardware.owner, isNull);
+            expect(service.mediaBusy, isFalse);
+            await voice.startOutgoing('p1');
+            expect(hardware.owner, 'voice');
+          }
+          await voice.dispose();
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (_, parent, zone, duration, callback) {
+            final timer = parent.createTimer(zone, duration, callback);
+            if (intercept &&
+                (duration.inSeconds == 5 || duration.inSeconds == 10)) {
+              timers[duration.inSeconds] = () {
+                timer.cancel();
+                zone.run(callback);
+              };
+            }
+            return timer;
+          },
+        ),
+      );
+    });
+  }
+
+  test('failed group recovery releases a partly acquired device', () async {
+    final hardware = _Hardware();
+    final media = _LateGroupMedia(hardware);
+    final net = FakeCallNetwork();
+    addTearDown(net.dispose);
+    final group = await net.add('p0', mediaOverride: media);
+    await net.add('p1');
+    await net.connect(['p0', 'p1']);
+    media.failAfterOpen = true;
+    await expectLater(group.service.reopenMedia(), throwsStateError);
+    expect(hardware.owner, isNull);
+    media.failAfterOpen = false;
+    await group.service.reopenMedia();
+    expect(hardware.owner, 'group');
+  });
+
   test('active group ownership refuses a new 1:1 microphone', () async {
     final hardware = _Hardware();
     final net = FakeCallNetwork();
@@ -299,5 +408,32 @@ class _RecoveryMedia extends _VoiceMedia {
       await release.future;
     }
     await super.open(peerDeviceId: peerDeviceId, outgoing: outgoing);
+  }
+}
+
+class _LateGroupMedia extends _GroupMedia {
+  _LateGroupMedia(super.hardware);
+
+  bool hold = false;
+  bool failAfterOpen = false;
+  bool entered = false;
+  bool failClose = false;
+  final release = Completer<void>();
+
+  @override
+  Future<void> open(String groupId) async {
+    if (hold) {
+      if (entered) throw ArgumentError('Concurrent open');
+      entered = true;
+      await release.future;
+    }
+    await super.open(groupId);
+    if (failAfterOpen) throw StateError('Device setup failed');
+  }
+
+  @override
+  Future<void> close() async {
+    if (failClose) throw StateError('Close failed');
+    await super.close();
   }
 }
