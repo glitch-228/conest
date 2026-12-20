@@ -1254,6 +1254,54 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    testWidgets('group details distinguish accounts from devices as approval changes', (
+      tester,
+    ) async {
+      final t = (await tester.runAsync(() => joinedPhone(confirmFirst: true)))!;
+      final before = t.alice.groups.singleWhere((g) => g.groupId == t.groupId);
+      expect(before.memberAccounts, hasLength(1));
+      Future<void> show(bool enabled) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: app.GroupDetailsDialog(
+                controller: t.alice,
+                palette: app.ConestPalette(),
+                group: before,
+                canaryFeatures: enabled,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await show(false);
+      expect(find.text('Member accounts (1)'), findsNothing);
+      await show(true);
+      expect(find.text('Member accounts (1)'), findsOneWidget);
+      expect(find.text('Member · Devices in group: 1'), findsOneWidget);
+      expect(find.text('Some devices are awaiting approval.'), findsOneWidget);
+      expect(find.textContaining('Devices (3)'), findsOneWidget);
+      await tester.runAsync(() async {
+        await t.alice.decideAccountDevice(
+          groupId: t.groupId,
+          deviceId: t.phone.identity!.deviceId,
+          approve: true,
+        );
+        await settle(
+          [t.alice, t.bob, t.phone, t.carol],
+          until: () => t.alice.groupAccountStatus(t.groupId)!.pendingDeviceIds.isEmpty,
+        );
+      });
+      await tester.pump();
+      expect(find.text('Member accounts (1)'), findsOneWidget);
+      expect(find.text('Member · Devices in group: 2'), findsOneWidget);
+      expect(find.text('Some devices are awaiting approval.'), findsNothing);
+      expect(find.textContaining('Devices (4)'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     test(
       'in a group that confirms new devices a new device waits, and an admin '
       'decides',

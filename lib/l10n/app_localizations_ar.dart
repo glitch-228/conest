@@ -9,6 +9,41 @@ class AppLocalizationsAr extends AppLocalizations {
   AppLocalizationsAr([String locale = 'ar']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return 'حسابات الأعضاء ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'الأجهزة ($count) · المالك: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'الحساب $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'الأجهزة في المجموعة: $count';
+  }
+
+  @override
+  String get groupAccountConflict => 'مفتاح الحساب مختلف عن مفتاح جهة الاتصال';
+
+  @override
+  String get groupAccountFork => 'قوائم أجهزة متعارضة';
+
+  @override
+  String get groupAwaitingDevices => 'بعض الأجهزة بانتظار الموافقة.';
+
+  @override
+  String get groupUnverifiedDevices => 'تعذّر التحقق من بعض الأجهزة.';
+
+  @override
+  String get groupAccountUnknown => 'حالة الحساب غير متاحة';
+
+  @override
   String get modeChooseTitle => 'كيف تريد أن يبدو Conest؟';
 
   @override

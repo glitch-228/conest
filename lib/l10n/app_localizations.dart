@@ -106,6 +106,60 @@ abstract class AppLocalizations {
     Locale('zh'),
   ];
 
+  /// Group details, account membership. Member accounts ({count})
+  ///
+  /// In en, this message translates to:
+  /// **'Member accounts ({count})'**
+  String groupAccountsHeading(int count);
+
+  /// Group details, account membership. Devices ({count}) · Owner: {name}
+  ///
+  /// In en, this message translates to:
+  /// **'Devices ({count}) · Owner: {name}'**
+  String groupDevicesHeading(int count, String name);
+
+  /// Group details, account membership. Account {count}
+  ///
+  /// In en, this message translates to:
+  /// **'Account {count}'**
+  String groupAccountIndex(int count);
+
+  /// Group details, account membership. Devices in group: {count}
+  ///
+  /// In en, this message translates to:
+  /// **'Devices in group: {count}'**
+  String groupAccountDevices(int count);
+
+  /// Group details, account membership. Account key differs from your contact’s key
+  ///
+  /// In en, this message translates to:
+  /// **'Account key differs from your contact’s key'**
+  String get groupAccountConflict;
+
+  /// Group details, account membership. Conflicting device lists
+  ///
+  /// In en, this message translates to:
+  /// **'Conflicting device lists'**
+  String get groupAccountFork;
+
+  /// Group details, account membership. Some devices are awaiting approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Some devices are awaiting approval.'**
+  String get groupAwaitingDevices;
+
+  /// Group details, account membership. Some devices could not be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Some devices could not be verified.'**
+  String get groupUnverifiedDevices;
+
+  /// Group details, account membership. Account status unavailable
+  ///
+  /// In en, this message translates to:
+  /// **'Account status unavailable'**
+  String get groupAccountUnknown;
+
   /// Heading of the screen where a new user picks Simple, Standard or Advanced mode.
   ///
   /// In en, this message translates to:

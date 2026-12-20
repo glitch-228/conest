@@ -9,6 +9,41 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return '成员账号（$count）';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return '设备（$count） · 群主：$name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return '账号 $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return '群内设备：$count';
+  }
+
+  @override
+  String get groupAccountConflict => '账号密钥与联系人密钥不同';
+
+  @override
+  String get groupAccountFork => '设备列表冲突';
+
+  @override
+  String get groupAwaitingDevices => '部分设备正在等待批准。';
+
+  @override
+  String get groupUnverifiedDevices => '部分设备无法验证。';
+
+  @override
+  String get groupAccountUnknown => '无法获取账号状态';
+
+  @override
   String get modeChooseTitle => '你希望 Conest 如何显示？';
 
   @override

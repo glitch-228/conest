@@ -9,6 +9,43 @@ class AppLocalizationsId extends AppLocalizations {
   AppLocalizationsId([String locale = 'id']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return 'Akun anggota ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Perangkat ($count) · Pemilik: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Akun $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Perangkat dalam grup: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Kunci akun berbeda dari kunci kontak Anda';
+
+  @override
+  String get groupAccountFork => 'Daftar perangkat bertentangan';
+
+  @override
+  String get groupAwaitingDevices => 'Beberapa perangkat menunggu persetujuan.';
+
+  @override
+  String get groupUnverifiedDevices =>
+      'Beberapa perangkat tidak dapat diverifikasi.';
+
+  @override
+  String get groupAccountUnknown => 'Status akun tidak tersedia';
+
+  @override
   String get modeChooseTitle => 'Bagaimana tampilan Conest yang kamu inginkan?';
 
   @override

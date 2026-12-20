@@ -9,6 +9,42 @@ class AppLocalizationsEn extends AppLocalizations {
   AppLocalizationsEn([String locale = 'en']) : super(locale);
 
   @override
+  String groupAccountsHeading(int count) {
+    return 'Member accounts ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Devices ($count) · Owner: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Account $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Devices in group: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Account key differs from your contact’s key';
+
+  @override
+  String get groupAccountFork => 'Conflicting device lists';
+
+  @override
+  String get groupAwaitingDevices => 'Some devices are awaiting approval.';
+
+  @override
+  String get groupUnverifiedDevices => 'Some devices could not be verified.';
+
+  @override
+  String get groupAccountUnknown => 'Account status unavailable';
+
+  @override
   String get modeChooseTitle => 'How should Conest look?';
 
   @override

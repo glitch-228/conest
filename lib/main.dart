@@ -91,6 +91,7 @@ import 'l10n/app_localizations.dart';
 import 'src/app_locales.dart';
 import 'src/ui/calls_list.dart';
 import 'src/ui/devices_panel.dart';
+import 'src/ui/group_accounts_summary.dart';
 import 'src/ui/connections_screen.dart';
 import 'src/ui/error_history_screen.dart';
 import 'src/debug_auto_run.dart';
@@ -2633,6 +2634,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await showDialog<void>(
       context: context,
       builder: (context) => GroupDetailsDialog(
+        canaryFeatures: widget.buildInfo.canaryFeatures,
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
         palette: widget.palette,
@@ -7338,12 +7340,14 @@ class GroupDetailsDialog extends StatefulWidget {
   const GroupDetailsDialog({
     super.key,
     this.fullscreenOnMobile = false,
+    this.canaryFeatures = false,
     required this.controller,
     required this.palette,
     required this.group,
   });
 
   final bool fullscreenOnMobile;
+  final bool canaryFeatures;
   final MessengerController controller;
   final ConestPalette palette;
   final GroupRecord group;
@@ -7355,6 +7359,44 @@ class GroupDetailsDialog extends StatefulWidget {
 enum _DeleteGroupChoice { cancel, transfer, delete }
 
 class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
+  Object? _lastResolution;
+
+  @override
+  void initState() {
+    super.initState();
+    _watchAccounts();
+  }
+
+  void _watchAccounts() {
+    if (!widget.canaryFeatures) return;
+    _lastResolution = widget.controller.groupAccountStatus(widget.group.groupId);
+    widget.controller.addListener(_accountsChanged);
+  }
+
+  @override
+  void didUpdateWidget(GroupDetailsDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.canaryFeatures) {
+      oldWidget.controller.removeListener(_accountsChanged);
+    }
+    _watchAccounts();
+  }
+
+  void _accountsChanged() {
+    final status = widget.controller.groupAccountStatus(widget.group.groupId);
+    if (!identical(_lastResolution, status)) {
+      setState(() => _lastResolution = status);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (widget.canaryFeatures) {
+      widget.controller.removeListener(_accountsChanged);
+    }
+    super.dispose();
+  }
+
   bool _savingHistoryVisibility = false;
   Future<void> _editHistoryVisibility() async {
     setState(() => _savingHistoryVisibility = true);
@@ -7749,7 +7791,11 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final activeIds = group.activeMemberDeviceIds;
+    final currentGroup = group;
+    final activeIds = currentGroup.activeMemberDeviceIds;
+    final showAccounts = widget.canaryFeatures &&
+        !currentGroup.isDissolved &&
+        currentGroup.memberAccounts.isNotEmpty;
     final addable = widget.controller.contacts
         .where((contact) => !activeIds.contains(contact.deviceId))
         .toList(growable: false);
@@ -7785,13 +7831,22 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
         child: ListView(
           shrinkWrap: true,
           children: [
-            Text(
-              l10nOf(context).uiValueMemberSOwnerValueE42E13(
-                (activeIds.length),
-                (widget.controller.groupMemberLabel(
-                  group.ownerDeviceId,
-                )).toString(),
+            if (showAccounts)
+              GroupAccountsSummary(
+                group: currentGroup,
+                status: widget.controller.groupAccountStatus(currentGroup.groupId),
+                activeIds: activeIds,
               ),
+            Text(
+              showAccounts
+                  ? l10nOf(context).groupDevicesHeading(
+                      activeIds.length,
+                      widget.controller.groupMemberLabel(currentGroup.ownerDeviceId),
+                    )
+                  : l10nOf(context).uiValueMemberSOwnerValueE42E13(
+                      activeIds.length,
+                      widget.controller.groupMemberLabel(currentGroup.ownerDeviceId),
+                    ),
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: widget.palette.inkSoft),
