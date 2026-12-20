@@ -209,6 +209,20 @@ extension OwnDeviceSyncController on MessengerController {
     );
   }
 
+  // The legacy reader decodes a version-2 object as a reply wrapper.
+  // Never substitute text that could acquire a different body or metadata.
+  bool _isPlainNote(Map<String, Object?> event, ChatMessage message) {
+    final text = event['payload'];
+    if (text is! String || text != message.body) return false;
+    if (!text.trimLeft().startsWith('{')) return true;
+    try {
+      final object = jsonDecode(text);
+      return object is Map && object['version'] != 2;
+    } on FormatException {
+      return false;
+    }
+  }
+
   /// Replace only the matching, still-paused text in its existing slot.
   /// The caller publishes this and the new local row in one snapshot.
   List<PendingAckDelivery>? _editedSavedIntents(
@@ -237,7 +251,12 @@ extension OwnDeviceSyncController on MessengerController {
     if (row == null) return null;
     final oldEvent = _sentEvent(me.deviceId, original);
     final newEvent = _sentEvent(me.deviceId, row);
-    if (oldEvent == null || newEvent == null) return null;
+    if (oldEvent == null ||
+        newEvent == null ||
+        !_isPlainNote(oldEvent, original) ||
+        !_isPlainNote(newEvent, row)) {
+      return null;
+    }
     final previous = jsonEncode({
       'events': [oldEvent],
     });

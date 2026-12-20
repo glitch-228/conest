@@ -2139,6 +2139,62 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      test('paused Saved edit only rewrites unambiguous text', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair();
+        final device = phone.identity!.deviceId;
+        final target = alice.savedMessagesContact!;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        const structured =
+            '{"version":2,"body":"inner","replyToMessageId":"other"}';
+        const plain = '{"version":1,"body":"ordinary text"}';
+        const cases = [
+          ('same', plain, plain, plain),
+          ('ordinary', 'note', plain, plain),
+          ('reply', 'note', structured, 'note'),
+          ('old reply', structured, 'edited', structured),
+          ('invalid', 'note', '{"broken":', 'note'),
+          ('bad wrapper', 'note', '{"version":2,"body":5}', 'note'),
+        ];
+        for (final (id, before, edit, expected) in cases) {
+          await alice.sendMessage(
+            contact: target,
+            body: before,
+            outgoingMessageId: id,
+          );
+          PendingAckDelivery queued() =>
+              alice.pendingAckDeliveriesForTesting.singleWhere(
+                (entry) =>
+                    entry.targetDeviceId == device &&
+                    entry.payload?.plaintext.contains('"id":"$id"') == true,
+              );
+          final first = queued();
+          await alice.editMessage(contact: target, messageId: id, body: edit);
+          expect(
+            alice
+                .messagesFor(target.deviceId)
+                .singleWhere((m) => m.id == id)
+                .body,
+            edit,
+          );
+          expect(
+            alice
+                .queuedSyncEventsForTesting('sent', device)
+                .singleWhere((event) => event['id'] == id)['payload'],
+            expected,
+            reason: id,
+          );
+          expect(identical(queued(), first), expected == before, reason: id);
+        }
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await alice.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone
+              .messagesFor(device)
+              .any((m) => m.id == 'ordinary' && m.body == plain);
+        });
+      });
+
       test('paused Saved edit preserves a full sibling queue', () async {
         final vault = _MemoryVaultStore();
         var stopped = false;
