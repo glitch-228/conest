@@ -1,5 +1,20 @@
 part of 'messenger_controller_test.dart';
 
+class _HeldSettingsWrite extends _MemoryVaultStore {
+  final written = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    await super.save(snapshot);
+    if (!written.isCompleted &&
+        snapshot.identity?.connectivity.autoDownloadPreset == AutoDownloadPreset.low) {
+      written.complete();
+      await release.future;
+    }
+  }
+}
+
 class _HistoryReadProbe extends ChatMessage {
   _HistoryReadProbe({
     required super.id,
@@ -6640,6 +6655,110 @@ void registerMessengerControllerShard10() {
           },
         );
       }
+
+      for (final change in ['same profile', 'revoke then restore', 'reset then restore']) {
+        test('settings dispatch after decrypt and $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          await alice.setShareSettings(true);
+          await alice.flushPendingChanges();
+          final snapshot = vault._snapshot.toJson();
+          final stamp = alice.identity!.connectivity.settingsChangedAt!;
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          alice.afterOwnSyncDecryptionForTesting = (type) async {
+            if (type != 'settings') return;
+            alice.afterOwnSyncDecryptionForTesting = null;
+            entered.complete();
+            await release.future;
+          };
+          Future<void> send(int edit) => phone.sendAccountSyncBatchForTesting(me, [
+            {
+              'type': 'settings',
+              'at': stamp.add(Duration(seconds: edit)).toIso8601String(),
+              'values': {'autoDownloadPreset': edit == 1 ? 'low' : 'high'},
+            },
+            {'type': 'reach', 'heard': {'settings-$edit': 123}},
+          ]);
+          Future<void> received(int edit) => _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['settings-$edit'] == 123;
+          }, reason: 'reach control after settings edit $edit not processed');
+          final pending = send(1);
+          try {
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return entered.isCompleted;
+            }, reason: 'settings edit did not reach receiver');
+            if (change == 'revoke then restore') {
+              await alice.revokeAccountDevice(peer);
+              expect(alice.accountDevices!.deviceFor(peer), isNull);
+            } else if (change == 'reset then restore') {
+              await alice.resetIdentity();
+              expect(alice.identity, isNull);
+            }
+            vault._snapshot = VaultSnapshot.fromJson(snapshot);
+            await alice.initialize();
+            expect(alice.accountDevices!.deviceFor(peer), isNotNull);
+            expect(alice.identity!.connectivity.settingsChangedAt, stamp);
+          } finally {
+            release.complete();
+          }
+          await pending;
+          await received(1);
+          final prefs = alice.identity!.connectivity;
+          final retained = change == 'same profile';
+          expect(prefs.autoDownloadPreset, retained ? AutoDownloadPreset.low : AutoDownloadPreset.medium);
+          expect(prefs.settingsChangedAt, retained ? stamp.add(const Duration(seconds: 1)) : stamp);
+          expect(alice.lastSharedSettingsNoticeForTesting != null, retained);
+          await send(2);
+          await received(2);
+          expect(alice.identity!.connectivity.autoDownloadPreset, AutoDownloadPreset.high);
+        });
+      }
+
+      test('settings dispatch retires notice after revoke during save', () async {
+        final vault = _HeldSettingsWrite();
+        final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
+        await alice.setShareSettings(true);
+        final sender = phone.identity!.deviceId;
+        final me = alice.identity!;
+        final stamp = me.connectivity.settingsChangedAt!;
+        final pending = phone.sendAccountSyncBatchForTesting(me.deviceId, [
+          {
+            'type': 'settings',
+            'at': stamp.add(const Duration(seconds: 1)).toIso8601String(),
+            'values': {'autoDownloadPreset': 'low'},
+          },
+          {'type': 'reach', 'heard': {'settings-done': 1}},
+        ]);
+        try {
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return vault.written.isCompleted;
+          }, reason: 'settings were not written');
+          expect(alice.identity!.connectivity.autoDownloadPreset, AutoDownloadPreset.low);
+          await alice.revokeAccountDevice(sender);
+          expect(alice.accountDevices!.deviceFor(sender), isNull);
+        } finally {
+          vault.release.complete();
+        }
+        await pending;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          return alice.ownReachForTesting(sender)?['settings-done'] == 1;
+        }, reason: 'control after held write not processed');
+        expect(alice.lastSharedSettingsNoticeForTesting, isNull);
+      });
 
       test('settings are shared only between devices that opt in, the newest '
           'change winning', () async {

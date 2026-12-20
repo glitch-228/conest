@@ -43122,7 +43122,14 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (event['type'] == 'settings') {
-        await _takeSharedSettings(sender, event);
+        await _takeSharedSettings(sender, event, () {
+          // A revoke and restore can leave the very same certificate installed.
+          // Require its original link lifetime, including after clock callbacks.
+          final snapshot = _snapshot;
+          return _historyDispatchCurrent(me, sender, cert) &&
+              identical(snapshot, _snapshot) &&
+              _historyPeerCurrent(sender.deviceId, epoch);
+        });
         continue;
       }
       if (event['type'] == 'reach') {
