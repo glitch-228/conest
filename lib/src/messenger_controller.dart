@@ -5861,6 +5861,8 @@ class MessengerController extends ChangeNotifier {
   /// The running Nostr connection, for relay status in settings.
   NostrCarrierChannel? get nostrChannel => _nostrChannel;
   NostrCarrierChannel? _nostrChannel;
+  /// Opaque profile lifetime for settings editors.
+  Object get nostrSettingsOwner => _contactApprovalGeneration;
   Object _nostrSettingsTurn = Object();
   NostrRouteDiagnostics? _nostrRouteDiagnostics;
   ReceiptDiagnostics? _receiptDiagnostics;
@@ -5950,11 +5952,17 @@ class MessengerController extends ChangeNotifier {
   /// With no [relays] and no earlier setup, the relays are those of
   /// [candidates] that answer fastest on this network (at most
   /// [maxNostrAddressRelays]), or the defaults when none answers.
-  Future<void> enableNostrCarrier({
+  Future<bool> enableNostrCarrier({
     List<String>? relays,
     List<String> candidates = nostrRelayCandidates,
   }) async {
     _requireIdentity();
+    final owner = _contactApprovalGeneration;
+    final priorSettings = _nostrSettingsTurn;
+    bool current(Object settings) => !_disposed && _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(settings, _nostrSettingsTurn);
+    if (!current(priorSettings)) return false;
     var probed = <String>[];
     // Only when Nostr may go online: otherwise nothing is contacted.
     if (relays == null &&
@@ -5964,6 +5972,7 @@ class MessengerController extends ChangeNotifier {
         candidates,
         connector: _nostrConnector,
       );
+      if (!current(priorSettings)) return false;
       appendDebugLog(
         'Nostr setup: relays answering here, fastest first: '
         '${probed.isEmpty ? 'none, using the defaults' : probed.join(', ')}',
@@ -5994,12 +6003,15 @@ class MessengerController extends ChangeNotifier {
           relays: parsed,
           since: _now().millisecondsSinceEpoch ~/ 1000,
         );
-    _nostrSettingsTurn = Object();
+    if (!current(priorSettings)) return false;
+    final published = _nostrSettingsTurn = Object();
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts, 'nostr': config.toJson()},
     );
     await _persist('Nostr carrier set up.');
+    if (!current(published)) return false;
     await _startNostrCarrier();
+    return current(published);
   }
 
   /// Stops the Nostr carrier and forgets its key; contacts are told to stop

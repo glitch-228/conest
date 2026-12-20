@@ -1951,6 +1951,102 @@ void registerMessengerControllerShard07() {
   });
 
   group('Nostr carrier', () {
+    test('a superseded Nostr setup still reports its persistence failure', () async {
+      final vault = _DelayedVaultStore();
+      final relays = FakeNostrRelays()..relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        vaultStore: vault, nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.flushPendingChanges();
+      vault.writeStarted = Completer<void>();
+      final release = vault.releaseWrite = Completer<void>();
+      final enabling = controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final failed = expectLater(enabling, throwsA(isA<FileSystemException>()));
+      await vault.writeStarted!.future;
+      await controller.disableNostrCarrier();
+      vault.failSaves = true;
+      release.complete();
+      await failed;
+      vault.failSaves = false;
+    });
+    test('debug run records a superseded Nostr setup separately', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final relays = FakeNostrRelays();
+      final root = Directory.systemTemp.createTempSync('conest_nostr_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        debugBuildId: 'test@abc',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final running = runDebugRequest(controller,
+        const DebugRunRequest(what: 'none', carriers: ['nostr'], wait: Duration.zero),
+        defaultReportPath: () async => '${root.path}/report.json');
+      await entered.future;
+      await controller.disableNostrCarrier();
+      release.complete();
+      await running;
+      final report = jsonDecode(File('${root.path}/report.json').readAsStringSync()) as Map;
+      final steps = report['steps'] as List;
+      final step = steps.cast<Map>().singleWhere((s) => s['step'] == 'carrier nostr');
+      expect(step['ok'], isFalse);
+      expect(step['status'], 'superseded');
+      expect(step.containsKey('error'), isFalse);
+    });
+    test('a held Nostr probe cannot overwrite a newer setup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      relays.relay('wss://second.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (uri.host == 'first.test') {
+            if (!entered.isCompleted) entered.complete();
+            await release.future;
+          }
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final probing = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.enableNostrCarrier(relays: ['wss://second.test']);
+      release.complete();
+      await probing;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://second.test']);
+    });
+    test('a held Nostr probe cannot undo a later disable', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final enabling = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.disableNostrCarrier();
+      release.complete();
+      await enabling;
+      expect(controller.nostrCarrierConfig, isNull);
+      expect(controller.nostrChannel, isNull);
+    });
     test('a reentrant registration prevents the old Nostr disable cleanup', () async {
       final relays = FakeNostrRelays();
       relays.relay('wss://first.test');
@@ -1959,7 +2055,7 @@ void registerMessengerControllerShard07() {
         nostrConnector: relays.connect,
       );
       addTearDown(controller.dispose);
-      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      expect(await controller.enableNostrCarrier(relays: ['wss://first.test']), isTrue);
       final channel = _HeldCarrierStop();
       final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
           sealer: controller.carrierSealer, framing: CarrierFraming.nostr)

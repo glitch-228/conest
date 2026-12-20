@@ -869,6 +869,41 @@ void registerMessengerControllerShard11() {
       );
     }
 
+    testWidgets('a replaced Nostr panel keeps its new editor after an old probe', (tester) async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final relays = FakeNostrRelays()..relay('wss://new.test');
+      final alice = (await tester.runAsync(() => _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      )))!;
+      final bob = (await tester.runAsync(() => _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Bob', nostrConnector: relays.connect,
+      )))!;
+      await tester.runAsync(() => bob.enableNostrCarrier(relays: ['wss://new.test']));
+      Widget panel(MessengerController controller) => localized(Scaffold(
+        body: SingleChildScrollView(child: NostrCarrierPanel(controller: controller)),
+      ));
+      await tester.pumpWidget(panel(alice));
+      await tester.tap(find.byKey(const ValueKey('nostr-carrier-switch')));
+      await tester.pump();
+      await tester.runAsync(() => entered.future);
+      await tester.pumpWidget(panel(bob));
+      await tester.enterText(find.byKey(const ValueKey('nostr-relays-field')), 'wss://draft.test');
+      await tester.runAsync(alice.disableNostrCarrier);
+      release.complete();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await tester.pump();
+      expect(find.text('wss://draft.test'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async { alice.dispose(); bob.dispose(); });
+      await tester.pump(const Duration(seconds: 5));
+    });
+
     testWidgets('a carrier switched off is paused, not forgotten', (
       tester,
     ) async {
