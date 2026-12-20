@@ -5254,7 +5254,7 @@ class MessengerController extends ChangeNotifier {
               prior.accountKeyPublicBase64 != next.accountKeyPublicBase64 ||
               prior.publicKeyBase64 != next.publicKeyBase64 ||
               prior.signingPublicKeyBase64 != next.signingPublicKeyBase64)) {
-        _retireSyncBatchesAndHistory();
+        _retireInboxAndSyncBatches();
       }
       _snapshot = restored;
       _relayOwner = identity == null ? null : Object();
@@ -13274,7 +13274,7 @@ class MessengerController extends ChangeNotifier {
     _errorHistory = null;
     _parkedOwnSync.clear();
     _clearOwnServing();
-    _retireSyncBatchesAndHistory();
+    _retireInboxAndSyncBatches();
     _encryptingSent.clear();
     _sendingSync.clear();
     _activeSyncRetryEntries.clear();
@@ -13502,7 +13502,7 @@ class MessengerController extends ChangeNotifier {
       throw StateError('Identity creation was superseded.');
     }
     _digestCache = null;
-    _retireSyncBatchesAndHistory();
+    _retireInboxAndSyncBatches();
     final publishedGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = Object();
     _relayOwner = Object();
@@ -22235,6 +22235,18 @@ class MessengerController extends ChangeNotifier {
   bool _needsEnvelopeDurability(List<RelayEnvelope> envelopes) =>
       envelopes.any((envelope) => !_isHighFrequencyTransferEnvelope(envelope));
 
+  // Unlike editor lifetimes, a same-account vault reload preserves the
+  // inbox. An intervening replacement retires it even if the owner returns.
+  Object _directInboxOwner = Object();
+
+  bool _directInboxCurrent(Object owner, RelayEnvelope envelope) =>
+      !_historyInactive &&
+      identical(owner, _directInboxOwner) &&
+      identity?.deviceId == envelope.recipientDeviceId;
+
+  @visibleForTesting
+  Future<void> Function()? beforeDirectPublicationForTesting;
+
   Future<_EnvelopeProcessingOutcome> _processEnvelopesInternal(
     List<RelayEnvelope> envelopes,
     PeerRouteKind ingressKind,
@@ -22296,6 +22308,7 @@ class MessengerController extends ChangeNotifier {
         }
         continue;
       }
+      var refusedDirect = false;
       try {
         if (_locallyDeletedMessageIds.contains(envelope.messageId)) {
           _markSeen(envelope.messageId);
@@ -22611,10 +22624,21 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
 
+        final owner = _directInboxOwner;
+        // Count a refused delivery as a processing failure so a leased
+        // batch stays available for the original profile to receive again.
+        if (!_directInboxCurrent(owner, envelope)) {
+          refusedDirect = true;
+          continue;
+        }
         final decodedMessage = await _crypto.decryptDirectMessage(
           contact: contact,
           envelope: envelope,
         );
+        if (!_directInboxCurrent(owner, envelope)) {
+          refusedDirect = true;
+          continue;
+        }
         // From any of the contact's devices, into the contact's one chat;
         // none while that contact is archived or gone.
         final chatId = _chatIdFor(contact);
@@ -22627,6 +22651,10 @@ class MessengerController extends ChangeNotifier {
         final alreadyKnown = existingConversation.messages.any(
           (message) => message.id == envelope.messageId,
         );
+        if (!_directInboxCurrent(owner, envelope)) {
+          refusedDirect = true;
+          continue;
+        }
         if (!alreadyKnown) {
           final inbound = ChatMessage(
             id: envelope.messageId,
@@ -22650,7 +22678,13 @@ class MessengerController extends ChangeNotifier {
               decodedMessage.body,
             ),
           );
-          _upsertMessage(chatId, inbound);
+          final publication = beforeDirectPublicationForTesting;
+          if (publication != null) await publication();
+          if (!_directInboxCurrent(owner, envelope) ||
+              !_upsertMessage(chatId, inbound, inboxOwner: owner)) {
+            refusedDirect = true;
+            continue;
+          }
           // The account's other devices: told it came here, and given it
           // if they do not say they have it themselves.
           _noteSeenForOwnDevices(chatId, inbound.id);
@@ -22700,6 +22734,11 @@ class MessengerController extends ChangeNotifier {
       } finally {
         _inFlightEnvelopeIds.remove(envelope.messageId);
         final copies = _overlappingCopies.remove(envelope.messageId);
+        if (refusedDirect) {
+          failed++;
+          processed--;
+          copies?.clear();
+        }
         for (final copy
             in copies ??
                 const <({RelayEnvelope envelope, MessageRoute route})>[]) {
@@ -39770,7 +39809,7 @@ class MessengerController extends ChangeNotifier {
     };
     _digestCache = null;
     if (me.accountId != accountId || me.accountKeyPublicBase64 != accountKey) {
-      _retireSyncBatchesAndHistory();
+      _retireInboxAndSyncBatches();
     }
     final linkedSnapshot = snapshot.copyWith(
       identity: me.copyWith(
@@ -41613,7 +41652,8 @@ class MessengerController extends ChangeNotifier {
 
   // Only for actual local owner changes. A sibling departure and a reload
   // of the same identity keep the batch for the remaining linked devices.
-  void _retireSyncBatchesAndHistory() {
+  void _retireInboxAndSyncBatches() {
+    _directInboxOwner = Object();
     final timer = _seenTimer;
     _seenTimer = null;
     _seenToTell.clear();
@@ -44907,7 +44947,11 @@ class MessengerController extends ChangeNotifier {
     return message.copyWith(receivedAt: _now());
   }
 
-  void _upsertMessage(String peerDeviceId, ChatMessage message) {
+  bool _upsertMessage(
+    String peerDeviceId,
+    ChatMessage message, {
+    Object? inboxOwner,
+  }) {
     _digestCache = null;
     final conversations = List<ConversationRecord>.from(
       _snapshot.conversations,
@@ -44934,8 +44978,14 @@ class MessengerController extends ChangeNotifier {
         messages: updatedMessages,
       );
     }
+    // _withArrival can call out to the clock after the last owner check.
+    if (inboxOwner != null &&
+        (_historyInactive || !identical(inboxOwner, _directInboxOwner))) {
+      return false;
+    }
     _snapshot = _snapshot.copyWith(conversations: conversations);
     _markConversationMutationForBatch();
+    return true;
   }
 
   void _upsertGroupMessage(String groupId, ChatMessage message) {
@@ -46103,7 +46153,7 @@ class MessengerController extends ChangeNotifier {
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();
-    _retireSyncBatchesAndHistory();
+    _retireInboxAndSyncBatches();
     _encryptingSent.clear();
     _sendingSync.clear();
     _recentControls.clear();

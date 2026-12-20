@@ -5465,6 +5465,135 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final change in ['same owner', 'replacement', 'switched back', 'held reset', 'arrival clock', 'ratcheted replacement']) {
+        test('direct publication delayed across $change', () async {
+          final ratcheted = change == 'ratcheted replacement';
+          final leaving = change == 'replacement' || ratcheted;
+          final vault = _MemoryVaultStore();
+          final relay = _FakeRelayClient();
+          final bridge = _HeldResetBridge();
+          void Function()? interrupt;
+          final alice = await _createController(
+            nowProvider: () {
+              final callback = interrupt;
+              interrupt = null;
+              callback?.call();
+              return DateTime.now();
+            },
+            platformBridge: bridge,
+            ratchetEngine: ratcheted ? FakeRatchetEngine() : null,
+            relayClient: relay, displayName: 'First', vaultStore: vault,
+          );
+          addTearDown(alice.dispose);
+          final bob = await _createController(
+            relayClient: relay,
+            displayName: 'Sender',
+            ratchetEngine: ratcheted ? FakeRatchetEngine() : null,
+          );
+          addTearDown(bob.dispose);
+          await _pairControllers(alice, bob);
+          final receiver = alice.identity!.deviceId;
+          final sender = bob.identity!.deviceId;
+          if (ratcheted) {
+            for (var round = 0; round < 40; round++) {
+              if (await alice.hasRatchetSessionForTesting(sender) &&
+                  await bob.hasRatchetSessionForTesting(receiver)) {
+                break;
+              }
+              for (final controller in [alice, bob]) {
+                await controller.retryUnacknowledgedMessagesNow();
+                await controller.pollNow();
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(await alice.hasRatchetSessionForTesting(sender), isTrue);
+            expect(await bob.hasRatchetSessionForTesting(receiver), isTrue);
+          }
+          final replacement = _MemoryVaultStore();
+          final (other, _, phone, _, _, _) = await linkedPair(aliceVault: replacement);
+          await other.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+          await other.flushPendingChanges();
+          await alice.flushPendingChanges();
+          final original = vault._snapshot.toJson();
+          Future<void> restore(Map<String, dynamic> state) async {
+            vault._snapshot = VaultSnapshot.fromJson(state);
+            await alice.initialize();
+          }
+          relay.strictLeases = true;
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          Future<void>? reset;
+          alice.beforeDirectPublicationForTesting = () async {
+            alice.beforeDirectPublicationForTesting = null;
+            entered.complete();
+            await release.future;
+            if (change == 'arrival clock') {
+              interrupt = () { reset = alice.resetIdentity(); };
+            }
+          };
+          const id = 'inbound-before-switch';
+          await bob.sendMessage(contact: bob.contacts.single, body: 'synthetic', outgoingMessageId: id);
+          final dispatch = alice.pollNow();
+          try {
+            await entered.future.timeout(const Duration(seconds: 5));
+            final row = relay._rows[receiver]!.firstWhere((r) => r.envelope.messageId == id);
+            expect(row.leaseId, isNotNull);
+            expect(row.envelope.protocolVersion, ratcheted ? 3 : 2);
+            expect(await alice.processEnvelopesForTesting(
+              [row.envelope], route: MessageRoute.conestRelay, settleReceipts: false,
+            ), 0);
+            if (change == 'held reset' || change == 'arrival clock') {
+              final started = bridge.started = Completer<void>();
+              final finish = bridge.release = Completer<void>();
+              if (change == 'held reset') reset = alice.resetIdentity();
+              addTearDown(() async {
+                if (!finish.isCompleted) finish.complete();
+                await reset;
+              });
+              if (change == 'held reset') {
+                await started.future.timeout(const Duration(seconds: 1));
+              }
+              expect(alice.identity!.deviceId, receiver);
+            } else {
+              if (change != 'same owner') {
+                await restore(replacement._snapshot.toJson());
+                expect(alice.identity!.deviceId, other.identity!.deviceId);
+              }
+              if (!leaving) {
+                await restore(original);
+                expect(alice.identity!.deviceId, receiver);
+              }
+            }
+          } finally {
+            release.complete();
+          }
+          await dispatch;
+          if (change == 'arrival clock') {
+            expect(bridge.started!.isCompleted, isTrue);
+          }
+          final admitted = change == 'same owner';
+          final held = relay._rows[receiver]!.any((row) => row.envelope.messageId == id);
+          final rows = alice.messagesFor(sender).where((row) => row.id == id);
+          final queued = alice.queuedSyncForTesting('rx', phone.identity!.deviceId);
+          expect((rows.length, queued, held), admitted ? (1, 0, false) : (0, 0, true));
+          if (!admitted) {
+            expect(relay.storedEnvelopes.where((e) => e.kind == 'ack' &&
+                e.acknowledgedMessageId == id && e.senderDeviceId == receiver), isEmpty);
+            if (reset != null) {
+              bridge.release!.complete();
+              await reset;
+            }
+            if (change != 'switched back') await restore(original);
+            for (final row in relay._rows[receiver]!) {
+              row.leasedAt = DateTime.now().subtract(const Duration(minutes: 2));
+            }
+            await alice.pollNow();
+            expect(alice.messagesFor(sender).where((row) => row.id == id).single.body, 'synthetic');
+            expect(relay._rows[receiver]!.where((r) => r.envelope.messageId == id), isEmpty);
+          }
+        });
+      }
+
       test('one that reached every device is not passed on', () async {
         final (alice, bob, phone, _, _, _) = await linkedPair();
         final bobId = bob.identity!.deviceId;
