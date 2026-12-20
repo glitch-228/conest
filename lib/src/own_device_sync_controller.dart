@@ -142,12 +142,49 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
-  _HistoryOwner? _historyOwner(String peer) {
+  _HistoryLink? _captureHistoryPeer(DeviceCert cert) {
+    if (_historyInactive) return null;
+    final active = _historyPeerEpochs[cert.deviceId];
+    if (active != null && active.matches(cert)) return active;
+    if (active == null && _historyPeerEpochs.length >= maxAccountDevices) {
+      return null;
+    }
+    return _historyPeerEpochs[cert.deviceId] = _HistoryLink(cert);
+  }
+
+  bool _historyPeerCurrent(String peer, _HistoryLink? epoch) =>
+      !_historyInactive &&
+      epoch != null &&
+      identical(_historyPeerEpochs[peer], epoch);
+
+  bool _historyDispatchCurrent(
+    IdentityRecord me,
+    ContactRecord sender,
+    DeviceCert cert,
+  ) {
+    if (me.accountId != sender.accountId ||
+        cert.accountId != me.accountId ||
+        sender.publicKeyBase64 != cert.encryptionKeyBase64 ||
+        sender.signingPublicKeyBase64 != cert.signingKeyBase64) {
+      return false;
+    }
+    final current = _historyOwner(sender.deviceId, account: me.accountId);
+    return current != null &&
+        current.account == me.accountId &&
+        current.accountKey == me.accountKeyPublicBase64 &&
+        current.device == me.deviceId &&
+        current.linkedAt == cert.linkedAt.toUtc() &&
+        current.encryption == cert.encryptionKeyBase64 &&
+        current.signing == cert.signingKeyBase64;
+  }
+
+  _HistoryOwner? _historyOwner(String peer, {String? account}) {
     if (_disposed) return null;
     final me = identity;
     final cert = accountDevices?.deviceFor(peer);
     final contact = _contactByDeviceId(peer);
     if (me == null || cert == null || contact == null || !contact.ownDevice ||
+        (account != null && (cert.accountId != account || contact.accountId != account)) ||
         !contact.canSendOutbound || isOwnDeviceUnconfirmed(contact) ||
         contact.publicKeyBase64 != cert.encryptionKeyBase64 ||
         contact.signingPublicKeyBase64 != cert.signingKeyBase64) {
@@ -1003,6 +1040,20 @@ typedef _PausedSavedIntent = ({
 });
 
 typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
+
+// A distinct lifetime even when a restored certificate has the same keys.
+class _HistoryLink {
+  _HistoryLink(this.cert);
+  final DeviceCert cert;
+
+  bool matches(DeviceCert? current) =>
+      current != null &&
+      current.accountId == cert.accountId &&
+      current.deviceId == cert.deviceId &&
+      current.linkedAt.isAtSameMomentAs(cert.linkedAt) &&
+      current.encryptionKeyBase64 == cert.encryptionKeyBase64 &&
+      current.signingKeyBase64 == cert.signingKeyBase64;
+}
 
 typedef _HistoryOwner = ({
   String account,

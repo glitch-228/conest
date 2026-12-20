@@ -40458,7 +40458,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// [device] (an own device, still confirmed) was heard from: in touch.
-  void _noteOwnDeviceInTouch(ContactRecord device) {
+  void _noteOwnDeviceInTouch(ContactRecord device, {bool requireCurrent = false}) {
     if (!device.ownDevice || isOwnDeviceUnconfirmed(device)) return;
     final now = _now().toUtc();
     final last = device.inTouchAt;
@@ -40466,6 +40466,9 @@ class MessengerController extends ChangeNotifier {
     if (last != null &&
         !last.isAfter(now) &&
         now.difference(last) < const Duration(minutes: 5)) {
+      return;
+    }
+    if (requireCurrent && !identical(_contactByDeviceId(device.deviceId), device)) {
       return;
     }
     _replaceContactRecord(device.copyWith(inTouchAt: now));
@@ -40547,6 +40550,9 @@ class MessengerController extends ChangeNotifier {
   void _reconcileOwnDevices({String? vouchedDeviceId, bool vouchAll = false}) {
     final me = identity;
     final list = accountDevices;
+    _historyPeerEpochs.removeWhere(
+      (peer, epoch) => !epoch.matches(list?.deviceFor(peer)),
+    );
     if (me == null || list == null) return;
     for (final device in ownDevices) {
       if (list.deviceFor(device.deviceId) == null ||
@@ -42431,18 +42437,24 @@ class MessengerController extends ChangeNotifier {
   bool get _historyInactive =>
       _historyClosing || _disposed || _contactApprovalResets != 0;
 
+  // One dispatch lifetime per linked sibling, including across waits in
+  // an authenticated mixed bundle. Never persist or infer from event IDs.
+  final Map<String, _HistoryLink> _historyPeerEpochs = {};
+
   // Volatile request state only. Persisted envelopes and the serving budget
   // have their own lifetimes. One departing peer cannot reset a chat's limit.
   void _retireHistoryRequests({String? peer}) {
     _cancelHistoryPages(deviceId: peer);
     _cancelHistoryWaits(deviceId: peer);
     if (peer != null) {
+      _historyPeerEpochs.remove(peer);
       _historyTimers.remove(peer)?.cancel();
       _historyQueue.remove(peer);
       _historyAsked.remove(peer);
       _historyAskedAt.remove(peer);
       return;
     }
+    _historyPeerEpochs.clear();
     for (final timer in _historyTimers.values) {
       timer.cancel();
     }
@@ -42887,6 +42899,9 @@ class MessengerController extends ChangeNotifier {
   /// Receipts synced before the message they are about (bounded).
   final Map<String, String> _earlySyncStates = <String, String>{};
 
+  @visibleForTesting
+  Future<void> Function(String)? afterOwnSyncDecryptionForTesting;
+
   Future<void> _handleAccountSync(RelayEnvelope envelope) async {
     final me = identity;
     final sender = _contactByDeviceId(envelope.senderDeviceId);
@@ -42895,10 +42910,12 @@ class MessengerController extends ChangeNotifier {
         !sender.ownDevice ||
         !sender.canSendOutbound ||
         sender.accountId != envelope.senderAccountId ||
-        envelope.conversationId != _crypto.conversationIdFor(sender.deviceId) ||
-        accountDevices?.deviceFor(sender.deviceId) == null) {
+        envelope.conversationId != _crypto.conversationIdFor(sender.deviceId)) {
       return;
     }
+    final devices = accountDevices;
+    final cert = devices?.deviceFor(sender.deviceId);
+    if (devices == null || cert == null) return;
     // Long out of touch: nothing from it until the user confirms it; what
     // it sent meanwhile waits (a few), so confirming loses nothing.
     if (isOwnDeviceUnconfirmed(sender)) {
@@ -42909,16 +42926,40 @@ class MessengerController extends ChangeNotifier {
       }
       return;
     }
+    final epoch = _captureHistoryPeer(cert);
     final decoded = jsonDecode(
       await _crypto.decryptMessage(contact: sender, envelope: envelope),
     );
     if (decoded is! Map<String, dynamic>) return;
-    _noteOwnDeviceInTouch(sender);
     final events = decoded['events'];
+    final hook = afterOwnSyncDecryptionForTesting;
+    if (hook != null) {
+      if (events case [{'type': final String type}, ...]) await hook(type);
+    }
+    if (_historyPeerCurrent(sender.deviceId, epoch)) {
+      _noteOwnDeviceInTouch(sender, requireCurrent: true);
+    }
     if (events is! List) return;
+    // Only consecutive history events run synchronously. Discard the
+    // validated lookup before any other handler can await or mutate state.
+    IdentityRecord? verifiedIdentity;
+    List<ContactRecord>? verifiedContacts;
     var changed = false;
     for (final event in events.take(_maxSyncEvents)) {
       if (event is! Map<String, dynamic>) continue;
+      if (const {'digest', 'history_req', 'history_page', 'history_wait'}
+          .contains(event['type'])) {
+        if (!_historyPeerCurrent(sender.deviceId, epoch)) continue;
+        if (!identical(verifiedIdentity, identity) ||
+            !identical(verifiedContacts, _snapshot.contacts)) {
+          if (!_historyDispatchCurrent(me, sender, cert)) continue;
+          verifiedIdentity = identity;
+          verifiedContacts = _snapshot.contacts;
+        }
+      } else {
+        verifiedIdentity = null;
+        verifiedContacts = null;
+      }
       if (event['type'] == 'seen') {
         _dropQueuedReceived(sender.deviceId, event['ids']);
         continue;

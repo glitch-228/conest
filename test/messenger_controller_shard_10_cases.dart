@@ -1526,6 +1526,158 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      for (final change in ['same profile', 'revoke then restore']) {
+        test('history dispatch after decrypt and $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          await alice.flushPendingChanges();
+          final snapshot = vault._snapshot.toJson();
+          final decrypt = Completer<void>();
+          final release = Completer<void>();
+          alice.afterOwnSyncDecryptionForTesting = (type) async {
+            if (type == 'history_req') {
+              alice.afterOwnSyncDecryptionForTesting = null;
+              decrypt.complete();
+              await release.future;
+            }
+          };
+          Future<void> send(String id) =>
+              phone.sendAccountSyncBatchForTesting(me, [
+                {
+                  'type': 'history_req',
+                  'chats': [{'chat': 'saved'}],
+                },
+                {
+                  'type': 'reach',
+                  'heard': {id: 123},
+                },
+              ]);
+          Future<void> received(String id) => _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?[id] == 123;
+          }, reason: 'control after $id not processed');
+          late int before;
+          final pending = send('old');
+          try {
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return decrypt.isCompleted;
+            }, reason: 'no held history request');
+            if (change == 'revoke then restore') {
+              await alice.revokeAccountDevice(peer);
+              expect(alice.accountDevices!.deviceFor(peer), isNull);
+            }
+            vault._snapshot = VaultSnapshot.fromJson(snapshot);
+            await alice.initialize();
+            expect(alice.accountDevices!.deviceFor(peer), isNotNull);
+            before = alice.historyPagesServedForTesting(peer);
+          } finally {
+            release.complete();
+          }
+          await pending;
+          await received('old');
+          final count = alice.historyPagesServedForTesting(peer);
+          expect(count - before, change == 'same profile' ? 1 : 0);
+          await send('fresh');
+          await received('fresh');
+          expect(alice.historyPagesServedForTesting(peer), count + 1);
+        });
+      }
+
+      for (final revoke in [false, true]) {
+        test('history dispatch after mixed wait revoke=$revoke', () async {
+          final root = await Directory.systemTemp.createTemp('history-wait-');
+          addTearDown(() => root.delete(recursive: true));
+          Future<void> Function()? duringWait;
+          final (alice, _, phone, network, relay, _) = await linkedPair(
+            aliceAttachmentRoot: () async => root,
+            aliceStorageCapacity: (_) async {
+              final action = duringWait;
+              duringWait = null;
+              await action?.call();
+              return const StorageCapacity(
+                freeBytes: 100 * 1024 * 1024 * 1024,
+                totalBytes: 200 * 1024 * 1024 * 1024,
+              );
+            },
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final now = DateTime.now().toUtc();
+          final file = AttachmentDescriptor(
+            id: 'history-wait-file',
+            fileName: 'test.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 3,
+            chunkSize: 128 * 1024,
+            chunkCount: 1,
+            chunkHashes: const [],
+            fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+            encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+            noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+            createdAt: now,
+          );
+          final note = ChatMessage(
+            id: 'after-wait-note',
+            conversationId: 'history',
+            senderDeviceId: peer,
+            recipientDeviceId: peer,
+            body: 'Saved after wait',
+            outbound: true,
+            state: DeliveryState.delivered,
+            createdAt: now,
+          );
+          var waited = false;
+          alice.forgetHistoryAsksForTesting();
+          duringWait = () async {
+            if (revoke) await alice.revokeAccountDevice(peer);
+            waited = true;
+          };
+          await phone.sendAccountSyncBatchForTesting(me, [
+            {
+              'type': 'sent',
+              'chat': 'saved',
+              'id': 'before-wait',
+              'payload': 'file',
+              'attachment': {'descriptor': file.toJson()},
+            },
+            {
+              'type': 'history_page',
+              'chat': 'saved',
+              'messages': [jsonEncode(note.toJson())],
+              'more': false,
+            },
+            {
+              'type': 'reach',
+              'heard': {'history-sentinel': 123},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['history-sentinel'] == 123;
+          }, reason: 'control after history was not processed');
+          expect(waited, isTrue);
+          expect(alice.accountDevices!.deviceFor(peer) == null, revoke);
+          final rows = alice.messagesFor(me);
+          expect(rows.any((m) => m.id == 'before-wait'), isTrue);
+          expect(rows.any((m) => m.id == note.id), !revoke);
+        });
+      }
+
       for (final scenario in ['large direct', 'saved', 'route loss']) {
       test(
         'mixed bundle rechecks preference after an attachment wait $scenario',
