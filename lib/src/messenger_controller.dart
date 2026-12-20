@@ -1261,6 +1261,10 @@ class MessengerController extends ChangeNotifier {
     await service.end(reason: 'Call rejected.');
   }
 
+  // Weak keys belong to a single profile. Old indexes retain only the
+  // cache they started with when a controller is reset or reinitialized.
+  Expando<_DirectPreview> _directPreviews = Expando<_DirectPreview>();
+
   /// The contacts as listed: another device of a contact's account, and
   /// this account's other devices, are kept separately and not listed (see
   /// [ContactRecord.isHiddenDevice]).
@@ -5173,6 +5177,7 @@ class MessengerController extends ChangeNotifier {
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
     _pausedSavedIntents = null;
+    _directPreviews = Expando<_DirectPreview>();
     var initialized = false;
     try {
       final restored = await _vaultStore.load();
@@ -13121,6 +13126,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalResets++;
     _contactApprovalOwner = null;
     _pausedSavedIntents = null;
+    _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
     if (!_ready) _discardPendingNotificationActions = true;
     _ownAttachmentPreparations.clear();
@@ -13294,6 +13300,7 @@ class MessengerController extends ChangeNotifier {
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
     _pausedSavedIntents = null;
+    _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
     if (!_ready) _discardPendingNotificationActions = true;
     final algorithm = X25519();
@@ -45614,6 +45621,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
     _pausedSavedIntents = null;
+    _directPreviews = Expando<_DirectPreview>();
     _ownAttachmentPreparations.clear();
     _clearGroupAccountState();
     _clearOwnServing();

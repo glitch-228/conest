@@ -197,6 +197,115 @@ void _registerContactScaling() {
   );
 
   test(
+    'Decoded direct previews reuse only the exact restored conversation',
+    () async {
+      final wasEnabled = ActivityCounters.enabled;
+      ActivityCounters.enabled = true;
+      addTearDown(() => ActivityCounters.enabled = wasEnabled);
+      int scans() =>
+          ActivityCounters.instance.snapshot().rebuilds['directChatSummary'] ??
+          0;
+      final relay = _FakeRelayClient();
+      final vault = _MemoryVaultStore();
+      final now = DateTime.utc(2026, 1, 1);
+      var clock = now;
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+        nowProvider: () => clock,
+      );
+      await alice.sendMessage(
+        contact: alice.savedMessagesContact!,
+        body: 'original',
+      );
+      await alice.flushPendingChanges();
+      final me = alice.identity!.deviceId;
+      alice.dispose();
+      final messages = List.generate(
+        48,
+        (i) => ChatMessage(
+          id: 'note$i',
+          conversationId: 'chat',
+          senderDeviceId: 'peer',
+          recipientDeviceId: me,
+          body: 'note $i',
+          outbound: false,
+          state: DeliveryState.delivered,
+          createdAt: now.subtract(Duration(seconds: i % 2)),
+        ),
+      );
+      final source = ConversationRecord(
+        id: 'chat',
+        kind: ConversationKind.direct,
+        peerDeviceId: 'peer',
+        messages: messages,
+        mutedUntil: now.add(const Duration(seconds: 5)),
+        lastReadAt: now.subtract(const Duration(seconds: 3)),
+      );
+      final saved = vault._snapshot.copyWith(
+        conversations: [source, ...vault._snapshot.conversations],
+      );
+      final decoded = VaultSnapshot.fromJson(saved.toJson());
+      vault._snapshot = decoded;
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => clock,
+      );
+      addTearDown(controller.dispose);
+      await controller.pollNow();
+      final before = scans();
+      final first = ChatListIndex(controller);
+      final expected = controller.lastMessageFor('peer');
+      expect(first.summary('peer').last, same(expected));
+      expect(first.summary('peer').unread, 48);
+      expect(first.summary('peer').muted, isTrue);
+      clock = clock.add(const Duration(seconds: 10));
+      final next = ChatListIndex(controller);
+      expect(next.summary('peer').last, same(expected));
+      expect(next.summary('peer').muted, isFalse);
+      expect(next.summary('peer', query: 'note 3').match, isNotNull);
+      expect(scans() - before, 1);
+      final restored = decoded.conversations.first;
+      expect(
+        () => restored.messages[0] = messages.last,
+        throwsUnsupportedError,
+      );
+      expect(() => restored.messages.clear(), throwsUnsupportedError);
+      await controller.markConversationRead('peer');
+      expect(ChatListIndex(controller).summary('peer').unread, 0);
+      expect(first.summary('peer').unread, 48);
+      expect(scans() - before, 2);
+      final savedTarget = controller.savedMessagesContact!;
+      final previous = first.summary(me).last!;
+      await controller.editMessage(
+        contact: savedTarget,
+        messageId: previous.id,
+        body: 'edited',
+      );
+      expect(ChatListIndex(controller).summary(me).last?.body, 'edited');
+      await controller.deleteMessage(
+        contact: savedTarget,
+        messageId: previous.id,
+      );
+      expect(ChatListIndex(controller).summary(me).last, isNull);
+      await controller.sendMessage(contact: savedTarget, body: 'replacement');
+      expect(ChatListIndex(controller).summary(me).last?.body, 'replacement');
+      expect(first.summary(me).last?.body, 'original');
+      await controller.resetIdentity();
+      expect(ChatListIndex(controller).summary('peer').last, isNull);
+      vault._snapshot = decoded;
+      await controller.initialize();
+      final restoredAgain = scans();
+      expect(ChatListIndex(controller).summary('peer').last, same(expected));
+      expect(scans() - restoredAgain, 1);
+    },
+  );
+
+  test(
     'Transfer badge follows first sessions, messages, Saved and dismissal',
     () async {
       final vault = _MemoryVaultStore();
@@ -353,6 +462,7 @@ void _registerContactScaling() {
   const heartbeats = bool.fromEnvironment('CONTACT_HEARTBEATS');
   const profile = bool.fromEnvironment('CONTACT_SCALING');
   const detail = bool.fromEnvironment('CONTACT_DETAIL');
+  const restore = bool.fromEnvironment('CONTACT_RESTORE');
   void registerFrame(int n, {required bool garrison}) {
     final shell = garrison ? 'Garrison' : 'Courier';
     testWidgets('$shell first frame limits contact scans n=$n', (tester) async {
@@ -430,6 +540,9 @@ void _registerContactScaling() {
       int messageReads() => histories.fold(0, (sum, log) => sum + log.reads);
       int builds() =>
           ActivityCounters.instance.snapshot().rebuilds['chatList'] ?? 0;
+      int summaries() =>
+          ActivityCounters.instance.snapshot().rebuilds['directChatSummary'] ??
+          0;
       final wasEnabled = ActivityCounters.enabled;
       ActivityCounters.enabled = true;
       addTearDown(() => ActivityCounters.enabled = wasEnabled);
@@ -493,14 +606,19 @@ void _registerContactScaling() {
         conversations: conversations,
         reachabilityRecords: records,
       );
+      final persisted = profile && restore ? base.toJson() : null;
       for (
         var trial = 0;
         trial < (profile ? (heartbeats ? 4 : 12) : 1);
         trial++
       ) {
-        vault._snapshot = base;
         late MessengerController controller;
         final clock = Stopwatch()..start();
+        vault._snapshot = persisted == null
+            ? base
+            : VaultSnapshot.fromJson(persisted);
+        final decoding = clock.elapsedMicroseconds;
+        clock.reset();
         await tester.runAsync(() async {
           controller = await _createController(
             relayClient: relay,
@@ -520,6 +638,7 @@ void _registerContactScaling() {
         conversations.reads = records.reads = 0;
         resetHistoryReads();
         final before = builds();
+        final initialSummaries = summaries();
         clock.reset();
         await tester.pumpWidget(
           MaterialApp(
@@ -538,6 +657,7 @@ void _registerContactScaling() {
         final firstTouched = touched();
         final firstBuilds = builds() - before;
         final firstReads = messageReads();
+        final firstSummaries = summaries() - initialSummaries;
         clock.reset();
         // Join the automatic startup poll so its deferred work cannot
         // inflate the next trial's controller initialization.
@@ -570,15 +690,33 @@ void _registerContactScaling() {
           );
           resetHistoryReads();
           final prior = builds();
+          final priorSummaries = summaries();
           clock.reset();
           await tester.pump();
           final update = clock.elapsedMicroseconds;
           final changed = touched();
           final later = builds() - prior;
+          if (persisted != null) {
+            debugPrint(
+              'restored $shell $n $trial $decoding $init $frame $firstSummaries $update ${summaries() - priorSummaries}',
+            );
+          }
           debugPrint(
             'lists $shell $n $trial $init $frame $firstBuilds $firstTouched $firstReads $update $later $changed ${messageReads()}',
           );
           expect(find.text('Preview 0'), findsNothing);
+          if (persisted != null) {
+            for (var turn = 0; turn < 4; turn++) {
+              controller.setStatus(null);
+              final prior = summaries();
+              clock.reset();
+              await tester.pump();
+              final elapsed = clock.elapsedMicroseconds;
+              debugPrint(
+                'notify $shell $n $trial $turn $elapsed ${summaries() - prior}',
+              );
+            }
+          }
           if (!profile && garrison) {
             expect(firstTouched, lessThan(n ~/ 2));
             expect(changed, lessThan(n ~/ 2));

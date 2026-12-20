@@ -1,4 +1,5 @@
 import 'group_account_member.dart';
+import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
 import 'dart:math';
 
@@ -4120,6 +4121,12 @@ List<String> _dedupeIds(Iterable<String> ids) {
   return result;
 }
 
+// The decoder owns the backing list. A caller-supplied unmodifiable view
+// would not suffice, since its original list could still change.
+final class _DecodedDirectHistory extends UnmodifiableListView<ChatMessage> {
+  _DecodedDirectHistory(super.source);
+}
+
 class ConversationRecord {
   ConversationRecord({
     required this.id,
@@ -4139,6 +4146,9 @@ class ConversationRecord {
   final ConversationKind kind;
   final String peerDeviceId;
   final List<ChatMessage> messages;
+
+  bool get hasDecodedDirectHistory => messages is _DecodedDirectHistory;
+
   final DateTime? lastReadAt;
 
   /// Local-only composer text, encrypted with the vault and never advertised.
@@ -4217,6 +4227,7 @@ class ConversationRecord {
                       (left, right) => left.isAfter(right) ? left : right,
                     ))
         : DateTime.tryParse(lastReadAtValue);
+    final kind = ConversationKind.values.byName(json['kind'] as String);
     return ConversationRecord(
       draft: json['draft'] as String? ?? '',
       pinned: json['pinned'] == true,
@@ -4225,9 +4236,11 @@ class ConversationRecord {
       mutedUntil: DateTime.tryParse(json['mutedUntil'] as String? ?? ''),
       mentionsOnly: json['mentionsOnly'] == true,
       id: json['id'] as String,
-      kind: ConversationKind.values.byName(json['kind'] as String),
+      kind: kind,
       peerDeviceId: json['peerDeviceId'] as String,
-      messages: messages,
+      messages: kind == ConversationKind.direct && messages.isNotEmpty
+          ? _DecodedDirectHistory(messages)
+          : messages,
       lastReadAt: inferredLastReadAt,
     );
   }
