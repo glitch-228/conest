@@ -933,6 +933,7 @@ void registerMessengerControllerShard10() {
         )
       >
       linkedPair({
+        bool useRatchet = false,
         PlatformBridge? phoneBridge,
         VaultStore? aliceVault,
         Future<Directory> Function()? aliceAttachmentRoot,
@@ -948,6 +949,7 @@ void registerMessengerControllerShard10() {
           PlatformBridge? bridge,
         ]) async {
           final controller = await _createController(
+            ratchetEngine: useRatchet ? FakeRatchetEngine() : null,
             relayClient: relay,
             displayName: name,
             transportRegistryFactory: network.registry,
@@ -1656,6 +1658,209 @@ void registerMessengerControllerShard10() {
         );
       }
 
+      for (final saved in [true, false]) {
+        test(
+          'explicit deletion cancels only matching paused sent event, saved=$saved',
+          () async {
+            final (alice, bob, phone, _, _, _) = await linkedPair();
+            final device = phone.identity!.deviceId;
+            final local = alice.savedMessagesContact!;
+            final direct = alice.contacts.single;
+            final target = saved ? local : direct;
+            final other = saved ? direct : local;
+            const id = 'same-id';
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+            for (final chat in [target, other]) {
+              await alice.sendMessage(
+                contact: chat,
+                body: 'same text',
+                outgoingMessageId: id,
+              );
+            }
+            await alice.sendMessage(contact: target, body: 'survives');
+            expect(alice.queuedSyncForTesting('sent', device), 3);
+            await alice.deleteMessage(contact: target, messageId: id);
+            final events = alice.queuedSyncEventsForTesting('sent', device);
+            expect(events.where((e) => e['id'] == id).map((e) => e['chat']), [
+              saved ? bob.identity!.deviceId : 'saved',
+            ]);
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+            await alice.retryUnacknowledgedMessagesNow();
+            final removed = saved ? device : bob.identity!.deviceId;
+            final kept = saved ? bob.identity!.deviceId : device;
+            await _waitForIroh(() {
+              unawaited(phone.pollNow());
+              return phone.messagesFor(kept).any((m) => m.id == id) &&
+                  phone.messagesFor(removed).any((m) => m.body == 'survives');
+            });
+            expect(phone.messagesFor(removed).any((m) => m.id == id), isFalse);
+          },
+        );
+      }
+
+      test('explicit deletion keeps nonmatching queued originals', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair();
+        final target = alice.savedMessagesContact!;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        for (final body in ['older', 'replacement']) {
+          await alice.sendMessage(
+            contact: target,
+            body: body,
+            outgoingMessageId: 'reuse',
+          );
+        }
+        await alice.deleteMessage(contact: target, messageId: 'reuse');
+        final events = alice.queuedSyncEventsForTesting(
+          'sent',
+          phone.identity!.deviceId,
+        );
+        expect(events.map((e) => e['payload']), ['older']);
+      });
+
+      for (final change in ['keep', 'delete', 'new profile', 'saturated']) {
+        test(
+          'explicit deletion while sent encryption waits, $change',
+          () async {
+            final (alice, _, phone, _, _, _) = await linkedPair();
+            final device = phone.identity!.deviceId;
+            final target = alice.savedMessagesContact!;
+            final entered = Completer<void>();
+            final release = Completer<void>();
+            addTearDown(() {
+              if (!release.isCompleted) release.complete();
+            });
+            alice.sentTrackingLimitForTesting = 1;
+            alice.afterSentEncryptionForTesting = () async {
+              entered.complete();
+              await release.future;
+            };
+            const id = 'in-flight-note';
+            await alice.sendMessage(
+              contact: target,
+              body: 'pending',
+              outgoingMessageId: id,
+            );
+            await entered.future.timeout(const Duration(seconds: 5));
+            expect(alice.queuedSyncForTesting('sent', device), 0);
+            expect(alice.encryptingSentForTesting, 1);
+            alice.afterSentEncryptionForTesting = null;
+            if (change == 'new profile') {
+              await alice.resetIdentity();
+              await alice.createIdentity(displayName: 'Fresh profile');
+              expect(alice.encryptingSentForTesting, 0);
+              await alice.sendMessage(
+                contact: alice.savedMessagesContact!,
+                body: 'replacement',
+                outgoingMessageId: id,
+              );
+            } else if (change == 'delete' || change == 'saturated') {
+              if (change == 'saturated') {
+                await alice.sendMessage(contact: target, body: 'second');
+                await _waitForIroh(() {
+                  unawaited(phone.pollNow());
+                  return phone
+                      .messagesFor(device)
+                      .any((m) => m.body == 'second');
+                }, reason: 'untracked envelope missing');
+                expect(alice.encryptingSentForTesting, 1);
+              }
+              await alice.deleteMessage(contact: target, messageId: id);
+              expect(alice.encryptingSentForTesting, 0);
+            }
+            release.complete();
+            await _waitForIroh(() => alice.encryptingSentForTesting == 0);
+            if (change == 'delete' || change == 'saturated') {
+              await alice.sendMessage(contact: target, body: 'after release');
+              await _waitForIroh(() {
+                unawaited(phone.pollNow());
+                return phone
+                    .messagesFor(device)
+                    .any((m) => m.body == 'after release');
+              });
+            }
+            if (change == 'keep') {
+              await _waitForIroh(() {
+                unawaited(phone.pollNow());
+                return phone.messagesFor(device).any((m) => m.id == id);
+              });
+            }
+            await phone.pollNow();
+            expect(
+              phone.messagesFor(device).any((m) => m.id == id),
+              change == 'keep',
+            );
+            if (change == 'new profile') {
+              expect(
+                alice.messagesFor(alice.identity!.deviceId).single.body,
+                'replacement',
+              );
+            }
+          },
+        );
+      }
+
+      test('explicit deletion retires accepted sent replay only', () async {
+        final (alice, _, phone, _, _, _) = await linkedPair(useRatchet: true);
+        final target = alice.savedMessagesContact!;
+        final device = phone.identity!.deviceId;
+        await alice.sendMessage(contact: target, body: 'accepted');
+        final id = alice.messagesFor(target.deviceId).single.id;
+        await alice.sendMessage(contact: target, body: 'unrelated');
+        await _waitForIroh(
+          () => alice.recentSentForTesting(device).length == 2,
+          reason: 'recent cache missing',
+        );
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.messagesFor(device).length == 2;
+        }, reason: 'peer missing');
+        await alice.deleteMessage(contact: target, messageId: id);
+        expect(alice.recentSentForTesting(device), [
+          alice.messagesFor(target.deviceId).single.id,
+        ]);
+        expect(phone.messagesFor(device).any((m) => m.id == id), isTrue);
+      });
+
+      test('explicit deletion persists cancellation across restart', () async {
+        final vault = _MemoryVaultStore();
+        var stopped = false;
+        final (alice, _, phone, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+          aliceStopped: () => stopped,
+        );
+        final device = phone.identity!.deviceId;
+        final target = alice.savedMessagesContact!;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(contact: target, body: 'deleted');
+        final id = alice.messagesFor(target.deviceId).single.id;
+        await alice.sendMessage(contact: target, body: 'unrelated');
+        await alice.deleteMessage(contact: target, messageId: id);
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await alice.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+        final again = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: vault,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(() async {
+          again.dispose();
+          await again.flushPendingChanges();
+        });
+        expect(
+          again.queuedSyncEventsForTesting('sent', device).single['payload'],
+          'unrelated',
+        );
+        await again.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await again.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() => phone.messagesFor(device).isNotEmpty);
+        expect(phone.messagesFor(device).single.body, 'unrelated');
+      });
+
       test(
         'outbound opt-out holds persisted notes until an allowed retry',
         () async {
@@ -1788,6 +1993,67 @@ void registerMessengerControllerShard10() {
         });
         expect(phone.messagesFor(device).single.body, 'at handoff');
         expect(alice.queuedSyncForTesting('sent', device), 0);
+      });
+
+      test('explicit deletion cancels a held sent carrier frame', () async {
+        final (alice, _, phone, network, relay, advance) = await linkedPair();
+        final carrier = _FakeCarrierNetwork();
+        const address = 'npub-alice|wss://relay.one';
+        final device = phone.identity!.deviceId;
+        advance(const Duration(seconds: 10));
+        await carrier.join(alice, address);
+        await carrier.join(phone, 'npub-phone|wss://relay.two');
+        await _waitForIroh(
+          () =>
+              alice.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                  null &&
+              phone.ownDevices.single.carrierAddress(TransportKind.nostr) !=
+                  null,
+        );
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!,
+          phone.identity!.irohEndpointId!,
+        ));
+        relay.shouldFailStore = (_, _, _, to, _) => to == device;
+        final channel = _DelayedSyncChannel(carrier, address);
+        addTearDown(() {
+          if (!channel.release.isCompleted) channel.release.complete();
+        });
+        alice.carrierTransport(TransportKind.nostr)!.attach(channel);
+        await alice.sendMessage(
+          contact: alice.savedMessagesContact!,
+          body: 'waiting at carrier',
+        );
+        await _waitForIroh(
+          () =>
+              alice.queuedSyncForTesting('sent', device) == 1 &&
+              channel.waiting.isNotEmpty,
+        );
+        final entry = alice.pendingAckDeliveriesForTesting.singleWhere(
+          (e) =>
+              e.targetDeviceId == device &&
+              e.kind == PendingAckKind.accountSync &&
+              (e.payload?.plaintext.contains('"type":"sent"') ?? false),
+        );
+        final target = carrierSendId(device, entry.payload!.messageId);
+        await _waitForIroh(
+          () => channel.waiting.contains(target),
+          reason: 'note never reached carrier wait',
+        );
+        await alice.deleteMessage(
+          contact: alice.savedMessagesContact!,
+          messageId: alice.messagesFor(alice.identity!.deviceId).single.id,
+        );
+        channel.release.complete();
+        await _waitForIroh(
+          () =>
+              channel.cancelled.contains(target) ||
+              channel.sent.contains(target),
+        );
+        expect(channel.cancelled, contains(target));
+        expect(channel.sent, isNot(contains(target)));
+        expect(alice.queuedSyncForTesting('sent', device), 0);
+        expect(phone.messagesFor(device), isEmpty);
       });
 
       test(
