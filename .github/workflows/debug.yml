@@ -774,6 +774,7 @@ jobs:
       - name: Build Windows debug bundle
         shell: bash
         env:
+          CONEST_WAKE_DIAGNOSTICS: "1"
           CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
           CONEST_TELEGRAM_API_HASH: ${{ secrets.CONEST_TELEGRAM_API_HASH }}
         run: |
