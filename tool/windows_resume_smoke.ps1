@@ -122,19 +122,20 @@ function Report-Stages([IntPtr]$window) {
   if (-not (Owned $window)) { Report 'Stage evidence unavailable: window retired.'; return }
   $mask = [ResumeSmoke]::GetProp($window, 'ConestResumeStages').ToInt64()
   Report ('Native wake stage mask: 0x{0:x}' -f $mask)
-  try {
-    $file = $ack + '.stages'
-    if (-not [IO.File]::Exists($file) -or ([IO.FileInfo]::new($file)).Length -gt 256) {
-      Report 'Dart stage evidence unavailable.'
-      return
-    }
-    $value = [IO.File]::ReadAllText($file).Trim()
-    if ($value -notmatch '^generation=-?\d+ redraws=\d+ ticket=-?\d+ ticketLifecycle=(unknown|resumed|inactive|hidden|paused|detached) lifecycle=(unknown|resumed|inactive|hidden|paused|detached) requests=\d+ frames=\d+$') {
-      Report 'Dart stage evidence incomplete.'
-      return
-    }
-    Report ('Dart wake stages: ' + $value)
-  } catch { Report 'Dart stage evidence unavailable.' }
+  $file = $ack + '.stages'
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    try {
+      if ([IO.File]::Exists($file) -and ([IO.FileInfo]::new($file)).Length -le 256) {
+        $value = [IO.File]::ReadAllText($file).Trim()
+        if ($value -match '^generation=-?\d+ redraws=\d+ ticket=-?\d+ ticketLifecycle=(unknown|resumed|inactive|hidden|paused|detached) lifecycle=(unknown|resumed|inactive|hidden|paused|detached) requests=\d+ frames=\d+$') {
+          Report ('Dart wake stages: ' + $value)
+          return
+        }
+      }
+    } catch {}
+    if ($attempt -lt 2) { Start-Sleep -Milliseconds 100 }
+  }
+  Report 'Dart stage evidence unavailable or incomplete.'
 }
 
 $desktop = [ResumeSmoke]::OpenInputDesktop(0, $false, 0x0001)
@@ -200,7 +201,8 @@ try {
   if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
   $resumed = Wait-Ack { param($a) $a[0] -gt $baseline[0] -and $a[3] -gt $baseline[3] }
   Report-Stages $window
-  if ($null -eq $resumed -or -not (Responsive $window)) { throw 'Visible resume did not produce a frame.' }
+  if (-not (Owned $window) -or -not (Responsive $window)) { throw 'Visible wake window stopped responding.' }
+  if ($null -eq $resumed) { throw 'Responsive window, no redraw frame acknowledgment.' }
   if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
   if ($interactive) {
     if (-not [ResumeSmoke]::PostMessage($child, 0x100, [UIntPtr]120, [IntPtr]0x00430001)) { throw 'Key down failed.' }

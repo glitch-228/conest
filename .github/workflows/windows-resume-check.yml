@@ -36,7 +36,7 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
       - name: Deterministic tray and lifecycle controls
-        run: flutter test --no-pub test/desktop_tray_test.dart
+        run: flutter test --no-pub test/desktop_tray_test.dart test/wake_lifecycle_test.dart
       - name: Build isolated screen with the actual runner
         shell: pwsh
         env:
@@ -57,6 +57,22 @@ jobs:
           try {
             flutter pub get
             if ($LASTEXITCODE -ne 0) { throw 'Smoke dependency resolution failed' }
+            python tool/windows_wake_baseline.py $copy baseline
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline source preparation failed' }
+            $baselineLog = Join-Path $env:RUNNER_TEMP 'wake-lifecycle-baseline.log'
+            $previousPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            flutter test --no-pub --reporter expanded test/wake_lifecycle_test.dart *> $baselineLog
+            $baselineExit = $LASTEXITCODE
+            $ErrorActionPreference = $previousPreference
+            $baselineText = Get-Content -LiteralPath $baselineLog -Raw
+            if ($baselineExit -eq 0 -or $baselineText -notmatch 'Expected: <1>' -or
+                $baselineText -notmatch 'Actual: <0>') { throw 'Expected lifecycle baseline failure not established' }
+            Write-Host 'Baseline reproduced missing redraw before the first lifecycle event.'
+            python tool/windows_wake_baseline.py $copy restore
+            if ($LASTEXITCODE -ne 0) { throw 'Candidate source restore failed' }
+            flutter test --no-pub test/wake_lifecycle_test.dart
+            if ($LASTEXITCODE -ne 0) { throw 'Candidate lifecycle control failed' }
             flutter build windows --profile --target tool/windows_resume_screen.dart
             if ($LASTEXITCODE -ne 0) { throw 'Smoke build failed' }
           } finally { Pop-Location }
