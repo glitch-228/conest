@@ -75,8 +75,11 @@ class DesktopTray with WidgetsBindingObserver {
   }
 
   void _redrawIfVisible(AppLifecycleState? state) {
+    // Windows checks the parent and child before sending this ticket.
+    // The first lifecycle notification may not have reached Dart yet.
     if (!_pendingRedraw ||
-        (state != AppLifecycleState.resumed &&
+        (state != null &&
+            state != AppLifecycleState.resumed &&
             state != AppLifecycleState.inactive)) {
       return;
     }
