@@ -9,7 +9,7 @@
 #include <string>
 
 namespace {
-HANDLE OpenTrace() {
+HANDLE OpenWakeTraceFile() {
 #ifdef CONEST_WAKE_SMOKE_TARGET
   WCHAR root[MAX_PATH]{};
   const DWORD n = GetEnvironmentVariableW(L"CONEST_WAKE_SMOKE_ROOT", root, MAX_PATH);
@@ -170,7 +170,7 @@ void WakeTrace::Record(HANDLE file) const {
 DWORD WINAPI WakeTrace::Snapshot(void* context) {
   auto* trace = static_cast<WakeTrace*>(context);
   if (!trace->stopped_) {
-    HANDLE file = OpenTrace();
+    HANDLE file = OpenWakeTraceFile();
     if (file != INVALID_HANDLE_VALUE) {
       trace->Record(file);
       Sleep(5000);
