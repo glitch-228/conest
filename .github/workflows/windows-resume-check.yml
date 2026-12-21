@@ -1,0 +1,50 @@
+name: Temporary Windows resume check
+
+on:
+  push:
+    branches:
+      - maintainer/windows-resume-check-1221
+    paths:
+      - .github/workflows/windows-resume-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.repository == 'glitch-228/conest' && github.ref == 'refs/heads/maintainer/windows-resume-check-1221'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          Write-Host "Source $env:GITHUB_SHA"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Deterministic tray and lifecycle controls
+        run: flutter test --no-pub test/desktop_tray_test.dart
+      - name: Build isolated screen with the actual runner
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          if ($LASTEXITCODE -ne 0) { throw 'Windows setup failed' }
+          flutter build windows --profile --target tool/windows_resume_screen.dart
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke build failed' }
+          $dest = Join-Path $env:RUNNER_TEMP 'conest-resume-smoke'
+          if (Test-Path -LiteralPath $dest) { throw 'Scratch already exists' }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          Copy-Item -Path 'build/windows/x64/runner/Profile/*' -Destination $dest -Recurse
+          $exe = Join-Path $dest 'conest.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Runner missing' }
+          Write-Host ('Runner SHA256 ' + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant())
+          & ./tool/windows_resume_smoke.ps1 -Executable $exe

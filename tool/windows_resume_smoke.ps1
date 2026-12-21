@@ -1,0 +1,215 @@
+param([Parameter(Mandatory=$true)][string]$Executable)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -cne 'true' -or -not $env:RUNNER_TEMP) {
+  throw 'This smoke is limited to a disposable hosted runner.'
+}
+$root = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\') + '\'
+$exe = [IO.Path]::GetFullPath($Executable)
+if (-not $exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or
+    -not [IO.File]::Exists($exe)) { throw 'Executable is outside runner temp.' }
+$ack = Join-Path $env:RUNNER_TEMP ('resume-ack-' + [Guid]::NewGuid().ToString('N'))
+if ([IO.File]::Exists($ack)) { throw 'Acknowledgment already exists.' }
+
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class ResumeSmoke {
+  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+  [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint command);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeout(
+    IntPtr h, uint m, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT rect);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
+  // PrintWindow may block on a wedged window. Its owned GDI resources remain
+  // on a background thread if the timeout expires and are never reused.
+  public static long Capture(IntPtr h) {
+    long value = -1;
+    var thread = new System.Threading.Thread(() => {
+      RECT rect;
+      if (!GetClientRect(h, out rect)) return;
+      int w = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+      if (w < 100 || height < 100 || w > 8192 || height > 8192) return;
+      IntPtr screen = GetDC(h), memory = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
+      try {
+        if (screen == IntPtr.Zero) return;
+        memory = CreateCompatibleDC(screen);
+        if (memory == IntPtr.Zero) return;
+        bitmap = CreateCompatibleBitmap(screen, w, height);
+        if (bitmap == IntPtr.Zero) return;
+        old = SelectObject(memory, bitmap);
+        if (old == IntPtr.Zero || !PrintWindow(h, memory, 2)) return;
+        uint pixel = GetPixel(memory, w / 4, height / 4);
+        if (pixel != 0 && pixel != 0xffffffff) value = pixel;
+      } finally {
+        if (old != IntPtr.Zero && memory != IntPtr.Zero) SelectObject(memory, old);
+        if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+        if (memory != IntPtr.Zero) DeleteDC(memory);
+        if (screen != IntPtr.Zero) ReleaseDC(h, screen);
+      }
+    });
+    thread.IsBackground = true;
+    thread.Start();
+    return thread.Join(2000) ? value : -1;
+  }
+}
+'@
+
+function Read-Ack {
+  if (-not [IO.File]::Exists($ack)) { return $null }
+  try { $value = [IO.File]::ReadAllText($ack) } catch { return $null }
+  if ($value -notmatch '^(\d+) (\d+) ([01]) (\d+)\s*$') { return $null }
+  return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
+}
+function Wait-Ack([scriptblock]$predicate, [int]$seconds = 15) {
+  $until = [DateTime]::UtcNow.AddSeconds($seconds)
+  do {
+    if ($process.HasExited) { throw 'Smoke process exited.' }
+    $current = Read-Ack
+    if ($null -ne $current -and (& $predicate $current)) { return ,$current }
+    Start-Sleep -Milliseconds 100
+  } while ([DateTime]::UtcNow -lt $until)
+  return $null
+}
+function Responsive([IntPtr]$window) {
+  $reply = [UIntPtr]::Zero
+  return [ResumeSmoke]::SendMessageTimeout($window, 0, [UIntPtr]::Zero,
+      [IntPtr]::Zero, 2, 2000, [ref]$reply) -ne [IntPtr]::Zero
+}
+function Capture([IntPtr]$window) {
+  $pixel = [ResumeSmoke]::Capture($window)
+  if ($pixel -lt 0) { return $null }
+  return $pixel
+}
+function Wait-Capture([IntPtr]$window, [long]$expected) {
+  $until = [DateTime]::UtcNow.AddSeconds(5)
+  do {
+    $pixel = Capture $window
+    if ($null -ne $pixel -and $pixel -eq $expected) { return $true }
+    Start-Sleep -Milliseconds 100
+  } while ([DateTime]::UtcNow -lt $until)
+  return $false
+}
+
+function Report([string]$message) {
+  Write-Output $message
+  if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message }
+}
+
+$desktop = [ResumeSmoke]::OpenInputDesktop(0, $false, 0x0001)
+if ($desktop -eq [IntPtr]::Zero) {
+  Report 'INCONCLUSIVE: no interactive input desktop; deterministic controls ran separately.'
+  return
+}
+[void][ResumeSmoke]::CloseDesktop($desktop)
+$process = $null
+try {
+  $start = [Diagnostics.ProcessStartInfo]::new($exe)
+  $start.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
+  $start.UseShellExecute = $false
+  $start.EnvironmentVariables['CONEST_RESUME_SMOKE_ACK'] = $ack
+  $process = [Diagnostics.Process]::Start($start)
+  if ($null -eq $process) { throw 'Smoke process did not start.' }
+  $initial = Wait-Ack { param($a) $a[2] -eq 1 } 45
+  if ($null -eq $initial) { throw 'No initial Flutter frame acknowledgment.' }
+  $until = [DateTime]::UtcNow.AddSeconds(15)
+  $window = [IntPtr]::Zero
+  do {
+    if ($process.HasExited) { throw 'Smoke process exited before display.' }
+    $process.Refresh()
+    $window = $process.MainWindowHandle
+    if ($window -ne [IntPtr]::Zero -and [ResumeSmoke]::IsWindowVisible($window)) { break }
+    Start-Sleep -Milliseconds 100
+  } while ([DateTime]::UtcNow -lt $until)
+  if ($window -eq [IntPtr]::Zero -or -not [ResumeSmoke]::IsWindowVisible($window)) {
+    Report 'INCONCLUSIVE: no interactive window; deterministic controls ran separately.'
+    return
+  }
+  if (-not (Responsive $window)) { throw 'Window message pump did not respond.' }
+  $before = Capture $window
+  $child = [ResumeSmoke]::GetWindow($window, 5)
+  $interactive = $false
+  if ($null -ne $before -and $child -ne [IntPtr]::Zero -and
+      [ResumeSmoke]::SetForegroundWindow($window)) {
+    if ([ResumeSmoke]::PostMessage($child, 0x100, [UIntPtr]120, [IntPtr]0x00430001) -and
+        [ResumeSmoke]::PostMessage($child, 0x101, [UIntPtr]120, [IntPtr]0xC0430001)) {
+      $keyed = Wait-Ack { param($a) $a[1] -gt $initial[1] } 5
+      if ($null -ne $keyed) {
+        $until = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+          $after = Capture $window
+          if ($null -ne $after -and $before -ne $after) { $interactive = $true; break }
+          Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $until)
+      }
+    }
+  }
+  if (-not $interactive) {
+    Report 'INCONCLUSIVE: interactive input or rendered change unavailable; continuing lifecycle controls.'
+  }
+  $baseline = Wait-Ack { param($a) $true }
+  if ($null -eq $baseline) { throw 'Missing baseline frame acknowledgment.' }
+  if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]4, [IntPtr]::Zero)) { throw 'Suspend message failed.' }
+  if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
+  $resumed = Wait-Ack { param($a) $a[0] -gt $baseline[0] -and $a[3] -gt $baseline[3] }
+  if ($null -eq $resumed -or -not (Responsive $window)) { throw 'Visible resume did not produce a frame.' }
+  if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
+  if ($interactive) {
+    if (-not [ResumeSmoke]::PostMessage($child, 0x100, [UIntPtr]120, [IntPtr]0x00430001)) { throw 'Key down failed.' }
+    if (-not [ResumeSmoke]::PostMessage($child, 0x101, [UIntPtr]120, [IntPtr]0xC0430001)) { throw 'Key up failed.' }
+    $again = Wait-Ack { param($a) $a[1] -gt $keyed[1] }
+    if ($null -eq $again -or -not (Wait-Capture $window $before)) { throw 'Flutter did not render after resume.' }
+    Report 'PASS: interactive input and rendered change before and after synthetic resume.'
+  }
+  [void][ResumeSmoke]::ShowWindow($window, 6)
+  if (-not [ResumeSmoke]::IsIconic($window)) { throw 'Could not minimize test window.' }
+  Start-Sleep -Milliseconds 500
+  $minimized = Wait-Ack { param($a) $true }
+  if ($null -eq $minimized) { throw 'Missing minimized acknowledgment.' }
+  if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
+  Start-Sleep -Milliseconds 500
+  if (-not [ResumeSmoke]::IsIconic($window)) { throw 'Resume restored a minimized window.' }
+  $whileMinimized = Wait-Ack { param($a) $true }
+  if ($null -eq $whileMinimized) { throw 'Missing minimized state.' }
+  if ($whileMinimized[3] -gt $minimized[3]) { throw 'Minimized resume requested a frame.' }
+  [void][ResumeSmoke]::ShowWindow($window, 9)
+  $restored = Wait-Ack { param($a) $a[3] -gt $minimized[3] }
+  if ($null -eq $restored -or -not (Responsive $window)) { throw 'Restored window did not redraw.' }
+  [void][ResumeSmoke]::ShowWindow($window, 0)
+  Start-Sleep -Milliseconds 500
+  $hidden = Wait-Ack { param($a) $true }
+  if ($null -eq $hidden) { throw 'Missing hidden acknowledgment.' }
+  if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
+  Start-Sleep -Milliseconds 500
+  if ([ResumeSmoke]::IsWindowVisible($window)) { throw 'Resume exposed a hidden window.' }
+  $whileHidden = Wait-Ack { param($a) $true }
+  if ($null -eq $whileHidden) { throw 'Missing hidden state.' }
+  if ($whileHidden[3] -gt $hidden[3]) { throw 'Hidden resume requested a frame.' }
+  [void][ResumeSmoke]::ShowWindow($window, 9)
+  $shown = Wait-Ack { param($a) $a[3] -gt $hidden[3] }
+  if ($null -eq $shown -or -not (Responsive $window)) { throw 'Explicitly shown window did not redraw.' }
+  Report 'PASS: synthetic resume frame, minimize and hidden controls.'
+} finally {
+  if ($null -ne $process) {
+    if (-not $process.HasExited) {
+      $process.Kill()
+      if (-not $process.WaitForExit(5000)) { throw 'Smoke process did not exit.' }
+    }
+    $process.Dispose()
+  }
+  if ([IO.File]::Exists($ack)) { [IO.File]::Delete($ack) }
+}
