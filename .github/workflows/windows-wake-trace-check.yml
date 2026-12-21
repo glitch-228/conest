@@ -32,10 +32,13 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
       - name: Deterministic tray and lifecycle controls
-        run: flutter test --no-pub --dart-define=CONEST_BUILD_CHANNEL=debug test/desktop_tray_test.dart
+        run: flutter test --no-pub --dart-define=CONEST_BUILD_CHANNEL=debug test/desktop_tray_test.dart test/wake_lifecycle_test.dart
       - name: Trace verifier controls
         run: python tool/test_windows_wake_trace_verify.py
+      - name: Check temporary smoke-source preparation
+        run: python tool/test_prepare_windows_smoke.py
       - name: Build isolated screen with the actual runner
+        id: build
         shell: pwsh
         env:
           CONEST_WAKE_DIAGNOSTICS: '1'
@@ -43,14 +46,49 @@ jobs:
         run: |
           flutter config --enable-windows-desktop
           if ($LASTEXITCODE -ne 0) { throw 'Windows setup failed' }
-          flutter build windows --profile --target tool/windows_resume_screen.dart --dart-define=CONEST_BUILD_CHANNEL=debug
-          if ($LASTEXITCODE -ne 0) { throw 'Smoke build failed' }
+          $copy = Join-Path $env:RUNNER_TEMP 'conest-resume-source'
+          $archive = Join-Path $env:RUNNER_TEMP 'conest-resume-source.zip'
+          if ((Test-Path -LiteralPath $copy) -or (Test-Path -LiteralPath $archive)) { throw 'Source scratch already exists' }
+          git archive --format=zip "--output=$archive" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source export failed' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $copy
+          New-Item -ItemType File -Path (Join-Path $copy '.conest-smoke-copy') | Out-Null
+          python tool/prepare_windows_smoke.py $copy
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke preparation failed' }
+          Push-Location $copy
+          try {
+            flutter pub get
+            if ($LASTEXITCODE -ne 0) { throw 'Smoke dependency resolution failed' }
+            flutter build windows --profile --target tool/windows_resume_screen.dart --dart-define=CONEST_BUILD_CHANNEL=debug
+            if ($LASTEXITCODE -ne 0) { throw 'Smoke build failed' }
+          } finally { Pop-Location }
           $dest = Join-Path $env:RUNNER_TEMP 'conest-resume-smoke'
           if (Test-Path -LiteralPath $dest) { throw 'Scratch already exists' }
           New-Item -ItemType Directory -Path $dest | Out-Null
-          Copy-Item -Path 'build/windows/x64/runner/Profile/*' -Destination $dest -Recurse
+          Copy-Item -Path "$copy/build/windows/x64/runner/Profile/*" -Destination $dest -Recurse
           $exe = Join-Path $dest 'conest.exe'
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Runner missing' }
           Write-Host ('Runner SHA256 ' + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant())
+      - name: Synthetic resume smoke
+        id: resume
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'conest-resume-smoke/conest.exe'
           & ./tool/windows_resume_smoke.ps1 -Executable $exe
+      - name: Diagnostic trace smoke
+        id: trace
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'conest-resume-smoke/conest.exe'
           & ./tool/windows_wake_trace_smoke.ps1 -Executable $exe
+      - name: Enforce both smoke outcomes
+        if: always() && steps.build.outcome == 'success'
+        shell: pwsh
+        run: |
+          if ('${{ steps.resume.outcome }}' -cne 'success' -or '${{ steps.trace.outcome }}' -cne 'success') {
+            throw 'At least one smoke failed. See the independent step results.'
+          }
