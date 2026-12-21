@@ -24,6 +24,8 @@ jobs:
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
           Write-Host "Source $env:GITHUB_SHA"
+      - name: Compare original and guarded focus behavior
+        run: python tool/windows_focus/check.py
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.41.9'
