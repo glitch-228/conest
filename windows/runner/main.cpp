@@ -22,7 +22,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
   bool start_hidden = false;
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  bool trace = false;
+#endif
   for (const auto& argument : command_line_arguments) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+    if (argument == "--debug-wake-trace") trace = true;
+#endif
     if (argument == "--hidden") start_hidden = true;
   }
 
@@ -30,6 +36,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   window.SetStartHidden(start_hidden);
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  if (trace) window.AllowWakeTrace();
+#endif
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
   if (!window.Create(L"conest", origin, size)) {
@@ -39,6 +48,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+    WakeTrace::Step dispatch(window.trace(), WakeTrace::Phase::dispatch);
+    if (!msg.hwnd && msg.message == WakeTrace::kPing && window.trace()) {
+      window.WakePing();
+      continue;
+    }
+#endif
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }

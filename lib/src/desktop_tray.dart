@@ -42,6 +42,9 @@ class DesktopTray with WidgetsBindingObserver {
     final binding = WidgetsBinding.instance;
     binding.addObserver(this);
     int? early;
+    const diagnostic =
+        String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'debug';
+    var probed = false;
     _scheduleFrame = scheduleFrame ?? binding.platformDispatcher.scheduleFrame;
     _window.setMethodCallHandler((call) async {
       if (!identical(_windowLifetime, lifetime)) return;
@@ -50,6 +53,21 @@ class DesktopTray with WidgetsBindingObserver {
         _onNotificationClicked?.call(call.arguments as String);
       }
       final ticket = call.arguments;
+      if (diagnostic &&
+          call.method == 'wakeProbe' &&
+          ticket is int &&
+          ticket == _generation &&
+          !probed) {
+        probed = true;
+        unawaited(_invoke<void>('wakeDart', ticket));
+        // Observe an existing frame only. Never wake the renderer from a probe.
+        binding.addPostFrameCallback((_) {
+          if (identical(_windowLifetime, lifetime) && _generation == ticket) {
+            unawaited(_invoke<void>('wakeFrame', ticket));
+          }
+        });
+        return;
+      }
       if (call.method != 'redraw' || ticket is! int) return;
       if (_generation == null) {
         // A redraw can beat the subscription reply. Only the newest ticket
@@ -63,6 +81,11 @@ class DesktopTray with WidgetsBindingObserver {
     final generation = await _invoke<int>('listenForRedraw', true);
     if (!identical(_windowLifetime, lifetime)) return;
     _generation = generation;
+    if (diagnostic && generation != null) {
+      // The runner independently requires an explicit --debug-wake-trace.
+      await _invoke<void>('enableWakeTrace');
+      if (!identical(_windowLifetime, lifetime)) return;
+    }
     if (generation != null && early == generation) {
       _pendingRedraw = true;
       _redrawIfVisible(binding.lifecycleState);

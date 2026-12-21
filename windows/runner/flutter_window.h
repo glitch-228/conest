@@ -11,6 +11,9 @@
 #include <memory>
 #include <string>
 
+#ifdef CONEST_WAKE_DIAGNOSTICS
+#include "wake_trace.h"
+#endif
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -24,6 +27,12 @@ class FlutterWindow : public Win32Window {
   // until Dart shows it (it does when there is no tray).
   void SetStartHidden(bool hidden) { start_hidden_ = hidden; }
 
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  void AllowWakeTrace() { trace_requested_ = true; }
+  WakeTrace* trace() const { return trace_; }
+  void WakePing();
+
+#endif
  protected:
   // Win32Window:
   bool OnCreate() override;
@@ -32,6 +41,11 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  bool trace_requested_ = false;
+  WakeTrace* trace_ = nullptr;
+  int64_t trace_generation_ = 0;
+#endif
   // The project to run.
   flutter::DartProject project_;
 

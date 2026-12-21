@@ -40,3 +40,12 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+if("$ENV{CONEST_WAKE_DIAGNOSTICS}" STREQUAL "1")
+  target_sources(${BINARY_NAME} PRIVATE "wake_trace.cpp")
+  target_compile_definitions(${BINARY_NAME} PRIVATE CONEST_WAKE_DIAGNOSTICS=1)
+  target_link_libraries(${BINARY_NAME} PRIVATE powrprof.lib advapi32.lib ole32.lib)
+  if("$ENV{CONEST_WAKE_SMOKE_TARGET}" STREQUAL "1")
+    target_compile_definitions(${BINARY_NAME} PRIVATE CONEST_WAKE_SMOKE_TARGET=1)
+  endif()
+endif()

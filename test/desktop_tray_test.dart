@@ -82,6 +82,7 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     var generation = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'enableWakeTrace') return null;
       expect(call.method, 'listenForRedraw');
       return ++generation;
     });
@@ -132,6 +133,7 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     var ready = Completer<int>();
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'enableWakeTrace') return null;
       expect(call.method, 'listenForRedraw');
       if (call.arguments == true) return ready.future;
       return 2;
@@ -180,6 +182,7 @@ void main() {
     final starts = <Completer<bool>>[];
     final stops = <Completer<bool>>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'enableWakeTrace') return null;
       if (call.method == 'listenForRedraw') return 1;
       expect(call.method, 'setCloseToTray');
       final reply = Completer<bool>();
@@ -229,6 +232,55 @@ void main() {
     await click('notificationClicked');
     expect(quits, 1);
     expect(clicks, ['chat']);
+  });
+
+  testWidgets('wake diagnosis observes, but never requests, a frame', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.conest.conest/window');
+    const debug = String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'debug';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var generation = 0;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listenForRedraw') return ++generation;
+      calls.add(call.method);
+      if (call.method != 'enableWakeTrace') expect(call.arguments, generation);
+      return null;
+    });
+    Future<void> probe(int ticket) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('wakeProbe', ticket)),
+        null,
+      );
+    }
+
+    var requested = 0;
+    final tray = DesktopTray(window: channel);
+    addTearDown(tray.detachWindow);
+    await tray.attachWindow(scheduleFrame: () => requested++);
+    expect(calls, debug ? ['enableWakeTrace'] : isEmpty);
+    calls.clear();
+    await probe(99);
+    expect(calls, isEmpty);
+    await probe(1);
+    await probe(1);
+    expect(calls, debug ? ['wakeDart'] : isEmpty);
+    expect(requested, 0);
+    tester.binding.scheduleFrame();
+    await tester.pump();
+    expect(calls, debug ? ['wakeDart', 'wakeFrame'] : isEmpty);
+    expect(requested, 0);
+    tray.detachWindow();
+    await tray.attachWindow(scheduleFrame: () => requested++);
+    calls.clear();
+    await probe(3);
+    tray.detachWindow();
+    tester.binding.scheduleFrame();
+    await tester.pump();
+    expect(calls, debug ? ['wakeDart'] : isEmpty);
+    expect(requested, 0);
   });
 
   final skip = Platform.isLinux ? null : 'D-Bus tray: Linux only';

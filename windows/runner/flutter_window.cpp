@@ -75,6 +75,22 @@ bool FlutterWindow::OnCreate() {
           }
           redraw_listener_ = enabled && *enabled;
           result->Success(flutter::EncodableValue(++redraw_generation_));
+#ifdef CONEST_WAKE_DIAGNOSTICS
+        } else if (method == "enableWakeTrace") {
+          if (trace_requested_ && redraw_listener_ && !trace_) {
+            trace_ = WakeTrace::Start();
+          }
+          result->Success();
+        } else if (method == "wakeDart" || method == "wakeFrame") {
+          const auto* ticket = std::get_if<int64_t>(call.arguments());
+          const auto* small = std::get_if<int32_t>(call.arguments());
+          if (trace_ && redraw_listener_ && trace_generation_ == redraw_generation_ &&
+              ((ticket && *ticket == trace_generation_) ||
+               (small && *small == trace_generation_))) {
+            trace_->Dart(method == "wakeFrame");
+          }
+          result->Success();
+#endif
         } else if (method == "setCloseToTray") {
           bool enabled = false;
           std::wstring tooltip = L"Conest";
@@ -123,6 +139,9 @@ bool FlutterWindow::OnCreate() {
             tray_icon_.uFlags = NIF_INFO;
             tray_icon_.szInfo[0] = L'\0';
             tray_icon_.szInfoTitle[0] = L'\0';
+#ifdef CONEST_WAKE_DIAGNOSTICS
+            WakeTrace::Step tray(trace_, WakeTrace::Phase::tray);
+#endif
             Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
             notified_chat_.clear();
           }
@@ -148,7 +167,25 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+#ifdef CONEST_WAKE_DIAGNOSTICS
+void FlutterWindow::WakePing() {
+  HWND window = GetHandle();
+  if (!trace_ || !window) return;
+  const auto visible = !IsWindowVisible(window) ? WakeTrace::Visibility::hidden
+      : IsIconic(window) ? WakeTrace::Visibility::minimized
+                         : WakeTrace::Visibility::visible;
+  if (trace_->Pump(visible) && redraw_listener_ && window_channel_) {
+    trace_generation_ = redraw_generation_;
+    window_channel_->InvokeMethod(
+        "wakeProbe", std::make_unique<flutter::EncodableValue>(trace_generation_));
+  }
+}
+
+#endif
 void FlutterWindow::SetTray(bool enabled, const std::wstring& tooltip) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  WakeTrace::Step tray(trace_, WakeTrace::Phase::tray);
+#endif
   CancelTrayRetry();
   tray_wanted_ = enabled;
   notified_chat_.clear();
@@ -172,6 +209,9 @@ void FlutterWindow::CancelTrayRetry() {
 }
 
 void FlutterWindow::InstallTrayIcon(bool restoring) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  WakeTrace::Step tray(trace_, WakeTrace::Phase::tray);
+#endif
   // Notify mutates uFlags and the balloon text. Never replay a notification
   // when Explorer recreates the taskbar.
   tray_icon_ = {};
@@ -195,6 +235,9 @@ void FlutterWindow::InstallTrayIcon(bool restoring) {
 
 bool FlutterWindow::Notify(const std::string& chat, const std::wstring& title,
                            const std::wstring& body, bool silent) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  WakeTrace::Step tray(trace_, WakeTrace::Phase::tray);
+#endif
   if (!tray_added_) return false;
   tray_icon_.uFlags = NIF_INFO;
   // Quiet hours: shown without the notification sound.
@@ -245,6 +288,9 @@ void FlutterWindow::RedrawIfVisible() {
 }
 
 void FlutterWindow::ShowFromTray() {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  WakeTrace::Step show_step(trace_, WakeTrace::Phase::show);
+#endif
   HWND window = GetHandle();
   ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(window);
@@ -252,6 +298,9 @@ void FlutterWindow::ShowFromTray() {
 }
 
 void FlutterWindow::ShowTrayMenu() {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  WakeTrace::Step menu_step(trace_, WakeTrace::Phase::menu);
+#endif
   HMENU menu = CreatePopupMenu();
   if (menu == nullptr) return;
   AppendMenuW(menu, MF_STRING, kTrayShow, tray_show_label_.c_str());
@@ -276,6 +325,9 @@ void FlutterWindow::ShowTrayMenu() {
 }
 
 void FlutterWindow::OnDestroy() {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  if (trace_) trace_->Stop();
+#endif
   redraw_listener_ = redraw_pending_ = redraw_posted_ = false;
   taskbar_created_ = 0;
   SetTray(false, L"");
@@ -293,6 +345,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+    WakeTrace::Step plugins(trace_, WakeTrace::Phase::plugins);
+#endif
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
                                                       lparam);
@@ -324,6 +379,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_POWERBROADCAST:
       if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+#ifdef CONEST_WAKE_DIAGNOSTICS
+#ifdef CONEST_WAKE_SMOKE_TARGET
+        if (trace_) {
+          trace_->SyntheticResume();
+          if (lparam == 0xC057) Sleep(8000);
+        }
+#endif
+#endif
         RequestRedraw();
         return TRUE;
       }
@@ -380,5 +443,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
   }
 
+#ifdef CONEST_WAKE_DIAGNOSTICS
+  if (trace_ && (message == WM_SIZE || message == WM_ACTIVATE)) {
+    WakeTrace::Step step(trace_, message == WM_SIZE ? WakeTrace::Phase::resize
+                                                  : WakeTrace::Phase::focus);
+    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  }
+#endif
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
 }
