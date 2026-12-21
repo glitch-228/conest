@@ -7440,10 +7440,11 @@ void registerMessengerControllerShard10() {
             findsOneWidget,
           );
           if (change == 'panel') await panel(phone);
-          if (change == 'speed')
+          if (change == 'speed') {
             await tester.runAsync(
               () => alice.setOwnDeviceSyncSpeed(SyncSpeed.paused),
             );
+          }
           if (change == 'reload') await tester.runAsync(alice.initialize);
           if (change == 'inactive') {
             tester.binding.handleAppLifecycleStateChanged(
@@ -7491,6 +7492,80 @@ void registerMessengerControllerShard10() {
           expect(other, isFalse);
         });
       }
+
+      testWidgets(
+        'a selected Fast asks again and retains its grant on cancel',
+        (tester) async {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          var stopped = false;
+          final (alice, _, phone, _, _, advance) = (await tester.runAsync(
+            () async => linkedPair(
+              aliceVault: _MemoryVaultStore(),
+              aliceStopped: () => stopped,
+            ),
+          ))!;
+          await tester.runAsync(
+            () =>
+                alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true),
+          );
+          Future<void> panel(MessengerController c) => tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  child: DevicesPanel(controller: c, canaryFeatures: true),
+                ),
+              ),
+            ),
+          );
+          final confirm = find.byKey(const ValueKey('sync-fast-confirm'));
+          Future<void> prompt() async {
+            expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.fast);
+            await tester.tap(find.text('Fast'));
+            await tester.pumpAndSettle();
+            expect(confirm, findsOneWidget);
+          }
+
+          await panel(alice);
+          advance(const Duration(hours: 5, minutes: 59));
+          await prompt();
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+          advance(const Duration(minutes: 1));
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          await prompt();
+          await panel(phone);
+          await tester.tap(confirm);
+          await tester.pumpAndSettle();
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          expect(phone.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          await panel(alice);
+          await prompt();
+          await tester.runAsync(() async {
+            alice.onConnectivityChanged(interfaceLabel: 'mobile');
+            alice.onConnectivityChanged(interfaceLabel: 'wifi');
+          });
+          await tester.tap(confirm);
+          await tester.pumpAndSettle();
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          await prompt();
+          expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+          await tester.tap(confirm);
+          await tester.pumpAndSettle();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump();
+          expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.fast);
+          expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.fast);
+          await tester.pumpWidget(const SizedBox.shrink());
+          stopped = true;
+          alice.dispose();
+          await tester.runAsync(alice.flushPendingChanges);
+        },
+      );
 
       test('fast confirmation does not survive restart', () async {
         final folder = await Directory.systemTemp.createTemp(

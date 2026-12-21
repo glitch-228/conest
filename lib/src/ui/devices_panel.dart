@@ -247,8 +247,14 @@ class DevicesPanel extends StatelessWidget {
               ),
             ],
             selected: {me?.connectivity.syncSpeed ?? SyncSpeed.steady},
-            onSelectionChanged: (picked) =>
-                _setSyncSpeed(context, picked.single, selection!),
+            // Fast remains selected after its temporary consent expires.
+            // A second tap asks again without changing the saved choice.
+            emptySelectionAllowed: me?.connectivity.syncSpeed == SyncSpeed.fast,
+            onSelectionChanged: (picked) => _setSyncSpeed(
+              context,
+              picked.isEmpty ? SyncSpeed.fast : picked.single,
+              selection!,
+            ),
           ),
           if (canaryFeatures)
             TextButton.icon(
