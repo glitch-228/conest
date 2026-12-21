@@ -48,6 +48,10 @@ class FlutterWindow : public Win32Window {
   bool redraw_pending_ = false;
   bool redraw_posted_ = false;
   uintptr_t redraw_ticket_ = 0;
+#ifdef CONEST_RESUME_STAGES
+  uintptr_t smoke_stages_ = 0;
+  void MarkSmokeStage(uintptr_t stage);
+#endif
   void RequestRedraw();
   void RedrawIfVisible();
 

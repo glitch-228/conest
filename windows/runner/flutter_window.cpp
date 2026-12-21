@@ -9,6 +9,9 @@
 
 namespace {
 
+#ifdef CONEST_RESUME_STAGES
+constexpr wchar_t kSmokeProperty[] = L"ConestResumeStages";
+#endif
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kRedrawMessage = WM_APP + 2;
 constexpr UINT kTrayShow = 1;
@@ -74,6 +77,10 @@ bool FlutterWindow::OnCreate() {
             redraw_pending_ = redraw_posted_ = false;
           }
           redraw_listener_ = enabled && *enabled;
+#ifdef CONEST_RESUME_STAGES
+          smoke_stages_ &= ~uintptr_t{1};
+          MarkSmokeStage(redraw_listener_ ? 1 : 0);
+#endif
           result->Success(flutter::EncodableValue(++redraw_generation_));
         } else if (method == "setCloseToTray") {
           bool enabled = false;
@@ -208,6 +215,17 @@ bool FlutterWindow::Notify(const std::string& chat, const std::wstring& title,
   return Shell_NotifyIconW(NIM_MODIFY, &tray_icon_) == TRUE;
 }
 
+#ifdef CONEST_RESUME_STAGES
+// Test-only observation. No message dispatch or filesystem work is needed
+// to read these flags from the specific HWND in the isolated CI process.
+void FlutterWindow::MarkSmokeStage(uintptr_t stage) {
+  smoke_stages_ |= stage;
+  if (GetHandle()) {
+    SetPropW(GetHandle(), kSmokeProperty, reinterpret_cast<HANDLE>(smoke_stages_));
+  }
+}
+#endif
+
 // Only queue work from power/visibility messages. Flutter handles WM_SIZE
 // synchronously and may still be waiting for its raster thread here.
 void FlutterWindow::RequestRedraw() {
@@ -228,16 +246,29 @@ void FlutterWindow::RedrawIfVisible() {
   }
   HWND child = flutter_controller_->view()->GetNativeWindow();
   RECT area{};
+#ifdef CONEST_RESUME_STAGES
+  MarkSmokeStage(0x080);  // Parent visible and not minimized.
+  if (IsWindowVisible(child)) MarkSmokeStage(0x100);
+#endif
   if (!IsWindowVisible(child) || !GetClientRect(child, &area) ||
       area.right <= area.left || area.bottom <= area.top) {
     return;
   }
+#ifdef CONEST_RESUME_STAGES
+  MarkSmokeStage(0x200);  // Visible child with positive dimensions.
+#endif
   redraw_pending_ = false;
   if (redraw_listener_ && window_channel_) {
+#ifdef CONEST_RESUME_STAGES
+    MarkSmokeStage(0x400);
+#endif
     // Flutter 3.41 skips ForceRedraw (including child WM_PAINT) during
     // incomplete resize. Let the active Dart window request one frame.
     window_channel_->InvokeMethod(
         "redraw", std::make_unique<flutter::EncodableValue>(redraw_generation_));
+#ifdef CONEST_RESUME_STAGES
+    MarkSmokeStage(0x800);
+#endif
   } else {
     // Setup screens and the first frame have no Dart listener yet.
     InvalidateRect(child, nullptr, FALSE);
@@ -291,6 +322,21 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+#ifdef CONEST_RESUME_STAGES
+  if (message == WM_POWERBROADCAST) {
+    if (wparam == PBT_APMSUSPEND) {
+      MarkSmokeStage(0x002);
+    } else if (wparam == PBT_APMRESUMEAUTOMATIC ||
+               wparam == PBT_APMRESUMESUSPEND) {
+      smoke_stages_ &= 3;  // Keep the subscription and suspend markers.
+      MarkSmokeStage(0x004);
+    }
+  } else if (message == kRedrawMessage) {
+    MarkSmokeStage(0x020);
+  } else if (message == WM_DESTROY) {
+    RemovePropW(hwnd, kSmokeProperty);
+  }
+#endif
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -324,7 +370,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_POWERBROADCAST:
       if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+#ifdef CONEST_RESUME_STAGES
+        MarkSmokeStage(0x008);
+#endif
         RequestRedraw();
+#ifdef CONEST_RESUME_STAGES
+        if (redraw_posted_) MarkSmokeStage(0x010);
+#endif
         return TRUE;
       }
       break;
@@ -345,6 +397,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case kRedrawMessage:
       if (redraw_posted_ && wparam == redraw_ticket_ && hwnd == GetHandle()) {
+#ifdef CONEST_RESUME_STAGES
+        MarkSmokeStage(0x040);
+#endif
         RedrawIfVisible();
       }
       return 0;
