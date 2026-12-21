@@ -129,7 +129,7 @@ function Report-Stages([IntPtr]$window) {
       return
     }
     $value = [IO.File]::ReadAllText($file).Trim()
-    if ($value -notmatch '^generation=-?\d+ redraws=\d+ ticket=-?\d+ lifecycle=(unknown|resumed|inactive|hidden|paused|detached) requests=\d+ frames=\d+$') {
+    if ($value -notmatch '^generation=-?\d+ redraws=\d+ ticket=-?\d+ ticketLifecycle=(unknown|resumed|inactive|hidden|paused|detached) lifecycle=(unknown|resumed|inactive|hidden|paused|detached) requests=\d+ frames=\d+$') {
       Report 'Dart stage evidence incomplete.'
       return
     }

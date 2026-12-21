@@ -40,6 +40,7 @@ class _SmokeState extends State<_Smoke> {
   var _lastFrameValue = '';
   var _generation = -1;
   var _lastTicket = -1;
+  var _ticketLifecycle = 'unknown';
   var _redraws = 0;
   var _stageWriting = false;
   var _stagePending = false;
@@ -56,6 +57,7 @@ class _SmokeState extends State<_Smoke> {
       onRedraw: (value) {
         _redraws++;
         _lastTicket = value;
+        _ticketLifecycle = WidgetsBinding.instance.lifecycleState?.name ?? 'unknown';
         _publishStages();
       },
     );
@@ -99,7 +101,8 @@ class _SmokeState extends State<_Smoke> {
     _stageWriting = true;
     final lifecycle = WidgetsBinding.instance.lifecycleState?.name ?? 'unknown';
     final value = 'generation=$_generation redraws=$_redraws ticket=$_lastTicket '
-        'lifecycle=$lifecycle requests=$_requested frames=$_frame\n';
+        'ticketLifecycle=$_ticketLifecycle lifecycle=$lifecycle '
+        'requests=$_requested frames=$_frame\n';
     unawaited(File('${widget.path}.stages').writeAsString(value, flush: true)
         .whenComplete(() {
       _stageWriting = false;
