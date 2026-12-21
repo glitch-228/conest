@@ -7,6 +7,7 @@
 #include <flutter/method_channel.h>
 #include <shellapi.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -41,6 +42,22 @@ class FlutterWindow : public Win32Window {
   // and quit; "quitRequested" goes to Dart from the tray menu.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
+  // A queued redraw belongs to this HWND and the current Dart listener.
+  int64_t redraw_generation_ = 0;
+  bool redraw_listener_ = false;
+  bool redraw_pending_ = false;
+  bool redraw_posted_ = false;
+  uintptr_t redraw_ticket_ = 0;
+  void RequestRedraw();
+  void RedrawIfVisible();
+
+  UINT taskbar_created_ = 0;
+  UINT_PTR tray_retry_ = 0;
+  UINT_PTR tray_turn_ = WM_APP + 3;
+  std::wstring tray_tooltip_;
+  bool tray_wanted_ = false;
+  void CancelTrayRetry();
+  void InstallTrayIcon(bool restoring);
   bool close_to_tray_ = false;
   bool start_hidden_ = false;
   bool tray_added_ = false;

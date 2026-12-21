@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:conest/src/desktop_notifications.dart';
 import 'package:conest/src/desktop_tray.dart';
 import 'package:conest/src/storage.dart';
 import 'package:dbus/dbus.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// A tray host's watcher: notes what registers with it.
@@ -73,6 +75,162 @@ Future<(Process, String)?> _privateBus() async {
 const _labels = (tooltip: 'Conest', show: 'Show Conest', quit: 'Quit');
 
 void main() {
+  testWidgets('a visible wake asks for a real frame even without a tray', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.conest.conest/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var generation = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'listenForRedraw');
+      return ++generation;
+    });
+    Future<void> redraw(int ticket) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('redraw', ticket)),
+        null,
+      );
+    }
+
+    var frames = 0;
+    final tray = DesktopTray(window: channel);
+    await tray.attachWindow(scheduleFrame: () => frames++);
+    addTearDown(tray.detachWindow);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await redraw(1);
+    expect(frames, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await redraw(1);
+    expect(frames, 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await redraw(1);
+    expect(frames, 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    expect(frames, 3);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(frames, 3);
+    tray.detachWindow();
+    await redraw(1);
+    expect(frames, 3);
+    await tray.attachWindow(scheduleFrame: () => frames++);
+    await redraw(1);
+    expect(frames, 3);
+    await redraw(3);
+    expect(frames, 4);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await redraw(3);
+    tray.detachWindow();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(frames, 4);
+  });
+
+  testWidgets('wake while subscribing survives only its own generation', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.conest.conest/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var ready = Completer<int>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'listenForRedraw');
+      if (call.arguments == true) return ready.future;
+      return 2;
+    });
+    Future<void> redraw(int ticket) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('redraw', ticket)),
+        null,
+      );
+    }
+
+    var frames = 0;
+    final tray = DesktopTray(window: channel);
+    addTearDown(tray.detachWindow);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final first = tray.attachWindow(scheduleFrame: () => frames++);
+    await redraw(1);
+    await redraw(1);
+    expect(frames, 0);
+    ready.complete(1);
+    await first;
+    expect(frames, 1);
+    tray.detachWindow();
+    ready = Completer<int>();
+    final second = tray.attachWindow(scheduleFrame: () => frames++);
+    await redraw(1);
+    ready.complete(3);
+    await second;
+    expect(frames, 1);
+    tray.detachWindow();
+    ready = Completer<int>();
+    final cancelled = tray.attachWindow(scheduleFrame: () => frames++);
+    await redraw(5);
+    tray.detachWindow();
+    ready.complete(5);
+    await cancelled;
+    expect(frames, 1);
+  });
+
+  testWidgets('a retired tray start cannot revive a stopped window', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.conest.conest/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final starts = <Completer<bool>>[];
+    final stops = <Completer<bool>>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listenForRedraw') return 1;
+      expect(call.method, 'setCloseToTray');
+      final reply = Completer<bool>();
+      (call.arguments['enabled'] == true ? starts : stops).add(reply);
+      return reply.future;
+    });
+    var quits = 0;
+    final clicks = <String>[];
+    final tray = DesktopTray(window: channel);
+    await tray.attachWindow(scheduleFrame: () {});
+    addTearDown(tray.detachWindow);
+    Future<bool> start() => tray.start(
+      _labels,
+      onQuit: () => quits++,
+      onNotificationClicked: clicks.add,
+    );
+    Future<void> click(String method) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall(method, 'chat')),
+        null,
+      );
+    }
+
+    final first = start();
+    final stop = tray.stop();
+    final second = start();
+    starts.last.complete(true);
+    expect(await second, isTrue);
+    stops.single.complete(true);
+    await stop;
+    starts.first.complete(true);
+    expect(await first, isFalse);
+    expect(tray.active, isTrue);
+    await click('quitRequested');
+    await click('notificationClicked');
+    expect(quits, 1);
+    expect(clicks, ['chat']);
+    final retiring = start();
+    tray.detachWindow();
+    stops.last.complete(true);
+    starts.last.complete(true);
+    expect(await retiring, isFalse);
+    expect(stops.length, 2);
+    expect(tray.active, isFalse);
+    await click('quitRequested');
+    await click('notificationClicked');
+    expect(quits, 1);
+    expect(clicks, ['chat']);
+  });
+
   final skip = Platform.isLinux ? null : 'D-Bus tray: Linux only';
 
   test(

@@ -1231,6 +1231,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
     _controllerLocale = widget.controller.localeCode;
     widget.controller.addListener(_handleControllerChanged);
     _pushToTalkKeys = PushToTalkKeyHandler(widget.controller)..attach();
+    if (Platform.isWindows) unawaited(_tray.attachWindow());
     _startedHidden = widget.startHidden && _desktopTraySupported;
     widget.controller.setAppForegroundState(!_startedHidden);
     widget.updateService.addListener(_handleUpdateServiceChanged);
@@ -1334,7 +1335,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
                 widget.controller.platformBridge.notificationClicked,
           )
           .then((inTray) {
-            if (!inTray) _showIfStartedHidden();
+            if (mounted && !inTray) _showIfStartedHidden();
           }),
     );
   }
@@ -1449,6 +1450,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
     widget.updateService.removeListener(_handleUpdateServiceChanged);
     unawaited(_showRequests?.cancel());
     unawaited(_notificationOpens?.cancel());
+    if (Platform.isWindows) _tray.detachWindow();
     unawaited(_tray.stop());
     _exitListener.dispose();
     CrashCatcher.instance
