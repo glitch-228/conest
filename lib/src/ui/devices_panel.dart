@@ -10,6 +10,7 @@ import '../transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'link_archive_screen.dart';
 import 'linked_history_controls.dart';
 import 'own_sync_status.dart';
+import 'route_visibility.dart';
 
 /// Settings → Devices: this account's devices, linking a new one, and
 /// revoking a lost one.
@@ -78,9 +79,19 @@ class DevicesPanel extends StatelessWidget {
     }
   }
 
-  Future<void> _setSyncSpeed(BuildContext context, SyncSpeed speed) async {
+  Future<void> _setSyncSpeed(
+    BuildContext context,
+    SyncSpeed speed,
+    SyncSpeedSelection selection,
+  ) async {
+    bool active() => context.mounted &&
+        identical((context.widget as DevicesPanel).controller, controller) &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        allContainingRoutesCurrent(context);
+    if (!active() || !selection.sameChoice) return;
     var confirmed = false;
     if (speed == SyncSpeed.fast) {
+      final prompt = controller.syncSpeedSelection;
       final l10n = l10nOf(context);
       final answer = await showDialog<bool>(
         context: context,
@@ -100,13 +111,13 @@ class DevicesPanel extends StatelessWidget {
           ],
         ),
       );
-      if (answer != true) return;
+      if (answer != true || !active() || !prompt.current) return;
       confirmed = true;
     }
     try {
       await controller.setOwnDeviceSyncSpeed(speed, confirmFast: confirmed);
     } catch (error) {
-      controller.setStatus('$error');
+      if (active() && selection.sameOwner) controller.setStatus('$error');
     }
   }
 
@@ -115,6 +126,7 @@ class DevicesPanel extends StatelessWidget {
     final theme = Theme.of(context);
     final me = controller.identity;
     final devices = controller.accountDevices?.devices ?? const [];
+    final selection = devices.length > 1 ? controller.syncSpeedSelection : null;
     final unconfirmed = <String, DateTime>{
       for (final device in controller.unconfirmedOwnDevices)
         device.deviceId: device.inTouchAt ?? device.trustedAt,
@@ -236,7 +248,7 @@ class DevicesPanel extends StatelessWidget {
             ],
             selected: {me?.connectivity.syncSpeed ?? SyncSpeed.steady},
             onSelectionChanged: (picked) =>
-                _setSyncSpeed(context, picked.single),
+                _setSyncSpeed(context, picked.single, selection!),
           ),
           if (canaryFeatures)
             TextButton.icon(

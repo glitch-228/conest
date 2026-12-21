@@ -971,6 +971,7 @@ void registerMessengerControllerShard10() {
       >
       linkedPair({
         bool useRatchet = false,
+        bool confirmBeforeLink = false,
         bool oldSaved = false,
         PlatformBridge? phoneBridge,
         PlatformBridge? aliceBridge,
@@ -1029,6 +1030,10 @@ void registerMessengerControllerShard10() {
           await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
             ownDeviceSync: OwnDeviceSyncPrefs.legacy.withWindowDays(7)
                 .withCategory(SyncCategory.saved, SyncAmount.recent)));
+        }
+        if (confirmBeforeLink) {
+          await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          expect(phone.ownDeviceSyncPolicy.fastConfirmed, isTrue);
         }
         final qr = await phone.startLinkAsNewDevice();
         await alice.startLinkFromQrCode(qr);
@@ -7322,6 +7327,171 @@ void registerMessengerControllerShard10() {
         alice.onOwnSyncRetrySendForTesting = null;
       });
 
+      test(
+        'Fast consent belongs to the account before an actual linked grant',
+        () async {
+          final (_, _, phone, _, _, _) = await linkedPair(
+            confirmBeforeLink: true,
+          );
+          expect(phone.identity!.connectivity.syncSpeed, SyncSpeed.fast);
+          expect(phone.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          expect(phone.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+        },
+      );
+
+      test('Fast consent survives only a same-owner restore', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, _, _, _, _) = await linkedPair(aliceVault: vault);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        await alice.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+        await alice.initialize();
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+        final secondVault = _MemoryVaultStore();
+        final second = await _createController(
+          displayName: 'Second',
+          relayClient: _FakeRelayClient(),
+          vaultStore: secondVault,
+        );
+        final other = second.identity!.deviceId;
+        await second.setOwnDeviceSyncSpeed(SyncSpeed.fast);
+        second.dispose();
+        await second.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(
+          secondVault._snapshot.toJson(),
+        );
+        await alice.initialize();
+        expect(alice.identity!.deviceId, other);
+        expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.fast);
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+      });
+
+      test(
+        'Fast consent cannot outlive a metered event inside a clock read',
+        () async {
+          void Function()? turn;
+          final (alice, _, _, _, _, _) = await linkedPair(
+            onClock: () {
+              final run = turn;
+              turn = null;
+              run?.call();
+            },
+          );
+          void changedNetwork() {
+            alice.onConnectivityChanged(interfaceLabel: 'mobile');
+            alice.onConnectivityChanged(interfaceLabel: 'wifi');
+          }
+
+          turn = changedNetwork;
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          expect(turn, isNull);
+          expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.steady);
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+          turn = changedNetwork;
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+          expect(turn, isNull);
+          expect(alice.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+        },
+      );
+
+      for (final change in [
+        'cancel',
+        'panel',
+        'speed',
+        'reload',
+        'inactive',
+        'meter',
+        'before',
+        'ordinary',
+      ]) {
+        testWidgets('Fast consent prompt respects $change', (tester) async {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          var stopped = false;
+          final (alice, _, phone, _, _, _) = (await tester.runAsync(
+            () async => linkedPair(
+              aliceVault: _MemoryVaultStore(),
+              aliceStopped: () => stopped,
+            ),
+          ))!;
+          Future<void> panel(MessengerController c) => tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  child: DevicesPanel(controller: c, canaryFeatures: true),
+                ),
+              ),
+            ),
+          );
+          await panel(alice);
+          if (change == 'before') {
+            await tester.runAsync(() async {
+              alice.onConnectivityChanged(interfaceLabel: 'mobile');
+              alice.onConnectivityChanged(interfaceLabel: 'wifi');
+            });
+          }
+          await tester.tap(find.text('Fast'));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('sync-fast-confirm')),
+            findsOneWidget,
+          );
+          if (change == 'panel') await panel(phone);
+          if (change == 'speed')
+            await tester.runAsync(
+              () => alice.setOwnDeviceSyncSpeed(SyncSpeed.paused),
+            );
+          if (change == 'reload') await tester.runAsync(alice.initialize);
+          if (change == 'inactive') {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+          }
+          if (change == 'meter') {
+            await tester.runAsync(() async {
+              alice.onConnectivityChanged(interfaceLabel: 'mobile');
+              alice.onConnectivityChanged(interfaceLabel: 'wifi');
+            });
+          }
+          await tester.tap(
+            change == 'cancel'
+                ? find.text('Cancel')
+                : find.byKey(const ValueKey('sync-fast-confirm')),
+          );
+          await tester.pumpAndSettle();
+          // Let the real settings save and its runtime scheduling finish
+          // before disposal, as in the Devices panel interaction below.
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump();
+          final actual = alice.identity!.connectivity.syncSpeed;
+          final active = alice.ownDeviceSyncPolicy.fastConfirmed;
+          final other = phone.ownDeviceSyncPolicy.fastConfirmed;
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+          stopped = true;
+          alice.dispose();
+          await tester.runAsync(alice.flushPendingChanges);
+          final accepted = change == 'ordinary' || change == 'before';
+          expect(
+            actual,
+            accepted
+                ? SyncSpeed.fast
+                : change == 'speed'
+                ? SyncSpeed.paused
+                : SyncSpeed.steady,
+          );
+          expect(active, accepted);
+          expect(other, isFalse);
+        });
+      }
+
       test('fast confirmation does not survive restart', () async {
         final folder = await Directory.systemTemp.createTemp(
           'conest-fast-sync-',
@@ -8737,6 +8907,7 @@ void registerMessengerControllerShard10() {
 
     testWidgets('Settings has the sync speed and the share-settings switch '
         'with other devices', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       final (alice, phone) = (await tester.runAsync(() async {
         final network = _InProcessIrohNetwork();
         final relay = _FakeRelayClient();
