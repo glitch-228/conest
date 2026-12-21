@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:dbus/dbus.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart'
+    show WidgetsBinding, WidgetsBindingObserver;
 
 /// What the tray shows, in the app's language.
 typedef TrayLabels = ({String tooltip, String show, String quit});
@@ -12,7 +15,7 @@ typedef TrayLabels = ({String tooltip, String show, String quit});
 /// icon; Linux a StatusNotifierItem over D-Bus (KDE, most other desktops,
 /// GNOME with the AppIndicator extension). Without a tray host nothing
 /// changes and closing quits, so Conest is never left out of reach.
-class DesktopTray {
+class DesktopTray with WidgetsBindingObserver {
   DesktopTray({
     MethodChannel window = const MethodChannel('dev.conest.conest/window'),
     Future<DBusClient?> Function()? sessionBus,
@@ -23,6 +26,79 @@ class DesktopTray {
   final Future<DBusClient?> Function() _sessionBus;
   DBusClient? _bus;
   bool _active = false;
+
+  Object? _windowLifetime;
+  int? _generation;
+  Object? _trayAttempt;
+  bool _pendingRedraw = false;
+  void Function()? _scheduleFrame;
+  void Function()? _onQuit;
+  void Function(String)? _onNotificationClicked;
+
+  /// Windows needs a wake listener even when close-to-tray is off.
+  Future<void> attachWindow({void Function()? scheduleFrame}) async {
+    if (_windowLifetime != null) return;
+    final lifetime = _windowLifetime = Object();
+    final binding = WidgetsBinding.instance;
+    binding.addObserver(this);
+    int? early;
+    _scheduleFrame = scheduleFrame ?? binding.platformDispatcher.scheduleFrame;
+    _window.setMethodCallHandler((call) async {
+      if (!identical(_windowLifetime, lifetime)) return;
+      if (call.method == 'quitRequested') _onQuit?.call();
+      if (call.method == 'notificationClicked' && call.arguments is String) {
+        _onNotificationClicked?.call(call.arguments as String);
+      }
+      final ticket = call.arguments;
+      if (call.method != 'redraw' || ticket is! int) return;
+      if (_generation == null) {
+        // A redraw can beat the subscription reply. Only the newest ticket
+        // can still belong to this listener.
+        if (ticket > (early ?? 0)) early = ticket;
+      } else if (ticket == _generation) {
+        _pendingRedraw = true;
+        _redrawIfVisible(binding.lifecycleState);
+      }
+    });
+    final generation = await _invoke<int>('listenForRedraw', true);
+    if (!identical(_windowLifetime, lifetime)) return;
+    _generation = generation;
+    if (generation != null && early == generation) {
+      _pendingRedraw = true;
+      _redrawIfVisible(binding.lifecycleState);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _redrawIfVisible(state);
+  }
+
+  void _redrawIfVisible(AppLifecycleState? state) {
+    if (!_pendingRedraw ||
+        (state != AppLifecycleState.resumed &&
+            state != AppLifecycleState.inactive)) {
+      return;
+    }
+    // A pre-sleep frame may still be marked scheduled by SchedulerBinding.
+    // Ask the engine directly, once, only after both visibility checks.
+    _pendingRedraw = false;
+    _scheduleFrame?.call();
+  }
+
+  void detachWindow() {
+    if (_windowLifetime == null) return;
+    if (_trayAttempt != null) unawaited(stop());
+    _windowLifetime = null;
+    _generation = null;
+    _pendingRedraw = false;
+    _scheduleFrame = null;
+    _onQuit = null;
+    _onNotificationClicked = null;
+    WidgetsBinding.instance.removeObserver(this);
+    _window.setMethodCallHandler(null);
+    unawaited(_invoke<int>('listenForRedraw', false));
+  }
 
   /// Whether closing the window now keeps Conest in the tray.
   bool get active => _active;
@@ -44,22 +120,23 @@ class DesktopTray {
     required void Function() onQuit,
     void Function(String chat)? onNotificationClicked,
   }) async {
-    await stop();
-    if (Platform.isWindows) {
-      _window.setMethodCallHandler((call) async {
-        if (call.method == 'quitRequested') onQuit();
-        if (call.method == 'notificationClicked' && call.arguments is String) {
-          onNotificationClicked?.call(call.arguments as String);
-        }
-      });
+    if (_windowLifetime != null || Platform.isWindows) {
+      if (_windowLifetime == null) return false;
+      // The Windows setter replaces the old icon in the same call.
+      final attempt = _trayAttempt = Object();
+      _onQuit = onQuit;
+      _onNotificationClicked = onNotificationClicked;
       final added = await _invoke<bool>('setCloseToTray', {
         'enabled': true,
         'tooltip': labels.tooltip,
         'show': labels.show,
         'quit': labels.quit,
       });
+      if (!identical(attempt, _trayAttempt)) return false;
+      if (added != true) _clearWindowsTray();
       return _active = added == true;
     }
+    await stop();
     if (!Platform.isLinux) return false;
     final bus = await _sessionBus();
     if (bus == null) return false;
@@ -79,14 +156,21 @@ class DesktopTray {
     return _active = true;
   }
 
+  void _clearWindowsTray() {
+    _trayAttempt = null;
+    _active = false;
+    _onQuit = null;
+    _onNotificationClicked = null;
+  }
+
   /// Out of the tray: closing quits again.
   Future<void> stop() async {
-    if (_active) {
-      await _invoke<void>(
-        'setCloseToTray',
-        Platform.isWindows ? {'enabled': false} : false,
-      );
+    if (_trayAttempt != null) {
+      _clearWindowsTray();
+      await _invoke<void>('setCloseToTray', {'enabled': false});
+      return;
     }
+    if (_active) await _invoke<void>('setCloseToTray', false);
     _active = false;
     final bus = _bus;
     _bus = null;

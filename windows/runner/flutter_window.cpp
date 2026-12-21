@@ -10,6 +10,7 @@
 namespace {
 
 constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT kRedrawMessage = WM_APP + 2;
 constexpr UINT kTrayShow = 1;
 constexpr UINT kTrayQuit = 2;
 
@@ -42,6 +43,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
   RECT frame = GetClientArea();
 
   // The size here must match the window dimensions to avoid unnecessary surface
@@ -64,7 +66,16 @@ bool FlutterWindow::OnCreate() {
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
         const std::string& method = call.method_name();
-        if (method == "setCloseToTray") {
+        if (method == "listenForRedraw") {
+          const auto* enabled = std::get_if<bool>(call.arguments());
+          if (redraw_listener_) {
+            // A prior window's queued message cannot request a replacement's
+            // frame, even when both use the same runner HWND.
+            redraw_pending_ = redraw_posted_ = false;
+          }
+          redraw_listener_ = enabled && *enabled;
+          result->Success(flutter::EncodableValue(++redraw_generation_));
+        } else if (method == "setCloseToTray") {
           bool enabled = false;
           std::wstring tooltip = L"Conest";
           if (const auto* map =
@@ -138,12 +149,31 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::SetTray(bool enabled, const std::wstring& tooltip) {
+  CancelTrayRetry();
+  tray_wanted_ = enabled;
+  notified_chat_.clear();
   close_to_tray_ = false;
   if (tray_added_) {
     Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
     tray_added_ = false;
   }
   if (!enabled) return;
+  tray_tooltip_ = tooltip;
+  InstallTrayIcon(false);
+  // Dart falls back to a normal window after failed initial setup.
+  tray_wanted_ = tray_added_;
+}
+
+void FlutterWindow::CancelTrayRetry() {
+  if (tray_retry_) {
+    KillTimer(tray_icon_.hWnd, tray_retry_);
+    tray_retry_ = 0;
+  }
+}
+
+void FlutterWindow::InstallTrayIcon(bool restoring) {
+  // Notify mutates uFlags and the balloon text. Never replay a notification
+  // when Explorer recreates the taskbar.
   tray_icon_ = {};
   tray_icon_.cbSize = sizeof(tray_icon_);
   tray_icon_.hWnd = GetHandle();
@@ -152,8 +182,12 @@ void FlutterWindow::SetTray(bool enabled, const std::wstring& tooltip) {
   tray_icon_.uCallbackMessage = kTrayMessage;
   tray_icon_.hIcon =
       LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
-  wcsncpy_s(tray_icon_.szTip, tooltip.c_str(), _TRUNCATE);
+  wcsncpy_s(tray_icon_.szTip, tray_tooltip_.c_str(), _TRUNCATE);
   tray_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
+  if (!tray_added_ && restoring) {
+    // A repeated TaskbarCreated may find our icon already present.
+    tray_added_ = Shell_NotifyIconW(NIM_MODIFY, &tray_icon_) == TRUE;
+  }
   // Closing hides the window only when the tray icon is there to bring it
   // back.
   close_to_tray_ = tray_added_;
@@ -174,10 +208,47 @@ bool FlutterWindow::Notify(const std::string& chat, const std::wstring& title,
   return Shell_NotifyIconW(NIM_MODIFY, &tray_icon_) == TRUE;
 }
 
+// Only queue work from power/visibility messages. Flutter handles WM_SIZE
+// synchronously and may still be waiting for its raster thread here.
+void FlutterWindow::RequestRedraw() {
+  if (!flutter_controller_ || !GetHandle()) return;
+  redraw_pending_ = true;
+  if (!redraw_posted_) {
+    redraw_posted_ = PostMessage(GetHandle(), kRedrawMessage,
+                                 ++redraw_ticket_, 0) != FALSE;
+  }
+}
+
+void FlutterWindow::RedrawIfVisible() {
+  redraw_posted_ = false;
+  HWND window = GetHandle();
+  if (!redraw_pending_ || !flutter_controller_ || !window ||
+      !IsWindowVisible(window) || IsIconic(window)) {
+    return;
+  }
+  HWND child = flutter_controller_->view()->GetNativeWindow();
+  RECT area{};
+  if (!IsWindowVisible(child) || !GetClientRect(child, &area) ||
+      area.right <= area.left || area.bottom <= area.top) {
+    return;
+  }
+  redraw_pending_ = false;
+  if (redraw_listener_ && window_channel_) {
+    // Flutter 3.41 skips ForceRedraw (including child WM_PAINT) during
+    // incomplete resize. Let the active Dart window request one frame.
+    window_channel_->InvokeMethod(
+        "redraw", std::make_unique<flutter::EncodableValue>(redraw_generation_));
+  } else {
+    // Setup screens and the first frame have no Dart listener yet.
+    InvalidateRect(child, nullptr, FALSE);
+  }
+}
+
 void FlutterWindow::ShowFromTray() {
   HWND window = GetHandle();
   ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(window);
+  RequestRedraw();
 }
 
 void FlutterWindow::ShowTrayMenu() {
@@ -205,6 +276,8 @@ void FlutterWindow::ShowTrayMenu() {
 }
 
 void FlutterWindow::OnDestroy() {
+  redraw_listener_ = redraw_pending_ = redraw_posted_ = false;
+  taskbar_created_ = 0;
   SetTray(false, L"");
   window_channel_ = nullptr;
   if (flutter_controller_) {
@@ -228,7 +301,53 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_ && message == taskbar_created_ && tray_wanted_) {
+    CancelTrayRetry();
+    close_to_tray_ = false;
+    notified_chat_.clear();
+    InstallTrayIcon(true);
+    if (!tray_added_) {
+      // Explorer can still be initializing. Retry once, preserving the
+      // user's hidden window and explicit Show even if the shell stays down.
+      tray_retry_ = SetTimer(hwnd, ++tray_turn_, 1000, nullptr);
+    }
+    return 0;
+  }
+
   switch (message) {
+    case WM_TIMER:
+      if (tray_retry_ && wparam == tray_retry_) {
+        CancelTrayRetry();
+        if (tray_wanted_) InstallTrayIcon(true);
+        return 0;
+      }
+      break;
+    case WM_POWERBROADCAST:
+      if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+        RequestRedraw();
+        return TRUE;
+      }
+      break;
+    case WM_SHOWWINDOW:
+      if (!wparam) {
+        redraw_pending_ = true;
+      } else if (redraw_pending_) {
+        RequestRedraw();
+      }
+      break;
+    case WM_SIZE:
+      if (wparam == SIZE_MINIMIZED) {
+        redraw_pending_ = true;
+      } else if (redraw_pending_ &&
+                 (wparam == SIZE_RESTORED || wparam == SIZE_MAXIMIZED)) {
+        RequestRedraw();
+      }
+      break;
+    case kRedrawMessage:
+      if (redraw_posted_ && wparam == redraw_ticket_ && hwnd == GetHandle()) {
+        RedrawIfVisible();
+      }
+      return 0;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
