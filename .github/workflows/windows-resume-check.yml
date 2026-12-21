@@ -1,4 +1,4 @@
-name: Temporary Windows resume check
+name: Temporary Windows resume and tray check
 
 on:
   push:

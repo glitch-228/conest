@@ -17,6 +17,7 @@ public static class ResumeSmoke {
   [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint command);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
@@ -72,8 +73,8 @@ public static class ResumeSmoke {
 function Read-Ack {
   if (-not [IO.File]::Exists($ack)) { return $null }
   try { $value = [IO.File]::ReadAllText($ack) } catch { return $null }
-  if ($value -notmatch '^(\d+) (\d+) ([01]) (\d+)\s*$') { return $null }
-  return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
+  if ($value -notmatch '^(\d+) (\d+) ([01]) (\d+) ([012])\s*$') { return $null }
+  return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5])
 }
 function Wait-Ack([scriptblock]$predicate, [int]$seconds = 15) {
   $until = [DateTime]::UtcNow.AddSeconds($seconds)
@@ -89,6 +90,12 @@ function Responsive([IntPtr]$window) {
   $reply = [UIntPtr]::Zero
   return [ResumeSmoke]::SendMessageTimeout($window, 0, [UIntPtr]::Zero,
       [IntPtr]::Zero, 2, 2000, [ref]$reply) -ne [IntPtr]::Zero
+}
+function Owned([IntPtr]$window) {
+  if ($process.HasExited) { return $false }
+  [uint32]$owner = 0
+  return [ResumeSmoke]::GetWindowThreadProcessId($window, [ref]$owner) -ne 0 -and
+      $owner -eq $process.Id
 }
 function Capture([IntPtr]$window) {
   $pixel = [ResumeSmoke]::Capture($window)
@@ -122,6 +129,7 @@ try {
   $start.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
   $start.UseShellExecute = $false
   $start.EnvironmentVariables['CONEST_RESUME_SMOKE_ACK'] = $ack
+  $start.EnvironmentVariables['CONEST_RESUME_TRAY_SMOKE'] = '1'
   $process = [Diagnostics.Process]::Start($start)
   if ($null -eq $process) { throw 'Smoke process did not start.' }
   $initial = Wait-Ack { param($a) $a[2] -eq 1 } 45
@@ -203,6 +211,44 @@ try {
   $shown = Wait-Ack { param($a) $a[3] -gt $hidden[3] }
   if ($null -eq $shown -or -not (Responsive $window)) { throw 'Explicitly shown window did not redraw.' }
   Report 'PASS: synthetic resume frame, minimize and hidden controls.'
+  if ($initial[4] -ne 2) {
+    Report 'INCONCLUSIVE: no tray icon accepted by this shell.'
+  } else {
+    # This is the exact HWND and icon ID of the process we started. Do not
+    # broadcast taskbar messages or interact with any other process.
+    if (-not (Owned $window) -or
+        -not [ResumeSmoke]::PostMessage($window, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+      throw 'Tray close message failed.'
+    }
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    while ([ResumeSmoke]::IsWindowVisible($window) -and [DateTime]::UtcNow -lt $until) {
+      if ($process.HasExited) { throw 'Window closed instead of hiding to tray.' }
+      Start-Sleep -Milliseconds 100
+    }
+    if ([ResumeSmoke]::IsWindowVisible($window)) { throw 'Tray close did not hide window.' }
+    if (-not (Owned $window) -or
+        -not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) {
+      throw 'Hidden resume message failed.'
+    }
+    Start-Sleep -Milliseconds 500
+    if ([ResumeSmoke]::IsWindowVisible($window)) { throw 'Resume exposed tray window.' }
+    $beforeTray = Wait-Ack { param($a) $true }
+    if ($null -eq $beforeTray) { throw 'Missing tray acknowledgment.' }
+    if (-not (Owned $window) -or -not (Responsive $window) -or
+        -not (Owned $window) -or
+        -not [ResumeSmoke]::PostMessage($window, 0x8001, [UIntPtr]1, [IntPtr]0x202)) {
+      throw 'Synthetic tray click failed.'
+    }
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not [ResumeSmoke]::IsWindowVisible($window) -and [DateTime]::UtcNow -lt $until) {
+      if ($process.HasExited) { throw 'Smoke process exited during tray show.' }
+      Start-Sleep -Milliseconds 100
+    }
+    $trayShown = Wait-Ack { param($a) $a[3] -gt $beforeTray[3] }
+    if (-not [ResumeSmoke]::IsWindowVisible($window) -or $null -eq $trayShown -or
+        -not (Responsive $window)) { throw 'Tray click did not show and redraw.' }
+    Report 'PASS: accepted tray hides, remains hidden on synthetic resume, and shows on synthetic click.'
+  }
 } finally {
   if ($null -ne $process) {
     if (-not $process.HasExited) {

@@ -27,7 +27,10 @@ class _Smoke extends StatefulWidget {
 class _SmokeState extends State<_Smoke> {
   final _tray = DesktopTray();
   final _focus = FocusNode();
+  final _exerciseTray = Platform.environment['CONEST_RESUME_TRAY_SMOKE'] == '1';
   var _attached = false;
+  // 0 is not requested, 1 means no icon, 2 means the shell accepted it.
+  var _trayState = 0;
   var _requested = 0;
   var _frame = 0;
   var _key = 0;
@@ -41,8 +44,16 @@ class _SmokeState extends State<_Smoke> {
     unawaited(_tray.attachWindow(scheduleFrame: () {
       _requested++;
       WidgetsBinding.instance.platformDispatcher.scheduleFrame();
-    }).then((_) {
-      if (mounted) setState(() => _attached = true);
+    }).then((_) async {
+      var state = 0;
+      if (_exerciseTray) {
+        final added = await _tray.start(
+          (tooltip: 'Conest smoke', show: 'Show', quit: 'Quit'),
+          onQuit: () {},
+        );
+        state = added ? 2 : 1;
+      }
+      if (mounted) setState(() { _attached = true; _trayState = state; });
     }));
     WidgetsBinding.instance.addPostFrameCallback(_frameDone);
   }
@@ -50,7 +61,8 @@ class _SmokeState extends State<_Smoke> {
   void _frameDone(Duration _) {
     if (!mounted) return;
     _frame++;
-    _lastFrameValue = '$_frame $_key ${_attached ? 1 : 0} $_requested\n';
+    _lastFrameValue = '$_frame $_key ${_attached ? 1 : 0} $_requested'
+        '${_exerciseTray ? ' $_trayState' : ''}\n';
     _publish();
     // Re-register without requesting a frame. Only real frames produce acks.
     WidgetsBinding.instance.addPostFrameCallback(_frameDone);
