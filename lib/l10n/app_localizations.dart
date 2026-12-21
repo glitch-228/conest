@@ -10505,13 +10505,37 @@ abstract class AppLocalizations {
   /// **'Check sync status'**
   String get devicesCheckSync;
 
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Chats waiting for history {count}'**
+  String devicesSyncWaiting(int count);
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'The history queue is too long to count here.'**
+  String get devicesSyncPartial;
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get devicesSyncRefresh;
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Devices again to check the current status.'**
+  String get devicesSyncRetired;
+
   /// Settings, Devices. Local linked-device sync status snapshot.
   ///
   /// In en, this message translates to:
   /// **'Sync status at last check'**
   String get devicesSyncSnapshot;
 
-  /// Chats scheduled for a later history request. May overlap active requests.
+  /// Chats scheduled for a later history request. Shown separately from active requests.
   ///
   /// In en, this message translates to:
   /// **'Chats with a history retry scheduled: {count}'**

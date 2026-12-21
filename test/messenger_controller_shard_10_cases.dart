@@ -1,5 +1,15 @@
 part of 'messenger_controller_test.dart';
 
+class _HeldStatusRead extends _MemoryVaultStore {
+  Completer<void>? release;
+
+  @override
+  Future<VaultSnapshot> load() async {
+    await release?.future;
+    return super.load();
+  }
+}
+
 class _HeldSettingsWrite extends _MemoryVaultStore {
   final written = Completer<void>();
   final release = Completer<void>();
@@ -4949,7 +4959,16 @@ void registerMessengerControllerShard10() {
           expect(alice.pendingHistoryWaitsForTesting, min(8, turn * 4));
           final initial = alice.historyAsksForTesting;
           final active = turn == 3 ? 1 : 4;
-          expect(alice.ownSyncStatus().peers.single.asked, active);
+          final status = alice.ownSyncStatus();
+          expect(status.peers.single.asked, active);
+          final progress = status.historyFor(0);
+          expect(progress.partial, isFalse);
+          expect(progress.active, turn == 3 ? 1 : 0);
+          expect(progress.waiting, [5, 1, 0][turn - 1]);
+          expect(
+            status.peers.single.deferred + progress.active + progress.waiting,
+            chats.length,
+          );
           for (var i = 0; i < 3; i++) {
             advance(const Duration(minutes: 3));
             alice.expireHistoryAsksForTesting(peer);
@@ -7611,6 +7630,135 @@ void registerMessengerControllerShard10() {
         });
         expect(again.ownDeviceSyncPolicy.fastConfirmed, isFalse);
         expect(again.ownDeviceSyncPermission.speed, SyncSpeed.steady);
+      });
+
+      for (final change in ['controller', 'restore', 'removed']) {
+        testWidgets('sync status retires old device names on $change', (
+          tester,
+        ) async {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          final vault = (await tester.runAsync(() async => _HeldStatusRead()))!;
+          final (alice, _, phone, _, _, _) = (await tester.runAsync(
+            () => linkedPair(aliceVault: vault),
+          ))!;
+          final name = alice.ownSyncStatus().peers.single.name;
+          Future<void> panel(MessengerController c, {bool show = true}) =>
+              tester.pumpWidget(
+                MaterialApp(
+                  home: Scaffold(
+                    body: SingleChildScrollView(
+                      child: DevicesPanel(controller: c, canaryFeatures: show),
+                    ),
+                  ),
+                ),
+              );
+          await panel(alice);
+          final open = tester
+              .widget<TextButton>(
+                find.byKey(const ValueKey('check-sync-status')),
+              )
+              .onPressed!;
+          open();
+          await tester.pumpAndSettle();
+          final old = find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(name),
+          );
+          expect(old, findsOneWidget);
+          final refresh = tester
+              .widget<TextButton>(
+                find.byKey(const ValueKey('refresh-sync-status')),
+              )
+              .onPressed!;
+          late Future<void> restore;
+          if (change == 'controller') {
+            await panel(phone);
+          } else if (change == 'removed') {
+            await panel(alice, show: false);
+          } else {
+            await tester.runAsync(() async {
+              vault.release = Completer<void>();
+              restore = alice.initialize();
+            });
+          }
+          await tester.pumpAndSettle();
+          final exposed = old.evaluate().length;
+          if (change == 'restore') {
+            await tester.runAsync(() async {
+              vault.release!.complete();
+              await restore;
+            });
+            await tester.pumpAndSettle();
+          }
+          expect(exposed, 0);
+          refresh();
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('refresh-sync-status')),
+            findsNothing,
+          );
+          expect(
+            find.text('Open Devices again to check the current status.'),
+            findsOneWidget,
+          );
+          expect(old, findsNothing);
+          expect(find.byType(AlertDialog), findsOneWidget);
+          await tester.tap(find.text('Close'));
+          await tester.pumpAndSettle();
+          open();
+          refresh();
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+        });
+      }
+
+      testWidgets('sync status refresh is read-only and on demand', (
+        tester,
+      ) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final (alice, _, phone, _, _, _) = (await tester.runAsync(
+          () => linkedPair(),
+        ))!;
+        await tester.runAsync(
+          () => alice.setOwnDeviceSyncSpeed(SyncSpeed.paused),
+        );
+        final peer = phone.identity!.deviceId;
+        final before = alice.ownSyncStatus().peers.single.queued;
+        final asks = alice.historyAsksForTesting;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: DevicesPanel(controller: alice, canaryFeatures: true),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const ValueKey('check-sync-status')));
+        await tester.pumpAndSettle();
+        Finder count(int n) => find.textContaining('Queued updates $n ·');
+        expect(count(before), findsOneWidget);
+        alice.queueOwnSyncForTesting(peer, {
+          'type': 'history_req',
+          'chats': [],
+        });
+        await tester.pumpAndSettle();
+        expect(count(before), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('refresh-sync-status')));
+        await tester.pumpAndSettle();
+        expect(count(before + 1), findsOneWidget);
+        expect(alice.historyAsksForTesting, asks);
+        expect(alice.ownSyncStatus().peers.single.queued, before + 1);
+        await tester.runAsync(() => alice.revokeAccountDevice(peer));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('refresh-sync-status')), findsNothing);
+        expect(count(before + 1), findsNothing);
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
       });
 
       test('sync status counts only sibling updates without opening payloads', () async {

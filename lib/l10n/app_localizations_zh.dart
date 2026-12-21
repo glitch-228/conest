@@ -6218,6 +6218,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String get devicesCheckSync => '查看同步状态';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return '等待同步历史记录的聊天数 $count';
+  }
+
+  @override
+  String get devicesSyncPartial => '历史记录队列过长，无法在此统计。';
+
+  @override
+  String get devicesSyncRefresh => '刷新';
+
+  @override
+  String get devicesSyncRetired => '请重新打开“设备”查看当前状态。';
+
+  @override
   String get devicesSyncSnapshot => '上次检查时的同步状态';
 
   @override

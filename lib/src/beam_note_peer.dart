@@ -8,7 +8,7 @@ final class BeamNotePeer {
   final Object _owner;
   final IdentityRecord _identity;
   final ContactRecord contact;
-  late final Listenable changes = _controller._beamChanges;
+  late final Listenable changes = _controller._profileChanges;
 
   static const maxBytes = 4096;
   static const _fileName = 'note.txt';
@@ -148,7 +148,7 @@ final class BeamNoteChoices {
   final IdentityRecord _identity;
   final List<ContactRecord> _rows;
   final List<BeamNotePeer> peers;
-  late final Listenable changes = _controller._beamChanges;
+  late final Listenable changes = _controller._profileChanges;
   bool _retired = false;
 
   static BeamNoteChoices? capture(MessengerController controller) {

@@ -1252,16 +1252,16 @@ class MessengerController extends ChangeNotifier {
   // Opt in only at startup for a supported build and persistent profile.
   final bool allowBeamNotes;
 
-  // Only an open note view needs an immediate signal. Ordinary controller
-  // listeners continue to see the normal initialized/reset snapshot.
-  ValueNotifier<int>? _beamScope;
-  Listenable get _beamChanges => Listenable.merge([
+  // An open Beam or sync status view needs immediate owner retirement.
+  // Ordinary listeners still see the normal initialized/reset snapshot.
+  ValueNotifier<int>? _profileScope;
+  Listenable get _profileChanges => Listenable.merge([
     this,
-    _beamScope ??= ValueNotifier(0),
+    _profileScope ??= ValueNotifier(0),
   ]);
 
-  void _invalidateBeamScope() {
-    final scope = _beamScope;
+  void _invalidateProfileScope() {
+    final scope = _profileScope;
     if (scope != null) scope.value++;
   }
 
@@ -5239,7 +5239,7 @@ class MessengerController extends ChangeNotifier {
     if (_disposed || _contactApprovalResets != 0) return;
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
-    _invalidateBeamScope();
+    _invalidateProfileScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     var initialized = false;
@@ -13299,7 +13299,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
     _contactApprovalOwner = null;
-    _invalidateBeamScope();
+    _invalidateProfileScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
@@ -13473,7 +13473,7 @@ class MessengerController extends ChangeNotifier {
     }
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
-    _invalidateBeamScope();
+    _invalidateProfileScope();
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _notificationActionsBeforeReady.clear();
@@ -39889,7 +39889,7 @@ class MessengerController extends ChangeNotifier {
       _telegramService?.retireBridgeBatches();
     }
     _snapshot = linkedSnapshot;
-    _invalidateBeamScope();
+    _invalidateProfileScope();
     if (choice.settings == LinkSettingsChoice.takeAccount &&
         grant['settings'] is Map) {
       final before = identity!.connectivity;
@@ -46266,9 +46266,9 @@ class MessengerController extends ChangeNotifier {
     _digestCache = null;
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
-    _invalidateBeamScope();
-    _beamScope?.dispose();
-    _beamScope = null;
+    _invalidateProfileScope();
+    _profileScope?.dispose();
+    _profileScope = null;
     _pausedSavedIntents = null;
     _directPreviews = Expando<_DirectPreview>();
     _ownAttachmentPreparations.clear();

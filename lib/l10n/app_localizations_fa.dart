@@ -6506,6 +6506,22 @@ class AppLocalizationsFa extends AppLocalizations {
   String get devicesCheckSync => 'بررسی وضعیت همگام‌سازی';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return 'گفتگوهای منتظر تاریخچه $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'صف تاریخچه برای شمارش در اینجا بیش از حد طولانی است.';
+
+  @override
+  String get devicesSyncRefresh => 'تازه‌سازی';
+
+  @override
+  String get devicesSyncRetired =>
+      'برای بررسی وضعیت فعلی دوباره دستگاه‌ها را باز کنید.';
+
+  @override
   String get devicesSyncSnapshot => 'وضعیت در آخرین بررسی';
 
   @override

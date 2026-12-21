@@ -257,12 +257,7 @@ class DevicesPanel extends StatelessWidget {
             ),
           ),
           if (canaryFeatures)
-            TextButton.icon(
-              key: const ValueKey('check-sync-status'),
-              icon: const Icon(Icons.sync_outlined),
-              label: Text(l10nOf(context).devicesCheckSync),
-              onPressed: () => showOwnSyncStatus(context, controller.ownSyncStatus()),
-            ),
+            OwnSyncStatusButton(controller),
           SwitchListTile(
             key: const ValueKey('share-settings'),
             contentPadding: EdgeInsets.zero,
