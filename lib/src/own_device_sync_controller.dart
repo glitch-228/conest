@@ -2,6 +2,8 @@ part of 'messenger_controller.dart';
 
 /// The speed controls for the existing own-device event queue.
 extension OwnDeviceSyncController on MessengerController {
+  OwnSyncCheck get ownSyncCheck => OwnSyncCheck._(this);
+
   /// Sample only on request. The transport queue is not a delivery ledger.
   /// Count metadata once without opening queued payloads or scanning chats.
   OwnSyncStatus ownSyncStatus() {
@@ -19,27 +21,50 @@ extension OwnDeviceSyncController on MessengerController {
       final count = queued[id];
       if (count != null) queued[id] = count + 1;
     }
-    // A deferred chat can outlive its ordinary request or overlap it.
-    // Count chat keys, since a single timer may serve several chats.
-    final deferred = <String, int>{};
-    for (final (peer, _) in _historyWaits.keys) {
-      deferred[peer] = (deferred[peer] ?? 0) + 1;
+    // A scheduled retry can overlap an ordinary request or outlive it.
+    // Keep raw counters for existing callers, but classify each displayed
+    // history chat once, first as deferred, then active, then waiting.
+    final deferred = <String, Set<String>>{};
+    for (final (peer, chat) in _historyWaits.keys) {
+      (deferred[peer] ??= {}).add(chat);
+    }
+    final progress = <OwnSyncHistoryProgress>[];
+    final peers = <OwnSyncPeerStatus>[];
+    for (final device in devices) {
+      final id = device.deviceId;
+      final updates = queued.remove(id);
+      if (updates == null) continue;
+      final later = deferred[id] ?? const <String>{};
+      final asked = _historyAsked[id] ?? const <String>{};
+      final slots = _historyAskedAt[id];
+      final pending = _historyQueue[id] ?? const <String>[];
+      final active = {
+        for (final chat in asked)
+          if (slots?.containsKey(chat) == true && !later.contains(chat)) chat,
+      };
+      final waiting = {
+        for (final chat in pending.take(MessengerController._maxHistoryChats))
+          if (!active.contains(chat) && !later.contains(chat)) chat,
+      };
+      progress.add((
+        active: active.length,
+        waiting: waiting.length,
+        partial: pending.length > MessengerController._maxHistoryChats,
+      ));
+      peers.add((
+        name: device.name,
+        queued: updates,
+        asked: asked.length,
+        deferred: later.length,
+      ));
     }
     final policy = ownDeviceSyncPolicy;
     final conditions = _syncConditions;
     return OwnSyncStatus(
       policy.permitFor(SyncTraffic.bulk, conditions),
       policy.permitFor(SyncTraffic.files, conditions),
-      [
-        for (final device in devices)
-          if (queued.containsKey(device.deviceId))
-            (
-              name: device.name,
-              queued: queued[device.deviceId]!,
-              asked: _historyAsked[device.deviceId]?.length ?? 0,
-              deferred: deferred[device.deviceId] ?? 0,
-            ),
-      ],
+      peers,
+      progress: progress,
     );
   }
 
@@ -1170,13 +1195,54 @@ final class SyncSpeedSelection {
       sameChoice && identical(_network, _controller._fastNetworkTurn);
 }
 
+/// The snapshot may be refreshed only for its original profile and device list.
+final class OwnSyncCheck {
+  OwnSyncCheck._(this._controller)
+    : _profile = _controller._contactApprovalOwner,
+      _owner = _controller._directInboxOwner,
+      _devices = _controller.identity?.accountDeviceList;
+
+  final MessengerController _controller;
+  final Object? _profile;
+  final Object _owner;
+  final Object? _devices;
+  late final Listenable changes = _controller._profileChanges;
+
+  bool get current =>
+      !_controller._disposed &&
+      _profile != null &&
+      _devices != null &&
+      identical(_profile, _controller._contactApprovalOwner) &&
+      identical(_owner, _controller._directInboxOwner) &&
+      identical(_devices, _controller.identity?.accountDeviceList);
+
+  OwnSyncStatus? sample() {
+    if (!current) return null;
+    final result = _controller.ownSyncStatus();
+    return current ? result : null;
+  }
+}
+
+typedef OwnSyncPeerStatus = ({String name, int queued, int asked, int deferred});
+typedef OwnSyncHistoryProgress = ({int active, int waiting, bool partial});
+
 /// Local counters at the time the Devices screen requested them.
 class OwnSyncStatus {
-  const OwnSyncStatus(this.history, this.files, this.peers);
+  const OwnSyncStatus(
+    this.history,
+    this.files,
+    this.peers, {
+    List<OwnSyncHistoryProgress>? progress,
+  }) : _progress = progress;
 
   final SyncPermission history;
   final SyncPermission files;
-  final List<({String name, int queued, int asked, int deferred})> peers;
+  final List<OwnSyncPeerStatus> peers;
+  final List<OwnSyncHistoryProgress>? _progress;
+
+  OwnSyncHistoryProgress historyFor(int index) =>
+      _progress?[index] ??
+      (active: peers[index].asked, waiting: 0, partial: false);
 }
 
 typedef _PausedSavedIntent = ({

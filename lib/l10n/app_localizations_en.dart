@@ -6505,6 +6505,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesCheckSync => 'Check sync status';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return 'Chats waiting for history $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'The history queue is too long to count here.';
+
+  @override
+  String get devicesSyncRefresh => 'Refresh';
+
+  @override
+  String get devicesSyncRetired =>
+      'Open Devices again to check the current status.';
+
+  @override
   String get devicesSyncSnapshot => 'Sync status at last check';
 
   @override

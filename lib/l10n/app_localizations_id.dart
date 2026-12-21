@@ -6505,6 +6505,22 @@ class AppLocalizationsId extends AppLocalizations {
   String get devicesCheckSync => 'Periksa status sinkronisasi';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return 'Obrolan yang menunggu riwayat $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'Antrean riwayat terlalu panjang untuk dihitung di sini.';
+
+  @override
+  String get devicesSyncRefresh => 'Muat ulang';
+
+  @override
+  String get devicesSyncRetired =>
+      'Buka kembali Perangkat untuk memeriksa status terkini.';
+
+  @override
   String get devicesSyncSnapshot => 'Status saat terakhir diperiksa';
 
   @override

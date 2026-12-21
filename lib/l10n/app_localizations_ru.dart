@@ -6641,6 +6641,22 @@ class AppLocalizationsRu extends AppLocalizations {
   String get devicesCheckSync => 'Проверить синхронизацию';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return 'Чатов в очереди за историей $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'Очередь запросов истории слишком длинная для подсчёта.';
+
+  @override
+  String get devicesSyncRefresh => 'Обновить';
+
+  @override
+  String get devicesSyncRetired =>
+      'Снова откройте «Устройства», чтобы проверить состояние синхронизации.';
+
+  @override
   String get devicesSyncSnapshot => 'Состояние при последней проверке';
 
   @override

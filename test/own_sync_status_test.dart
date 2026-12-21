@@ -37,4 +37,42 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets('status separates waiting chats and avoids partial totals', (
+    tester,
+  ) async {
+    const allowed = SyncPermission(allowed: true);
+    const status = OwnSyncStatus(
+      allowed,
+      allowed,
+      [
+        (name: 'Phone', queued: 0, asked: 4, deferred: 4),
+        (name: 'Laptop', queued: 1, asked: 2, deferred: 1),
+      ],
+      progress: [
+        (active: 0, waiting: 5, partial: false),
+        (active: 1, waiting: 255, partial: true),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showOwnSyncStatus(context, status),
+            child: const Text('Show'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Show'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Active history requests 0'), findsOneWidget);
+    expect(find.textContaining('Active history requests 1'), findsOneWidget);
+    expect(find.text('Chats waiting for history 5'), findsOneWidget);
+    expect(find.textContaining('255'), findsNothing);
+    expect(
+      find.text('The history queue is too long to count here.'),
+      findsOneWidget,
+    );
+  });
 }

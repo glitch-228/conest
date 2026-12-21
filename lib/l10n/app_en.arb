@@ -9541,13 +9541,34 @@
   "@devicesCheckSync": {
     "description": "Settings, Devices. Local linked-device sync status snapshot."
   },
+  "devicesSyncWaiting": "Chats waiting for history {count}",
+  "@devicesSyncWaiting": {
+    "description": "Devices. On-demand sync status for this profile.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncPartial": "The history queue is too long to count here.",
+  "@devicesSyncPartial": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
+  "devicesSyncRefresh": "Refresh",
+  "@devicesSyncRefresh": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
+  "devicesSyncRetired": "Open Devices again to check the current status.",
+  "@devicesSyncRetired": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
   "devicesSyncSnapshot": "Sync status at last check",
   "@devicesSyncSnapshot": {
     "description": "Settings, Devices. Local linked-device sync status snapshot."
   },
   "devicesSyncDeferred": "Chats with a history retry scheduled: {count}",
   "@devicesSyncDeferred": {
-    "description": "Chats scheduled for a later history request. May overlap active requests.",
+    "description": "Chats scheduled for a later history request. Shown separately from active requests.",
     "placeholders": {
       "count": {
         "type": "int"

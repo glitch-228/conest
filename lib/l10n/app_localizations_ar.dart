@@ -6630,6 +6630,21 @@ class AppLocalizationsAr extends AppLocalizations {
   String get devicesCheckSync => 'التحقق من حالة المزامنة';
 
   @override
+  String devicesSyncWaiting(int count) {
+    return 'المحادثات التي تنتظر السجل $count';
+  }
+
+  @override
+  String get devicesSyncPartial => 'قائمة انتظار السجل طويلة جدًا لعدّها هنا.';
+
+  @override
+  String get devicesSyncRefresh => 'تحديث';
+
+  @override
+  String get devicesSyncRetired =>
+      'افتح الأجهزة مجددًا للتحقق من الحالة الحالية.';
+
+  @override
   String get devicesSyncSnapshot => 'حالة المزامنة عند آخر تحقق';
 
   @override
