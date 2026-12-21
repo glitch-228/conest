@@ -19,8 +19,9 @@ final class TemporarySessionLifecycle {
        _expiresAt = expiresAt,
        _now = now,
        _lastTick = now() {
-    if (expiresAt <= _lastTick)
+    if (expiresAt <= _lastTick) {
       throw ArgumentError('Expiry must be in the future');
+    }
   }
 
   final TemporaryVaultKey _key;

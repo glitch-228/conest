@@ -12,7 +12,6 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -20,7 +19,6 @@ import 'package:cross_file/cross_file.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/scheduler.dart';
@@ -3058,6 +3056,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final path = p.join(temp.path, fileName);
     try {
       await File(path).writeAsBytes(bytes, flush: true);
+      if (!mounted) return;
       await publishGroupFileAsking(
         context,
         widget.controller,
@@ -3170,6 +3169,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
     ];
     for (final item in items) {
+      if (!mounted) return;
       try {
         if (item.filePath case final path?) {
           try {
@@ -3184,6 +3184,7 @@ class _HomeScreenState extends State<HomeScreen> {
             );
           } on StateError catch (error) {
             // Some members cannot show captions: share it without one.
+            if (!mounted) return;
             if (item.caption.isEmpty) rethrow;
             widget.controller.setStatus('${error.message} Sent without it.');
             await publishGroupFileAsking(
@@ -3204,6 +3205,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
         }
       } catch (error) {
+        if (!mounted) return;
         widget.controller.setStatus('Could not share ${item.fileName}: $error');
       }
     }
@@ -4671,10 +4673,11 @@ class _CourierHomeState extends State<_CourierHome> {
       final folder = await widget.controller.createChatFolder(value);
       if (mounted) setState(() => _activeFolderId = folder.id);
     } catch (error) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
+      }
     }
   }
 
@@ -4916,8 +4919,9 @@ class _CourierHomeState extends State<_CourierHome> {
       if (chosen == null) return;
       for (final folder in folders) {
         final ids = [...folder.conversationIds];
-        if (chosen.contains(folder.id) && !ids.contains(currentId))
+        if (chosen.contains(folder.id) && !ids.contains(currentId)) {
           ids.add(currentId);
+        }
         if (!chosen.contains(folder.id)) ids.remove(currentId);
         await widget.controller.updateChatFolder(
           folder.id,
@@ -5132,8 +5136,9 @@ class _CourierHomeState extends State<_CourierHome> {
     late final chats = ChatListIndex(widget.controller);
     for (final contact
         in showConest ? widget.controller.contacts : const <ContactRecord>[]) {
-      if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId))
+      if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId)) {
         continue;
+      }
       final prefs = chats.summary(contact.deviceId, query: query);
       final last = prefs.last;
       final match = prefs.match;
@@ -5164,8 +5169,9 @@ class _CourierHomeState extends State<_CourierHome> {
         in showConest
             ? widget.controller.visibleGroups
             : const <GroupRecord>[]) {
-      if (_activeFolderId != 'all' && !folderIds.contains(group.groupId))
+      if (_activeFolderId != 'all' && !folderIds.contains(group.groupId)) {
         continue;
+      }
       final prefs = chats.summary(group.groupId, group: true, query: query);
       final last = prefs.last;
       final match = prefs.match;
@@ -15567,8 +15573,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
     if (identity == null ||
         !service.enabled ||
         client == null ||
-        revision == null)
+        revision == null) {
       return;
+    }
     final actor = client.selfUserId;
     final name = client.selfName;
     final draft = _displayNameController.text;

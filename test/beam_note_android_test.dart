@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:conest/src/beam_note_android.dart';
 import 'package:conest/src/beam_note_picker.dart';

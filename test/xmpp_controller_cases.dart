@@ -714,7 +714,7 @@ void _xmppControllerTests() {
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: ValueListenableBuilder<String>(valueListenable: chat,
-          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+          builder: (_, jid, _) => XmppChatScreen(controller: alice, jid: jid)),
       ));
       await tester.enterText(find.byKey(const ValueKey('xmpp-composer')), 'private for Bob');
       chat.value = 'carol@xmpp.test';
@@ -750,7 +750,7 @@ void _xmppControllerTests() {
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: ValueListenableBuilder<String>(valueListenable: chat,
-          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+          builder: (_, jid, _) => XmppChatScreen(controller: alice, jid: jid)),
       ));
       await tester.tap(find.byIcon(Icons.attach_file));
       await tester.pump();
@@ -857,7 +857,7 @@ void _xmppControllerTests() {
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: ValueListenableBuilder<String>(valueListenable: chat,
-          builder: (_, jid, __) => XmppChatScreen(controller: alice, jid: jid)),
+          builder: (_, jid, _) => XmppChatScreen(controller: alice, jid: jid)),
       ));
       Future<void> startHeld(String text) async {
         server.answerAcks = false;

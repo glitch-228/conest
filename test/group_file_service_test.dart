@@ -5,11 +5,11 @@ import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../lib/src/group_file_download.dart';
-import '../lib/src/group_file_manifest.dart';
-import '../lib/src/group_file_service.dart';
-import '../lib/src/group_history_event.dart';
-import '../lib/src/models.dart';
+import 'package:conest/src/group_file_download.dart';
+import 'package:conest/src/group_file_manifest.dart';
+import 'package:conest/src/group_file_service.dart';
+import 'package:conest/src/group_history_event.dart';
+import 'package:conest/src/models.dart';
 
 void main() {
   test('signed identity has one store; discovery downloads and honors sharing', () async {

@@ -788,9 +788,8 @@ class _JournalWorker {
 }
 
 class _JournalEntry implements Comparable<_JournalEntry> {
-  _JournalEntry(GroupHistoryEvent event, this.offset, this.size)
-    : event = event,
-      id = event.eventId,
+  _JournalEntry(this.event, this.offset, this.size)
+    : id = event.eventId,
       author = event.authorDeviceId,
       sequence = event.sequence,
       previousId = event.previousEventId,

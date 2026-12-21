@@ -45,7 +45,6 @@ import 'package:conest/src/problem_report.dart';
 import 'package:conest/src/problem_report_sources.dart';
 import 'package:conest/src/carrier.dart';
 import 'package:conest/src/crypto_service.dart';
-import 'package:conest/src/feature_models.dart';
 import 'package:conest/src/email/mail_socket.dart';
 import 'package:conest/src/email_carrier.dart'
     show EmailCarrierState, defaultChatmailDomains;

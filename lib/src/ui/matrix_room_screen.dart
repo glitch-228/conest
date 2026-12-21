@@ -169,7 +169,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
       final state = await client.userVerification(partner);
       if (mounted && _currentView && identical(generation, _viewGeneration) &&
           room != null && identical(room, client.roomIncarnation(widget.roomId)) &&
-          _partner == partner) setState(() => _partnerState = state);
+          _partner == partner) {
+        setState(() => _partnerState = state);
+      }
     } catch (_) {
       // Unknown for now; the action stays available.
     }
@@ -182,12 +184,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     final room = client.roomIncarnation(widget.roomId);
     final partner = _partner;
     if (partner == null || room == null) return;
-    bool current() => mounted && _currentView &&
+    bool samePartner() => _currentView &&
         identical(generation, _viewGeneration) &&
         identical(room, client.roomIncarnation(widget.roomId)) && _partner == partner;
     try {
       final flowId = await client.verifyUser(partner);
-      if (!current()) return;
+      if (!mounted || !samePartner()) return;
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
@@ -200,9 +202,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
         ),
       );
     } catch (error) {
-      if (current()) _show('Could not verify: $error');
+      if (mounted && samePartner()) _show('Could not verify: $error');
     }
-    if (current()) await _checkPartner();
+    if (mounted && samePartner()) await _checkPartner();
   }
 
   @override

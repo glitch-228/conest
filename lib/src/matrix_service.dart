@@ -358,7 +358,9 @@ class MatrixClientService extends ChangeNotifier {
     final sequence = ++_roomRequestSequence;
     final result = await _api.request('rooms');
     if (_disposed || !identical(sessionIncarnation, session) ||
-        sequence != _roomRequestSequence) return;
+        sequence != _roomRequestSequence) {
+      return;
+    }
     final next = {
       for (final room in (result['rooms'] as List? ?? const [])
           .whereType<Map<String, dynamic>>().map(MatrixRoom.fromJson))

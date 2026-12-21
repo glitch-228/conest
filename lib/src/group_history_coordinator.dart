@@ -124,8 +124,7 @@ class GroupHistoryCoordinator {
         kind: GroupEventKind.attachment,
         payload: {
           ...manifest.toPayload(),
-          if (scheduledOperationId != null)
-            'scheduledOperationId': scheduledOperationId,
+          'scheduledOperationId': ?scheduledOperationId,
         },
       );
       await replica.importEvent(event, carrierDeviceId: identity().deviceId);

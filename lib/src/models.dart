@@ -2771,7 +2771,7 @@ Map<TransportKind, String>? _carrierAddressMapFromJson(Object? json) {
   return {
     for (final MapEntry(:key, :value) in json.entries.take(16))
       if (TransportKind.values.where((kind) => kind.name == key).firstOrNull
-          case final kind?
+          case TransportKind kind
           when kind.isCarrier &&
               value is String &&
               value.isNotEmpty &&
@@ -2787,7 +2787,7 @@ Map<TransportKind, CarrierAddress> _carrierAddressesFromJson(Object? json) {
       if (TransportKind.values
               .where((kind) => kind.name == entry.key)
               .firstOrNull
-          case final kind? when kind.isCarrier && kind != TransportKind.matrix)
+          case TransportKind kind when kind.isCarrier && kind != TransportKind.matrix)
         kind: ?CarrierAddress.fromJson(entry.value),
   };
 }
@@ -3044,7 +3044,7 @@ enum MessageRoute {
     final names = MessageRoute.values.asNameMap();
     final named = {
       for (final name in value.take(MessageRoute.values.length))
-        if (names[name] case final route?) route,
+        ?names[name],
     };
     return named.isEmpty ? null : named;
   }

@@ -2,7 +2,7 @@
 /// account's devices. Contacts accept any device the account key vouches
 /// for, and refuse revoked ones.
 ///
-/// Everything signed here is domain separated ("conest/account/v1/<type>")
+/// Everything signed here is domain separated (`conest/account/v1/<type>`)
 /// and canonical (JSON with sorted keys), so a signature for one kind of
 /// statement can never be read as another.
 library;

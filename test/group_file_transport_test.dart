@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import '../lib/src/group_file_transport.dart';
+import 'package:conest/src/group_file_transport.dart';
 
 void main() {
   test(

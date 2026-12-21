@@ -5798,7 +5798,7 @@ class MessengerController extends ChangeNotifier {
         carrierDigest !=
             _carrierDigest({
               for (final entry in contact.carrierAddresses.entries)
-                if (entry.value.value case final address?
+                if (entry.value.value case String address
                     when entry.key != TransportKind.matrix)
                   entry.key.name: address,
             }, contact.matrixAddress);
@@ -5850,7 +5850,7 @@ class MessengerController extends ChangeNotifier {
     // contact it is off for never learns it.
     for (final MapEntry(key: kind, value: carrier)
         in _carrierTransports.entries)
-      if (carrier.localAddress case final address?
+      if (carrier.localAddress case String address
           when conestActive &&
               contact.routing.policyFor(kind) != TransportPolicy.disabled)
         kind.name: address,
@@ -7309,7 +7309,7 @@ class MessengerController extends ChangeNotifier {
       people.toList(),
       relays: {
         for (final person in people)
-          if (_nostrHints[person] case final hints?) person: hints,
+          person: ?_nostrHints[person],
       },
     );
     await _saveNostrChats(chats);
@@ -18021,8 +18021,7 @@ class MessengerController extends ChangeNotifier {
     }
     final checkpoint = <String, String>{
       for (final entry in latestVotes.entries)
-        if (entry.value.verifiedGroupHistoryEventId case final eventId?)
-          entry.key: eventId,
+        entry.key: ?entry.value.verifiedGroupHistoryEventId,
     };
     await sendGroupMessage(
       groupId: groupId,
@@ -19515,11 +19514,11 @@ class MessengerController extends ChangeNotifier {
       'invitePayload': invitePayload,
       if (carrierInvite != null && carrierInvite.hasSignedCarrierHints)
         'carrierInvite': carrierInvite.encodePayload(),
-      if (requestId != null) 'pairingRequestId': requestId,
+      'pairingRequestId': ?requestId,
       'featureCapabilityVersion': 1,
       'featureCapabilities': _capabilityNamesFor(contact),
       'requestPeerCapabilities': requestPeerCapabilities,
-      if (pairingResponse != null) 'pairingResponse': pairingResponse,
+      'pairingResponse': ?pairingResponse,
       // Only peers that already know this identity read it (authenticated).
       if (recipientKnowsIdentity && _ownMatrixAddressFor(contact, me) != null)
         'matrixAddress': _ownMatrixAddress!.toJson(),
@@ -26042,7 +26041,7 @@ class MessengerController extends ChangeNotifier {
     final mine = {for (final r in me.configuredRelays) r.routeKey: r};
     final relays = <PeerEndpoint>[
       for (final key in announcement.relays)
-        if (mine[key] case final relay?
+        if (mine[key] case PeerEndpoint relay
             when _pinnedIdentityKeyForRoute(relay) != null)
           relay,
     ];
@@ -36983,7 +36982,7 @@ class MessengerController extends ChangeNotifier {
     final addresses = <TransportKind, String>{
       for (final MapEntry(key: kind, value: carrier)
           in _carrierTransports.entries)
-        if (carrier.localAddress case final address?
+        if (carrier.localAddress case String address
             when _carrierAllowed(kind) &&
                 global.policyFor(kind) != TransportPolicy.disabled)
           kind: address,
@@ -38851,7 +38850,7 @@ class MessengerController extends ChangeNotifier {
         if (TransportKind.values
                 .where((kind) => kind.name == entry.key)
                 .firstOrNull
-            case final kind?
+            case TransportKind kind
             when kind.isCarrier &&
                 entry.value is String &&
                 isPlausibleCarrierAddress(entry.value as String))
@@ -38868,7 +38867,7 @@ class MessengerController extends ChangeNotifier {
         if (TransportKind.values
                 .where((kind) => kind.name == entry.key)
                 .firstOrNull
-            case final kind?
+            case TransportKind kind
             when kind.isCarrier &&
                 kind != TransportKind.matrix &&
                 entry.value is String &&
@@ -39388,7 +39387,7 @@ class MessengerController extends ChangeNotifier {
       'relayCapable': false,
       'publicKeyBase64': encryptionKeyBase64,
       'signingPublicKeyBase64': signingKeyBase64,
-      if (irohEndpointId != null) 'irohEndpointId': irohEndpointId,
+      'irohEndpointId': ?irohEndpointId,
       'routeHints': const <Object>[],
       'safetyNumber': '',
       'trustedAt': _now().toUtc().toIso8601String(),
@@ -41813,7 +41812,9 @@ class MessengerController extends ChangeNotifier {
   List<Map<String, dynamic>> queuedSyncEventsForTesting(String type, String deviceId) => [
     for (final entry in _snapshot.pendingAckDeliveries)
       if (entry.targetDeviceId == deviceId)
-        if (_queuedSyncEvent(entry) case final event? when event['type'] == type) event,
+        if (_queuedSyncEvent(entry) case Map<String, dynamic> event
+            when event['type'] == type)
+          event,
   ];
 
   @visibleForTesting
@@ -42824,7 +42825,9 @@ class MessengerController extends ChangeNotifier {
     if (raw is! Map) return null;
     final chat = raw['chat'];
     if (chat is! String || chat.isEmpty || chat.length > 170 ||
-        !_ownSyncAllowsHistory(chat)) return null;
+        !_ownSyncAllowsHistory(chat)) {
+      return null;
+    }
     final cursor = raw['cursor'];
     final at = cursor is Map && cursor['at'] is String
         ? cursor['at'] as String
@@ -42847,7 +42850,7 @@ class MessengerController extends ChangeNotifier {
     if (chats is! List) return;
     final eligible = [
       for (final item in chats.take(32))
-        if (_boundedHistoryRequest(item) case final request?) request,
+        ?_boundedHistoryRequest(item),
     ];
     if (eligible.isEmpty) return;
     // Paused, or held up by the battery: asked again later.

@@ -76,7 +76,9 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
   Future<void> _run(MessengerController controller, Object owner,
       Future<void> Function() action) async {
     if (!mounted || !identical(widget.controller, controller) ||
-        !identical(controller.nostrSettingsOwner, owner)) return;
+        !identical(controller.nostrSettingsOwner, owner)) {
+      return;
+    }
     final operation = _operation = Object();
     bool current() => mounted && identical(widget.controller, controller) &&
         identical(controller.nostrSettingsOwner, owner) &&
@@ -100,7 +102,9 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
   /// the box then shows the ones it chose.
   Future<void> _switchOn(MessengerController controller, Object owner) async {
     if (!mounted || !identical(widget.controller, controller) ||
-        !identical(controller.nostrSettingsOwner, owner)) return;
+        !identical(controller.nostrSettingsOwner, owner)) {
+      return;
+    }
     final originalText = _relays.text;
     final lines = _relayLines;
     final untouched =

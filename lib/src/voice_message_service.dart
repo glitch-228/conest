@@ -247,7 +247,7 @@ class VoiceMessageService {
           _handleRecorderState,
           onError: (Object _) {},
         );
-        await recorder!.start(
+        await recorder.start(
           const RecordConfig(
             encoder: AudioEncoder.opus,
             bitRate: 24000,

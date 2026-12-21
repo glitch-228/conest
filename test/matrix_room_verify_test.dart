@@ -230,7 +230,7 @@ void main() {
     addTearDown(room.dispose);
     await tester.pumpWidget(MaterialApp(home: ValueListenableBuilder<String>(
       valueListenable: room,
-      builder: (_, id, __) => MatrixRoomScreen(client: client, roomId: id, palette: ConestPalette()),
+      builder: (_, id, _) => MatrixRoomScreen(client: client, roomId: id, palette: ConestPalette()),
     )));
     await tester.runAsync(() async {
       native.emit({'type': 'timeline', 'roomId': '!r:x', 'events': [
