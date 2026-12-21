@@ -208,7 +208,10 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      // SetFocus can itself activate the parent. Respect deactivation and
+      // the minimized flag supplied with this activation message.
+      if (child_content_ != nullptr && LOWORD(wparam) != WA_INACTIVE &&
+          HIWORD(wparam) == 0) {
         SetFocus(child_content_);
       }
       return 0;
