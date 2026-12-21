@@ -1023,11 +1023,14 @@ extension OwnDeviceSyncController on MessengerController {
     return true;
   }
 
+  SyncSpeedSelection get syncSpeedSelection => SyncSpeedSelection._(this);
+
   /// Whether the fast sync the user confirmed still counts.
   bool get _fastSyncConfirmedNow {
     final until = _fastSyncUntil;
     if (until == null) return false;
     final now = _now();
+    if (!identical(until, _fastSyncUntil)) return false;
     // Not past its end, and not further off than it was given (a clock that
     // was set back must not stretch it).
     if (!now.isBefore(until) ||
@@ -1132,6 +1135,39 @@ class _OwnServeTurn {
       gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
     }
   }
+}
+
+/// Captures a rendered choice. An existing grant can outlive a same-owner
+/// reload, but a pending prompt cannot authorize a different snapshot.
+final class SyncSpeedSelection {
+  SyncSpeedSelection._(this._controller)
+    : _profile = _controller._contactApprovalOwner,
+      _owner = _controller._directInboxOwner,
+      _network = _controller._fastNetworkTurn,
+      _prefs = _controller.identity?.connectivity,
+      _devices = _controller.identity?.accountDeviceList;
+
+  final MessengerController _controller;
+  final Object? _profile;
+  final Object _owner;
+  final Object _network;
+  final GlobalConnectivityPreferences? _prefs;
+  final Object? _devices;
+
+  bool get sameOwner =>
+      !_controller._disposed &&
+      _profile != null &&
+      identical(_profile, _controller._contactApprovalOwner) &&
+      identical(_owner, _controller._directInboxOwner);
+
+  bool get sameChoice =>
+      sameOwner &&
+      _prefs != null &&
+      identical(_prefs, _controller.identity?.connectivity) &&
+      identical(_devices, _controller.identity?.accountDeviceList);
+
+  bool get current =>
+      sameChoice && identical(_network, _controller._fastNetworkTurn);
 }
 
 /// Local counters at the time the Devices screen requested them.

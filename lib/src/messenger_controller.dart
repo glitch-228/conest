@@ -18941,6 +18941,7 @@ class MessengerController extends ChangeNotifier {
         : NetworkCostClass.unmetered;
     if (_networkCostClass == NetworkCostClass.metered ||
         _networkCostClass == NetworkCostClass.roaming) {
+      _fastNetworkTurn = Object();
       _fastSyncUntil = null;
     }
     _refreshOwnInboundPolicy();
@@ -41251,6 +41252,7 @@ class MessengerController extends ChangeNotifier {
   // device holds, and which device passes a contact's message on (M29d).
 
   DateTime? _fastSyncUntil;
+  Object _fastNetworkTurn = Object();
   final SyncPacer _syncPacer = SyncPacer();
 
   /// The speed policy for syncing with this account's other devices.
@@ -41332,10 +41334,15 @@ class MessengerController extends ChangeNotifier {
     bool confirmFast = false,
   }) async {
     final me = _requireIdentity();
-    _fastSyncUntil =
-        speed == SyncSpeed.fast && confirmFast && !_syncConditions.metered
-        ? _now().add(OwnDeviceSyncPolicy.fastConfirmationLasts)
-        : null;
+    DateTime? until;
+    if (speed == SyncSpeed.fast && confirmFast) {
+      final original = syncSpeedSelection;
+      if (!_syncConditions.metered) {
+        until = _now().add(OwnDeviceSyncPolicy.fastConfirmationLasts);
+      }
+      if (!original.current) return;
+    }
+    _fastSyncUntil = until;
     await updateGlobalConnectivity(me.connectivity.copyWith(syncSpeed: speed));
   }
 
@@ -41708,6 +41715,7 @@ class MessengerController extends ChangeNotifier {
   // of the same identity keep the batch for the remaining linked devices.
   void _retireInboxAndSyncBatches() {
     _directInboxOwner = Object();
+    _fastSyncUntil = null;
     _pendingHistoryLimits = null;
     _lastSavedRequest = null;
     _earlySyncStates.clear();
