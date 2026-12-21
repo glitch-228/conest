@@ -17,6 +17,8 @@ public static class ResumeSmoke {
   [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h, string name);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int size);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint command);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -116,6 +118,24 @@ function Report([string]$message) {
   Write-Output $message
   if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message }
 }
+function Report-Stages([IntPtr]$window) {
+  if (-not (Owned $window)) { Report 'Stage evidence unavailable: window retired.'; return }
+  $mask = [ResumeSmoke]::GetProp($window, 'ConestResumeStages').ToInt64()
+  Report ('Native wake stage mask: 0x{0:x}' -f $mask)
+  try {
+    $file = $ack + '.stages'
+    if (-not [IO.File]::Exists($file) -or ([IO.FileInfo]::new($file)).Length -gt 256) {
+      Report 'Dart stage evidence unavailable.'
+      return
+    }
+    $value = [IO.File]::ReadAllText($file).Trim()
+    if ($value -notmatch '^generation=-?\d+ redraws=\d+ ticket=-?\d+ lifecycle=(unknown|resumed|inactive|hidden|paused|detached) requests=\d+ frames=\d+$') {
+      Report 'Dart stage evidence incomplete.'
+      return
+    }
+    Report ('Dart wake stages: ' + $value)
+  } catch { Report 'Dart stage evidence unavailable.' }
+}
 
 $desktop = [ResumeSmoke]::OpenInputDesktop(0, $false, 0x0001)
 if ($desktop -eq [IntPtr]::Zero) {
@@ -147,6 +167,11 @@ try {
     Report 'INCONCLUSIVE: no interactive window; deterministic controls ran separately.'
     return
   }
+  $className = [Text.StringBuilder]::new(128)
+  if ([ResumeSmoke]::GetClassName($window, $className, $className.Capacity) -eq 0 -or
+      $className.ToString() -cne 'FLUTTER_RUNNER_WIN32_WINDOW' -or -not (Owned $window)) {
+    throw 'Unexpected smoke window.'
+  }
   if (-not (Responsive $window)) { throw 'Window message pump did not respond.' }
   $before = Capture $window
   $child = [ResumeSmoke]::GetWindow($window, 5)
@@ -174,6 +199,7 @@ try {
   if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]4, [IntPtr]::Zero)) { throw 'Suspend message failed.' }
   if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
   $resumed = Wait-Ack { param($a) $a[0] -gt $baseline[0] -and $a[3] -gt $baseline[3] }
+  Report-Stages $window
   if ($null -eq $resumed -or -not (Responsive $window)) { throw 'Visible resume did not produce a frame.' }
   if (-not [ResumeSmoke]::PostMessage($window, 0x218, [UIntPtr]18, [IntPtr]::Zero)) { throw 'Resume message failed.' }
   if ($interactive) {
@@ -258,4 +284,5 @@ try {
     $process.Dispose()
   }
   if ([IO.File]::Exists($ack)) { [IO.File]::Delete($ack) }
+  if ([IO.File]::Exists($ack + '.stages')) { [IO.File]::Delete($ack + '.stages') }
 }
