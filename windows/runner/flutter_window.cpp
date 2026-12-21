@@ -83,10 +83,10 @@ bool FlutterWindow::OnCreate() {
           result->Success();
         } else if (method == "wakeDart" || method == "wakeFrame") {
           const auto* ticket = std::get_if<int64_t>(call.arguments());
-          const auto* small = std::get_if<int32_t>(call.arguments());
+          const auto* ticket32 = std::get_if<int32_t>(call.arguments());
           if (trace_ && redraw_listener_ && trace_generation_ == redraw_generation_ &&
               ((ticket && *ticket == trace_generation_) ||
-               (small && *small == trace_generation_))) {
+               (ticket32 && *ticket32 == trace_generation_))) {
             trace_->Dart(method == "wakeFrame");
           }
           result->Success();
