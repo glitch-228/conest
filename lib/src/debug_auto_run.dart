@@ -70,6 +70,7 @@ import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
 import 'messenger_controller.dart';
 import 'isolated_lab_files.dart';
+import 'isolated_lab_timing.dart';
 import 'models.dart';
 import 'performance_samples.dart';
 import 'nostr_carrier.dart';
@@ -432,6 +433,7 @@ Future<String> _runDebugRequest(
 }) async {
   final startedAt = DateTime.now().toUtc();
   const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  final progress = IsolatedLabTiming.start();
   IsolatedLabFiles? fixture;
   if (isolated &&
       (controller.hasIdentity ||
@@ -486,6 +488,7 @@ Future<String> _runDebugRequest(
                     if (trace != null) 'nostrRoutes': trace.toJson(),
                     if (receipts != null) 'receiptTrace': receipts.toJson(),
                     'isolatedStorage': ?fixture?.report,
+                    'isolatedOffsetsMs': ?progress?.offsetsMs,
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
                     'deviceId': controller.identity?.deviceId,
@@ -556,6 +559,9 @@ Future<String> _runDebugRequest(
     known = contactsNow;
     final groupsNow = {for (final group in _labGroups(controller)) group.title};
     for (final title in groupsNow.difference(memberOf)) {
+      if (title == (request.expectGroup ?? request.group)) {
+        progress?.mark(IsolatedMilestone.expectedGroupVisible);
+      }
       events.add({'at': now, 'event': 'member', 'group': title});
     }
     for (final title in memberOf.difference(groupsNow)) {
@@ -938,6 +944,7 @@ Future<String> _runDebugRequest(
     }
 
     checkPeers();
+    progress?.mark(IsolatedMilestone.paired);
     await _writeWhole('$path.ready', 'paired');
     final grant = File('$path.go');
     final wait = Stopwatch()..start();
@@ -948,6 +955,7 @@ Future<String> _runDebugRequest(
       throw StateError('Missing isolated group grant.');
     }
     checkPeers();
+    progress?.mark(IsolatedMilestone.granted);
     final owner = controller.identity!.deviceId;
     Map<String, String> currentPeers() {
       final identity = controller.identity;
@@ -1020,6 +1028,7 @@ Future<String> _runDebugRequest(
         : null;
     await Future<void>.delayed(request.wait);
     final carriersAtStart = _carrierReport(controller);
+    progress?.mark(IsolatedMilestone.actionsStarted);
 
     if (what == 'routes' || what == 'all') {
       for (final contact in _contacts(controller)) {
@@ -1070,6 +1079,7 @@ Future<String> _runDebugRequest(
     }
     if (what == 'burst') {
       await _burst(controller, step, request.burstFileSizes);
+      progress?.mark(IsolatedMilestone.burstSubmitted);
       await _untilConfirmed(controller, const Duration(minutes: 3));
     }
     if (what == 'interactions' || what == 'all') {
@@ -1094,6 +1104,7 @@ Future<String> _runDebugRequest(
     }
     // Done: say so to every contact, over the transport being tested, then
     // stay (answering, taking late receipts) until each has said so too.
+    progress?.mark(IsolatedMilestone.actionsEnded);
     final completingContacts = _contacts(controller);
     contactsToFinish?.addAll(
       completingContacts.map((contact) => contact.deviceId),
@@ -1104,6 +1115,7 @@ Future<String> _runDebugRequest(
         return null;
       });
     }
+    progress?.mark(IsolatedMilestone.lingerStarted);
     final lingerUntil = DateTime.now().add(request.linger);
     bool allDone() {
       bool done(String peer) => controller
@@ -1139,6 +1151,7 @@ Future<String> _runDebugRequest(
         DateTime.now().isBefore(lingerUntil)) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
     }
+    progress?.mark(IsolatedMilestone.lingerEnded);
     // Still in a group call (the others left): leave it, and write down
     // what its audio did.
     if (controller.groupCallService?.active case final room?
@@ -1173,6 +1186,7 @@ Future<String> _runDebugRequest(
     if (trace != null) 'nostrRoutes': trace.toJson(),
     if (receipts != null) 'receiptTrace': receipts.toJson(),
     'isolatedStorage': ?fixture?.report,
+    'isolatedOffsetsMs': ?progress?.offsetsMs,
     'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,

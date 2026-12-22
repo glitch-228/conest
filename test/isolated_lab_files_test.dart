@@ -1,8 +1,30 @@
+import 'package:conest/src/isolated_lab_timing.dart';
 import 'package:conest/src/storage_capacity.dart';
 import 'package:conest/src/isolated_lab_files.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('isolated offsets are monotonic, bounded and omit unobserved steps', () {
+    final timing = IsolatedLabTiming.start();
+    if (!const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      expect(timing, isNull);
+      return;
+    }
+    timing!.mark(IsolatedMilestone.paired);
+    final first = timing.offsetsMs;
+    expect(first.keys, ['paired']);
+    for (final event in IsolatedMilestone.values) {
+      timing.mark(event);
+      timing.mark(event);
+    }
+    final result = timing.offsetsMs;
+    expect(first.keys, ['paired']);
+    expect(result['paired'], first['paired']);
+    expect(result.keys, IsolatedMilestone.values.map((e) => e.name));
+    expect(result.values, orderedEquals(result.values.toList()..sort()));
+    expect(result.values.every((ms) => ms >= 0), isTrue);
+  });
+
   const keys = {'a': 'first', 'b': 'second'};
   const mib = 1024 * 1024;
 
