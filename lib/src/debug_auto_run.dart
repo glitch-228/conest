@@ -1026,13 +1026,17 @@ Future<String> _runDebugRequest(
         }
       }
     }
-    if (what == 'messages' || what == 'all') {
+    // Isolated interaction runs start with empty chats. Send the same
+    // fixtures as the message test so replies and reactions have targets.
+    final seedMessages =
+        what == 'messages' || what == 'interactions' || what == 'all';
+    if (seedMessages) {
       await _sendMessages(controller, step, request.wait);
     }
     if (what == 'files' || what == 'all') {
       await _sendFiles(controller, step);
     }
-    if (what == 'messages' || what == 'files' || what == 'all') {
+    if (seedMessages || what == 'files') {
       // Time for receipts (and files) to come back.
       await Future<void>.delayed(request.wait * 3);
     }
