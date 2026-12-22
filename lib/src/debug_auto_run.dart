@@ -61,6 +61,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/scheduler.dart';
 
 import 'activity_counters.dart';
@@ -1950,6 +1951,18 @@ List<Map<String, Object?>> _carrierReport(MessengerController controller) => [
 /// Sent to every contact when this device's tests are over.
 const String _doneBody = 'lab-done';
 
+/// Structured route timing for lab reports. Old traces have no local receipt time.
+@visibleForTesting
+Map<String, Object?> debugRouteTraceForTesting(RouteTrace trace, ChatMessage message) => {
+  'route': trace.route.name,
+  'mark': trace.mark.name,
+  'ms': trace.at.difference(message.createdAt).inMilliseconds,
+  if (trace.signedAt != null) 'signedReceiptAt': trace.signedAt!.toUtc().toIso8601String(),
+  if (message.outbound && trace.observedAt != null)
+    'senderReceiptMs': trace.observedAt!.difference(message.createdAt).inMilliseconds,
+  'device': ?(trace.deviceId ?? trace.receiptDeviceId),
+};
+
 /// What came of every lab message and file, per chat.
 List<Map<String, Object?>> _chatReport(
   MessengerController controller, {
@@ -1976,12 +1989,7 @@ List<Map<String, Object?>> _chatReport(
     // The same, by recipient (group members), for the summary's timings.
     'traces': [
       for (final trace in message.routeTrace)
-        {
-          'route': trace.route.name,
-          'mark': trace.mark.name,
-          'ms': trace.at.difference(message.createdAt).inMilliseconds,
-          'device': ?trace.deviceId,
-        },
+        debugRouteTraceForTesting(trace, message),
     ],
     'bytes': ?(message.attachment?.sizeBytes ?? message.groupFile?.sizeBytes),
     // A file that came in: whether all of it is here (the release gate

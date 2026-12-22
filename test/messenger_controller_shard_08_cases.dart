@@ -1,6 +1,74 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard08() {
+  test('receipt timing survives trace upgrades and legacy records stay unmeasured', () {
+    final now = DateTime.utc(2026);
+    final legacy = RouteTrace.fromJson({'route': 'lanDirect', 'mark': 'confirmed', 'at': now.toIso8601String()})!;
+    expect(legacy.observedAt, isNull);
+    expect(legacy.receiptDeviceId, isNull);
+    final message = ChatMessage(id: 'm', conversationId: 'peer', senderDeviceId: 'self',
+      recipientDeviceId: 'peer', body: 'x', outbound: true, state: DeliveryState.local, createdAt: now,
+      routeTrace: [RouteTrace(route: MessageRoute.lanDirect, mark: MessageRouteMark.sent, at: now)]);
+    expect(debugRouteTraceForTesting(legacy, message).containsKey('senderReceiptMs'), isFalse);
+    final observation = now.add(const Duration(seconds: 1));
+    final upgraded = message.tracedWith(RouteTrace(route: MessageRoute.lanDirect,
+      mark: MessageRouteMark.confirmed, at: now, signedAt: now,
+      observedAt: observation, receiptDeviceId: 'peer')).single;
+    expect(upgraded.observedAt, observation);
+    expect(upgraded.receiptDeviceId, 'peer');
+    final withBytes = message.copyWith(routeTrace: [upgraded]).tracedWith(
+      RouteTrace(route: MessageRoute.lanDirect, mark: MessageRouteMark.confirmed, at: now, bytes: 42)).single;
+    expect(withBytes.observedAt, observation);
+    expect(withBytes.signedAt, now);
+    expect(withBytes.receiptDeviceId, 'peer');
+  });
+
+  test('receipt timing preserves signed clock and sender observation for direct and group', () async {
+    final senderTime = DateTime.utc(2026, 10, 13, 12);
+    final receiverTime = senderTime.add(const Duration(seconds: 10));
+    final network = _InProcessIrohNetwork();
+    final relay = _FakeRelayClient();
+    final alice = await _createController(relayClient: relay, displayName: 'Alice',
+      transportRegistryFactory: network.registry, nowProvider: () => senderTime);
+    final bob = await _createController(relayClient: relay, displayName: 'Bob',
+      transportRegistryFactory: network.registry, nowProvider: () => receiverTime);
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    final peerId = bob.identity!.deviceId;
+    await alice.sendMessage(contact: alice.contacts.single, body: 'direct timestamp');
+    final group = await alice.createGroup(title: 'Timing', members: alice.contacts);
+    await bob.pollNow();
+    await alice.sendGroupMessage(groupId: group.groupId, body: 'group timestamp');
+    Iterable<RouteTrace> confirmed(ChatMessage message) => message.routeTrace.where(
+      (trace) => trace.mark == MessageRouteMark.confirmed && trace.observedAt != null);
+    await _waitForIroh(() {
+      unawaited(bob.pollNow());
+      unawaited(alice.pollNow());
+      final direct = alice.messagesFor(peerId).where((m) => m.body == 'direct timestamp').firstOrNull;
+      final grouped = alice.messagesForGroup(group.groupId).where((m) => m.body == 'group timestamp').firstOrNull;
+      return direct != null && grouped != null && confirmed(direct).isNotEmpty && confirmed(grouped).isNotEmpty;
+    }, reason: 'receipt traces were not observed');
+    final direct = alice.messagesFor(peerId).singleWhere((m) => m.body == 'direct timestamp');
+    final grouped = alice.messagesForGroup(group.groupId).singleWhere((m) => m.body == 'group timestamp');
+    for (final (message, expectedPeer) in [(direct, null), (grouped, peerId)]) {
+      final trace = confirmed(message).first;
+      expect(trace.deviceId, expectedPeer);
+      expect(trace.receiptDeviceId, peerId);
+      final report = debugRouteTraceForTesting(trace, message);
+      expect(report['device'], peerId);
+      expect(report['signedReceiptAt'], receiverTime.toIso8601String());
+      expect(report['senderReceiptMs'], 0);
+      expect(trace.signedAt, receiverTime);
+      expect(trace.observedAt, senderTime);
+      expect(trace.at, senderTime); // Existing future-time clamp remains intact.
+      final decoded = RouteTrace.fromJson(trace.toJson())!;
+      expect(decoded.receiptDeviceId, peerId);
+      expect(decoded.signedAt, receiverTime);
+      expect(decoded.observedAt, senderTime);
+    }
+  });
+
   test(
     'a route that takes messages but never delivers them gives way',
     () async {

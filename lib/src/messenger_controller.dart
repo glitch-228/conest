@@ -23337,6 +23337,8 @@ class MessengerController extends ChangeNotifier {
         target,
         read: receipt == 'read',
         at: ackedAt,
+        signedAt: envelope.createdAt.toUtc(),
+        observedAt: _now().toUtc(),
         arrivedBy: arrivedBy,
         group: group,
       );
@@ -33407,6 +33409,8 @@ class MessengerController extends ChangeNotifier {
     String messageId, {
     required bool read,
     required DateTime at,
+    required DateTime signedAt,
+    required DateTime observedAt,
     Set<MessageRoute>? arrivedBy,
     GroupRecord? group,
   }) {
@@ -33423,6 +33427,9 @@ class MessengerController extends ChangeNotifier {
               route: route,
               mark: MessageRouteMark.confirmed,
               at: at,
+              signedAt: signedAt,
+              observedAt: observedAt,
+              receiptDeviceId: deviceId,
               deviceId: group == null ? null : deviceId,
             ),
           );

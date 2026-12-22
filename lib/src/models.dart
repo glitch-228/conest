@@ -3252,6 +3252,9 @@ class ChatMessage {
                   route: trace.route,
                   mark: trace.mark,
                   at: trace.at,
+                  signedAt: trace.signedAt,
+                  observedAt: trace.observedAt,
+                  receiptDeviceId: trace.receiptDeviceId,
                   deviceId: trace.deviceId,
                   bytes: max(existing.bytes ?? 0, trace.bytes ?? 0) > 0
                       ? max(existing.bytes ?? 0, trace.bytes ?? 0)
@@ -3262,6 +3265,9 @@ class ChatMessage {
                   route: existing.route,
                   mark: existing.mark,
                   at: existing.at,
+                  signedAt: existing.signedAt,
+                  observedAt: existing.observedAt,
+                  receiptDeviceId: existing.receiptDeviceId,
                   deviceId: existing.deviceId,
                   bytes: trace.bytes,
                 )
@@ -3560,6 +3566,9 @@ class RouteTrace {
     required this.route,
     required this.mark,
     required this.at,
+    this.signedAt,
+    this.observedAt,
+    this.receiptDeviceId,
     this.deviceId,
     this.bytes,
   });
@@ -3571,6 +3580,15 @@ class RouteTrace {
   final MessageRouteMark mark;
   final DateTime at;
 
+  /// Original timestamp carried by a signed remote receipt, when known.
+  final DateTime? signedAt;
+
+  /// Time this device received that receipt, on this device's wall clock.
+  final DateTime? observedAt;
+
+  /// Authenticated sender of the receipt, including for direct chats.
+  final String? receiptDeviceId;
+
   /// The group member this is about; null in a direct chat.
   final String? deviceId;
 
@@ -3581,6 +3599,9 @@ class RouteTrace {
     'route': route.name,
     'mark': mark.name,
     'at': at.toUtc().toIso8601String(),
+    if (signedAt != null) 'signedAt': signedAt!.toUtc().toIso8601String(),
+    if (observedAt != null) 'observedAt': observedAt!.toUtc().toIso8601String(),
+    if (receiptDeviceId != null) 'receiptDeviceId': receiptDeviceId,
     if (deviceId != null) 'deviceId': deviceId,
     if (bytes != null) 'bytes': bytes,
   };
@@ -3599,6 +3620,9 @@ class RouteTrace {
       route: route,
       mark: mark,
       at: at,
+      signedAt: json['signedAt'] is String ? DateTime.tryParse(json['signedAt'] as String)?.toUtc() : null,
+      observedAt: json['observedAt'] is String ? DateTime.tryParse(json['observedAt'] as String)?.toUtc() : null,
+      receiptDeviceId: json['receiptDeviceId'] is String ? json['receiptDeviceId'] as String : null,
       deviceId: deviceId is String ? deviceId : null,
       bytes: bytes is int && bytes >= 0 ? bytes : null,
     );
