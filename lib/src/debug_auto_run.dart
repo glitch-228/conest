@@ -68,6 +68,7 @@ import 'energy_budget_setting.dart';
 import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
 import 'messenger_controller.dart';
+import 'isolated_lab_files.dart';
 import 'models.dart';
 import 'performance_samples.dart';
 import 'nostr_carrier.dart';
@@ -413,6 +414,9 @@ Future<String> runDebugRequest(
       receipts: receipts,
     );
   } finally {
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      controller.isolatedLabFiles = null;
+    }
     if (trace != null) controller.endNostrRouteDiagnostics(trace);
     if (receipts != null) controller.endReceiptDiagnostics(receipts);
   }
@@ -940,6 +944,10 @@ Future<String> _runDebugRequest(
       throw StateError('Missing isolated group grant.');
     }
     checkPeers();
+    controller.isolatedLabFiles = IsolatedLabFiles.afterPairing(request.what, {
+      for (final peer in _contacts(controller))
+        peer.deviceId: peer.signingPublicKeyBase64!,
+    });
   }
   final title = request.group;
   if (title != null) {

@@ -81,6 +81,7 @@ import 'email/mail_socket.dart';
 import 'email_carrier.dart';
 import 'meshtastic_carrier.dart';
 import 'meshcore_carrier.dart';
+import 'isolated_lab_files.dart';
 import 'models.dart';
 import 'envelope_timing.dart';
 import 'envelope_stage_timing.dart';
@@ -13461,6 +13462,7 @@ class MessengerController extends ChangeNotifier {
   /// A lab run's `--debug-power`: the power setting a new identity starts
   /// with, as if the user had chosen it. Null: the default.
   EnergyBudgetSetting? initialEnergyBudget;
+  IsolatedLabFiles? isolatedLabFiles;
 
   Future<void> createIdentity({
     required String displayName,
@@ -23812,6 +23814,18 @@ class MessengerController extends ChangeNotifier {
     final directAvailable = _hasUsableLargeDirectTransport(sender);
     final autoDownload =
         debugTest != null ||
+        (const bool.fromEnvironment('CONEST_ISOLATED_LAB') &&
+            !fromOwnDevice &&
+            !detailsOnly &&
+            sender.canSendOutbound &&
+            isolatedLabFiles?.take(
+                  deviceId: sender.deviceId,
+                  signingKey: sender.signingPublicKeyBase64,
+                  fileName: descriptor.fileName,
+                  mimeType: descriptor.mimeType,
+                  bytes: descriptor.sizeBytes,
+                ) ==
+                true) ||
         (!detailsOnly &&
             (_snapshot.identity?.connectivity.autoDownloadPreset ??
                     AutoDownloadPreset.medium)
