@@ -105,9 +105,13 @@ void main() {
           'minimumFreeBytes': 2048 * mib,
           'phaseBudgetBytes': expected + 32 * mib,
           'checks': 4,
+          'unavailableChecks': 2,
+          'insufficientChecks': 1,
+          'inactiveChecks': 0,
         });
         grant.expire();
         expect(grant.hasRoom(sample(threshold)), isFalse);
+        expect(grant.report!['inactiveChecks'], 1);
       }
     });
 

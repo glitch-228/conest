@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:conest/src/storage_capacity.dart';
 import 'package:conest/src/storage_capacity_stub.dart' as unsupported;
 import 'package:flutter/foundation.dart';
@@ -66,7 +68,7 @@ void main() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     late List<MethodCall> calls;
     late double? free;
-    late double? total;
+    late Object? total;
     late bool failTotal;
     setUp(() {
       calls = [];
@@ -78,6 +80,7 @@ void main() {
         switch (call.method) {
           case 'getFreeDiskSpaceForPath':
             return free;
+          case 'getTotalDiskSpaceForPath':
           case 'getTotalDiskSpace':
             if (failTotal) throw PlatformException(code: 'unavailable');
             return total;
@@ -97,6 +100,9 @@ void main() {
     });
 
     if (kIsWeb) return;
+    final totalMethod = Platform.isWindows || Platform.isLinux
+        ? 'getTotalDiskSpaceForPath'
+        : 'getTotalDiskSpace';
     test(
       'native adapter and memory probe agree on the path, units and refresh',
       () async {
@@ -109,7 +115,7 @@ void main() {
           ('lib', 0.0),
         ]) {
           free = sample;
-          memory.samples[path] = (freeMiB: sample, totalMiB: total!);
+          memory.samples[path] = (freeMiB: sample, totalMiB: total! as double);
           final expected = (await readStorageCapacity(path, memory.call))!;
           final actual = (await defaultStorageCapacityProvider(path))!;
           expect(actual.freeBytes, expected.freeBytes);
@@ -117,9 +123,12 @@ void main() {
           expect(actual.canAllocate(1024), expected.canAllocate(1024));
           expect(calls.map((e) => e.method), [
             'getFreeDiskSpaceForPath',
-            'getTotalDiskSpace',
+            totalMethod,
           ]);
           expect(calls.first.arguments, {'path': path});
+          if (totalMethod == 'getTotalDiskSpaceForPath') {
+            expect(calls.last.arguments, {'path': path});
+          }
           calls.clear();
         }
       },
@@ -133,6 +142,10 @@ void main() {
         free = 2.0;
         total = null;
         expect(await defaultStorageCapacityProvider('test'), isNull);
+        total = 'invalid';
+        expect(await defaultStorageCapacityProvider('test'), isNull);
+        total = double.nan;
+        expect(await defaultStorageCapacityProvider('test'), isNull);
         total = 4.0;
         failTotal = true;
         expect(await defaultStorageCapacityProvider('test'), isNull);
@@ -141,7 +154,7 @@ void main() {
           (await defaultStorageCapacityProvider('test'))?.freeBytes,
           2 * 1048576,
         );
-        expect(calls.length, 7);
+        expect(calls.length, 11);
       },
     );
   });

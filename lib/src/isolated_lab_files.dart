@@ -13,6 +13,9 @@ final class IsolatedLabFiles {
   final _staged = <(String, int)>{};
   bool _expired = false;
   int _checks = 0;
+  int _unavailableChecks = 0;
+  int _insufficientChecks = 0;
+  int _inactiveChecks = 0;
   static const _mib = 1024 * 1024;
   static const floorBytes = 2048 * _mib;
 
@@ -66,10 +69,21 @@ final class IsolatedLabFiles {
 
   bool hasRoom(StorageCapacity? capacity) {
     _checks++;
-    return active &&
-        capacity != null &&
-        capacity.totalBytes > 0 &&
-        capacity.freeBytes >= floorBytes + budgetBytes;
+    if (!active) {
+      _inactiveChecks++;
+      return false;
+    }
+    if (capacity == null ||
+        capacity.totalBytes <= 0 ||
+        capacity.freeBytes < 0) {
+      _unavailableChecks++;
+      return false;
+    }
+    if (capacity.freeBytes < floorBytes + budgetBytes) {
+      _insufficientChecks++;
+      return false;
+    }
+    return true;
   }
 
   Map<String, int>? get report => _checks == 0
@@ -78,6 +92,9 @@ final class IsolatedLabFiles {
           'minimumFreeBytes': floorBytes,
           'phaseBudgetBytes': budgetBytes,
           'checks': _checks,
+          'unavailableChecks': _unavailableChecks,
+          'insufficientChecks': _insufficientChecks,
+          'inactiveChecks': _inactiveChecks,
         };
 
   bool _matches(String name, int bytes) =>
