@@ -5571,6 +5571,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _startNativeTransportRegistry() async {
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) return;
     final factory = _transportRegistryFactory;
     if (factory == null ||
         (_transportRegistry?.adapters.any(
@@ -13498,7 +13499,10 @@ class MessengerController extends ChangeNotifier {
             port: internetRelayPort ?? defaultRelayPort,
             detectProtocols: detectRelayProtocols,
           );
-    final relayModeEnabled = _defaultRelayModeEnabled();
+    // Restrict CI lab identities before the first network startup. The
+    // requested private route is selected explicitly by the debug runner.
+    const isolatedLab = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+    final relayModeEnabled = !isolatedLab && _defaultRelayModeEnabled();
     final created = IdentityRecord(
       accountId: accountId,
       deviceId: deviceId,
@@ -13508,6 +13512,15 @@ class MessengerController extends ChangeNotifier {
       pairingEpochMs: DateTime.now().toUtc().millisecondsSinceEpoch,
       publicKeyBase64: publicKeyBase64,
       privateKeyBase64: base64Encode(keyPairData.bytes),
+      connectivity: isolatedLab
+          ? const GlobalConnectivityPreferences(
+              lanEnabled: false,
+              onlineEnabled: false,
+              cableLinksEnabled: false,
+              irohRelayEnabled: false,
+              transportPolicies: {},
+            )
+          : const GlobalConnectivityPreferences(),
       configuredRelays: configuredRelays,
       localRelayPort: localRelayPort,
       relayModeEnabled: relayModeEnabled,

@@ -3,6 +3,10 @@ name: Debug artifacts
 on:
   workflow_dispatch:
     inputs:
+      isolated_lab:
+        description: "Build a synthetic device lab kit only, without live service tests or release qualification"
+        type: boolean
+        default: false
       quick_build:
         description: "Build interim tester artifacts without qualification tests (milestone checkpoint required)"
         type: boolean
@@ -27,6 +31,7 @@ permissions:
 
 env:
   FLUTTER_VERSION: "3.41.9"
+  CONEST_ISOLATED_LAB: ${{ inputs.isolated_lab && 'true' || 'false' }}
   DEBUG_TAG: debug-${{ github.run_number }}-${{ github.sha }}
 
 jobs:
@@ -67,14 +72,16 @@ jobs:
           fi
       - name: Record the requested cadence
         run: |
-          if [ "${{ inputs.quick_build }}" = "true" ]; then
+          if [ "${{ inputs.isolated_lab }}" = "true" ]; then
+            echo "Isolated fixture kit only. No release qualification."
+          elif [ "${{ inputs.quick_build }}" = "true" ]; then
             echo "Quick debug checkpoint: ${{ inputs.milestone_id }} (${{ inputs.milestone_checkpoint }})"
           else
             echo "Qualified debug artifact: full verification enabled"
           fi
 
   verify:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Verify debug transfers and storage controls
     runs-on: ubuntu-latest
@@ -130,7 +137,7 @@ jobs:
           flutter test test/messenger_controller_test.dart --plain-name "XMPP"
 
   matrix:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Matrix carrier and client against a real Synapse
     runs-on: ubuntu-latest
@@ -195,7 +202,7 @@ jobs:
         run: docker logs synapse | tail -200
 
   tor:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Tor carrier over the real Tor network
     runs-on: ubuntu-latest
@@ -247,7 +254,7 @@ jobs:
           flutter test test/tor_live_test.dart
 
   nostr:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Nostr carrier against real relays
     runs-on: ubuntu-latest
@@ -307,7 +314,7 @@ jobs:
           docker logs strfry | tail -100
 
   email:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Email carrier against a real mail server
     runs-on: ubuntu-latest
@@ -339,7 +346,7 @@ jobs:
         run: docker logs greenmail | tail -200
 
   xmpp:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: XMPP carrier against a real Prosody
     runs-on: ubuntu-latest
@@ -401,7 +408,7 @@ jobs:
         run: sudo tail -200 /var/log/prosody/prosody.log
 
   reticulum:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Reticulum carrier against the Python reference (RNS)
     runs-on: ubuntu-latest
@@ -423,7 +430,7 @@ jobs:
         run: flutter test test/reticulum_interop_test.dart
 
   meshtastic:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Meshtastic carrier against meshtasticd
     runs-on: ubuntu-latest
@@ -454,7 +461,7 @@ jobs:
         run: docker logs meshtasticd | tail -200
 
   relay-installer:
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     name: Relay installer (shellcheck, and a real install without systemd)
     runs-on: ubuntu-latest
@@ -533,10 +540,11 @@ jobs:
         run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
       - name: Build isolated debug APK
         env:
-          CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
-          CONEST_TELEGRAM_API_HASH: ${{ secrets.CONEST_TELEGRAM_API_HASH }}
+          CONEST_TELEGRAM_API_ID: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_ID || '' }}
+          CONEST_TELEGRAM_API_HASH: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_HASH || '' }}
         run: |
           flutter build apk --debug --target-platform android-arm64 \
+            --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
             --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
@@ -549,9 +557,14 @@ jobs:
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-debug.apk \
             "dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+      - name: Check merged lab APK
+        if: ${{ inputs.isolated_lab }}
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print dist/*.apk |
+            python3 tool/device_lab/isolated/verify_manifest.py
       - uses: actions/upload-artifact@v4
         with:
-          name: conest-debug-android-arm64-${{ github.run_number }}
+          name: ${{ inputs.isolated_lab && 'lab-' || '' }}conest-debug-android-arm64-${{ github.run_number }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -561,7 +574,7 @@ jobs:
   android-bootstrap:
     name: Android native bootstrap and cold-start invite
     timeout-minutes: 60
-    if: ${{ !inputs.quick_build }}
+    if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
     needs: cadence
     runs-on: ubuntu-latest
     env:
@@ -606,6 +619,7 @@ jobs:
           cp build/app/outputs/flutter-apk/app-debug.apk /tmp/conest-bootstrap-negative.apk
           cp /tmp/conest-bootstrap-manifest.xml "$manifest"
           flutter build apk --debug --target-platform android-x64 \
+            --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
             --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
@@ -691,8 +705,8 @@ jobs:
             transfer::tests
       - name: Build Linux debug bundle
         env:
-          CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
-          CONEST_TELEGRAM_API_HASH: ${{ secrets.CONEST_TELEGRAM_API_HASH }}
+          CONEST_TELEGRAM_API_ID: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_ID || '' }}
+          CONEST_TELEGRAM_API_HASH: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_HASH || '' }}
         run: |
           flutter config --enable-linux-desktop
           # Profile, not debug: compiled ahead of time like what users run,
@@ -700,6 +714,7 @@ jobs:
           # build is JIT, and idled at a sixth of a core); the VM service
           # stays for CPU profiles. Lab runs follow the debug channel.
           flutter build linux --profile \
+            --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
             --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
@@ -719,7 +734,7 @@ jobs:
           CONEST_REQUIRE_NATIVE_RATCHET: "1"
         run: flutter test test/ratchet_test.dart
       - name: Qualify native group transports
-        if: ${{ !inputs.quick_build }}
+        if: ${{ !inputs.quick_build && !inputs.isolated_lab }}
         env:
           CONEST_RUN_IROH_GROUP_CERT: "1"
           CONEST_RELAY_TEST_BINARY: ${{ github.workspace }}/target/debug/conest_relay
@@ -733,7 +748,7 @@ jobs:
           flutter test test/relay_v2_live_test.dart
       - uses: actions/upload-artifact@v4
         with:
-          name: conest-debug-linux-x64-${{ github.run_number }}
+          name: ${{ inputs.isolated_lab && 'lab-' || '' }}conest-debug-linux-x64-${{ github.run_number }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 14
@@ -774,12 +789,13 @@ jobs:
       - name: Build Windows debug bundle
         shell: bash
         env:
-          CONEST_TELEGRAM_API_ID: ${{ secrets.CONEST_TELEGRAM_API_ID }}
-          CONEST_TELEGRAM_API_HASH: ${{ secrets.CONEST_TELEGRAM_API_HASH }}
+          CONEST_TELEGRAM_API_ID: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_ID || '' }}
+          CONEST_TELEGRAM_API_HASH: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_HASH || '' }}
         run: |
           flutter config --enable-windows-desktop
           # Profile, as on Linux: lab numbers from what users run.
           flutter build windows --profile \
+            --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
             --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
@@ -794,7 +810,7 @@ jobs:
           powershell -Command "Compress-Archive -Path dist-stage/conest-debug-windows-x64 -DestinationPath dist/conest-debug-windows-x64-${GITHUB_RUN_NUMBER}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: conest-debug-windows-x64-${{ github.run_number }}
+          name: ${{ inputs.isolated_lab && 'lab-' || '' }}conest-debug-windows-x64-${{ github.run_number }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 14

@@ -426,6 +426,28 @@ Future<String> _runDebugRequest(
   required ReceiptDiagnostics? receipts,
 }) async {
   final startedAt = DateTime.now().toUtc();
+  const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  if (isolated &&
+      (controller.hasIdentity ||
+          !const {
+            'routes',
+            'messages',
+            'files',
+            'contacts',
+            'interactions',
+            'burst',
+          }.contains(request.what) ||
+          request.carriers.isNotEmpty ||
+          request.matrix != null ||
+          request.linkNew ||
+          request.linkFrom != null ||
+          request.name == null ||
+          request.invites.isNotEmpty ||
+          request.expectContacts != 2 ||
+          request.onlyTransport != TransportKind.lan ||
+          request.relay != null)) {
+    throw StateError('Expected a fresh isolated LAN fixture.');
+  }
   final path = request.reportPath ?? await defaultReportPath();
   final steps = <Map<String, Object?>>[];
   // Frame timings while the run lasts: the release gate's stutter check.
@@ -536,9 +558,21 @@ Future<String> _runDebugRequest(
 
   // Contact requests are approved all along (removed contacts come back
   // during the tests, not only while serving).
+  // In an isolated build the coordinator writes both fresh peer invites
+  // atomically beside each report. Only later peers initiate pairing.
+  final peerKeys = <String>{};
   final approving = <String>{};
   Future<void> approvePending() async {
     for (final pending in controller.pendingContactRequests) {
+      if (isolated) {
+        if (peerKeys.isEmpty) continue;
+        try {
+          final invite = ContactInvite.decodePayload(pending.invitePayload);
+          if (!peerKeys.contains(invite.signingPublicKeyBase64)) continue;
+        } on FormatException {
+          continue;
+        }
+      }
       if (!approving.add(pending.id)) continue;
       await step('approve ${pending.id}', () async {
         await controller.approvePendingContactRequest(pending.id);
@@ -783,7 +817,34 @@ Future<String> _runDebugRequest(
     });
   }
   final invitedAt = <String, DateTime>{};
-  for (final (index, code) in request.invites.indexed) {
+  var invites = request.invites;
+  if (isolated) {
+    final peers = File('$path.peers');
+    final clock = Stopwatch()..start();
+    while (!await peers.exists() && clock.elapsed < request.serve) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    if (!await peers.exists() || await peers.length() > 32768) {
+      throw StateError('Missing isolated peers.');
+    }
+    final codes = await peers.readAsLines();
+    if (codes.length != 2) throw StateError('Expected two lab peers.');
+    final selected = <String>[];
+    for (final code in codes) {
+      final peer = ContactInvite.decodePayload(code);
+      final key = peer.signingPublicKeyBase64;
+      if (key == null ||
+          key == controller.identity?.signingPublicKeyBase64 ||
+          !peerKeys.add(key)) {
+        throw StateError('Lab peers must be distinct.');
+      }
+      if (peer.deviceId.compareTo(controller.identity!.deviceId) < 0) {
+        selected.add(code);
+      }
+    }
+    invites = selected;
+  }
+  for (final (index, code) in invites.indexed) {
     invitedAt['lab-${index + 1}'] = DateTime.now().toUtc();
     if (trace != null) {
       String? key;
@@ -852,12 +913,40 @@ Future<String> _runDebugRequest(
     }
   } while (DateTime.now().isBefore(serveUntil));
   notePaired();
+  if (isolated) {
+    // All three controllers must confirm both intended peers before any
+    // participant creates a group or sends test payloads.
+    void checkPeers() {
+      final contacts = _contacts(controller);
+      final keys = contacts.map((c) => c.signingPublicKeyBase64).toSet();
+      final prefs = controller.identity!.connectivity;
+      if (contacts.length != 2 ||
+          !keys.containsAll(peerKeys) ||
+          prefs.onlineEnabled ||
+          prefs.policyFor(TransportKind.lan) != TransportPolicy.automatic ||
+          controller.nativeIrohStartedForDiagnostics) {
+        throw StateError('Isolated LAN pair verification failed.');
+      }
+    }
+
+    checkPeers();
+    await _writeWhole('$path.ready', 'paired');
+    final grant = File('$path.go');
+    final wait = Stopwatch()..start();
+    while (!await grant.exists() && wait.elapsed < request.serve) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    if (!await grant.exists() || await grant.readAsString() != 'go') {
+      throw StateError('Missing isolated group grant.');
+    }
+    checkPeers();
+  }
   final title = request.group;
   if (title != null) {
     // Everyone this device invited, accepted, or the group misses them
     // (Android once took longer than Windows' 30 s to accept).
     final until = DateTime.now().add(const Duration(minutes: 2));
-    while (_contacts(controller).length < request.invites.length &&
+    while (_contacts(controller).length < invites.length &&
         DateTime.now().isBefore(until)) {
       await Future<void>.delayed(const Duration(seconds: 1));
     }
@@ -940,7 +1029,7 @@ Future<String> _runDebugRequest(
       await Future<void>.delayed(request.wait * 3);
     }
     if (what == 'contacts') {
-      await _removeAndAddBack(controller, step, request, timings);
+      await _removeAndAddBack(controller, step, request, invites, timings);
     }
     if (what == 'calls' && request.group != null) {
       await _callEveryone(controller, step, request, timings);
@@ -1515,6 +1604,7 @@ Future<void> _removeAndAddBack(
   MessengerController controller,
   _Step step,
   DebugRunRequest request,
+  List<String> invites,
   List<Map<String, Object?>> timings,
 ) async {
   Future<int?> until(bool Function() ready, Duration limit) async {
@@ -1528,7 +1618,7 @@ Future<void> _removeAndAddBack(
   }
 
   final me = controller.identity?.displayName ?? 'lab';
-  for (final (index, code) in request.invites.indexed) {
+  for (final (index, code) in invites.indexed) {
     final alias = 'lab-${index + 1}';
     final contact = _contacts(
       controller,

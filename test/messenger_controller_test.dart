@@ -2003,6 +2003,41 @@ const _irohOnlyConnectivity = GlobalConnectivityPreferences(
 // `flutter test`. The accelerated full-suite runner invokes the same
 // registrations through the independent shard entrypoints below.
 void main() {
+  test('fresh lab fixture starts with every route disabled', () async {
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'lab-linux',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+    final identity = controller.identity!;
+    final connectivity = identity.connectivity;
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      expect(identity.relayModeEnabled, isFalse);
+      expect(connectivity.onlineEnabled, isFalse);
+      expect(connectivity.cableLinksEnabled, isFalse);
+      expect(connectivity.irohRelayEnabled, isFalse);
+      for (final route in TransportKind.values) {
+        expect(connectivity.policyFor(route), TransportPolicy.disabled);
+      }
+      await controller.updateGlobalConnectivity(
+        connectivity.copyWith(
+          lanEnabled: true,
+          transportPolicies: const {TransportKind.lan: TransportPolicy.automatic},
+        ),
+      );
+      expect(
+        controller.identity!.connectivity.policyFor(TransportKind.lan),
+        TransportPolicy.automatic,
+      );
+      expect(controller.identity!.connectivity.onlineEnabled, isFalse);
+      expect(controller.nativeIrohStartedForDiagnostics, isFalse);
+    } else {
+      expect(connectivity.lanEnabled, isTrue);
+      expect(connectivity.irohRelayEnabled, isTrue);
+    }
+  });
+
   registerMessengerControllerShard01();
   registerMessengerControllerShard02();
   registerMessengerControllerShard03();
