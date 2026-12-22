@@ -10,6 +10,13 @@ class _G9ReceiptRecoveryFixture {
   int ackAttempts = 0;
   String get peer => alice.identity!.deviceId;
 
+  bool _closed = false;
+  void disposeBob() {
+    if (_closed) return;
+    _closed = true;
+    bob.dispose();
+  }
+
   static Future<_G9ReceiptRecoveryFixture> create({
     bool diagnostics = false,
   }) async {
@@ -27,7 +34,7 @@ class _G9ReceiptRecoveryFixture {
       nowProvider: () => f.clock,
     );
     addTearDown(f.alice.dispose);
-    addTearDown(f.bob.dispose);
+    addTearDown(f.disposeBob);
     await _pairControllers(f.alice, f.bob);
     await f.alice.settleReceiptsForTesting();
     await f.bob.settleReceiptsForTesting();
@@ -447,6 +454,112 @@ void registerG9ReceiptRecoveryCases() {
             'an idle queue still suppresses fresh receipts after direct recovery',
       );
       expect(bob.pendingAckDeliveriesForTesting, isEmpty);
+    },
+  );
+
+  test(
+    'direct recovery wakes a group receipt that already rested for that peer',
+    () async {
+      final f = await _G9ReceiptRecoveryFixture.create();
+      final peer = f.bob.identity!.deviceId;
+      f.relay.fetchDelay = Duration.zero;
+      f.failAcks = false;
+      final group = await f.alice.createGroup(
+        title: 'Recovery',
+        members: f.alice.contacts,
+      );
+      await f.bob.pollNow();
+      await f.alice.pollNow();
+      await f.bob.settleReceiptsForTesting();
+      f.relay.fetchDelay = const Duration(hours: 1);
+      f.relay.storedEnvelopes.clear();
+      f.failAcks = true;
+      await f.failFirst();
+      f.clock = f.clock.add(const Duration(seconds: 6));
+      f.failAcks = false;
+      await f.alice.sendGroupMessage(groupId: group.groupId, body: 'queued');
+      ChatMessage sent() => f.alice
+          .messagesForGroup(group.groupId)
+          .singleWhere((message) => message.body == 'queued');
+      final id = sent().id;
+      final packet = f.relay.storedEnvelopes.firstWhere(
+        (e) => e.messageId == id,
+      );
+      await f.bob.processEnvelopesForTesting([
+        packet,
+      ], route: MessageRoute.lanDirect);
+      await f.bob.settleReceiptsForTesting();
+      expect(
+        f.bob.messagesForGroup(group.groupId).where((m) => m.id == id),
+        hasLength(1),
+      );
+      expect(
+        f.bob.pendingAckDeliveriesForTesting.map(
+          (e) => e.acknowledgedMessageId,
+        ),
+        containsAll(['old', id]),
+      );
+      await f.sendProof();
+      await f.bob.settleReceiptsForTesting();
+      // A successful network handoff alone cannot confirm the group message.
+      expect(sent().recipientStates[peer]!.awaitsRecipientAck, isTrue);
+      final receipts = f.relay.storedEnvelopes
+          .where((e) => e.kind == 'ack' && e.acknowledgedMessageId == id)
+          .toList();
+      expect(
+        receipts,
+        isNotEmpty,
+        reason: 'the group queue must wake without polling',
+      );
+      f.clock = f.clock.add(const Duration(milliseconds: 25));
+      await f.alice.processEnvelopesForTesting([
+        receipts.first,
+      ], route: MessageRoute.lanDirect);
+      expect(sent().recipientStates[peer], DeliveryState.delivered);
+      expect(
+        sent().routeTrace.any(
+          (t) =>
+              t.receiptDeviceId == peer &&
+              t.mark == MessageRouteMark.confirmed &&
+              t.observedAt == f.clock,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'a recovery completing after disposal cannot wake deferred chats',
+    () async {
+      final f = await _G9ReceiptRecoveryFixture.create();
+      await f.failFirst();
+      f.clock = f.clock.add(const Duration(seconds: 6));
+      f.failAcks = false;
+      f.bob.queueReceiptForTesting(
+        contactDeviceId: f.peer,
+        messageId: 'deferred',
+        conversationId: 'other-chat',
+      );
+      await f.bob.settleReceiptsForTesting();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final attempts = <String>[];
+      f.relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'ack') return null;
+        attempts.add(envelope.acknowledgedMessageId!);
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      try {
+        await f.sendProof();
+        await entered.future.timeout(const Duration(seconds: 5));
+        f.disposeBob();
+      } finally {
+        release.complete();
+      }
+      await f.bob.settleReceiptsForTesting();
+      expect(attempts, isNotEmpty);
+      expect(attempts, everyElement('old'));
     },
   );
 

@@ -29518,13 +29518,19 @@ class MessengerController extends ChangeNotifier {
             }
             final key = _receiptKey(entry);
             final due = _receiptRetryDue.contains(key);
-            if (receiptTrace != null &&
-                resting &&
+            if (resting &&
                 !due &&
                 failure.recoveryKey != key &&
                 entry.targetDeviceId == targetDeviceId &&
                 entry.conversationId == conversationId) {
-              receiptTrace.rest(
+              // This conversation's worker may finish before a different
+              // conversation successfully probes the same peer.
+              if (entry.attempts <= 1 &&
+                  !entry.requiresPeerUpdate &&
+                  failure.deferredChats.length < _receiptSendsPerPass) {
+                failure.deferredChats.add(conversationId);
+              }
+              receiptTrace?.rest(
                 key,
                 failure,
                 _receiptFailureRest - _now().difference(failure.restedAt),
@@ -29695,6 +29701,16 @@ class MessengerController extends ChangeNotifier {
       if (identical(_receiptFailedAt[targetDeviceId], failure)) {
         if (failure != null) receiptTrace?.recovered(failure);
         _receiptFailedAt.remove(targetDeviceId);
+        if (!_disposed && recovery != null) {
+          // A successful recovery ends the peer-wide rest. Wake other
+          // deferred chats through the usual queue, which rechecks current
+          // membership and policy. Overflow keeps the normal retry cadence.
+          for (final chat in recovery.deferredChats) {
+            if (chat != conversationId) {
+              _scheduleReceiptSend(targetDeviceId, chat);
+            }
+          }
+        }
       }
     }
     if (_disposed) return;
@@ -46508,6 +46524,7 @@ class _ReceiptFailure {
 
   final DateTime failedAt;
   final DateTime restedAt;
+  final deferredChats = <String>{};
   bool recoveryTried = false;
   String? recoveryKey;
   ({ContactRecord contact, _DeliveryRoute route})? recoveryProof;
