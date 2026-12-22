@@ -46280,7 +46280,11 @@ class MessengerController extends ChangeNotifier {
     final highFrequencyTransfer = _isHighFrequencyTransferEnvelope(envelope);
     final processed = await _processEnvelopes(
       [envelope],
-      ingressKind: PeerRouteKind.lan,
+      // A local mailbox can also receive a store over the internet. Use
+      // the submitting socket's origin for policy as well as display.
+      ingressKind: fromLocalNetwork
+          ? PeerRouteKind.lan
+          : PeerRouteKind.directInternet,
       route: fromLocalNetwork
           ? MessageRoute.lanDirect
           : MessageRoute.internetDirect,

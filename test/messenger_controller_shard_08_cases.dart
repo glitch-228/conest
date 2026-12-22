@@ -1,6 +1,62 @@
 part of 'messenger_controller_test.dart';
 
+class _StoredPeerNode extends _FakeLocalRelayNode {
+  @override
+  String? storingPeer;
+
+  void receive(String peer, RelayEnvelope envelope) {
+    storingPeer = peer;
+    try {
+      onEnvelopeStored!(envelope.recipientDeviceId, envelope);
+    } finally {
+      storingPeer = null;
+    }
+  }
+}
+
 void registerMessengerControllerShard08() {
+  for (final lanOnly in [true, false]) {
+    test('local store applies actual ingress policy with LAN only $lanOnly', () async {
+      final node = _StoredPeerNode();
+      final relay = _FakeRelayClient(
+        shouldBlackholeStore: (_, _, _, _, e) => e.kind == 'direct_message',
+      );
+      final alice = await _createController(relayClient: relay, displayName: 'Alice');
+      final bob = await _createController(
+        relayClient: relay, displayName: 'Bob', localRelayNode: node,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await bob.updateGlobalConnectivity(bob.identity!.connectivity.copyWith(
+        lanEnabled: lanOnly, onlineEnabled: !lanOnly,
+      ));
+      Future<RelayEnvelope> send(String body) async {
+        await alice.sendMessage(contact: alice.contacts.single, body: body);
+        final id = alice.messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.body == body).id;
+        return relay.storedEnvelopes.firstWhere((e) => e.messageId == id);
+      }
+      final blocked = await send('disabled ingress');
+      final allowed = await send('enabled ingress');
+      // Both encrypted envelopes were sent identically. Only the transport
+      // socket that submitted them to the receiving node is different.
+      const local = '192.168.10.3';
+      const remote = '203.0.113.7';
+      node.receive(lanOnly ? remote : local, blocked);
+      node.receive(lanOnly ? local : remote, allowed);
+      List<ChatMessage> inbox() => bob.messagesFor(alice.identity!.deviceId);
+      await _waitForIroh(() => inbox().any((m) => m.id == allowed.messageId));
+      await bob.settleReceiptsForTesting();
+      expect(inbox().any((m) => m.id == blocked.messageId), isFalse);
+      expect(
+        inbox().singleWhere((m) => m.id == allowed.messageId).route,
+        lanOnly ? MessageRoute.lanDirect : MessageRoute.internetDirect,
+      );
+      expect(relay.storedEnvelopes.any((e) => e.acknowledgedMessageId == blocked.messageId), isFalse);
+    });
+  }
+
   test('receipt timing survives trace upgrades and legacy records stay unmeasured', () {
     final now = DateTime.utc(2026);
     final legacy = RouteTrace.fromJson({'route': 'lanDirect', 'mark': 'confirmed', 'at': now.toIso8601String()})!;
