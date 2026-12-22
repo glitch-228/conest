@@ -1262,6 +1262,9 @@ class MessengerController extends ChangeNotifier {
   ]);
 
   void _invalidateProfileScope() {
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      isolatedLabFiles = null;
+    }
     final scope = _profileScope;
     if (scope != null) scope.value++;
   }
@@ -3201,13 +3204,33 @@ class MessengerController extends ChangeNotifier {
         final others = _groupFileReservations.entries
             .where((e) => e.key != session.event.eventId)
             .fold<int>(0, (sum, e) => sum + e.value);
-        if (capacity == null ||
-            !capacity.canAllocate(
-              needed + others,
-              reserveFraction: preference.reserveOverride
-                  ? 0
-                  : _storageReserveFraction,
-            )) {
+        final grant = isolatedLabFiles;
+        final author = session.event.authorDeviceId;
+        final liveGroup = grant == null ? null : _groupById(session.event.groupId);
+        final fixture = grant != null &&
+            liveGroup != null &&
+            liveGroup.hasActiveMember(localDevice) &&
+            lanEligible &&
+            grant.group(
+              author: author,
+              signingKey: _contactByDeviceId(author)?.signingPublicKeyBase64,
+              eventId: session.event.eventId,
+              title: liveGroup.title,
+              otherMembers: liveGroup.activeMemberDeviceIds.toSet()
+                ..remove(localDevice),
+              fileName: manifest.fileName,
+              mimeType: manifest.mimeType,
+              bytes: manifest.sizeBytes,
+            );
+        if (fixture
+            ? !grant.hasRoom(capacity)
+            : capacity == null ||
+                !capacity.canAllocate(
+                  needed + others,
+                  reserveFraction: preference.reserveOverride
+                      ? 0
+                      : _storageReserveFraction,
+                )) {
           throw StateError(
             'Not enough storage is available for this group file and the free-space reserve.',
           );
@@ -13462,7 +13485,35 @@ class MessengerController extends ChangeNotifier {
   /// A lab run's `--debug-power`: the power setting a new identity starts
   /// with, as if the user had chosen it. Null: the default.
   EnergyBudgetSetting? initialEnergyBudget;
-  IsolatedLabFiles? isolatedLabFiles;
+
+  IsolatedLabFiles? _labFiles;
+  IsolatedLabFiles? get isolatedLabFiles => _labFiles;
+  set isolatedLabFiles(IsolatedLabFiles? next) {
+    if (_labFiles != null) {
+      removeListener(_checkLabPeers);
+      _labFiles!.expire();
+    }
+    _labFiles = next;
+    if (next != null) addListener(_checkLabPeers);
+  }
+
+  void _checkLabPeers() {
+    if (_labFiles?.active == false) isolatedLabFiles = null;
+  }
+
+  Future<void> checkLabStaging(String name, int bytes, {String? cancelPeer}) async {
+    final grant = isolatedLabFiles;
+    if (grant == null || !grant.stage(name, bytes, cancelPeer: cancelPeer)) {
+      throw StateError('Unexpected isolated fixture.');
+    }
+    // Temp and the private copy can be on different volumes.
+    final root = await _attachmentRoot();
+    for (final path in {Directory.systemTemp.path, root.path}) {
+      if (!grant.hasRoom(await _storageCapacityProvider(path))) {
+        throw StateError('Insufficient measured isolated fixture space.');
+      }
+    }
+  }
 
   Future<void> createIdentity({
     required String displayName,
@@ -15117,6 +15168,7 @@ class MessengerController extends ChangeNotifier {
     bool forceLanOnly = false,
     DebugAttachmentTestSpec? debugTest,
     bool debugUseSourceInPlace = false,
+    IsolatedLabFiles? labSource,
     VoiceMessageMetadata? voiceMetadata,
     String? outgoingMessageId,
   }) async {
@@ -15159,6 +15211,19 @@ class MessengerController extends ChangeNotifier {
       );
     }
 
+    if (labSource != null &&
+        (!identical(labSource, isolatedLabFiles) ||
+            !contact.canSendOutbound ||
+            !labSource.take(
+              deviceId: contact.deviceId,
+              signingKey: contact.signingPublicKeyBase64,
+              fileName: source.fileName,
+              mimeType: source.mimeType,
+              bytes: source.sizeBytes,
+              outbound: true,
+            ))) {
+      throw StateError('Unexpected isolated attachment.');
+    }
     final attachmentId = _randomId('att');
     final requiresLan =
         forceLanOnly || source.sizeBytes > maxAttachmentSizeBytes;
@@ -15238,6 +15303,7 @@ class MessengerController extends ChangeNotifier {
         source: source,
         allowOriginalFallback: allowOriginalFallback,
         preferOriginalSource: debugUseSourceInPlace,
+        labSource: labSource,
         onProgress: (bytes) {
           _preparationProgressBytes[attachmentId] = bytes;
           // Hash/copy progress can arrive for every worker read. Keep the
@@ -15616,6 +15682,7 @@ class MessengerController extends ChangeNotifier {
     required StagedAttachment source,
     required bool allowOriginalFallback,
     bool preferOriginalSource = false,
+    IsolatedLabFiles? labSource,
     void Function(int bytes)? onProgress,
   }) async {
     final root = await _attachmentRoot();
@@ -15657,7 +15724,10 @@ class MessengerController extends ChangeNotifier {
       );
     }
     final capacity = await _storageCapacityProvider(root.path);
-    final canSpool = _canAllocateStorage(capacity, source.sizeBytes);
+    if (labSource != null && !labSource.hasRoom(capacity)) {
+      throw AttachmentSpoolException('Insufficient measured isolated fixture space.');
+    }
+    final canSpool = labSource != null || _canAllocateStorage(capacity, source.sizeBytes);
     Object? spoolError;
     if (canSpool) {
       final temporary = File('${target.path}.tmp');
@@ -23814,20 +23884,23 @@ class MessengerController extends ChangeNotifier {
     final wasIdle = !hasActiveTransfer;
     final requiresLan = descriptor.sizeBytes > maxAttachmentSizeBytes;
     final directAvailable = _hasUsableLargeDirectTransport(sender);
+    final grant = isolatedLabFiles;
+    final fixture =
+        grant != null &&
+        debugTest == null &&
+        !fromOwnDevice &&
+        !detailsOnly &&
+        sender.canSendOutbound &&
+        grant.take(
+          deviceId: sender.deviceId,
+          signingKey: sender.signingPublicKeyBase64,
+          fileName: descriptor.fileName,
+          mimeType: descriptor.mimeType,
+          bytes: descriptor.sizeBytes,
+        );
     final autoDownload =
         debugTest != null ||
-        (const bool.fromEnvironment('CONEST_ISOLATED_LAB') &&
-            !fromOwnDevice &&
-            !detailsOnly &&
-            sender.canSendOutbound &&
-            isolatedLabFiles?.take(
-                  deviceId: sender.deviceId,
-                  signingKey: sender.signingPublicKeyBase64,
-                  fileName: descriptor.fileName,
-                  mimeType: descriptor.mimeType,
-                  bytes: descriptor.sizeBytes,
-                ) ==
-                true) ||
+        fixture ||
         (!detailsOnly &&
             (_snapshot.identity?.connectivity.autoDownloadPreset ??
                     AutoDownloadPreset.medium)
@@ -23850,7 +23923,11 @@ class MessengerController extends ChangeNotifier {
         ? (path: null, error: null, reserveBlocked: false, refused: false)
         : await _measureEnvelopeStage(
             EnvelopeStage.attachmentPrepare,
-            () => _createInboundPartialFile(descriptor, mayPrepare: mayPrepareOwnFile),
+            () => _createInboundPartialFile(
+              descriptor,
+              mayPrepare: mayPrepareOwnFile,
+              labSource: fixture ? grant : null,
+            ),
           );
     // A refused preflight has not created a file, so a retired turn can
     // safely stop here. After legacy creation starts, ownership and recovery
@@ -24010,6 +24087,7 @@ class MessengerController extends ChangeNotifier {
   _createInboundPartialFile(
     AttachmentDescriptor descriptor, {
     bool ignoreStorageReserve = false,
+    IsolatedLabFiles? labSource,
     bool Function()? mayPrepare,
   }) async {
     const refused = (path: null, error: null, reserveBlocked: false, refused: true);
@@ -24018,8 +24096,10 @@ class MessengerController extends ChangeNotifier {
     final capacity = await _storageCapacityProvider(root.path);
     if (mayPrepare != null && !mayPrepare()) return refused;
     final reserve = ignoreStorageReserve ? 0.0 : _storageReserveFraction;
-    if (capacity == null ||
-        !capacity.canAllocate(descriptor.sizeBytes, reserveFraction: reserve)) {
+    if (labSource != null && !labSource.hasRoom(capacity)) return refused;
+    if (labSource == null &&
+        (capacity == null ||
+            !capacity.canAllocate(descriptor.sizeBytes, reserveFraction: reserve))) {
       final reserveBlocked =
           capacity != null &&
           reserve > 0 &&

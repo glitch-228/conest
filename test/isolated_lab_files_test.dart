@@ -1,3 +1,4 @@
+import 'package:conest/src/storage_capacity.dart';
 import 'package:conest/src/isolated_lab_files.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -5,9 +6,12 @@ void main() {
   const keys = {'a': 'first', 'b': 'second'};
   const mib = 1024 * 1024;
 
+  IsolatedLabFiles? grantFor(String phase, Map<String, String> peers) =>
+      IsolatedLabFiles.afterPairing(phase, peers, currentPeers: () => peers);
+
   test('only an isolated file phase with two distinct peers gets a grant', () {
     for (final phase in ['messages', 'calls', 'contacts', 'routes', 'all']) {
-      expect(IsolatedLabFiles.afterPairing(phase, keys), isNull);
+      expect(grantFor(phase, keys), isNull);
     }
     for (final peers in [
       {'a': 'first'},
@@ -15,18 +19,19 @@ void main() {
       {'a': '', 'b': 'second'},
       {...keys, 'c': 'third'},
     ]) {
-      expect(IsolatedLabFiles.afterPairing('files', peers), isNull);
+      expect(grantFor('files', peers), isNull);
     }
     if (!const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
-      expect(IsolatedLabFiles.afterPairing('files', keys), isNull);
-      expect(IsolatedLabFiles.afterPairing('burst', keys), isNull);
+      expect(grantFor('files', keys), isNull);
+      expect(grantFor('burst', keys), isNull);
+      expect(grantFor('interactions', keys), isNull);
     }
   });
 
   if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
     test('only exact fixtures from approved peers, once per size and peer', () {
       for (final phase in ['files', 'burst']) {
-        final grant = IsolatedLabFiles.afterPairing(phase, keys)!;
+        final grant = grantFor(phase, keys)!;
         final size = phase == 'files' ? 8 * mib : 50 * mib;
         bool take({
           String id = 'a',
@@ -52,6 +57,98 @@ void main() {
         expect(take(id: 'b', key: 'second'), isTrue);
         expect(take(bytes: mib), isTrue);
       }
+    });
+
+    test('phase floor includes staged bytes and all concurrent copies', () {
+      for (final (phase, expected) in [
+        ('files', 11 * (64 * 1024 + 9 * mib)),
+        ('burst', 11 * 61 * mib),
+        ('interactions', 4 * 128 * mib),
+      ]) {
+        final grant = grantFor(phase, keys)!;
+        expect(grant.report, isNull);
+        expect(grant.budgetBytes, expected + 32 * mib);
+        final threshold = 2048 * mib + grant.budgetBytes;
+        StorageCapacity sample(int free) =>
+            StorageCapacity(freeBytes: free, totalBytes: 512 * 1024 * mib);
+        expect(grant.hasRoom(null), isFalse);
+        expect(
+          grant.hasRoom(StorageCapacity(freeBytes: threshold, totalBytes: 0)),
+          isFalse,
+        );
+        expect(grant.hasRoom(sample(threshold - 1)), isFalse);
+        expect(grant.hasRoom(sample(threshold)), isTrue);
+        expect(sample(threshold).canAllocate(1), isFalse);
+        expect(grant.report, {
+          'minimumFreeBytes': 2048 * mib,
+          'phaseBudgetBytes': expected + 32 * mib,
+          'checks': 4,
+        });
+        grant.expire();
+        expect(grant.hasRoom(sample(threshold)), isFalse);
+      }
+    });
+
+    test('a change to either peer retires every grant permanently', () {
+      final current = {...keys};
+      final grant = grantFor('files', current)!;
+      current['b'] = 'changed';
+      expect(grant.active, isFalse);
+      current['b'] = 'second';
+      expect(grant.stage('lab-$mib.bin', mib), isFalse);
+      expect(grantFor('files', current)!.active, isTrue);
+    });
+
+    test(
+      'only one event per authenticated group author and scheduled size',
+      () {
+        final grant = grantFor('burst', keys)!;
+        bool group({
+          String title = 'lab-all',
+          String key = 'first',
+          String event = 'one',
+          Set<String> members = const {'a', 'b'},
+        }) => grant.group(
+          author: 'a',
+          signingKey: key,
+          eventId: event,
+          title: title,
+          otherMembers: members,
+          fileName: 'lab-$mib.bin',
+          mimeType: 'application/octet-stream',
+          bytes: mib,
+        );
+        expect(group(key: 'second'), isFalse);
+        expect(group(title: 'other'), isFalse);
+        expect(group(members: {'a', 'c'}), isFalse);
+        expect(group(), isTrue);
+        expect(group(), isTrue);
+        expect(group(event: 'two'), isFalse);
+        expect(grant.stage('lab-$mib.bin', mib), isTrue);
+        expect(grant.stage('lab-$mib.bin', mib), isFalse);
+        expect(grant.stage('lab-$mib.bin', 2 * mib), isFalse);
+        expect(grant.stage('ordinary.bin', mib), isFalse);
+      },
+    );
+
+    test('cancellation permits only two bounded outgoing sources', () {
+      final grant = grantFor('interactions', keys)!;
+      const size = 128 * mib;
+      bool take(bool outbound) => grant.take(
+        deviceId: 'a',
+        signingKey: 'first',
+        fileName: 'lab-cancel.bin',
+        mimeType: 'application/octet-stream',
+        bytes: size,
+        outbound: outbound,
+      );
+      expect(grant.stage('lab-cancel.bin', size, cancelPeer: 'c'), isFalse);
+      expect(grant.stage('lab-cancel.bin', size, cancelPeer: 'a'), isTrue);
+      expect(grant.stage('lab-cancel.bin', size, cancelPeer: 'a'), isFalse);
+      expect(grant.stage('lab-cancel.bin', size, cancelPeer: 'b'), isTrue);
+      expect(take(false), isFalse);
+      expect(take(true), isTrue);
+      expect(take(true), isFalse);
     });
   }
 }

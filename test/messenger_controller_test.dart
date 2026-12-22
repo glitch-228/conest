@@ -19,6 +19,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
+import 'package:conest/src/isolated_lab_files.dart';
 import 'package:conest/src/activity_counters.dart';
 import 'package:conest/src/group_account_member.dart';
 import 'support/group_accounts_fixture.dart';
@@ -2003,6 +2004,98 @@ const _irohOnlyConnectivity = GlobalConnectivityPreferences(
 // `flutter test`. The accelerated full-suite runner invokes the same
 // registrations through the independent shard entrypoints below.
 void main() {
+  if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+    test('isolated fixture file uses measured headroom only for paired peers', () async {
+      const capacity = StorageCapacity(
+        freeBytes: 3 * 1024 * 1024 * 1024,
+        totalBytes: 512 * 1024 * 1024 * 1024,
+      );
+      final nodes = <String, _FakeLocalRelayNode>{};
+      final relay = _FakeRelayClient(
+        shouldBlackholeStore: (_, _, _, recipient, envelope) {
+          final node = nodes[recipient];
+          if (node == null) return false;
+          node.onEnvelopeStored!(recipient, envelope);
+          return true;
+        },
+      );
+      var nextHost = 20;
+      Future<MessengerController> make(String name) async {
+        final channel = _InProcessLanDirectChannel(host: '192.168.56.${nextHost++}');
+        addTearDown(channel.stop);
+        final mailbox = _FakeLocalRelayNode();
+        final controller = await _createController(
+          lanAddresses: [channel.host],
+          lanDirectChannel: channel,
+          localRelayNode: mailbox,
+          relayClient: relay,
+          displayName: name,
+          internetRelayHost: null,
+          storageCapacityProvider: (_) async => capacity,
+        );
+        addTearDown(controller.dispose);
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            lanEnabled: true,
+            transportPolicies: const {TransportKind.lan: TransportPolicy.automatic},
+          ),
+        );
+        nodes[controller.identity!.deviceId] = mailbox;
+        // Refresh the fake LAN routes before creating contact invites.
+        await controller.pollNow();
+        return controller;
+      }
+
+      final alice = await make('Alice');
+      final bob = await make('Bob');
+      final third = await make('Carol');
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, third);
+      await _pairControllers(bob, third);
+      for (final controller in [alice, bob]) {
+        Map<String, String> peers() => {
+          for (final c in controller.contacts)
+            if (c.canSendOutbound) c.deviceId: c.signingPublicKeyBase64!,
+        };
+        controller.isolatedLabFiles = IsolatedLabFiles.afterPairing(
+          'files', peers(), currentPeers: peers,
+        )!;
+      }
+      final peer = alice.contacts.singleWhere((c) => c.deviceId == bob.identity!.deviceId);
+      const size = 65536;
+      const name = 'lab-$size.bin';
+      final bytes = Uint8List(size);
+      expect(capacity.canAllocate(size), isFalse);
+      await expectLater(
+        alice.sendAttachment(contact: peer, bytes: bytes, fileName: name),
+        throwsA(isA<AttachmentSpoolException>()),
+      );
+      final grant = alice.isolatedLabFiles!;
+      await alice.checkLabStaging(name, size);
+      await alice.sendAttachmentSource(
+        contact: peer,
+        labSource: grant,
+        source: StagedAttachment(
+          id: 'lab-$size',
+          fileName: name,
+          mimeType: 'application/octet-stream',
+          bytes: bytes,
+          sizeBytes: size,
+        ),
+      );
+      await _waitForIroh(() => alice.messagesFor(peer.deviceId).any(
+        (m) => m.attachment?.fileName == name && m.state == DeliveryState.delivered,
+      ), reason: 'isolated file delivery did not finish');
+      for (final controller in [alice, bob]) {
+        expect(controller.identity!.connectivity.storageReserveEnabled, isTrue);
+        expect(controller.isolatedLabFiles!.report, isNotNull);
+      }
+      alice.isolatedLabFiles = null;
+      expect(grant.active, isFalse);
+      await expectLater(alice.checkLabStaging(name, size), throwsStateError);
+    });
+  }
+
   test('fresh lab fixture starts with every route disabled', () async {
     final controller = await _createController(
       relayClient: _FakeRelayClient(),

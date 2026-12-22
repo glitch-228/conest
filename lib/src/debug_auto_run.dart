@@ -432,8 +432,10 @@ Future<String> _runDebugRequest(
 }) async {
   final startedAt = DateTime.now().toUtc();
   const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  IsolatedLabFiles? fixture;
   if (isolated &&
       (controller.hasIdentity ||
+          request.noReserve ||
           !const {
             'routes',
             'messages',
@@ -483,6 +485,7 @@ Future<String> _runDebugRequest(
                     'kind': request.what,
                     if (trace != null) 'nostrRoutes': trace.toJson(),
                     if (receipts != null) 'receiptTrace': receipts.toJson(),
+                    'isolatedStorage': ?fixture?.report,
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
                     'deviceId': controller.identity?.deviceId,
@@ -945,10 +948,28 @@ Future<String> _runDebugRequest(
       throw StateError('Missing isolated group grant.');
     }
     checkPeers();
-    controller.isolatedLabFiles = IsolatedLabFiles.afterPairing(request.what, {
-      for (final peer in _contacts(controller))
-        peer.deviceId: peer.signingPublicKeyBase64!,
-    });
+    final owner = controller.identity!.deviceId;
+    Map<String, String> currentPeers() {
+      final identity = controller.identity;
+      if (identity == null ||
+          identity.deviceId != owner ||
+          identity.connectivity.onlineEnabled ||
+          identity.connectivity.policyFor(TransportKind.lan) !=
+              TransportPolicy.automatic ||
+          controller.nativeIrohStartedForDiagnostics) {
+        return const {};
+      }
+      return {
+        for (final peer in _contacts(controller))
+          peer.deviceId: peer.signingPublicKeyBase64 ?? '',
+      };
+    }
+    fixture = IsolatedLabFiles.afterPairing(
+      request.what,
+      currentPeers(),
+      currentPeers: currentPeers,
+    );
+    controller.isolatedLabFiles = fixture;
   }
   final title = request.group;
   if (title != null) {
@@ -1151,6 +1172,7 @@ Future<String> _runDebugRequest(
     'kind': what,
     if (trace != null) 'nostrRoutes': trace.toJson(),
     if (receipts != null) 'receiptTrace': receipts.toJson(),
+    'isolatedStorage': ?fixture?.report,
     'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
     'phase': ?phase,
@@ -1408,6 +1430,15 @@ Future<void> _sendMessages(
   }
 }
 
+IsolatedLabFiles? _fixture(MessengerController controller) {
+  if (!const bool.fromEnvironment('CONEST_ISOLATED_LAB')) return null;
+  final grant = controller.isolatedLabFiles;
+  if (grant == null || !grant.active) {
+    throw StateError('Isolated phase expired.');
+  }
+  return grant;
+}
+
 Future<void> _sendFiles(MessengerController controller, _Step step) async {
   const sizes = [64 * 1024, 1024 * 1024, 8 * 1024 * 1024];
   final random = Random();
@@ -1416,11 +1447,25 @@ Future<void> _sendFiles(MessengerController controller, _Step step) async {
   for (final contact in _contacts(controller)) {
     for (final size in sizes) {
       await step('file ${contact.alias} $size', () async {
-        await controller.sendAttachment(
-          contact: contact,
-          bytes: bytes(size),
-          fileName: 'lab-$size.bin',
-        );
+        if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+          await controller.sendAttachmentSource(
+            contact: contact,
+            labSource: _fixture(controller),
+            source: StagedAttachment(
+              id: 'lab-$size',
+              bytes: bytes(size),
+              sizeBytes: size,
+              mimeType: 'application/octet-stream',
+              fileName: 'lab-$size.bin',
+            ),
+          );
+        } else {
+          await controller.sendAttachment(
+            contact: contact,
+            bytes: bytes(size),
+            fileName: 'lab-$size.bin',
+          );
+        }
         return null;
       });
     }
@@ -1429,6 +1474,9 @@ Future<void> _sendFiles(MessengerController controller, _Step step) async {
   for (final group in _labGroups(controller)) {
     for (final size in sizes) {
       await step('group file ${group.title} $size', () async {
+        if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+          await controller.checkLabStaging('lab-$size.bin', size);
+        }
         final file = File('${folder.path}/lab-$size.bin');
         await file.writeAsBytes(bytes(size), flush: true);
         return controller.publishGroupFile(
@@ -1521,6 +1569,9 @@ Future<void> _interact(
     await step('cancel file ${contact.alias}', () async {
       // Big enough to be still on its way a moment later, even on LAN.
       const size = 128 * 1024 * 1024;
+      if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+        await controller.checkLabStaging('lab-cancel.bin', size, cancelPeer: peer);
+      }
       final folder = await Directory.systemTemp.createTemp('conest-lab-');
       final file = File('${folder.path}/lab-cancel.bin');
       final out = await file.open(mode: FileMode.write);
@@ -1531,6 +1582,7 @@ Future<void> _interact(
       await out.close();
       await controller.sendAttachmentSource(
         contact: contact,
+        labSource: _fixture(controller),
         source: StagedAttachment(
           id: 'lab-cancel',
           fileName: 'lab-cancel.bin',
@@ -1864,6 +1916,9 @@ Future<void> _burst(
   final folder = await Directory.systemTemp.createTemp('conest-lab-');
   final random = Random();
   for (final size in sizes) {
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      await controller.checkLabStaging('lab-$size.bin', size);
+    }
     final file = File('${folder.path}/lab-$size.bin');
     final out = await file.open(mode: FileMode.write);
     final chunk = Uint8List(min(size, 1024 * 1024));
@@ -1883,6 +1938,7 @@ Future<void> _burst(
         }
         await controller.sendAttachmentSource(
           contact: contact,
+          labSource: _fixture(controller),
           source: StagedAttachment(
             id: 'lab-burst-$size',
             fileName: 'lab-$size.bin',
