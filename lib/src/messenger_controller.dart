@@ -22393,7 +22393,23 @@ class MessengerController extends ChangeNotifier {
         );
         continue;
       }
+      final senderContact = _contactByDeviceId(envelope.senderDeviceId);
+      var ingressPeer = senderContact;
+      if (ingressPeer == null &&
+          (envelope.kind == 'group_membership' ||
+              envelope.kind == 'group_message')) {
+        final group = _groupById(envelope.conversationId);
+        if (group != null) {
+          ingressPeer = _groupMemberContact(group, envelope.senderDeviceId);
+        }
+      }
       if (_seenEnvelopeIdSet.contains(envelope.messageId)) {
+        // Even a duplicate membership update must not be answered on
+        // a disabled route or consume the permitted retry's cooldown.
+        if (ingressPeer != null &&
+            _droppedByIngressMode(ingressPeer, ingressKind)) {
+          continue;
+        }
         if (envelope.kind == 'group_membership') {
           // The previous acknowledgment may have been lost. An identical
           // copy is acknowledged from the state held (it cannot be
@@ -22405,13 +22421,6 @@ class MessengerController extends ChangeNotifier {
             }
           } catch (_) {}
         }
-        // A copy on a route the user turned off is not answered either:
-        // its receipt would name that route as working.
-        final seenSender = _contactByDeviceId(envelope.senderDeviceId);
-        if (seenSender != null &&
-            _droppedByIngressMode(seenSender, ingressKind)) {
-          continue;
-        }
         await _replayAckForSeenEnvelope(envelope);
         continue;
       }
@@ -22421,10 +22430,9 @@ class MessengerController extends ChangeNotifier {
         // effects cover this copy too. The route this copy came by is
         // answered once that run is done.
         final route = _ingressRoute;
-        final copySender = _contactByDeviceId(envelope.senderDeviceId);
         if (route != null &&
-            !(copySender != null &&
-                _droppedByIngressMode(copySender, ingressKind)) &&
+            !(ingressPeer != null &&
+                _droppedByIngressMode(ingressPeer, ingressKind)) &&
             (envelope.kind == 'direct_message' ||
                 envelope.kind == 'group_message')) {
           final waiting = _overlappingCopies[envelope.messageId] ??= [];
@@ -22441,7 +22449,7 @@ class MessengerController extends ChangeNotifier {
           // Deleted here (maybe a copy another own device passed on): its
           // sender still learns it arrived, or would send it again.
           if (envelope.kind == 'direct_message') {
-            final from = _contactByDeviceId(envelope.senderDeviceId);
+            final from = senderContact;
             if (from != null &&
                 from.canSendOutbound &&
                 !from.ownDevice &&
@@ -22452,7 +22460,7 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         if (envelope.protocolVersion != 1 &&
-            _contactByDeviceId(envelope.senderDeviceId) == null) {
+            senderContact == null) {
           _answerRemovedSender(envelope);
         }
         // Identity-reset guardrail: if the sender is a known contact in
@@ -22462,7 +22470,6 @@ class MessengerController extends ChangeNotifier {
         // can't process these (the contact has no active publicKeyBase64
         // while pending), but short-circuiting here keeps logs quiet and
         // ensures inbound state stays consistent with confirm/reject.
-        final senderContact = _contactByDeviceId(envelope.senderDeviceId);
         if (senderContact != null &&
             senderContact.accountId != envelope.senderAccountId) {
           appendDebugLog(
@@ -22480,11 +22487,12 @@ class MessengerController extends ChangeNotifier {
         // eventually marks the message Failed. Pairing / contact_exchange
         // envelopes (sender unknown locally) are not gated — they need to
         // land for the contact to be created in the first place.
-        if (senderContact != null &&
-            _droppedByIngressMode(senderContact, ingressKind)) {
-          _markSeen(envelope.messageId);
+        if (ingressPeer != null &&
+            _droppedByIngressMode(ingressPeer, ingressKind)) {
+          // Release the mailbox lease normally, but do not retire this ID:
+          // an allowed copy still needs authentication.
           appendDebugLog(
-            'Dropped inbound from ${senderContact.alias}: ingress '
+            'Dropped inbound from ${ingressPeer.alias}: ingress '
             '${ingressKind.name} disabled per effective connectivity prefs.',
           );
           continue;
@@ -22840,7 +22848,12 @@ class MessengerController extends ChangeNotifier {
           // A pre-key message ahead of its bundle, or one from a peer we hold
           // no session with: kept here, not on the relay's lease, and read
           // again when the peer's bundle arrives (see [_replayParked]).
-          if (_parkUnreadable(envelope)) parked++;
+          if (_parkUnreadable(
+            envelope,
+            lanIngress: ingressKind == PeerRouteKind.lan,
+          )) {
+            parked++;
+          }
         } else if (error is RatchetDecryptException) {
           // Late or unreadable for good (its key is gone): the sender's
           // retry encrypts it afresh. The relay's copy goes.
@@ -22901,7 +22914,7 @@ class MessengerController extends ChangeNotifier {
   static const Duration _parkedLifetime = Duration(hours: 24);
 
   /// Whether the envelope was kept.
-  bool _parkUnreadable(RelayEnvelope envelope) {
+  bool _parkUnreadable(RelayEnvelope envelope, {bool lanIngress = false}) {
     // A contact, or a group member who is no contact.
     final contact = _ratchetPeer(envelope.senderDeviceId);
     if (contact == null) return false;
@@ -22930,6 +22943,7 @@ class MessengerController extends ChangeNotifier {
         receivedAt: since,
         peerKey: contact.publicKeyBase64,
         replays: replays,
+        lanIngress: lanIngress,
       ),
     ];
     int bytes(Iterable<HeldEnvelope> entries) =>
@@ -22989,7 +23003,13 @@ class MessengerController extends ChangeNotifier {
           // Not a leased batch: nothing is held for it, and a failure parks
           // it again (with its first time) or drops it.
           await runZoned(
-            () => _processEnvelopes([envelope]),
+            () => _processEnvelopes(
+              [envelope],
+              ingressKind: entry.lanIngress
+                  ? PeerRouteKind.lan
+                  : PeerRouteKind.relay,
+              route: entry.lanIngress ? MessageRoute.lanDirect : null,
+            ),
             zoneValues: {_replayKey: (entry.receivedAt, entry.replays)},
           );
         }
@@ -32186,7 +32206,7 @@ class MessengerController extends ChangeNotifier {
     if (contact == null || !contact.canSendOutbound) {
       return;
     }
-    // Seen IDs also include envelopes discarded by ingress policy. Replay
+    // Legacy seen IDs may include envelopes discarded by ingress policy. Replay
     // a receipt only for an authenticated message actually stored locally.
     final message = group == null
         ? _messageById(contact.deviceId, envelope.messageId)

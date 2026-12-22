@@ -5266,6 +5266,7 @@ class HeldEnvelope {
     required this.receivedAt,
     this.peerKey = '',
     this.replays = 0,
+    this.lanIngress = false,
   });
 
   final String senderDeviceId;
@@ -5280,6 +5281,10 @@ class HeldEnvelope {
   /// How often a parked envelope was read again and still failed.
   final int replays;
 
+  /// Stamped locally by the receiving transport, never by the sender.
+  /// Legacy parked entries retain the previous online policy.
+  final bool lanIngress;
+
   Map<String, dynamic> toJson() => {
     'senderDeviceId': senderDeviceId,
     'conversationId': conversationId,
@@ -5287,6 +5292,7 @@ class HeldEnvelope {
     'receivedAt': receivedAt.toIso8601String(),
     if (peerKey.isNotEmpty) 'peerKey': peerKey,
     if (replays > 0) 'replays': replays,
+    if (lanIngress) 'lanIngress': true,
   };
 
   factory HeldEnvelope.fromJson(Map<String, dynamic> json) => HeldEnvelope(
@@ -5294,6 +5300,7 @@ class HeldEnvelope {
     conversationId: json['conversationId'] as String? ?? '',
     peerKey: json['peerKey'] as String? ?? '',
     replays: (json['replays'] as num?)?.toInt() ?? 0,
+    lanIngress: json['lanIngress'] == true,
     envelopeJson: json['envelopeJson'] as String,
     receivedAt:
         DateTime.tryParse(json['receivedAt'] as String? ?? '') ??

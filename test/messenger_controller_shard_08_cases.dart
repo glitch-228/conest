@@ -43,6 +43,16 @@ void registerMessengerControllerShard08() {
       // socket that submitted them to the receiving node is different.
       const local = '192.168.10.3';
       const remote = '203.0.113.7';
+      if (lanOnly) {
+        // A poll can't prove LAN origin. It consumes the disabled copy's
+        // lease without blocking the later authenticated socket arrival.
+        relay.strictLeases = true;
+        final receiver = bob.identity!.deviceId;
+        (relay._rows[receiver] ??= []).add(_LeasedRow(blocked));
+        await bob.pollNow();
+        expect(relay._rows[receiver]!.where((row) => row.envelope == blocked), isEmpty);
+        expect(relay.leasedBatches.expand((b) => b).where((e) => e == blocked), hasLength(1));
+      }
       node.receive(lanOnly ? remote : local, blocked);
       node.receive(lanOnly ? local : remote, allowed);
       List<ChatMessage> inbox() => bob.messagesFor(alice.identity!.deviceId);
@@ -54,8 +64,47 @@ void registerMessengerControllerShard08() {
         lanOnly ? MessageRoute.lanDirect : MessageRoute.internetDirect,
       );
       expect(relay.storedEnvelopes.any((e) => e.acknowledgedMessageId == blocked.messageId), isFalse);
+      // The discarded copy cannot retire a permitted retry with the same
+      // ID. A later allowed arrival still has to authenticate normally.
+      node.receive(lanOnly ? local : remote, blocked);
+      await _waitForIroh(() => inbox().any((m) => m.id == blocked.messageId));
+      await bob.settleReceiptsForTesting();
+      expect(inbox().singleWhere((m) => m.id == blocked.messageId).route,
+          lanOnly ? MessageRoute.lanDirect : MessageRoute.internetDirect);
+      expect(relay.storedEnvelopes.any((e) => e.acknowledgedMessageId == blocked.messageId), isTrue);
     });
   }
+
+  test('duplicate membership is answered only on permitted ingress', () async {
+    final node = _StoredPeerNode();
+    final relay = _FakeRelayClient(
+      shouldBlackholeStore: (_, _, _, _, e) => e.kind == 'group_membership',
+    );
+    final alice = await _createController(relayClient: relay, displayName: 'Alice');
+    final bob = await _createController(
+      relayClient: relay, displayName: 'Bob', localRelayNode: node,
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    await alice.createGroup(title: 'G', members: alice.contacts);
+    final update = relay.storedEnvelopes.firstWhere(
+      (e) => e.kind == 'group_membership' && e.recipientDeviceId == bob.identity!.deviceId,
+    );
+    int acks() => relay.storedEnvelopes
+        .where((e) => e.kind == 'group_membership_ack')
+        .map((e) => e.messageId).toSet().length;
+    await bob.processEnvelopesForTesting([update]);
+    await _waitForIroh(() => acks() > 0);
+    final before = acks();
+    await bob.updateGlobalConnectivity(bob.identity!.connectivity.copyWith(
+      lanEnabled: true, onlineEnabled: false,
+    ));
+    await bob.processEnvelopesForTesting([update]);
+    expect(acks(), before);
+    node.receive('192.168.10.3', update);
+    await _waitForIroh(() => acks() > before);
+  });
 
   test('receipt timing survives trace upgrades and legacy records stay unmeasured', () {
     final now = DateTime.utc(2026);

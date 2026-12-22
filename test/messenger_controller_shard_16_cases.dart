@@ -134,6 +134,82 @@ void registerMessengerControllerShard16() {
       );
     });
 
+    for (final switchNetwork in [false, true]) {
+      test(
+        'a parked LAN hello respects the actual ingress after delayed setup, switch $switchNetwork',
+        () async {
+          String? receiverId;
+          final relay = _FakeRelayClient(
+            shouldBlackholeStore: (_, _, _, recipient, e) =>
+                recipient == receiverId &&
+                (e.kind == 'ratchet_bundle' || e.kind == 'ratchet_hello'),
+          );
+          final node = _StoredPeerNode();
+          final other = _StoredPeerNode();
+          Future<MessengerController> create(
+            String name,
+            _StoredPeerNode mailbox,
+          ) async {
+            final device = await _createController(
+              relayClient: relay,
+              displayName: name,
+              localRelayNode: mailbox,
+              ratchetEngine: FakeRatchetEngine(),
+            );
+            addTearDown(device.dispose);
+            return device;
+          }
+
+          final first = await create('first', node);
+          final second = await create('second', other);
+          // The lower device ID offers first, awaiting the peer's answer.
+          final lower =
+              first.identity!.deviceId.compareTo(second.identity!.deviceId) < 0;
+          final (receiver, sender, mailbox) = lower
+              ? (first, second, node)
+              : (second, first, other);
+          receiverId = receiver.identity!.deviceId;
+          final senderId = sender.identity!.deviceId;
+          await _pairControllers(receiver, sender);
+          RelayEnvelope? held(String kind) => relay.storedEnvelopes
+              .where((e) => e.recipientDeviceId == receiverId && e.kind == kind)
+              .firstOrNull;
+          for (var i = 0; i < 50 && held('ratchet_hello') == null; i++) {
+            await settle([receiver, sender], rounds: 1);
+          }
+          final answer = held('ratchet_bundle')!;
+          final hello = held('ratchet_hello')!;
+          expect(await receiver.hasRatchetSessionForTesting(senderId), isFalse);
+          await receiver.updateGlobalConnectivity(
+            receiver.identity!.connectivity.copyWith(
+              lanEnabled: true,
+              onlineEnabled: false,
+            ),
+          );
+          const lan = '192.168.10.3';
+          mailbox.receive(lan, hello);
+          await _waitForIroh(() => receiver.parkedUnreadableCountForTesting > 0);
+          if (switchNetwork) {
+            await receiver.updateGlobalConnectivity(
+              receiver.identity!.connectivity.copyWith(
+                lanEnabled: false,
+                onlineEnabled: true,
+              ),
+            );
+          }
+          // A late answer may arrive by a different path. Replaying a parked
+          // hello must recheck its own ingress, never the answer's.
+          mailbox.receive(switchNetwork ? '203.0.113.7' : lan, answer);
+          await _waitForIroh(() => receiver.parkedUnreadableCountForTesting == 0);
+          await receiver.settleReplaysForTesting();
+          expect(
+            await receiver.hasRatchetSessionForTesting(senderId),
+            !switchNetwork,
+          );
+        },
+      );
+    }
+
     test('a hello ahead of its bundle is parked, kept across a restart and '
         'read when the bundle comes; the relay\'s lease is not held', () async {
       final relay = _FakeRelayClient()
