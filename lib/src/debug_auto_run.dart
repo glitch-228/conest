@@ -1575,6 +1575,8 @@ Future<String> _runDebugRequest(
       'frameCapture': frameCapture.diagnostics(),
       if (receipts != null)
         'contactExchanges': ?controller.isolatedContactTimings(receipts),
+      if (receipts != null)
+        'fileReturns': ?controller.isolatedFileReturns(receipts),
       'handling': controller.envelopeHandling.toJson(),
       'handlingByKind': controller.envelopeKindTimings.toJson(),
       'handlingStages': controller.envelopeStageTimings.toJson(),
@@ -2490,6 +2492,8 @@ List<Map<String, Object?>> _chatReport(
           : 'receiver-wall-clock; sender-offset provenance unavailable',
       if (!message.outbound)
         'fileCompletionMs': controller.debugFileCompletionMs(message.id),
+      if (!message.outbound)
+        'fileReturnControls': ?controller.debugFileReturnControls(message),
       if (message.outbound) ...{
         'fileConfirmationExpected': message.groupFile != null
             ? message.recipientStates.length

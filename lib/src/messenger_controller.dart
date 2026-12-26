@@ -82,6 +82,7 @@ import 'email_carrier.dart';
 import 'meshtastic_carrier.dart';
 import 'meshcore_carrier.dart';
 import 'isolated_contact_timing.dart';
+import 'isolated_file_returns.dart';
 import 'isolated_lab_files.dart';
 import 'models.dart';
 import 'envelope_timing.dart';
@@ -3104,10 +3105,27 @@ class MessengerController extends ChangeNotifier {
       _groupFileSessions[eventId];
 
   void beginDebugFileTimingCapture() {
+    _fileReturns = null;
     _debugFileTimings.begin();
   }
 
-  void endDebugFileTimingCapture() => _debugFileTimings.end();
+  void endDebugFileTimingCapture() {
+    _fileReturns = null;
+    _debugFileTimings.end();
+  }
+
+  IsolatedFileReturns? _fileReturns;
+
+  Map<String, Object>? isolatedFileReturns(ReceiptDiagnostics owner) =>
+      identical(owner, _receiptDiagnostics) && !owner.closed
+          ? _fileReturns?.report()
+          : null;
+
+  List<Map<String, Object>>? debugFileReturnControls(ChatMessage message) {
+    final group = message.groupFile != null;
+    final id = group ? message.id : message.attachment?.id;
+    return id == null ? null : _fileReturns?.forFile(id, group: group);
+  }
 
   int? debugFileCompletionMs(String messageId) =>
       _debugFileTimings.completionMs(messageId);
@@ -3131,6 +3149,12 @@ class MessengerController extends ChangeNotifier {
   }
 
   void _recordDebugFileCompletion(String messageId, ChatMessage? message) {
+    final returns = _fileReturns;
+    if (returns != null && message != null && !message.outbound) {
+      final group = message.groupFile != null;
+      final id = group ? messageId : message.attachment?.id;
+      if (id != null) returns.completed(id, group: group);
+    }
     _debugFileTimings.recordCompletion(
       messageId,
       _debugElapsedSinceCreated(message),
@@ -5935,6 +5959,7 @@ class MessengerController extends ChangeNotifier {
       return null;
     }
     _receiptDiagnostics?.close();
+    _fileReturns = null;
     final trace = _receiptDiagnostics = ReceiptDiagnostics(policyClock: _now);
     if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
       _contactTimings?.close();
@@ -5957,6 +5982,7 @@ class MessengerController extends ChangeNotifier {
   void endReceiptDiagnostics(ReceiptDiagnostics trace) {
     trace.close();
     if (!identical(_receiptDiagnostics, trace)) return;
+    _fileReturns = null;
     _receiptDiagnostics = null;
     _contactTimings?.close();
     _contactTimings = null;
@@ -13528,6 +13554,11 @@ class MessengerController extends ChangeNotifier {
       _labFiles!.expire();
     }
     _labFiles = next;
+    _fileReturns = next != null &&
+            _debugFileTimings.capturing &&
+            _receiptDiagnostics?.closed == false
+        ? IsolatedFileReturns.start()
+        : null;
     if (next != null) addListener(_checkLabPeers);
   }
 
@@ -22476,6 +22507,10 @@ class MessengerController extends ChangeNotifier {
         );
         continue;
       }
+      if (_fileReturns != null &&
+          (envelope.kind == 'ack' || envelope.kind == 'attachment_complete')) {
+        _fileReturns?.received(envelope.messageId);
+      }
       final senderContact = _contactByDeviceId(envelope.senderDeviceId);
       var ingressPeer = senderContact;
       if (ingressPeer == null &&
@@ -22582,6 +22617,7 @@ class MessengerController extends ChangeNotifier {
         }
         processed++;
         if (envelope.kind == 'ack') {
+          _fileReturns?.dispatch(envelope.messageId);
           await _measureMatchedEnvelope(
             EnvelopeSampleKind.ack,
             () => _handleAck(envelope),
@@ -23358,6 +23394,7 @@ class MessengerController extends ChangeNotifier {
       ),
     );
     if (decoded is! Map<String, dynamic>) return;
+    _fileReturns?.opened(envelope.messageId);
     if (group == null &&
         envelope.conversationId ==
             _crypto.conversationIdFor(contact.deviceId)) {
@@ -23790,6 +23827,9 @@ class MessengerController extends ChangeNotifier {
     if (contact == null || contact.pendingVerification) {
       return;
     }
+    if (_fileReturns != null && envelope.kind == 'attachment_complete') {
+      _fileReturns?.dispatch(envelope.messageId);
+    }
     Map<String, dynamic> payload;
     try {
       final plaintext = await _measureEnvelopeStage(
@@ -23818,6 +23858,7 @@ class MessengerController extends ChangeNotifier {
         await _handleAttachmentChunk(contact, payload);
         return;
       case 'attachment_complete':
+        _fileReturns?.opened(envelope.messageId);
         await _handleAttachmentComplete(contact, payload);
         return;
       case 'attachment_cancel':
@@ -26670,11 +26711,13 @@ class MessengerController extends ChangeNotifier {
   ) async {
     if (!hasIdentity) return;
     try {
+      final nonce = _randomId('adone');
+      _fileReturns?.link(nonce, attachmentId, group: false);
       await _enqueueAndDeliverEnvelope(
         contact: peer,
         payload: QueuedEnvelopePayload(
           kind: 'attachment_complete',
-          messageId: _randomId('adone'),
+          messageId: nonce,
           conversationId: _crypto.conversationIdFor(peer.deviceId),
           plaintext: jsonEncode({'attachmentId': attachmentId}),
           createdAt: _now().toUtc(),
@@ -30185,9 +30228,16 @@ class MessengerController extends ChangeNotifier {
         };
         if (arrived.isNotEmpty) plaintext['arrivedAtById'] = arrived;
       }
+      final nonce = _randomId('ack');
+      final returns = _fileReturns;
+      if (returns != null) {
+        for (final entry in entries) {
+          returns.link(nonce, entry.acknowledgedMessageId, group: true);
+        }
+      }
       final ack = await _crypto.encryptPayloadEnvelope(
         kind: 'ack',
-        messageId: _randomId('ack'),
+        messageId: nonce,
         conversationId: conversationId,
         senderAccountId: me.accountId,
         senderDeviceId: me.deviceId,
@@ -33951,6 +34001,8 @@ class MessengerController extends ChangeNotifier {
     void Function()? beforeHandoff,
   }) async {
     // Nothing is allocated or timed on the normal path without a failure.
+    final returns = _fileReturns;
+    returns?.handingOff(envelope.messageId);
     final receiptFailure = _receiptFailedAt[recipientDeviceId];
     final freshReceiptRecovery =
         receiptFailure != null && _now().isAfter(receiptFailure.failedAt);
@@ -34331,6 +34383,7 @@ class MessengerController extends ChangeNotifier {
     if (freshReceiptRecovery) {
       _recoverReceiptsAfterDirectSend(contact, result, receiptFailure);
     }
+    returns?.accepted(envelope.messageId);
     return result;
   }
 

@@ -55,10 +55,15 @@ void registerMessengerControllerShard10() {
         totalBytes: 512 * 1024 * 1024 * 1024,
       );
       final nodes = <String, _FakeLocalRelayNode>{};
+      RelayEnvelope? heldCompletion;
       final relay = _FakeRelayClient(
         shouldBlackholeStore: (_, _, _, recipient, envelope) {
           final node = nodes[recipient];
           if (node == null) return false;
+          if (envelope.kind == 'attachment_complete') {
+            heldCompletion = envelope;
+            return true;
+          }
           node.onEnvelopeStored!(recipient, envelope);
           return true;
         },
@@ -73,6 +78,7 @@ void registerMessengerControllerShard10() {
           lanDirectChannel: channel,
           localRelayNode: mailbox,
           relayClient: relay,
+          debugBuildId: 'test@files',
           displayName: name,
           internetRelayHost: null,
           storageCapacityProvider: (_) async => capacity,
@@ -101,6 +107,9 @@ void registerMessengerControllerShard10() {
           for (final c in controller.contacts)
             if (c.canSendOutbound) c.deviceId: c.signingPublicKeyBase64!,
         };
+        controller.beginDebugFileTimingCapture();
+        final owner = controller.beginReceiptDiagnostics()!;
+        expect(controller.isolatedFileReturns(owner), isNull);
         controller.isolatedLabFiles = IsolatedLabFiles.afterPairing(
           'files', peers(), currentPeers: peers,
         )!;
@@ -127,14 +136,43 @@ void registerMessengerControllerShard10() {
           sizeBytes: size,
         ),
       );
+      final aliceId = alice.identity!.deviceId;
+      final owner = alice.activeReceiptDiagnosticsForTesting!;
+      ChatMessage received() => bob.messagesFor(aliceId).singleWhere(
+        (m) => m.attachment?.fileName == name,
+      );
+      await _waitForIroh(() => heldCompletion != null);
+      await _waitForIroh(
+        () => bob.debugFileReturnControls(received())?.single['accepted'] == 1,
+      );
+      final sent = bob.debugFileReturnControls(received())!.single;
+      expect(sent['attempts'], 1);
+      expect(sent['tag'], matches(RegExp(r'^[0-9a-f]{24}$')));
+      final messageId = alice.messagesFor(peer.deviceId)
+          .singleWhere((m) => m.attachment?.fileName == name).id;
+      List inbound() => alice.isolatedFileReturns(owner)!['incoming'] as List;
+      expect(inbound().any((row) => row['tag'] == sent['tag']), isFalse);
+      expect(alice.debugFileConfirmationMs(messageId), isEmpty);
+      // Transport success alone cannot prove application. Release two
+      // copies and check that only one reaches the completion handler.
+      for (var i = 0; i < 2; i++) {
+        nodes[aliceId]!.onEnvelopeStored!(aliceId, heldCompletion!);
+      }
       await _waitForIroh(() => alice.messagesFor(peer.deviceId).any(
         (m) => m.attachment?.fileName == name && m.state == DeliveryState.delivered,
       ), reason: 'isolated file delivery did not finish');
+      expect(inbound().singleWhere((row) => row['tag'] == sent['tag']), {
+        'tag': sent['tag'], 'received': 2, 'dispatch': 1, 'opened': 1,
+      });
+      expect(alice.debugFileConfirmationMs(messageId), hasLength(1));
       for (final controller in [alice, bob]) {
         expect(controller.identity!.connectivity.storageReserveEnabled, isTrue);
         expect(controller.isolatedLabFiles!.report, isNotNull);
       }
       alice.isolatedLabFiles = null;
+      expect(alice.isolatedFileReturns(owner), isNull);
+      bob.endDebugFileTimingCapture();
+      expect(bob.debugFileReturnControls(received()), isNull);
       expect(grant.active, isFalse);
       await expectLater(alice.checkLabStaging(name, size), throwsStateError);
     });
