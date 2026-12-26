@@ -321,6 +321,11 @@ class LinkTable {
     ]..sort((a, b) => b.seenAt.compareTo(a.seenAt));
   }
 
+  LinkEntry? confirmedAddress(String deviceId, String address) {
+    final entry = _at(deviceId, address);
+    return entry?.confirmed == true ? entry : null;
+  }
+
   List<LinkEntry> unconfirmedFor(String deviceId) {
     _expire();
     return [

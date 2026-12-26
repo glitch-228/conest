@@ -39193,23 +39193,35 @@ class MessengerController extends ChangeNotifier {
     }
     final previous = _peerLanDirect[peerDeviceId];
     final hosts = addresses.cast<String>();
-    final sameSubnet = _isOnOwnSubnet;
-    // A cable the contact proved itself on stays the way to its files while
-    // nothing it says can be reached from one of our own subnets: an address
-    // from some other private network is no better.
-    if (previous != null &&
-        isLinkScopedHost(previous.host) &&
-        !hosts.any(sameSubnet) &&
-        (_cable?.isConfirmedAddress(peerDeviceId, previous.host) ?? false)) {
-      previous.cachedAt = DateTime.now().toUtc();
-      return;
-    }
-    final host =
+    final repeatedHost =
         previous != null &&
             previous.port == port &&
             hosts.contains(previous.host)
         ? previous.host
-        : hosts.where(sameSubnet).firstOrNull ?? hosts.first;
+        : null;
+    final onSubnet = repeatedHost == null
+        ? hosts.where(_isOnOwnSubnet).firstOrNull
+        : null;
+    final cable = _cable;
+    // A cable the contact proved itself on stays the way to its files while
+    // nothing it says can be reached from one of our own subnets: an address
+    // from some other private network is no better.
+    if (previous != null &&
+        cable != null &&
+        repeatedHost == null &&
+        onSubnet == null &&
+        (isLinkScopedHost(previous.host)
+            ? cable.isConfirmedAddress(peerDeviceId, previous.host)
+            : _lanDirectEndpointUsable(previous) &&
+                  cable.isFreshFileEndpoint(
+                    peerDeviceId,
+                    previous.host,
+                    previous.port,
+                  ))) {
+      previous.cachedAt = DateTime.now().toUtc();
+      return;
+    }
+    final host = repeatedHost ?? onSubnet ?? hosts.first;
     final previousBinaryVersion = previous?.binaryBlockVersion ?? 0;
     // Capability fields were optional on older route/control envelopes. A
     // later envelope without the field must not downgrade an endpoint that

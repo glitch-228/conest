@@ -697,6 +697,85 @@ void _cableLinkControllerTests() {
       expect(alice.peerLanDirectEndpointForTesting(bobId)!.host, '10.9.9.9');
     });
 
+    Future<void> testPrivateUsbHint({String? proofChange}) async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [
+        RawInterface(name: 'usb0', index: 7, addresses: ['192.168.42.1']),
+        RawInterface(name: 'wlan0', index: 9, addresses: ['192.168.1.20']),
+      ];
+      await links.onLinksChanged();
+      expect(
+        links.observeBeacon(
+          deviceId: bobId,
+          address: '192.168.42.2',
+          relayPort: bob.identity!.localRelayPort,
+          ifIndex: 7,
+        ),
+        isTrue,
+      );
+      links.notePorts(bobId, {'direct': 6767, 'binary': 1});
+      expect(
+        links.onProbeReply(links.pendingProbeIdsForTesting.single, bobId),
+        isTrue,
+      );
+      final cableEndpoint = alice.peerLanDirectEndpointForTesting(bobId)!;
+      expect(cableEndpoint.host, '192.168.42.2');
+      expect(cableEndpoint.port, 6767);
+      switch (proofChange) {
+        case 'proof expiry':
+          aliceClockOffset = const Duration(minutes: 11);
+        case 'a backward clock step':
+          aliceClockOffset = const Duration(minutes: -1);
+        case 'demotion':
+          cableEndpoint.demotedUntil = DateTime.now().toUtc().add(
+            const Duration(minutes: 1),
+          );
+        case 'a port change':
+          links.notePorts(bobId, {'direct': 6768, 'binary': 1});
+      }
+
+      alice.cachePeerLanDirectHintForTesting(bobId, {
+        'senderLanDirectPort': 7000,
+        'senderLanAddresses': ['10.0.0.2'],
+      });
+      final selected = alice.peerLanDirectEndpointForTesting(bobId);
+      if (proofChange != null) {
+        expect(selected?.host, '10.0.0.2');
+        return;
+      }
+      expect(selected, same(cableEndpoint));
+
+      alice.cachePeerLanDirectHintForTesting(bobId, {
+        'senderLanDirectPort': 7000,
+        'senderLanAddresses': ['192.168.1.40'],
+      });
+      expect(
+        alice.peerLanDirectEndpointForTesting(bobId)?.host,
+        '192.168.1.40',
+      );
+    }
+
+    test(
+      'an off-subnet Wi-Fi hint leaves a verified private USB endpoint',
+      () async {
+        await testPrivateUsbHint();
+      },
+    );
+    for (final change in [
+      'proof expiry',
+      'a backward clock step',
+      'demotion',
+      'a port change',
+    ]) {
+      test(
+        'an off-subnet hint can replace the private USB endpoint after $change',
+        () async {
+          await testPrivateUsbHint(proofChange: change);
+        },
+      );
+    }
+
     test('after a connectivity change, which forgets the LAN-direct '
         'endpoints, the cable one is seeded again', () async {
       await rig(bobAnswers: false);

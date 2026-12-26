@@ -460,7 +460,28 @@ class CableLinks {
 
   /// Whether [address] is a confirmed address of [deviceId].
   bool isConfirmedAddress(String deviceId, String address) =>
-      table.confirmedFor(deviceId).any((entry) => entry.address == address);
+      table.confirmedAddress(deviceId, address) != null;
+
+  /// Whether this file endpoint still matches a recent peer proof on a
+  /// listed cable interface and the peer's authenticated file port.
+  bool isFreshFileEndpoint(String deviceId, String address, int port) {
+    if (_disposed ||
+        !_enabled() ||
+        table.isEmpty ||
+        hints.portsFor(deviceId)?.direct != port) {
+      return false;
+    }
+    final entry = table.confirmedAddress(deviceId, address);
+    if (entry == null) return false;
+    final age = _now().difference(entry.confirmedAt!);
+    if (age.isNegative || age > _freshFor) {
+      return false;
+    }
+    final link = _links[entry.ifIndex];
+    return link != null &&
+        link.kind == LinkKind.cable &&
+        link.name == entry.ifName;
+  }
 
   List<LinkEntry> get confirmedEntries => [
     for (final entry in table.all)
