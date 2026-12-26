@@ -630,6 +630,11 @@ void registerMessengerControllerShard12() {
       );
       final report = jsonDecode(File(path).readAsStringSync()) as Map;
       expect(report['build'], 'test@abc');
+      expect(report, isNot(contains('idle')));
+      expect(report['activity'], isNot(contains('idle')));
+      final performance = report['performance'] as Map;
+      expect(performance['frameCapture'], contains('registered'));
+      expect(performance['frames'], contains('frames'));
       final contacts = report['contacts'] as List;
       expect(contacts.single['contact'], 'Bob');
       expect(
@@ -639,6 +644,31 @@ void registerMessengerControllerShard12() {
       expect(report['errorHistory'], isA<String>());
     },
   );
+
+  test('a requested idle interval has its own activity sample', () async {
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'unused',
+      createIdentity: false,
+      debugBuildId: 'test@abc',
+    );
+    addTearDown(controller.dispose);
+    final root = _tempDirRemovedAfterTest('idle_report_');
+    final path = await runDebugRequest(
+      controller,
+      const DebugRunRequest(
+        what: 'none',
+        wait: Duration.zero,
+        idle: Duration(seconds: 1),
+      ),
+      defaultReportPath: () async => '${root.path}/report.json',
+    );
+    final report = jsonDecode(File(path).readAsStringSync()) as Map;
+    expect(report['idle'], containsPair('seconds', 1));
+    final idle = (report['activity'] as Map)['idle'] as Map;
+    expect(idle['seconds'], greaterThanOrEqualTo(1));
+    expect(idle, contains('timerWakeups'));
+  });
 
   test(
     'a lab run that is not finished by its deadline still writes a report',
@@ -667,6 +697,7 @@ void registerMessengerControllerShard12() {
       await Future<void>.delayed(const Duration(milliseconds: 1500));
       final partial = jsonDecode(File(path).readAsStringSync()) as Map;
       expect(partial['deadlineReached'], isTrue);
+      expect(partial['frameCapture'], contains('registered'));
       expect(partial['build'], 'test@abc');
       await run;
       final done = jsonDecode(File(path).readAsStringSync()) as Map;

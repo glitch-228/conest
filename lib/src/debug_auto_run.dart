@@ -63,9 +63,9 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:flutter/scheduler.dart';
 
 import 'activity_counters.dart';
+import 'debug_frame_capture.dart';
 import 'energy_budget_setting.dart';
 import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
@@ -74,7 +74,6 @@ import 'isolated_lab_files.dart';
 import 'isolated_lab_pairing.dart';
 import 'isolated_lab_timing.dart';
 import 'models.dart';
-import 'performance_samples.dart';
 import 'nostr_carrier.dart';
 import 'nostr/route_diagnostics.dart';
 import 'receipt_diagnostics.dart';
@@ -541,16 +540,8 @@ Future<String> _runDebugRequest(
   }
   final steps = <Map<String, Object?>>[];
   // Frame timings while the run lasts: the release gate's stutter check.
-  final frames = FrameStats();
-  final onTimings = frames.addAll;
-  try {
-    SchedulerBinding.instance.addTimingsCallback(onTimings);
-    cleanup.add(
-      () => SchedulerBinding.instance.removeTimingsCallback(onTimings),
-    );
-  } catch (_) {
-    // No Flutter binding (a plain Dart run).
-  }
+  final frameCapture = DebugFrameCapture();
+  cleanup.add(frameCapture.dispose);
   // A run that hangs (a transport that never comes up, a send that never
   // ends) still leaves a report by its deadline.
   Future<void> Function()? writeDeadlineReport;
@@ -579,6 +570,7 @@ Future<String> _runDebugRequest(
                     'isolatedStorage': ?fixture?.report,
                     'isolatedPairing': ?pairing?.report,
                     'isolatedOffsetsMs': ?progress?.offsetsMs,
+                    'frameCapture': frameCapture.diagnostics(),
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
                     'deviceId': controller.identity?.deviceId,
@@ -1368,7 +1360,7 @@ Future<String> _runDebugRequest(
 
   // What happened since [from]: the whole run, or one serve phase (whose
   // chats then hold only what was sent or arrived during it).
-  ActivitySnapshot? idleSnapshot;
+  Map<String, Object?>? idleActivity;
   Map<String, Object?> reportFrom(
     ({DateTime at, int steps, int calls, int events}) from, {
     required String what,
@@ -1420,7 +1412,8 @@ Future<String> _runDebugRequest(
     // Frames drawn and how long the app took with incoming messages, for
     // the release gate (the app's own stutter and latency, not the network).
     'performance': {
-      'frames': frames.toJson(),
+      'frames': frameCapture.frames.toJson(),
+      'frameCapture': frameCapture.diagnostics(),
       'handling': controller.envelopeHandling.toJson(),
       'handlingByKind': controller.envelopeKindTimings.toJson(),
       'handlingStages': controller.envelopeStageTimings.toJson(),
@@ -1430,8 +1423,7 @@ Future<String> _runDebugRequest(
     // while idle (the whole run; the idle minutes alone under "idle").
     'activity': {
       ...ActivityCounters.instance.toJson(),
-      if (idleSnapshot != null)
-        'idle': ActivityCounters.instance.toJson(since: idleSnapshot),
+      'idle': ?idleActivity,
     },
     'errorHistory': controller.exportErrorHistory(),
   };
@@ -1556,9 +1548,15 @@ Future<String> _runDebugRequest(
   ticker.cancel();
   observe();
   // Without this run's own 250 ms ticker, which would cost what is measured.
-  final idleFrom = DateTime.now().toUtc();
-  idleSnapshot = ActivityCounters.instance.snapshot();
-  if (request.idle > Duration.zero) await Future<void>.delayed(request.idle);
+  DateTime? idleFrom;
+  if (request.idle > Duration.zero) {
+    final counters = ActivityCounters.instance;
+    final snapshot = counters.snapshot();
+    idleFrom = snapshot.at.toUtc();
+    await Future<void>.delayed(request.idle);
+    // Close the idle interval before formatting any part of the report.
+    idleActivity = counters.toJson(since: snapshot);
+  }
   checkDirection(group: true, renewed: request.what == 'contacts');
   final report = reportFrom(
     (at: startedAt, steps: 0, calls: 0, events: 0),
@@ -1567,7 +1565,7 @@ Future<String> _runDebugRequest(
     carriersAtStart: carriersAtStart ?? _carrierReport(controller),
     contacts: contacts,
     timings: timings,
-    idleFrom: request.idle > Duration.zero ? idleFrom : null,
+    idleFrom: idleFrom,
   );
   await _writeWhole(path, const JsonEncoder.withIndent('  ').convert(report));
   controller.recordError(
