@@ -1,5 +1,24 @@
 part of 'messenger_controller_test.dart';
 
+class _ContactWriteBarrier extends _MemoryVaultStore {
+  Completer<void>? barrier;
+  final started = Completer<void>();
+  final editStarted = Completer<void>();
+  var attempts = 0;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    final block = barrier;
+    if (block != null) {
+      attempts++;
+      if (attempts == 1) started.complete();
+      if (attempts == 2) editStarted.complete();
+      await block.future;
+    }
+    await super.save(snapshot);
+  }
+}
+
 class _GroupPublicationVault extends _MemoryVaultStore {
   int publicationWrites = 0;
   Future<void> Function(GroupFilePreference)? beforePublication;
@@ -4371,6 +4390,117 @@ void registerMessengerControllerShard04() {
       expect(bob.isolatedContactTimings(other), isNull);
     },
   );
+
+  for (final outcome in ['save', 'failure', 'local edit']) {
+    test(
+      'overlapping verified contact copies await the same $outcome',
+      () async {
+        final relay = _FakeRelayClient();
+        final vault = _ContactWriteBarrier();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: vault,
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+
+        final me = bob.identity!;
+        final sender = CryptoService(identityProvider: () => me);
+        final target = bob.contacts.single;
+        final payload = (await bob.buildInvite()).encodePayload();
+        final at = DateTime.now().toUtc().add(const Duration(seconds: 10));
+        Future<RelayEnvelope> copy(bool bare) => sender.encryptPayloadEnvelope(
+          kind: 'contact_exchange',
+          messageId: bare ? 'bare-copy' : 'structured-update',
+          conversationId: 'contact-exchange-${target.deviceId}',
+          senderAccountId: me.accountId,
+          senderDeviceId: me.deviceId,
+          recipientDeviceId: target.deviceId,
+          contact: target,
+          plaintext: bare
+              ? payload
+              : jsonEncode({
+                  'exchangeVersion': 2,
+                  'invitePayload': payload,
+                  'carrierAddresses': {'nostr': 'direct'},
+                  'groupCarrierAddresses': {'nostr': 'shared'},
+                }),
+          createdAt: at,
+        );
+        final update = await copy(false);
+        final bare = await copy(true);
+        Future<int> receive(RelayEnvelope envelope) =>
+            alice.processEnvelopesForTesting([
+              envelope,
+            ], failOnProcessingError: true);
+        final before = vault.saveCount;
+        final release = vault.barrier = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        final first = receive(update);
+        await vault.started.future.timeout(const Duration(seconds: 5));
+        final checking = Completer<void>();
+        alice.beforeContactProfileSaveForTesting = checking.complete;
+        var finished = false;
+        final duplicate = receive(bare).whenComplete(() => finished = true);
+        final saved = Future.wait([
+          for (final delivery in [first, duplicate])
+            expectLater(
+              delivery,
+              outcome == 'failure' ? throwsStateError : completion(1),
+            ),
+        ]);
+        await checking.future.timeout(const Duration(seconds: 5));
+        alice.beforeContactProfileSaveForTesting = null;
+        await Future<void>.delayed(Duration.zero);
+        expect(finished, isFalse);
+        expect(vault.attempts, 1);
+        expect(
+          (await vault.load()).contacts.single.carrierAddress(
+            TransportKind.nostr,
+          ),
+          isNull,
+        );
+        Future<void>? edited;
+        if (outcome == 'local edit') {
+          edited = alice.updateContactProfile(
+            deviceId: me.deviceId,
+            alias: 'Local edit',
+            bio: 'Keep',
+          );
+          await vault.editStarted.future.timeout(const Duration(seconds: 5));
+          expect(vault.attempts, 2);
+        }
+        vault.failSaves = outcome == 'failure';
+        release.complete();
+        await saved;
+        if (vault.failSaves) {
+          expect(vault.saveCount, before);
+          vault.failSaves = false;
+          vault.barrier = null;
+          await receive(bare);
+          expect(vault.saveCount, before + 1);
+          await receive(update);
+        }
+        await edited;
+        expect(vault.saveCount - before, edited == null ? 1 : 2);
+        final durable = VaultSnapshot.fromJson(
+          (await vault.load()).toJson(),
+        ).contacts.single;
+        expect(durable.alias, edited == null ? 'Bob' : 'Local edit');
+        expect(durable.carrierAddress(TransportKind.nostr), 'direct');
+        expect(durable.groupCarrierAddresses?[TransportKind.nostr], 'shared');
+        expect(durable.groupCarrierAddressesAt, at);
+      },
+    );
+  }
 
   test(
     'repeated authenticated contact updates save changes once and retry failed writes',

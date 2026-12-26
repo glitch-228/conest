@@ -1263,6 +1263,7 @@ class MessengerController extends ChangeNotifier {
   ]);
 
   void _invalidateProfileScope() {
+    _pendingContactProfile = null;
     if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
       isolatedLabFiles = null;
     }
@@ -27050,6 +27051,44 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(conversations: conversations);
   }
 
+  @visibleForTesting
+  void Function()? beforeContactProfileSaveForTesting;
+
+  ({String device, WeakReference<VaultSnapshot> snapshot, Future<void> write})?
+  _pendingContactProfile;
+
+  // A signed compatibility copy can arrive before the full profile's save
+  // completes. It must observe that same commit (including any failure).
+  Future<void> _persistContactProfile(
+    String device,
+    String status, {
+    required bool bare,
+  }) async {
+    final pending = _pendingContactProfile;
+    if (bare &&
+        pending != null &&
+        pending.device == device &&
+        identical(pending.snapshot.target, _snapshot) &&
+        _statusMessage == status &&
+        !_networkHistoryChanged &&
+        _pendingSaveCompleter == null) {
+      return pending.write;
+    }
+    // Capture the same immutable snapshot the vault will see, including
+    // any accumulated network observations. A later edit must save itself.
+    _includeNetworkHistory();
+    final snapshot = WeakReference(_snapshot);
+    final write = _persist(status);
+    _pendingContactProfile = (device: device, snapshot: snapshot, write: write);
+    try {
+      await write;
+    } finally {
+      if (identical(_pendingContactProfile?.write, write)) {
+        _pendingContactProfile = null;
+      }
+    }
+  }
+
   Future<void> _handleContactExchange(
     RelayEnvelope envelope,
     ContactObservation? timing,
@@ -27361,7 +27400,12 @@ class MessengerController extends ChangeNotifier {
       // successfully written contact list can skip the duplicate save.
       if (!identical(_savedContactRows?.target, _snapshot.contacts)) {
         timing?.enter(ContactStage.persistence);
-        await _persist(status);
+        beforeContactProfileSaveForTesting?.call();
+        await _persistContactProfile(
+          merged.deviceId,
+          status,
+          bare: !matrixAddressAdvertised,
+        );
         timing?.enter(ContactStage.other);
       } else if (_statusMessage != status) {
         _setTransientStatus(status);
@@ -46037,7 +46081,7 @@ class MessengerController extends ChangeNotifier {
   // reference keeps neither a retired profile nor its contacts alive.
   WeakReference<List<ContactRecord>>? _savedContactRows;
 
-  Future<void> _writeCurrentSnapshot({_HistoryWrite? historyWrite}) async {
+  void _includeNetworkHistory() {
     if (_networkHistoryChanged) {
       _networkHistoryChanged = false;
       _snapshot = _snapshot.copyWith(
@@ -46045,6 +46089,10 @@ class MessengerController extends ChangeNotifier {
         reportedLinks: _reportedLinksJson(),
       );
     }
+  }
+
+  Future<void> _writeCurrentSnapshot({_HistoryWrite? historyWrite}) async {
+    _includeNetworkHistory();
     historyWrite?.observe(_snapshot);
     final rows = _snapshot.contacts;
     final write = _vaultStore.save(_snapshot);

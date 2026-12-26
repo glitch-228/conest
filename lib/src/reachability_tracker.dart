@@ -125,7 +125,9 @@ class ReachabilityTracker {
   /// returning [ContactReachabilityState.unknown] just because no record
   /// has been written.
   void ensure(String deviceId) {
-    _upsert(deviceId, (current) => current);
+    final records = _recordsProvider();
+    if (records.any((record) => record.deviceId == deviceId)) return;
+    _recordsUpdater([...records, ContactReachabilityRecord(deviceId: deviceId)]);
   }
 
   void remove(String deviceId) {
