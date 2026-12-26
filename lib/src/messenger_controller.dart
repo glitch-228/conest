@@ -27193,13 +27193,12 @@ class MessengerController extends ChangeNotifier {
       final latestAllowed = _now().toUtc().add(const Duration(minutes: 5));
       final sentAt = envelope.createdAt.toUtc();
       final addressAt = sentAt.isAfter(latestAllowed) ? latestAllowed : sentAt;
+      // Keep newer timestamps even if the addresses are unchanged. A late
+      // withdrawal or advertisement must not roll them back.
       final knownAt = current.matrixAddressAt;
       final changeMatrix =
           matrixAddressAdvertised &&
-          (knownAt == null || addressAt.isAfter(knownAt)) &&
-          current.matrixAddress != peerMatrixAddress;
-      // Keep newer timestamps even if the addresses are unchanged. A late
-      // withdrawal or advertisement must not roll them back.
+          (knownAt == null || addressAt.isAfter(knownAt));
       final groupAt = current.groupCarrierAddressesAt;
       final changeGroup = peerGroupCarrierAddresses != null &&
           (groupAt == null || addressAt.isAfter(groupAt));

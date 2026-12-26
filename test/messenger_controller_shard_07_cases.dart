@@ -306,6 +306,79 @@ void registerMessengerControllerShard07() {
       expect(alice.contacts.single.matrixAddress, address);
     });
 
+    for (final linked in [true, false]) {
+      test(
+        'repeated Matrix ${linked ? 'advertisement' : 'withdrawal'} survives restart and stale exchange',
+        () async {
+          final relay = _FakeRelayClient();
+          final vault = _MemoryVaultStore();
+          final alice = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: vault,
+          );
+          final bob = await _createController(
+            relayClient: relay,
+            displayName: 'Bob',
+          );
+          addTearDown(alice.dispose);
+          addTearDown(bob.dispose);
+          await _pairControllers(alice, bob);
+          final me = bob.identity!;
+          final target = bob.contacts.single;
+          final sender = CryptoService(identityProvider: () => me);
+          final invite = (await bob.buildInvite()).encodePayload();
+          final at = DateTime.now().toUtc().add(const Duration(seconds: 10));
+          const address = MatrixAddress(userId: '@bob:test.net', deviceId: 'B');
+          Future<RelayEnvelope> exchange(int seconds, bool advertise) =>
+              sender.encryptPayloadEnvelope(
+                kind: 'contact_exchange',
+                messageId: 'matrix-$seconds',
+                conversationId: 'contact-exchange-${target.deviceId}',
+                senderAccountId: me.accountId,
+                senderDeviceId: me.deviceId,
+                recipientDeviceId: target.deviceId,
+                contact: target,
+                plaintext: jsonEncode({
+                  'exchangeVersion': 2,
+                  'invitePayload': invite,
+                  if (advertise) 'matrixAddress': address.toJson(),
+                }),
+                createdAt: at.add(Duration(seconds: seconds)),
+              );
+
+          await alice.processEnvelopesForTesting([
+            await exchange(0, !linked),
+            await exchange(1, linked),
+            await exchange(3, linked),
+          ]);
+          final restored = _MemoryVaultStore();
+          final stored = jsonEncode((await vault.load()).toJson());
+          await restored.save(VaultSnapshot.fromJson(jsonDecode(stored)));
+          final restarted = await _createController(
+            relayClient: _FakeRelayClient(),
+            displayName: 'Alice',
+            vaultStore: restored,
+            createIdentity: false,
+          );
+          addTearDown(restarted.dispose);
+          await restarted.processEnvelopesForTesting([
+            await exchange(2, !linked),
+          ]);
+          final contact = restarted.contacts.single;
+          expect(contact.matrixAddress, linked ? address.encode() : isNull);
+          expect(contact.matrixAddressAt, at.add(const Duration(seconds: 3)));
+          await restarted.processEnvelopesForTesting([
+            await exchange(4, !linked),
+          ]);
+          expect(
+            restarted.contacts.single.matrixAddress,
+            linked ? isNull : address.encode(),
+          );
+        },
+      );
+    }
+
     test('signing out clears the address at the contact', () async {
       final (alice, bob, _, _) = await linkedPair();
       await bob.signOutOfMatrix();
