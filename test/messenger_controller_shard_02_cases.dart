@@ -1302,7 +1302,10 @@ void registerMessengerControllerShard02() {
       expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
       final pieces = bob.groupFileSession(eventId)!.manifest.pieceHashes.length;
       expect(bob.debugGroupFileDataRoute(eventId, pieces), 'lanDirect');
-      expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
+      // One availability exchange and one request per piece. The author
+      // already has the source and should never probe the receiver.
+      expect(aliceLan.acceptedBlocks, pieces + 1);
+      expect(bobLan.acceptedBlocks, pieces + 1);
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );

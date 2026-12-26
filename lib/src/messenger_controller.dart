@@ -18473,6 +18473,9 @@ class MessengerController extends ChangeNotifier {
       manifest,
       scheduledOperationId: scheduledOperationId,
     );
+    // Register before projection so the author does not try to download
+    // this file from members who have yet to receive its announcement.
+    final session = await _registerGroupFile(event);
     _projectGroupFile(groupId, event, manifest);
     if (_debugFileTimings.capturing) {
       final message = _groupMessageById(groupId, event.eventId);
@@ -18480,7 +18483,6 @@ class MessengerController extends ChangeNotifier {
         _debugFileTimings.shared(message.id, message.recipientStates.keys);
       }
     }
-    final session = await _registerGroupFile(event);
     await session.seedExisting(path);
     await session.setAccepted(true);
     await session.setSharing(true);
