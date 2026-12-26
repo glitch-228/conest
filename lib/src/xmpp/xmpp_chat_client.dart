@@ -148,6 +148,8 @@ class XmppChatClient {
   XmppChats get chats => _chats();
 
   bool _started = false;
+  int _clientGeneration = 0;
+  final _pendingReactions = <(Object, Object), _ReactionSends>{};
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -172,6 +174,8 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _clientGeneration++;
+    _pendingReactions.clear();
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -647,6 +651,7 @@ class XmppChatClient {
           (chats) => chats.updateMessage(
             chatJid,
             (m) =>
+                !m.retracted &&
                 (room ? m.stanzaId == target : m.id == target) &&
                 // A reaction to an encrypted message must itself be
                 // encrypted (and authenticated), like a retraction.
@@ -1223,10 +1228,23 @@ class XmppChatClient {
   Future<void> react(String jid, String id, Set<String> emoji) async {
     final chat = _chat(jid);
     final message = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (message == null) return;
+    if (!_started || message == null || message.retracted) return;
     final target = chat.room ? message.stanzaId : message.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
     final me = chat.room ? (chat.nick ?? _defaultNick) : this.jid;
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final revision = message.revision;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    // The local update must match the bounded selection sent on the wire.
+    final selected = Set<String>.unmodifiable(emoji.take(16));
+    final ownBefore = {
+      for (final entry in message.reactions.entries)
+        if (entry.value.contains(me)) entry.key,
+    };
     final reaction = _message(chat, session.newId())
       ..add(
         XmppElement(
@@ -1234,30 +1252,80 @@ class XmppChatClient {
           xmlns: XmppNs.reactions,
           attributes: {'id': target},
           children: [
-            for (final symbol in emoji.take(16))
+            for (final symbol in selected)
               XmppElement('reaction', text: symbol),
           ],
         ),
       )
       ..add(XmppElement('store', xmlns: XmppNs.hints));
-    // A reaction to an encrypted message is encrypted as well (OMEMO 2).
-    if (message.security != XmppSecurity.plain) {
-      await _encryptStanza(chat, reaction, mustEncrypt: true);
+    final targetKey = (chatIdentity, revision);
+    final existing = _pendingReactions[targetKey];
+    final sends = existing != null && existing.matches(ownBefore)
+        ? existing
+        : _ReactionSends(ownBefore);
+    _pendingReactions[targetKey] = sends;
+    sends.pending++;
+    final order = ++sends.started;
+
+    bool stillAvailable(XmppChatMessage m) {
+      if (m.id != id ||
+          m.retracted ||
+          !identical(m.revision, revision) ||
+          (room && m.stanzaId != target)) {
+        return false;
+      }
+      final ownNow = {
+        for (final entry in m.reactions.entries)
+          if (entry.value.contains(me)) entry.key,
+      };
+      return sends.matches(ownNow);
     }
-    await session.send(reaction);
-    _update(
-      (chats) => chats.updateMessage(jid, (m) => m.id == id, (m) {
-        final next = <String, Set<String>>{
-          for (final MapEntry(:key, :value) in m.reactions.entries)
-            key: {...value}..remove(me),
-        };
-        for (final symbol in emoji) {
-          (next[symbol] ??= {}).add(me);
-        }
-        next.removeWhere((_, senders) => senders.isEmpty);
-        return m.copyWith(reactions: next);
-      }),
-    );
+
+    bool current() {
+      final live = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          identical(_pendingReactions[targetKey], sends) &&
+          live != null &&
+          identical(live.incarnation, chatIdentity) &&
+          live.room == room &&
+          live.nick == nick &&
+          live.request == request &&
+          live.encryption == encryption &&
+          live.messages.any(stillAvailable);
+    }
+
+    try {
+      // A reaction to an encrypted message is encrypted as well (OMEMO 2).
+      if (message.security != XmppSecurity.plain) {
+        await _encryptStanza(chat, reaction, mustEncrypt: true);
+      }
+      if (order < sends.dispatched || !current()) return;
+      sends.dispatched = order;
+      await session.send(reaction);
+      if (order < sends.applied || !current()) return;
+      _update(
+        (chats) => chats.updateMessage(jid, stillAvailable, (m) {
+          final next = <String, Set<String>>{
+            for (final MapEntry(:key, :value) in m.reactions.entries)
+              key: {...value}..remove(me),
+          };
+          for (final symbol in selected) {
+            (next[symbol] ??= {}).add(me);
+          }
+          next.removeWhere((_, senders) => senders.isEmpty);
+          sends.applied = order;
+          sends.expected = selected;
+          return m.copyWith(reactions: next);
+        }),
+      );
+    } finally {
+      sends.pending--;
+      if (sends.pending == 0 &&
+          identical(_pendingReactions[targetKey], sends)) {
+        _pendingReactions.remove(targetKey);
+      }
+    }
   }
 
   /// The chat [jid] was read: unread cleared, and a read marker sent for
@@ -1524,4 +1592,19 @@ XmppUri? parseXmppUri(String text) {
       ? null
       : rest.substring(question + 1).split(';').first;
   return XmppUri(jid, action);
+}
+
+// A newer dispatch prevents stale sends after encryption, but only a successful
+// send supersedes earlier acknowledgements. Keep one snapshot per revision.
+final class _ReactionSends {
+  _ReactionSends(this.expected);
+
+  Set<String> expected;
+  int started = 0;
+  int dispatched = 0;
+  int applied = 0;
+  int pending = 0;
+
+  bool matches(Set<String> own) =>
+      own.length == expected.length && own.containsAll(expected);
 }
