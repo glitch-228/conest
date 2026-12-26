@@ -1579,6 +1579,51 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    test(
+      'turning confirmation on pins the identity of a sibling awaiting projection',
+      () async {
+        final t = await joinedPhone(
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        final owner = t.alice;
+        const phone = 'other-phone';
+        final bob = t.bob.identity!;
+        final keys = AccountKeys(
+          publicKeyBase64: bob.accountKeyPublicBase64!,
+          privateKeyBase64: bob.accountKeyPrivateBase64!,
+        );
+        final old = t.bob.accountDevices!;
+        Future<void> refresh(int version) async {
+          final next = await AccountDeviceList.issue(
+            account: keys,
+            accountId: bob.accountId,
+            version: version,
+            devices: [
+              ...old.devices,
+              await impostorCert(keys, bob.accountId, phone),
+            ],
+            issuedAt: DateTime.now().toUtc(),
+          );
+          await owner.handleGroupDevicesForTesting(t.groupId, bob.deviceId, {
+            'lists': [next.toJson()],
+          });
+        }
+
+        await refresh(old.version + 1);
+        await owner.setConfirmNewDevices(t.groupId, true);
+        final before = await owner.currentSignedGroupForTesting(t.groupId);
+        expect(before!.memberDeviceIds, isNot(contains(phone)));
+        expect(before.memberAccounts.single.approvedDeviceIds, contains(phone));
+        expect(owner.groups.single.hasActiveMember(phone), isTrue);
+        await refresh(old.version + 2);
+        expect(owner.groups.single.hasActiveMember(phone), isFalse);
+        expect(owner.groups.single.hasActiveMember(bob.deviceId), isTrue);
+        expect(owner.groups.single.membershipVersion, before.membershipVersion);
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
     for (final replaceCert in [false, true]) {
       test(
         'a review cannot decide after list replacement cert=$replaceCert',

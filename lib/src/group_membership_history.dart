@@ -1916,7 +1916,15 @@ class GroupMembershipHistory {
         entry,
         confirmNewDevices: group.confirmNewDevices,
       )) {
-        if (cert.deviceId == deviceId) return profileFromCert(cert);
+        if (cert.deviceId != deviceId) continue;
+        if (group.confirmNewDevices &&
+            !matchesGroupDevicePin(
+              cert,
+              this.lists.pinnedListFor(entry)?.deviceFor(deviceId),
+            )) {
+          return null;
+        }
+        return profileFromCert(cert);
       }
     }
     return null;
@@ -2011,7 +2019,16 @@ class GroupMembershipHistory {
                 .where((c) => c.deviceId == deviceId)
                 .firstOrNull;
       if (cert == null) return null;
-      profile = profileFromCert(cert);
+      // The live list establishes eligibility, but the referenced record
+      // pins the author key of an approved sibling, even after a refresh.
+      if (group.confirmNewDevices) {
+        if (!entry.approvedDeviceIds.contains(deviceId)) return null;
+        final pinned = this.lists.pinnedListFor(entry)?.deviceFor(deviceId);
+        if (pinned == null) return null;
+        profile = profileFromCert(pinned);
+      } else {
+        profile = profileFromCert(cert);
+      }
     }
     if (profile == null) return null;
     // A device a signed record took out of the projection is held to the

@@ -655,6 +655,161 @@ void main() {
   });
 
   group('confirming new devices', () {
+    for (final newestFirst in [false, true]) {
+      test(
+        'approval retains the signed sibling identity, newest first $newestFirst',
+        () async {
+          final r1 = await root();
+          final pinned = await bobAcc.list(1, [bob1, bob2]);
+          final r2 = await pinBob(r1, pinned, [bob1]);
+          final approved = await pinBob(
+            r2,
+            pinned,
+            [bob1],
+            confirm: true,
+            approved: ['bob1', 'bob2'],
+          );
+          final replacement = await TestDevice.create(bob2.id, bobAcc.id);
+          final current = await bobAcc.list(2, [bob1, replacement]);
+          final key = bobAcc.keys.publicKeyBase64;
+          expect(await current.verify(key), isTrue);
+          final message = await fx.message(approved, carol);
+          final original = await fx.message(approved, bob2);
+          final changed = await fx.message(approved, replacement);
+          final records = [r1, r2, approved];
+          final view = DeviceListView(groupId: fx.groupId);
+          if (newestFirst) view.offerVerified(current, accountKey: key);
+          view.absorbPinned(pinned, accountKey: key);
+          final history = fx.history(owner: alice, view: view);
+          await importAll(history, records);
+          expect(history.current?.id, approved.id);
+          if (!newestFirst) {
+            expect(
+              await history.canReceive(message, recipientDeviceId: bob2.id),
+              isTrue,
+            );
+            view.offerVerified(current, accountKey: key);
+          }
+
+          Future<void> check(
+            GroupMembershipHistory h,
+            DeviceListView lists,
+          ) async {
+            final result = resolveGroup(
+              approved.group,
+              lists,
+              pinnedLists: h.lists,
+            );
+            expect(result.group.hasActiveMember(bob2.id), isFalse);
+            expect(result.unverifiedDeviceIds, [bob2.id]);
+            expect(result.group.hasActiveMember(bob1.id), isTrue);
+            expect(
+              await h.canReceive(message, recipientDeviceId: bob2.id),
+              isFalse,
+            );
+            expect(
+              await h.canReceive(changed, recipientDeviceId: carol.id),
+              isFalse,
+            );
+            expect(
+              await h.canReceive(original, recipientDeviceId: carol.id),
+              isTrue,
+            );
+          }
+
+          await check(history, view);
+          fx.lists.put(current);
+          final store = PinnedListStore.fromJson(fx.lists.toJson());
+          final restored = DeviceListView(groupId: fx.groupId);
+          for (final digest in store.digests) {
+            final list = store.get(digest)!;
+            expect(await list.verify(key), isTrue);
+            restored.offerVerified(list, accountKey: key);
+          }
+          final reopened = fx.history(
+            owner: alice,
+            view: restored,
+            store: store,
+          );
+          await importAll(reopened, [
+            for (final r in records) GroupMembershipRecord.fromEvent(r.proof),
+          ]);
+          expect(reopened.current?.id, approved.id);
+          await check(reopened, restored);
+        },
+      );
+    }
+
+    test(
+      'an approved sibling needs the pin and a current matching identity',
+      () async {
+        final r1 = await root();
+        final pinned = await bobAcc.list(1, [bob1, bob2]);
+        final r2 = await pinBob(r1, pinned, [bob1]);
+        final approved = await pinBob(
+          r2,
+          pinned,
+          [bob1],
+          confirm: true,
+          approved: ['bob1', 'bob2'],
+        );
+        final key = bobAcc.keys.publicKeyBase64;
+        final view = DeviceListView(groupId: fx.groupId);
+        view.absorbPinned(pinned, accountKey: key);
+        final history = fx.history(owner: alice, view: view);
+        await importAll(history, [r1, r2, approved]);
+        final message = await fx.message(approved, carol);
+        GroupRecord resolve(PinnedListStore store) =>
+            resolveGroup(approved.group, view, pinnedLists: store).group;
+        expect(resolve(PinnedListStore()).hasActiveMember(bob2.id), isFalse);
+        expect(resolve(fx.lists).hasActiveMember(bob2.id), isTrue);
+        final omitted = await bobAcc.list(2, [bob1]);
+        view.offerVerified(omitted, accountKey: key);
+        expect(resolve(fx.lists).hasActiveMember(bob2.id), isFalse);
+        expect(
+          await history.canReceive(message, recipientDeviceId: bob2.id),
+          isFalse,
+        );
+        final relink = await AccountDeviceList.issue(
+          account: bobAcc.keys,
+          accountId: bobAcc.id,
+          version: 3,
+          devices: [
+            await bobAcc.cert(bob2, name: 'Renamed'),
+            await bobAcc.cert(bob1),
+          ],
+          issuedAt: fixtureEpoch.add(const Duration(minutes: 3)),
+        );
+        expect(await relink.verify(key), isTrue);
+        view.offerVerified(relink, accountKey: key);
+        final group = resolve(fx.lists);
+        expect(group.hasActiveMember(bob2.id), isTrue);
+        expect(group.memberProfileFor(bob2.id)?.displayName, 'Renamed');
+        expect(
+          await history.canReceive(message, recipientDeviceId: bob2.id),
+          isTrue,
+        );
+        final original = await fx.message(approved, bob2);
+        expect(
+          await history.canReceive(original, recipientDeviceId: carol.id),
+          isTrue,
+        );
+        fx.lists.clear();
+        expect(
+          await history.canReceive(message, recipientDeviceId: bob2.id),
+          isFalse,
+        );
+        expect(
+          await history.canReceive(original, recipientDeviceId: carol.id),
+          isFalse,
+        );
+        expect(
+          await history.canReceive(message, recipientDeviceId: bob1.id),
+          isTrue,
+        );
+      },
+    );
+
     test('a new device waits for approval; switching it on approves all '
         'current devices', () async {
       final r1 = await root();
