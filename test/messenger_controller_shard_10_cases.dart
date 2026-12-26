@@ -1193,6 +1193,8 @@ void registerMessengerControllerShard10() {
         bool oldSaved = false,
         PlatformBridge? phoneBridge,
         PlatformBridge? aliceBridge,
+        _InProcessLanDirectChannel? aliceLan,
+        _InProcessLanDirectChannel? phoneLan,
         VaultStore? aliceVault,
         Future<Directory> Function()? aliceAttachmentRoot,
         StorageCapacityProvider? aliceStorageCapacity,
@@ -1207,10 +1209,17 @@ void registerMessengerControllerShard10() {
           String name, [
           PlatformBridge? bridge,
         ]) async {
+          final lan = name == 'Alice'
+              ? aliceLan
+              : name == 'Phone'
+              ? phoneLan
+              : null;
           final controller = await _createController(
             ratchetEngine: useRatchet ? FakeRatchetEngine() : null,
             relayClient: relay,
             displayName: name,
+            lanDirectChannel: lan,
+            lanAddresses: [lan?.host ?? '192.168.1.20'],
             transportRegistryFactory: network.registry,
             nowProvider: () { onClock?.call(); return now; },
             platformBridge: bridge,
@@ -7530,6 +7539,64 @@ void registerMessengerControllerShard10() {
         expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.paused);
         expect(attempts, [(id, 0)]);
       });
+
+      test(
+        'an own-device binary LAN retry stops when sync is paused',
+        () async {
+          final aliceLan = _InProcessLanDirectChannel(host: '192.168.1.30');
+          final phoneLan = _InProcessLanDirectChannel(host: '192.168.1.40');
+          addTearDown(aliceLan.stop);
+          addTearDown(phoneLan.stop);
+          final (alice, bob, phone, _, _, advance) = await linkedPair(
+            aliceLan: aliceLan,
+            phoneLan: phoneLan,
+          );
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: await fileBytes(),
+            fileName: 'lan-retry.bin',
+          );
+          final id = await waitForFile(
+            alice,
+            bob.identity!.deviceId,
+            'lan-retry.bin',
+            alice,
+            phone,
+            bob,
+          );
+          final device = phone.identity!.deviceId;
+          advance(const Duration(seconds: 10));
+          final request = <String, Object?>{
+            'attachmentId': id,
+            'index': 0,
+            'senderLanDirectPort': phoneLan.localPort,
+            'senderLanAddresses': [phoneLan.host],
+            'senderLanBinaryVersion': 1,
+          };
+          final accepted = phoneLan.acceptedBlocks;
+          await alice.serveOwnBlockForTesting(device, request);
+          expect(phoneLan.acceptedBlocks, accepted + 1);
+
+          advance(const Duration(seconds: 10));
+          var attempts = 0;
+          aliceLan.blockPutOverride = () async {
+            attempts++;
+            if (attempts == 1) {
+              // Return the failure before pausing, while the retry is delayed.
+              unawaited(
+                Future<void>(
+                  () => alice.setOwnDeviceSyncSpeed(SyncSpeed.paused),
+                ),
+              );
+            }
+            return false;
+          };
+          await alice.serveOwnBlockForTesting(device, request);
+          expect(attempts, 1);
+          expect(alice.identity!.connectivity.syncSpeed, SyncSpeed.paused);
+          expect(phoneLan.acceptedBlocks, accepted + 1);
+        },
+      );
 
       test('serving a file to an own device follows the file and the '
           'message: both must still be there', () async {

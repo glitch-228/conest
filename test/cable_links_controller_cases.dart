@@ -32,6 +32,9 @@ void _cableLinkControllerTests() {
       bool aliceDirect = false,
       bool strictAddresses = false,
       List<String>? irohAddresses,
+      LanDirectChannel? aliceChannel,
+      LanDirectChannel? bobChannel,
+      List<String> bobLanAddresses = const ['192.168.1.20'],
     }) async {
       pingsBobSaw = 0;
       aliceClockOffset = Duration.zero;
@@ -81,9 +84,11 @@ void _cableLinkControllerTests() {
         displayName: 'Alice',
         nowProvider: () => DateTime.now().add(aliceClockOffset),
         transportRegistryFactory: iroh.registry,
-        lanDirectChannel: aliceDirect
-            ? _InProcessLanDirectChannel(host: '192.168.1.20')
-            : null,
+        lanDirectChannel:
+            aliceChannel ??
+            (aliceDirect
+                ? _InProcessLanDirectChannel(host: '192.168.1.20')
+                : null),
         cableLinkEnvironment: CableLinkEnvironment(
           interfaceSource: aliceInterfaces.call,
           pingSockets: (local) async => aliceHost.bind(local),
@@ -93,6 +98,8 @@ void _cableLinkControllerTests() {
       bob = await _createController(
         relayClient: relay,
         displayName: 'Bob',
+        lanAddresses: bobLanAddresses,
+        lanDirectChannel: bobChannel,
         transportRegistryFactory: iroh.registry,
         cableLinkEnvironment: CableLinkEnvironment(
           interfaceSource: bobInterfaces.call,
@@ -407,6 +414,222 @@ void _cableLinkControllerTests() {
       expect(leaksLinkLocal(savedState()), isFalse);
     });
 
+    Future<void> testCableReplug({
+      bool pause = false,
+      bool holdRetry = false,
+      bool holdProbe = false,
+    }) async {
+      const oldHost = '169.254.20.2';
+      const newHost = '169.254.30.2';
+      const replacementLocal = '169.254.30.1';
+      final sender = _RecordingCableBlockChannel(host: '192.168.1.20');
+      final receiver = _InProcessLanDirectChannel(host: oldHost);
+      addTearDown(sender.stop);
+      addTearDown(receiver.stop);
+      await rig(
+        bobAnswers: false,
+        aliceChannel: sender,
+        bobChannel: receiver,
+        bobLanAddresses: const ['192.168.99.20'],
+      );
+      for (final side in [alice, bob]) {
+        final connectivity = side.identity!.connectivity;
+        await side.updateGlobalConnectivity(
+          connectivity.copyWith(
+            transportPolicies: {
+              ...connectivity.transportPolicies,
+              TransportKind.iroh: TransportPolicy.disabled,
+            },
+          ),
+        );
+      }
+      final links = alice.cableLinks!;
+      await links.onLinksChanged();
+      final port = (await receiver.start())!;
+      final relayPort = bob.identity!.localRelayPort;
+      void confirmAddress(String address) {
+        expect(
+          links.observeBeacon(
+            deviceId: bobId,
+            address: address,
+            relayPort: relayPort,
+            ifIndex: 7,
+          ),
+          isTrue,
+        );
+        links.notePorts(bobId, {'direct': port, 'binary': 1});
+        expect(
+          links.onProbeReply(links.pendingProbeIdsForTesting.single, bobId),
+          isTrue,
+        );
+      }
+
+      confirmAddress(oldHost);
+      expect(alice.peerLanDirectEndpointForTesting(bobId)?.host, oldHost);
+      final root = _tempDirRemovedAfterTest('conest-cable-replug-');
+      final contents = Uint8List.fromList(
+        List.generate(2048, (index) => index % 251),
+      );
+      // Suppress legacy block fallback. Control envelopes can still travel.
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'attachment_chunk';
+      Future<String> offerFile(String name) async {
+        final source = await File('${root.path}/$name').writeAsBytes(contents);
+        await alice.sendAttachmentSource(
+          contact: alice.contacts.single,
+          forceLanOnly: true,
+          source: StagedAttachment(
+            id: 'cable-source-$name',
+            fileName: name,
+            mimeType: 'application/octet-stream',
+            sizeBytes: contents.length,
+            filePath: source.path,
+          ),
+        );
+        String? incomingId;
+        for (var attempt = 0; attempt < 50 && incomingId == null; attempt++) {
+          await bob.pollNow();
+          incomingId = bob
+              .messagesFor(aliceId)
+              .where((message) => message.attachment?.fileName == name)
+              .firstOrNull
+              ?.attachment
+              ?.id;
+          if (incomingId == null) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        }
+        expect(incomingId, isNotNull, reason: 'The file offer reached Bob');
+        final attachmentId = incomingId!;
+        if (bob.attachmentAwaitingAcceptance(attachmentId)) {
+          await bob.acceptIncomingAttachment(attachmentId);
+        }
+        unawaited(alice.pollNow());
+        return attachmentId;
+      }
+
+      if (holdProbe) {
+        final endpoint = alice.peerLanDirectEndpointForTesting(bobId)!;
+        // Simulate prior established failure history. Deny both PUTs for
+        // this block, then make the reachability probe return after recovery.
+        endpoint.consecutiveFailures = 1;
+        sender.blockPutOverride = () async => false;
+        final probe = Completer<bool>();
+        sender.heldProbe = probe.future;
+        addTearDown(() {
+          if (!probe.isCompleted) probe.complete(false);
+        });
+        await offerFile('failed.bin');
+        await sender.probeStarted.future.timeout(const Duration(seconds: 5));
+        sender.blockPutOverride = null;
+        final recovered = await offerFile('recovered.bin');
+        await _waitForIroh(
+          () =>
+              bob.attachmentAvailableLocally(recovered) &&
+              endpoint.consecutiveFailures == 0,
+        );
+        probe.complete(false);
+        await Future<void>.delayed(Duration.zero);
+        expect(alice.peerLanDirectEndpointForTesting(bobId), same(endpoint));
+        expect(endpoint.demotedUntil, isNull);
+        return;
+      }
+
+      final heldPut = Completer<void>();
+      final release = Completer<void>();
+      sender.beforeBlockPut = (_) async {
+        if (holdRetry && sender.blockDestinations.length == 1) {
+          sender.blockPutOverride = () async {
+            sender.blockPutOverride = null;
+            return false;
+          };
+          return;
+        }
+        if (sender.blockDestinations.length != (holdRetry ? 2 : 1)) return;
+        heldPut.complete();
+        await release.future;
+      };
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+        _InProcessLanDirectChannel._registry.remove('$newHost:$port');
+      });
+      final attachmentId = await offerFile('replug.bin');
+      await heldPut.future.timeout(const Duration(seconds: 5));
+      expect(sender.blockDestinations, [oldHost, if (holdRetry) oldHost]);
+
+      aliceInterfaces.interfaces = [
+        const RawInterface(
+          name: 'usb0',
+          index: 7,
+          addresses: [replacementLocal],
+        ),
+      ];
+      await links.onLinksChanged();
+      expect(alice.peerLanDirectEndpointForTesting(bobId), isNull);
+      confirmAddress(newHost);
+      expect(alice.peerLanDirectEndpointForTesting(bobId)?.host, newHost);
+      _InProcessLanDirectChannel._registry
+        ..remove('$oldHost:$port')
+        ..['$newHost:$port'] = receiver;
+      release.complete();
+
+      if (pause) {
+        // The failure is returned before the next event turn, when Pause
+        // takes effect during the existing retry delay.
+        await Future<void>.delayed(Duration.zero);
+        await alice.pauseAttachment(attachmentId);
+        await sender.secondPut.future.timeout(
+          const Duration(milliseconds: 400),
+          onTimeout: () {},
+        );
+        expect(sender.blockDestinations, [oldHost]);
+        expect(receiver.acceptedBlocks, 0);
+        return;
+      }
+      if (holdRetry) {
+        await _waitForIroh(
+          () =>
+              alice.transferSnapshotFor(attachmentId)?.phase ==
+              TransferPhase.reconnecting,
+        );
+        final endpoint = alice.peerLanDirectEndpointForTesting(bobId)!;
+        expect(endpoint.host, newHost);
+        expect(endpoint.consecutiveFailures, 0);
+        expect(receiver.acceptedBlocks, 0);
+        return;
+      }
+      await sender.secondPut.future.timeout(const Duration(seconds: 5));
+      expect(sender.blockDestinations, [oldHost, newHost]);
+      await _waitForIroh(() => bob.attachmentAvailableLocally(attachmentId));
+      final cache = await bob.attachmentCachePathFor(attachmentId);
+      expect(await File(cache!).readAsBytes(), contents);
+    }
+
+    test(
+      'a held binary file block retries on the freshly proved cable address',
+      () async {
+        await testCableReplug();
+      },
+    );
+
+    test('a paused binary cable transfer cannot retry after replug', () async {
+      await testCableReplug(pause: true);
+    });
+
+    test(
+      'a late binary cable failure cannot penalize the replacement endpoint',
+      () async {
+        await testCableReplug(holdRetry: true);
+      },
+    );
+
+    test(
+      'a failed cable probe cannot demote an endpoint after a successful PUT',
+      () async {
+        await testCableReplug(holdProbe: true);
+      },
+    );
+
     test('a LAN-direct endpoint on one of our own subnets is not replaced by '
         'the cable one', () async {
       await rig(bobAnswers: false);
@@ -473,6 +696,85 @@ void _cableLinkControllerTests() {
       });
       expect(alice.peerLanDirectEndpointForTesting(bobId)!.host, '10.9.9.9');
     });
+
+    Future<void> testPrivateUsbHint({String? proofChange}) async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [
+        RawInterface(name: 'usb0', index: 7, addresses: ['192.168.42.1']),
+        RawInterface(name: 'wlan0', index: 9, addresses: ['192.168.1.20']),
+      ];
+      await links.onLinksChanged();
+      expect(
+        links.observeBeacon(
+          deviceId: bobId,
+          address: '192.168.42.2',
+          relayPort: bob.identity!.localRelayPort,
+          ifIndex: 7,
+        ),
+        isTrue,
+      );
+      links.notePorts(bobId, {'direct': 6767, 'binary': 1});
+      expect(
+        links.onProbeReply(links.pendingProbeIdsForTesting.single, bobId),
+        isTrue,
+      );
+      final cableEndpoint = alice.peerLanDirectEndpointForTesting(bobId)!;
+      expect(cableEndpoint.host, '192.168.42.2');
+      expect(cableEndpoint.port, 6767);
+      switch (proofChange) {
+        case 'proof expiry':
+          aliceClockOffset = const Duration(minutes: 11);
+        case 'a backward clock step':
+          aliceClockOffset = const Duration(minutes: -1);
+        case 'demotion':
+          cableEndpoint.demotedUntil = DateTime.now().toUtc().add(
+            const Duration(minutes: 1),
+          );
+        case 'a port change':
+          links.notePorts(bobId, {'direct': 6768, 'binary': 1});
+      }
+
+      alice.cachePeerLanDirectHintForTesting(bobId, {
+        'senderLanDirectPort': 7000,
+        'senderLanAddresses': ['10.0.0.2'],
+      });
+      final selected = alice.peerLanDirectEndpointForTesting(bobId);
+      if (proofChange != null) {
+        expect(selected?.host, '10.0.0.2');
+        return;
+      }
+      expect(selected, same(cableEndpoint));
+
+      alice.cachePeerLanDirectHintForTesting(bobId, {
+        'senderLanDirectPort': 7000,
+        'senderLanAddresses': ['192.168.1.40'],
+      });
+      expect(
+        alice.peerLanDirectEndpointForTesting(bobId)?.host,
+        '192.168.1.40',
+      );
+    }
+
+    test(
+      'an off-subnet Wi-Fi hint leaves a verified private USB endpoint',
+      () async {
+        await testPrivateUsbHint();
+      },
+    );
+    for (final change in [
+      'proof expiry',
+      'a backward clock step',
+      'demotion',
+      'a port change',
+    ]) {
+      test(
+        'an off-subnet hint can replace the private USB endpoint after $change',
+        () async {
+          await testPrivateUsbHint(proofChange: change);
+        },
+      );
+    }
 
     test('after a connectivity change, which forgets the LAN-direct '
         'endpoints, the cable one is seeded again', () async {
@@ -770,4 +1072,44 @@ void _cableLinkControllerTests() {
       expect(plain.cableLinks, isNull);
     });
   });
+}
+
+class _RecordingCableBlockChannel extends _InProcessLanDirectChannel {
+  _RecordingCableBlockChannel({required super.host});
+
+  final blockDestinations = <String>[];
+  final secondPut = Completer<void>();
+  final probeStarted = Completer<void>();
+  Future<bool>? heldProbe;
+
+  @override
+  Future<bool> probeReachable({
+    required String host,
+    required int port,
+    Duration timeout = const Duration(milliseconds: 500),
+  }) {
+    final pending = heldProbe;
+    if (pending == null) {
+      return super.probeReachable(host: host, port: port, timeout: timeout);
+    }
+    if (!probeStarted.isCompleted) probeStarted.complete();
+    return pending;
+  }
+
+  @override
+  Future<bool> putAttachmentBlock({
+    required String host,
+    required int port,
+    required LanAttachmentBlock block,
+    Duration timeout = const Duration(seconds: 10),
+  }) {
+    blockDestinations.add(host);
+    if (blockDestinations.length == 2) secondPut.complete();
+    return super.putAttachmentBlock(
+      host: host,
+      port: port,
+      block: block,
+      timeout: timeout,
+    );
+  }
 }
