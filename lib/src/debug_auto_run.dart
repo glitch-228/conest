@@ -1337,9 +1337,23 @@ Future<String> _runDebugRequest(
                 (m) => m.outbound && m.recipientStates.values.any(unconfirmed),
               ),
         );
-    while ((!allDone() || ownPending()) &&
-        DateTime.now().isBefore(lingerUntil)) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+    // A peer can send its done marker before we have even seen its last
+    // manifest. Keep receiving within the same linger and run deadlines.
+    bool inboundPending() =>
+        isolated &&
+        (what == 'burst' || what == 'files') &&
+        fixture?.inboundComplete(
+              directAvailable: controller.attachmentAvailableLocally,
+              groupAvailable: (id) =>
+                  controller.groupFileDownloadState(id) ==
+                  GroupFileDownloadState.complete,
+            ) !=
+            true;
+    while (!expired && (!allDone() || ownPending() || inboundPending())) {
+      final remaining = lingerUntil.difference(DateTime.now());
+      if (remaining <= Duration.zero) break;
+      const interval = Duration(milliseconds: 500);
+      await Future<void>.delayed(remaining < interval ? remaining : interval);
     }
     progress?.mark(IsolatedMilestone.lingerEnded);
     // Still in a group call (the others left): leave it, and write down

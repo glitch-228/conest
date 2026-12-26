@@ -7,7 +7,7 @@ final class IsolatedLabFiles {
   final Map<String, String> _peers;
   final Set<int> _sizes;
   final Map<String, String> Function() _currentPeers;
-  final _received = <(String, int)>{};
+  final _received = <(String, int), String>{};
   final _sent = <(String, int)>{};
   final _groups = <(String, int), String>{};
   final _staged = <(String, int)>{};
@@ -116,14 +116,28 @@ final class IsolatedLabFiles {
     required String fileName,
     required String mimeType,
     required int bytes,
+    String? attachmentId,
     bool outbound = false,
-  }) =>
-      active &&
-      signingKey != null &&
-      _peers[deviceId] == signingKey &&
-      (_matches(fileName, bytes) || (outbound && _cancel(fileName, bytes))) &&
-      mimeType == 'application/octet-stream' &&
-      (outbound ? _sent : _received).add((deviceId, bytes));
+  }) {
+    if (!active ||
+        signingKey == null ||
+        _peers[deviceId] != signingKey ||
+        !(_matches(fileName, bytes) ||
+            (outbound && _cancel(fileName, bytes))) ||
+        mimeType != 'application/octet-stream') {
+      return false;
+    }
+    final slot = (deviceId, bytes);
+    if (outbound) return _sent.add(slot);
+    if (attachmentId == null ||
+        attachmentId.isEmpty ||
+        _received.containsKey(slot) ||
+        _received.containsValue(attachmentId)) {
+      return false;
+    }
+    _received[slot] = attachmentId;
+    return true;
+  }
 
   bool group({
     required String author,
@@ -146,6 +160,26 @@ final class IsolatedLabFiles {
         mimeType != 'application/octet-stream') {
       return false;
     }
-    return (_groups[(author, bytes)] ??= eventId) == eventId;
+    final slot = (author, bytes);
+    final existing = _groups[slot];
+    if (existing != null) return existing == eventId;
+    if (_groups.containsValue(eventId)) return false;
+    _groups[slot] = eventId;
+    return true;
+  }
+
+  /// Admission pins the expected IDs, not completion. Check the same local
+  /// state used by the final report, including files still being assembled.
+  /// Two peers and three sizes bound each map to six entries.
+  bool inboundComplete({
+    required bool Function(String attachmentId) directAvailable,
+    required bool Function(String eventId) groupAvailable,
+  }) {
+    final expected = _peers.length * _sizes.length;
+    return active &&
+        _received.length == expected &&
+        _groups.length == expected &&
+        _received.values.every(directAvailable) &&
+        _groups.values.every(groupAvailable);
   }
 }

@@ -64,6 +64,7 @@ void main() {
         }) => grant.take(
           deviceId: id,
           signingKey: key,
+          attachmentId: '$id-${bytes ?? size}',
           fileName: name ?? 'lab-${bytes ?? size}.bin',
           mimeType: mime,
           bytes: bytes ?? size,
@@ -80,6 +81,78 @@ void main() {
         expect(take(bytes: mib), isTrue);
       }
     });
+
+    for (final (phase, sizes) in [
+      ('burst', [mib, 10 * mib, 50 * mib]),
+      ('files', [64 * 1024, mib, 8 * mib]),
+    ]) {
+      test(
+        '$phase linger requires each inbound copy, even after peer done',
+        () {
+          final grant = grantFor(phase, keys)!;
+          final direct = <String>{};
+          final groups = <String>{};
+          bool ready() => grant.inboundComplete(
+            directAvailable: direct.contains,
+            groupAvailable: groups.contains,
+          );
+          bool admit(
+            String peer,
+            int size,
+            String id, {
+            bool outbound = false,
+          }) => grant.take(
+            deviceId: peer,
+            signingKey: keys[peer],
+            attachmentId: id,
+            fileName: 'lab-$size.bin',
+            bytes: size,
+            mimeType: 'application/octet-stream',
+            outbound: outbound,
+          );
+          bool announce(String peer, int size, String event) => grant.group(
+            author: peer,
+            signingKey: keys[peer],
+            title: 'lab-all',
+            otherMembers: keys.keys.toSet(),
+            eventId: event,
+            fileName: 'lab-$size.bin',
+            bytes: size,
+            mimeType: 'application/octet-stream',
+          );
+
+          expect(ready(), isFalse);
+          for (final peer in keys.keys) {
+            for (final size in sizes) {
+              final id = '$peer-$size';
+              expect(admit(peer, size, id, outbound: true), isTrue);
+              expect(admit(peer, size, 'd-$id'), isTrue);
+              direct.add('d-$id');
+              if (peer == 'b' && size == sizes.last) continue;
+              expect(announce(peer, size, 'g-$id'), isTrue);
+              groups.add('g-$id');
+            }
+          }
+          expect(direct, hasLength(6));
+          expect(groups, hasLength(5));
+          expect(ready(), isFalse); // One manifest still in transit.
+          final last = 'b-${sizes.last}';
+          expect(announce('b', sizes.last, groups.first), isFalse);
+          expect(announce('b', sizes.last, 'g-$last'), isTrue);
+          expect(announce('b', sizes.last, 'g-$last'), isTrue);
+          expect(announce('b', sizes.last, 'another'), isFalse);
+          expect(ready(), isFalse); // Announced, still downloading.
+          groups.add('g-$last');
+          expect(ready(), isTrue);
+          direct.remove('d-$last');
+          expect(ready(), isFalse);
+          direct.add('d-$last');
+          expect(ready(), isTrue);
+          grant.expire();
+          expect(ready(), isFalse);
+        },
+      );
+    }
 
     test('phase floor includes staged bytes and all concurrent copies', () {
       for (final (phase, expected) in [

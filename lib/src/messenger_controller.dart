@@ -23957,6 +23957,7 @@ class MessengerController extends ChangeNotifier {
         grant.take(
           deviceId: sender.deviceId,
           signingKey: sender.signingPublicKeyBase64,
+          attachmentId: descriptor.id,
           fileName: descriptor.fileName,
           mimeType: descriptor.mimeType,
           bytes: descriptor.sizeBytes,
