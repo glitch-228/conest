@@ -253,6 +253,50 @@ class GroupFileSession {
     await updateProvider(peer, pieces, lan: lan);
   }
 
+  final _probes = <String, Future<void>>{};
+  int _nextMember = 0;
+
+  /// One member may not have received the announcement yet. Let the caller
+  /// retry peers who answered without waiting out that member's full relay
+  /// timeout. Keep unanswered queries in their slots until they drain.
+  Future<void> discoverProviders(
+    List<String> peers, {
+    required bool Function(String peer) lanFor,
+    required void Function(Object error) onError,
+  }) async {
+    if (_closed || _pauseRequested || _preferences.paused) return;
+    Future<void> probe(String peer) async {
+      try {
+        await discoverProvider(peer, lan: lanFor(peer));
+      } catch (error) {
+        if (!_closed) onError(error);
+      }
+    }
+
+    void start(String peer) {
+      if (_probes.length == GroupFileTransport.maxQueries) return;
+      _probes.putIfAbsent(
+        peer,
+        () => probe(peer).whenComplete(() {
+          _probes.remove(peer);
+        }),
+      );
+    }
+
+    // Prefer the author, then rotate remaining slots through larger groups.
+    final author = event.authorDeviceId;
+    if (peers.contains(author)) start(author);
+    for (var i = 0; i < peers.length; i++) {
+      if (_probes.length == GroupFileTransport.maxQueries) break;
+      _nextMember %= peers.length;
+      start(peers[_nextMember++]);
+    }
+    if (_probes.isNotEmpty) await Future.any(_probes.values);
+    // A different reply may already have started a download. Wait until it
+    // settles before deciding whether another discovery round is needed.
+    await _waking;
+  }
+
   /// Import an app-owned staged copy; each piece and the complete file are
   /// verified against the signed manifest before reporting completion.
   Future<File> seedExisting(String path) async {

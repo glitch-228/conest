@@ -3185,13 +3185,17 @@ class MessengerController extends ChangeNotifier {
       final manifest = session.manifest;
       final group = _requireGroup(session.event.groupId);
       final localDevice = _requireIdentity().deviceId;
-      final lanEligible = group.activeMemberDeviceIds.any((peer) {
-        if (peer == localDevice) return false;
+      final peers = group.activeMemberDeviceIds
+          .where((peer) => peer != localDevice)
+          .toList(growable: false);
+      bool hasLan(String peer) {
         final contact = _groupMemberContact(group, peer);
         return contact != null &&
             _effectiveTransports(contact).lan &&
             _groupLanDirectEndpoint(contact) != null;
-      });
+      }
+
+      final lanEligible = peers.any(hasLan);
       if (!preference.accepted &&
           !manifest.automaticallyDownload(lan: lanEligible)) {
         return;
@@ -3253,11 +3257,16 @@ class MessengerController extends ChangeNotifier {
       // to Iroh, where files at/above 15 MiB require an explicit acceptance.
       // The session's LAN/online automatic policy still permits the current
       // route without turning that permission into a permanent opt-in.
-      await Future.wait([
-        for (final peer in group.activeMemberDeviceIds)
-          if (peer != _requireIdentity().deviceId)
-            _discoverGroupProvider(session, group, peer),
-      ]);
+      await session.discoverProviders(
+        peers,
+        lanFor: (peer) => hasLan(peer) && session.download.allowed(peer, true),
+        onError: (error) =>
+            appendDebugLog('Group file provider waiting: $error'),
+      );
+      if (_disposed ||
+          !identical(_groupFileSessions[session.event.eventId], session)) {
+        return;
+      }
       // A provider timeout can leave the bounded pump in `failed` after all
       // in-flight requests have been released. Keep accepted sessions probing
       // so a provider that returns can resume verified partial progress. A
@@ -3283,24 +3292,6 @@ class MessengerController extends ChangeNotifier {
       }
     } finally {
       _groupFileDiscoveryInFlight.remove(session.event.eventId);
-    }
-  }
-
-  Future<void> _discoverGroupProvider(
-    GroupFileSession session,
-    GroupRecord group,
-    String peer,
-  ) async {
-    try {
-      final contact = _groupMemberContact(group, peer);
-      final hasLan =
-          contact != null &&
-          _effectiveTransports(contact).lan &&
-          _groupLanDirectEndpoint(contact) != null;
-      if (hasLan) await session.discoverProvider(peer, lan: true);
-      await session.discoverProvider(peer, lan: false);
-    } catch (error) {
-      appendDebugLog('Group file provider waiting: $error');
     }
   }
 

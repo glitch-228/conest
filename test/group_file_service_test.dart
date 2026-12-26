@@ -12,6 +12,77 @@ import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/models.dart';
 
 void main() {
+  test('silent members do not delay discovery of a newly seeded file', () async {
+    final root = await Directory.systemTemp.createTemp('group-discovery-');
+    final bytes = Uint8List.fromList([7, 8, 9]);
+    final digest = sha256.convert(bytes).toString();
+    final event = await GroupHistoryEvent.sign(
+      groupId: 'group',
+      authorAccountId: 'author',
+      authorDeviceId: 'sender',
+      keyPair: await Ed25519().newKeyPair(),
+      sequence: 1,
+      previousEventId: null,
+      lamport: 1,
+      membershipId: 'a' * 64,
+      kind: GroupEventKind.attachment,
+      payload: GroupFileManifest(
+        fileName: 'data.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: bytes.length,
+        fileHash: digest,
+        pieceHashes: [digest],
+      ).toPayload(),
+    );
+    final sessions = <String, GroupFileSession>{};
+    final silent = <String>[];
+    GroupFileService service(String name) => GroupFileService(
+      root: Directory('${root.path}/$name'),
+      authorizeEvent: (candidate) async => candidate == event,
+      authorizePeer: (_, _) async => true,
+      receiveAllowed: (_, _, _) => true,
+      loadPreferences: (_) async => GroupFilePreference(
+        groupId: event.groupId,
+        eventId: event.eventId,
+      ),
+      savePreferences: (_, _) async {},
+      sendEncrypted: (_, peer, _, frame) async {
+        final target = sessions[peer];
+        if (target == null) {
+          silent.add(peer);
+          return;
+        }
+        await target.transport.receive(name, frame);
+      },
+      cancelAndDrain: (_, _, _) async {},
+    );
+    final sender = service('sender');
+    final receiver = service('receiver');
+    try {
+      final source = sessions['sender'] = await sender.register(event);
+      final target = sessions['receiver'] = await receiver.register(event);
+      final errors = <Object>[];
+      Future<void> discover() => target.discoverProviders(
+        ['a', 'b', 'c', 'd', 'sender'],
+        lanFor: (_) => true,
+        onError: errors.add,
+      ).timeout(const Duration(seconds: 3));
+      await discover();
+      expect(silent, ['a', 'b', 'c']);
+      expect(target.download.state, GroupFileDownloadState.waiting);
+      final staged = await File('${root.path}/source').writeAsBytes(bytes);
+      await source.seedExisting(staged.path);
+      await discover();
+      expect(errors, isEmpty);
+      expect(silent, ['a', 'b', 'c'], reason: 'One live probe per peer.');
+      expect(await target.download.completedFile!.readAsBytes(), bytes);
+    } finally {
+      await sender.close();
+      await receiver.close();
+      await root.delete(recursive: true);
+    }
+  });
+
   test('signed identity has one store; discovery downloads and honors sharing', () async {
     final root = await Directory.systemTemp.createTemp('group-service-');
     final bytes = Uint8List.fromList([1, 2, 3]);

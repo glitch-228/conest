@@ -40,6 +40,7 @@ class GroupFileTransport {
   final Future<Set<int>> Function(String peer)? availablePieces;
   final Future<Uint8List?> Function(String peer, int piece)? readPiece;
   final Duration timeout;
+  static const int maxQueries = 4;
   late final GroupFileWire _wire;
   final _queries = <String, _AvailabilityRequest>{};
   final _serving = <String>{};
@@ -63,7 +64,9 @@ class GroupFileTransport {
 
   Future<Set<int>> queryAvailability(String peer) async {
     await _check(peer);
-    if (_queries.length >= 4) throw StateError('Availability window is full.');
+    if (_queries.length >= maxQueries) {
+      throw StateError('Availability window is full.');
+    }
     final id = List.generate(
       16,
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
