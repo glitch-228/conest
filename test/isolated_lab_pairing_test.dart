@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:conest/src/crypto_service.dart';
 import 'package:conest/src/debug_auto_run.dart';
+import 'package:conest/src/isolated_contact_markers.dart';
 import 'package:conest/src/isolated_lab_pairing.dart';
 import 'package:conest/src/models.dart';
 import 'package:cryptography/cryptography.dart';
@@ -128,6 +129,7 @@ void main() {
   String code(String role) => invites[role]!.encodePayload();
   if (!isolated) {
     test('an ordinary build refuses the switch and signed fixture', () async {
+      expect(IsolatedContactMarkers.start(null, [], {}), isNull);
       expect(DebugRunRequest.fromArgs(standard), isNull);
       await expectLater(
         IsolatedLabPairing.verify(
@@ -140,6 +142,84 @@ void main() {
     });
     return;
   }
+
+  test('contact done follows the re-added peer exactly once', () {
+    final me = identities[_linux]!;
+    ContactRecord contact(String name) {
+      final invite = invites[name]!;
+      return ContactRecord(
+        accountId: invite.accountId,
+        deviceId: invite.deviceId,
+        displayName: name,
+        alias: name == _android ? 'lab-1' : name,
+        bio: '',
+        relayCapable: false,
+        routeHints: const [],
+        publicKeyBase64: invite.publicKeyBase64,
+        signingPublicKeyBase64: invite.signingPublicKeyBase64,
+        irohEndpointId: invite.irohEndpointId,
+        pairingRequestId: 'original-$name',
+        trustedAt: me.createdAt,
+        transportIdentityVerifiedAt: me.createdAt,
+        safetyNumber: '',
+        pairingState: ContactPairingState.accepted,
+      );
+    }
+
+    final first = contact(_android);
+    final second = contact(_windows);
+    final original = [first, second];
+    final approved = {
+      for (final peer in original) peer.signingPublicKeyBase64!,
+    };
+    final markers = IsolatedContactMarkers.start(me, original, approved)!;
+    const time = Duration(seconds: 1);
+    ContactRecord? take(List<ContactRecord> peers) =>
+        markers.take(me, peers, remaining: time);
+    expect(take(original), isNull);
+    final android = first.copyWith(pairingRequestId: 'renewed-a');
+    final windows = second.copyWith(pairingRequestId: 'renewed-w');
+    // At Linux's done step Windows has temporarily removed it.
+    expect(take([android]), same(android));
+    expect(take([android]), isNull);
+    expect(markers.pending, isTrue);
+    expect(markers.missingSteps, [
+      {'step': 'done lab-windows', 'ok': false, 'status': 'not-completed'},
+    ]);
+    expect(take([android, second]), isNull);
+    for (final other in [
+      windows.copyWith(pendingVerification: true),
+      windows.copyWith(pairingState: ContactPairingState.awaitingAcceptance),
+      windows.copyWith(remoteRemovedAt: me.createdAt),
+      windows.copyWith(clearPairingRequestId: true),
+      windows.copyWith(publicKeyBase64: 'changed'),
+      windows.copyWith(signingPublicKeyBase64: 'changed'),
+      windows.copyWith(irohEndpointId: 'changed'),
+      windows.copyWith(alias: 'changed'),
+    ]) {
+      expect(take([other, android]), isNull);
+      expect(markers.restored(me, [android, other]), isFalse);
+    }
+    expect(take([contact(_linux), windows]), isNull);
+    expect(take([windows, windows]), isNull);
+    final returned = [windows, android];
+    for (final owner in [
+      null,
+      me.copyWith(accountId: 'other'),
+      identities[_android],
+    ]) {
+      expect(markers.take(owner, returned, remaining: time), isNull);
+      expect(markers.restored(owner, returned), isFalse);
+    }
+    expect(markers.take(me, returned, remaining: Duration.zero), isNull);
+    expect(markers.pending, isTrue);
+    expect(take(returned), same(windows));
+    expect(markers.pending, isFalse);
+    expect(markers.restored(me, returned), isTrue);
+    expect(markers.missingSteps, isEmpty);
+    expect(take(returned.reversed.toList()), isNull);
+    expect(take([windows.copyWith(pairingRequestId: 'newer')]), isNull);
+  });
 
   test(
     'approver verifies both signed invites before approving anyone',

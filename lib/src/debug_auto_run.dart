@@ -70,6 +70,7 @@ import 'energy_budget_setting.dart';
 import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
 import 'messenger_controller.dart';
+import 'isolated_contact_markers.dart';
 import 'isolated_lab_files.dart';
 import 'isolated_lab_pairing.dart';
 import 'isolated_lab_timing.dart';
@@ -526,6 +527,7 @@ Future<String> _runDebugRequest(
   final progress = IsolatedLabTiming.start();
   IsolatedLabFiles? fixture;
   IsolatedLabPairing? pairing;
+  IsolatedContactMarkers? markers;
   final order = request.isolatedOrder;
   if (isolated && (controller.hasIdentity || !request._isolatedLanRequest)) {
     throw StateError('Expected a fresh isolated LAN fixture.');
@@ -548,9 +550,12 @@ Future<String> _runDebugRequest(
   Timer? deadlineTimer;
   var expired = false;
   final limit = request.deadline;
+  final runClock = isolated && request.what == 'contacts'
+      ? (Stopwatch()..start())
+      : null;
   if (limit != null) {
     deadlineTimer = Timer(limit, () {
-      if (order != null) {
+      if (order != null || runClock != null) {
         expired = true;
         controller.isolatedLabFiles = null;
       }
@@ -665,6 +670,7 @@ Future<String> _runDebugRequest(
     final me = controller.identity;
     if (expired ||
         me == null ||
+        markers?.owns(me) == false ||
         me.connectivity.onlineEnabled ||
         me.connectivity.policyFor(TransportKind.lan) !=
             TransportPolicy.automatic ||
@@ -688,6 +694,7 @@ Future<String> _runDebugRequest(
     for (final pending in controller.pendingContactRequests) {
       if (isolated) {
         if (peerKeys.isEmpty) continue;
+        if (markers != null && !isolatedLan()) continue;
         if (pairing != null) {
           if (pairing.complete &&
               (request.what != 'contacts' || checkAction == null)) {
@@ -1189,6 +1196,13 @@ Future<String> _runDebugRequest(
     pairing.recordGroup(controller.groups);
     grantStorage!();
   }
+  if (isolated && request.what == 'contacts') {
+    markers = IsolatedContactMarkers.start(
+      controller.identity,
+      controller.contacts,
+      peerKeys,
+    );
+  }
   // The tests of one kind, then the done exchange and the linger; returns
   // the carriers as they were at its start.
   Future<List<Map<String, Object?>>> runPhase(
@@ -1205,7 +1219,7 @@ Future<String> _runDebugRequest(
         : null;
     await Future<void>.delayed(request.wait);
     checkDirection(group: true);
-    if (order != null) {
+    if (order != null || markers != null) {
       checkAction = () {
         // The contacts phase removes and restores these same peers and
         // group members. Check the restored roster before reporting.
@@ -1262,7 +1276,16 @@ Future<String> _runDebugRequest(
       await Future<void>.delayed(request.wait * 3);
     }
     if (what == 'contacts') {
-      await _removeAndAddBack(controller, step, request, invites, timings);
+      await _removeAndAddBack(
+        controller,
+        step,
+        request,
+        invites,
+        timings,
+        authorized: markers == null
+            ? null
+            : (peer) => isolatedLan() && markers!.renewed(peer),
+      );
     }
     if (what == 'calls' && request.group != null) {
       await _callEveryone(controller, step, request, timings);
@@ -1295,18 +1318,21 @@ Future<String> _runDebugRequest(
     // Done: say so to every contact, over the transport being tested, then
     // stay (answering, taking late receipts) until each has said so too.
     progress?.mark(IsolatedMilestone.actionsEnded);
-    final completingContacts = _contacts(controller);
-    contactsToFinish?.addAll(
-      completingContacts.map((contact) => contact.deviceId),
-    );
-    for (final contact in completingContacts) {
-      await step('done ${contact.alias}', () async {
-        await controller.sendMessage(contact: contact, body: doneBody);
-        return null;
-      });
+    final completion = markers;
+    if (completion == null) {
+      final completingContacts = _contacts(controller);
+      contactsToFinish?.addAll(
+        completingContacts.map((contact) => contact.deviceId),
+      );
+      for (final contact in completingContacts) {
+        await step('done ${contact.alias}', () async {
+          await controller.sendMessage(contact: contact, body: doneBody);
+          return null;
+        });
+      }
     }
     progress?.mark(IsolatedMilestone.lingerStarted);
-    final lingerUntil = DateTime.now().add(request.linger);
+    final linger = Stopwatch()..start();
     bool allDone() {
       bool done(String peer) => controller
           .messagesFor(peer)
@@ -1349,12 +1375,39 @@ Future<String> _runDebugRequest(
                   GroupFileDownloadState.complete,
             ) !=
             true;
-    while (!expired && (!allDone() || ownPending() || inboundPending())) {
-      final remaining = lingerUntil.difference(DateTime.now());
+    while (!expired) {
+      var remaining = request.linger - linger.elapsed;
+      if (runClock != null && limit != null) {
+        final available = limit - runClock.elapsed;
+        if (available < remaining) remaining = available;
+      }
       if (remaining <= Duration.zero) break;
+      if (completion != null && completion.pending && isolatedLan()) {
+        final peer = completion.take(
+          controller.identity,
+          controller.contacts,
+          remaining: remaining,
+        );
+        if (peer != null) {
+          await step('done ${peer.alias}', () async {
+            await controller
+                .sendMessage(contact: peer, body: doneBody)
+                .timeout(remaining);
+            return null;
+          });
+          continue;
+        }
+      }
+      if (completion?.pending != true &&
+          allDone() &&
+          !ownPending() &&
+          !inboundPending()) {
+        break;
+      }
       const interval = Duration(milliseconds: 500);
       await Future<void>.delayed(remaining < interval ? remaining : interval);
     }
+    if (completion != null) steps.addAll(completion.missingSteps);
     progress?.mark(IsolatedMilestone.lingerEnded);
     // Still in a group call (the others left): leave it, and write down
     // what its audio did.
@@ -1447,7 +1500,26 @@ Future<String> _runDebugRequest(
   final contacts = <Map<String, Object?>>[];
   final timings = <Map<String, Object?>>[];
   List<Map<String, Object?>>? carriersAtStart;
-  writeDeadlineReport = () => _writeWhole(
+  Future<void> incompleteContacts({bool deadlineReached = false}) =>
+      _writeWhole(
+        path,
+        jsonEncode({
+          'kind': request.what,
+          'name': request.name,
+          'build': controller.debugBuildId,
+          'onlyTransport': request.onlyTransport?.name,
+          if (deadlineReached) 'deadlineReached': true,
+          'steps': [
+            ...?markers?.missingSteps,
+            {
+              'step': 'restored contacts',
+              'ok': false,
+              'status': 'not-completed',
+            },
+          ],
+        }),
+      );
+  Future<void> deadlineReport() => _writeWhole(
     path,
     const JsonEncoder.withIndent('  ').convert(
       reportFrom(
@@ -1461,6 +1533,10 @@ Future<String> _runDebugRequest(
       ),
     ),
   );
+  writeDeadlineReport = () =>
+      markers?.owns(controller.identity) == false || markers?.pending == true
+      ? incompleteContacts(deadlineReached: true)
+      : deadlineReport();
   if (request.what == 'serve') {
     // Every transport as set up: what a phase on all of them goes back to.
     final setUp = controller.identity?.connectivity;
@@ -1572,6 +1648,17 @@ Future<String> _runDebugRequest(
     await Future<void>.delayed(request.idle);
     // Close the idle interval before formatting any part of the report.
     idleActivity = counters.toJson(since: snapshot);
+  }
+  final completion = markers;
+  if (completion != null &&
+      (!isolatedLan() ||
+          !completion.restored(controller.identity, controller.contacts))) {
+    // Keep an explicit failure even when the final roster check would
+    // abort reporting. Never export chats from an unexpected profile.
+    if (!expired) {
+      await incompleteContacts();
+    }
+    return path;
   }
   checkDirection(group: true, renewed: request.what == 'contacts');
   final report = reportFrom(
@@ -1895,8 +1982,9 @@ Future<void> _removeAndAddBack(
   _Step step,
   DebugRunRequest request,
   List<String> invites,
-  List<Map<String, Object?>> timings,
-) async {
+  List<Map<String, Object?>> timings, {
+  bool Function(ContactRecord)? authorized,
+}) async {
   Future<int?> until(bool Function() ready, Duration limit) async {
     final from = DateTime.now();
     final end = from.add(limit);
@@ -1946,6 +2034,9 @@ Future<void> _removeAndAddBack(
       if (ms == null) throw StateError('$alias not back within 2 min');
       // And a message over the renewed contact.
       final back = _contacts(controller).firstWhere((c) => c.deviceId == peer);
+      if (authorized?.call(back) == false) {
+        throw StateError('Expected the verified re-added lab contact.');
+      }
       final body = 'lab back from $me to $alias';
       await controller.sendMessage(contact: back, body: body);
       final delivered = await until(
