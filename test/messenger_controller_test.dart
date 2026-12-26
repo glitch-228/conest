@@ -183,6 +183,7 @@ import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/ui/seal_avatar.dart';
 
+part 'forward_broker_cases.dart';
 part 'g9_nostr_receipt_cases.dart';
 part 'g9_receipt_recovery_cases.dart';
 part 'g9_nostr_timeout_cases.dart';

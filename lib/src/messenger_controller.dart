@@ -181,6 +181,7 @@ import 'group_accounts.dart';
 part 'beam_note_peer.dart';
 part 'chat_list_index.dart';
 part 'delta_attachments_controller.dart';
+part 'forward_broker.dart';
 part 'group_accounts_controller.dart';
 part 'group_call/group_call_controller.dart';
 part 'own_device_settings_controller.dart';
@@ -1293,6 +1294,10 @@ class MessengerController extends ChangeNotifier {
   var _earlyBlobs = _EarlyBlobOffers();
 
   void _invalidateProfileScope() {
+    _forwards.active.clear();
+    _forwards = _ForwardBroker();
+    _carriedPairs.clear();
+    _forwardReturnPaths.clear();
     _groupAddressWithdrawals = {};
     _pendingContactProfile = null;
     _automaticChatmail = null;
@@ -13436,15 +13441,8 @@ class MessengerController extends ChangeNotifier {
     final carryBefore = contacts[index].routing.carryForContact;
     final refusalsBefore = contacts[index].routing.contentRefusals;
     contacts[index] = contacts[index].copyWith(routing: prefs);
-    _snapshot = _snapshot.copyWith(
-      contacts: contacts,
-      pendingForwards: prefs.carryForContact
-          ? null
-          : [
-              for (final entry in _snapshot.pendingForwards)
-                if (entry.fromDeviceId != deviceId) entry,
-            ],
-    );
+    if (!prefs.carryForContact) _withdrawForwards((id) => id == deviceId);
+    _snapshot = _snapshot.copyWith(contacts: contacts);
     await _persist('Routing preferences updated for ${contacts[index].alias}.');
     _resumeInboundWithoutFileRoute(deviceId);
     if (global != null &&
@@ -13997,6 +13995,14 @@ class MessengerController extends ChangeNotifier {
             if (message.attachment != null) message.attachment!.id,
     };
     // The contact's other devices go with it.
+    if (_carriedPairs.isNotEmpty || _snapshot.pendingForwards.isNotEmpty) {
+      final leaving = {
+        deviceId,
+        for (final contact in _snapshot.contacts)
+          if (contact.accountAnchorDeviceId == deviceId) contact.deviceId,
+      };
+      _withdrawForwards(leaving.contains);
+    }
     final contacts = _snapshot.contacts
         .where(
           (contact) =>
@@ -23571,7 +23577,9 @@ class MessengerController extends ChangeNotifier {
         if (envelope.kind == 'forward_request') {
           // A request refused for now (carrying off, over quota) stays
           // unseen, so the sender's retry can succeed later.
-          if (await _handleForwardRequest(envelope)) {
+          final owner = _forwards;
+          if (await _handleForwardRequest(envelope) &&
+              identical(owner, _forwards)) {
             _markSeen(envelope.messageId);
           }
           continue;
@@ -30302,6 +30310,7 @@ class MessengerController extends ChangeNotifier {
     if (index < 0) return;
     final contacts = List<ContactRecord>.from(_snapshot.contacts);
     contacts[index] = contact.copyWith(remoteRemovedAt: removedAt);
+    _withdrawForwards((id) => id == contact.deviceId);
     _snapshot = _snapshot.copyWith(contacts: contacts);
     _reachability.remove(contact.deviceId);
     await _persist(
@@ -36408,7 +36417,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Today's forwards per sender: (UTC day, count, bytes).
   final Map<String, (int, int, int)> _forwardQuota = {};
-  bool _drainingForwards = false;
+  var _forwards = _ForwardBroker();
 
   /// Forwarded frames received this minute, overall and per Iroh endpoint.
   int _forwardedIngressMinute = 0;
@@ -36609,8 +36618,8 @@ class MessengerController extends ChangeNotifier {
     }
     // Contacts the user agreed to carry for, and this account's own
     // (confirmed) devices: a mesh of one's own devices.
-    final ownConfirmed = sender.ownDevice && !isOwnDeviceUnconfirmed(sender);
-    if (!sender.routing.carryForContact && !ownConfirmed) {
+    final permitted = _forwardPermission(sender);
+    if (permitted == null) {
       appendDebugLog('Not carrying for ${sender.alias}: not allowed.');
       return false;
     }
@@ -36620,6 +36629,7 @@ class MessengerController extends ChangeNotifier {
         contact: sender,
         envelope: envelope,
       );
+      if (!permitted()) return false;
       if (plaintext.length > _maxForwardRequestBytes) return true;
       decoded = jsonDecode(plaintext);
     } on FormatException {
@@ -36668,7 +36678,8 @@ class MessengerController extends ChangeNotifier {
     final pendingFromSender = _snapshot.pendingForwards
         .where((entry) => entry.fromDeviceId == sender.deviceId)
         .length;
-    if (usedCount >= _maxForwardsPerSenderPerDay ||
+    if (_forwards.full ||
+        usedCount >= _maxForwardsPerSenderPerDay ||
         usedBytes + size > _maxForwardBytesPerSenderPerDay ||
         pendingFromSender >= _maxPendingForwardsPerSender ||
         _snapshot.pendingForwards.length >= _maxPendingForwards) {
@@ -36683,7 +36694,7 @@ class MessengerController extends ChangeNotifier {
       hints: _sanitizedForwardHints(rawHints),
       receivedAt: _now(),
     );
-    _carriedPairs[(sender.deviceId, to)] = _now();
+    _rememberCarriedPair(sender.deviceId, to);
     await _queueForward(entry);
     return true;
   }
@@ -36693,21 +36704,29 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(
       pendingForwards: [..._snapshot.pendingForwards, entry],
     );
-    await _saveSnapshotSilently(notify: false);
-    unawaited(() async {
-      final delivered = await _deliverForward(entry);
-      _settleForward(entry, delivered: delivered);
-      await _saveSnapshotSilently(notify: false, debounce: true);
-    }());
+    final owner = _forwards;
+    final run = _reserveForward(entry);
+    try {
+      await _saveSnapshotSilently(notify: false);
+    } catch (_) {
+      owner.active.remove(entry);
+      rethrow;
+    }
+    if (run != null) {
+      unawaited(() async {
+        if (await run() && identical(owner, _forwards)) {
+          await _saveSnapshotSilently(notify: false, debounce: true);
+        }
+      }());
+    }
   }
 
   /// Records the outcome of one attempt at [entry].
   void _settleForward(PendingForward entry, {required bool delivered}) {
-    final id = entry.envelope.messageId;
     _snapshot = _snapshot.copyWith(
       pendingForwards: [
         for (final queued in _snapshot.pendingForwards)
-          if (queued.envelope.messageId != id)
+          if (!identical(queued, entry))
             queued
           else if (!delivered && queued.attempts + 1 < _maxForwardAttempts)
             queued.attempted(_now()),
@@ -36718,31 +36737,32 @@ class MessengerController extends ChangeNotifier {
   /// Tries carried messages that are due, a few at a time, so carrying for
   /// others never holds up this device's own traffic.
   Future<void> _drainForwards() async {
-    if (_drainingForwards ||
+    final owner = _forwards;
+    if (owner.draining ||
         _snapshot.pendingForwards.isEmpty ||
         !conestActive ||
         _snapshot.identity == null) {
       return;
     }
-    _drainingForwards = true;
+    owner.draining = true;
     try {
       final now = _now();
       final started = DateTime.now();
       var tried = 0;
       final expired = {
         for (final entry in _snapshot.pendingForwards)
-          if (now.difference(entry.receivedAt) > _forwardLifetime)
-            entry.envelope.messageId,
+          if (now.difference(entry.receivedAt) > _forwardLifetime) entry,
       };
       if (expired.isNotEmpty) {
         _snapshot = _snapshot.copyWith(
           pendingForwards: [
             for (final entry in _snapshot.pendingForwards)
-              if (!expired.contains(entry.envelope.messageId)) entry,
+              if (!expired.contains(entry)) entry,
           ],
         );
       }
       for (final entry in List<PendingForward>.of(_snapshot.pendingForwards)) {
+        if (!identical(owner, _forwards)) return;
         if (tried >= _forwardDrainBatch ||
             DateTime.now().difference(started) > _forwardDrainBudget) {
           break;
@@ -36754,22 +36774,47 @@ class MessengerController extends ChangeNotifier {
         if (lastAttempt != null && now.difference(lastAttempt) < wait) {
           continue;
         }
+        final run = _reserveForward(entry);
+        if (run == null) continue;
         tried++;
-        _settleForward(entry, delivered: await _deliverForward(entry));
+        await run();
       }
-      if (tried > 0 || expired.isNotEmpty) {
+      if (identical(owner, _forwards) && (tried > 0 || expired.isNotEmpty)) {
         await _saveSnapshotSilently(notify: false, debounce: true);
       }
     } finally {
-      _drainingForwards = false;
+      owner.draining = false;
     }
   }
 
   /// Passes one carried message on. To one of our own contacts it goes
   /// over our own routes only; otherwise to the relays and Iroh endpoint
   /// the sender gave.
-  Future<bool> _deliverForward(PendingForward entry) async {
+  Future<bool> _deliverForward(
+    PendingForward entry,
+    void Function({bool iroh}) check,
+  ) async {
     final inner = entry.envelope;
+    Future<bool> sendIroh(
+      String endpoint,
+      String device,
+      List<String> direct,
+    ) async {
+      void beforeHandoff() => check(iroh: true);
+      beforeHandoff();
+      final accepted = await _sendForwarded(
+        endpoint: endpoint,
+        direct: direct,
+        deviceId: device,
+        inner: inner,
+        beforeHandoff: beforeHandoff,
+      );
+      // Discovery and an internal redial can both outlive this binding.
+      // Keep an issued success, but never charge a retired route as a failure.
+      if (!accepted) beforeHandoff();
+      return accepted;
+    }
+
     final recipient = _contactByDeviceId(entry.toDeviceId);
     if (recipient != null) {
       if (!recipient.canSendOutbound || recipient.isArchived) return false;
@@ -36782,24 +36827,22 @@ class MessengerController extends ChangeNotifier {
           envelope: inner,
           allowedUnifiedKinds: const <TransportKind>{},
           allowForwarding: false,
+          beforeHandoff: check,
         );
         return true;
       } catch (_) {}
+      check();
       final endpoint = recipient.irohEndpointId;
       return endpoint != null &&
           recipient.hasPinnedIrohIdentity &&
-          await _sendForwarded(
-            endpoint: endpoint,
-            direct: const [],
-            deviceId: recipient.deviceId,
-            inner: inner,
-          );
+          await sendIroh(endpoint, recipient.deviceId, const []);
     }
     for (final json in entry.hints['routes'] as List<dynamic>? ?? const []) {
       final route = json is Map<String, dynamic>
           ? _peerEndpointOrNull(json)
           : null;
       if (route == null || _isNonPublicHost(route.host)) continue;
+      check();
       try {
         // Not pinned or scored: these are someone else's relays.
         if (await _relayClient.storeEnvelope(
@@ -36813,18 +36856,14 @@ class MessengerController extends ChangeNotifier {
         }
       } catch (_) {}
     }
+    check();
     final iroh = entry.hints['iroh'];
     return iroh is String &&
-        await _sendForwarded(
-          endpoint: iroh,
-          direct: [
-            for (final address
-                in entry.hints['direct'] as List<dynamic>? ?? const [])
-              if (address is String) address,
-          ],
-          deviceId: 'forward:$iroh',
-          inner: inner,
-        );
+        await sendIroh(iroh, 'forward:$iroh', [
+          for (final address
+              in entry.hints['direct'] as List<dynamic>? ?? const [])
+            if (address is String) address,
+        ]);
   }
 
   /// Sends [inner] wrapped as a forwarded envelope to Iroh [endpoint].
@@ -36924,13 +36963,14 @@ class MessengerController extends ChangeNotifier {
       }
       final sender = _contactByDeviceId(inner.senderDeviceId);
       if (sender == null || sender.isArchived) return true;
+      final owner = _forwards;
       await _processEnvelopes(
         [inner],
         ingressKind: PeerRouteKind.relay,
         route: MessageRoute.viaContact,
       );
       // Replies and receipts can go back the same way for a while.
-      if (_irohEndpointPattern.hasMatch(from)) {
+      if (identical(owner, _forwards) && _irohEndpointPattern.hasMatch(from)) {
         _forwardReturnPaths[sender.deviceId] = (
           from,
           _now().add(_forwardLifetime),
@@ -36956,7 +36996,8 @@ class MessengerController extends ChangeNotifier {
     final carriedAt =
         _carriedPairs[(inner.recipientDeviceId, inner.senderDeviceId)];
     if (contact == null ||
-        !contact.routing.carryForContact ||
+        _forwards.full ||
+        _forwardPermission(contact, reply: true) == null ||
         carriedAt == null ||
         _now().difference(carriedAt) > _forwardLifetime ||
         utf8.encode(jsonEncode(inner.toJson())).length >
@@ -43316,6 +43357,7 @@ class MessengerController extends ChangeNotifier {
       (peer, epoch) => !epoch.matches(list?.deviceFor(peer)),
     );
     if (me == null || list == null) return;
+    if (list.revoked.isNotEmpty) _withdrawForwards(list.revoked.containsKey);
     for (final device in ownDevices) {
       if (list.deviceFor(device.deviceId) == null ||
           list.revoked.containsKey(device.deviceId)) {

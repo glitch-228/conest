@@ -1415,6 +1415,7 @@ void registerMessengerControllerShard15() {
     },
   );
 
+  registerForwardBrokerCases();
   group('forwarding through a contact', () {
     test('a message reaches C through B when A cannot reach C', () async {
       final shared = _FakeRelayClient();
