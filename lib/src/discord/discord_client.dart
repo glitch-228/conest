@@ -147,14 +147,27 @@ class DiscordClient extends ChangeNotifier {
   String? error;
 
   List<DcGuild> guilds = const [];
-  final Map<String, List<DcChannel>> _guildChannels = {};
   List<DcChannel> dms = const [];
+  Set<String>? _completeGuildIds;
+  Set<String>? _completeDmIds;
+  int _listRequest = 0;
+  int _listsPublished = 0;
+  final _guildChannels =
+      <String, ({List<DcChannel> channels, Set<String>? ids, int revision})>{};
   final Map<String, List<DcMessage>> _messages = {};
   final Map<String, int> _polling = {};
   bool _closed = false;
 
   List<DcChannel> channelsOf(String guildId) =>
-      _guildChannels[guildId] ?? const [];
+      _guildChannels[guildId]?.channels ?? const [];
+
+  /// Whether a complete list confirms removal of a previously open chat.
+  bool wasChannelRemoved(DcChannel channel) {
+    final guildId = channel.guildId;
+    if (guildId == null) return _completeDmIds?.contains(channel.id) == false;
+    return _completeGuildIds?.contains(guildId) == false ||
+        _guildChannels[guildId]?.ids?.contains(channel.id) == false;
+  }
 
   List<DcMessage> messagesOf(String channelId) =>
       _messages[channelId] ?? const [];
@@ -184,26 +197,46 @@ class DiscordClient extends ChangeNotifier {
   }
 
   Future<void> refreshLists() async {
+    final revision = ++_listRequest;
     final found = await api.call('GET', '/users/@me/guilds');
-    if (_closed) return;
-    if (found is List) {
-      guilds = [
-        for (final guild in found.take(maxDiscordGuilds))
-          if (guild is Map &&
-              guild['id'] is String &&
-              isDiscordId(guild['id'] as String))
-            DcGuild(guild['id'] as String, _text(guild['name'], 100)),
-      ];
-    }
+    if (_closed || revision < _listsPublished) return;
     final direct = await api.call('GET', '/users/@me/channels');
-    if (_closed) return;
-    if (direct is List) {
-      dms = [
-        for (final channel in direct.take(maxDiscordChannels))
-          ?_channel(channel),
-      ]..sort((a, b) => _newerId(b.lastMessageId, a.lastMessageId));
+    if (_closed ||
+        revision < _listsPublished ||
+        found is! List ||
+        direct is! List) {
+      return;
     }
+    _listsPublished = revision;
+    _completeGuildIds = _completeIds(found, maxDiscordGuilds);
+    _completeDmIds = _completeIds(direct, maxDiscordChannels, channels: true);
+    guilds = [
+      for (final guild in found.take(maxDiscordGuilds))
+        if (guild is Map &&
+            guild['id'] is String &&
+            isDiscordId(guild['id'] as String))
+          DcGuild(guild['id'] as String, _text(guild['name'], 100)),
+    ];
+    dms = [
+      for (final channel in direct.take(maxDiscordChannels)) ?_channel(channel),
+    ]..sort((a, b) => _newerId(b.lastMessageId, a.lastMessageId));
     notifyListeners();
+  }
+
+  Set<String>? _completeIds(List rows, int limit, {bool channels = false}) {
+    if (rows.length >= limit) return null;
+    final ids = <String>{};
+    for (final row in rows) {
+      if (row is! Map) return null;
+      final id = row['id'];
+      if (id is! String ||
+          !isDiscordId(id) ||
+          !ids.add(id) ||
+          (channels && row['type'] is! int)) {
+        return null;
+      }
+    }
+    return ids;
   }
 
   static int _newerId(String? a, String? b) {
@@ -244,13 +277,21 @@ class DiscordClient extends ChangeNotifier {
 
   /// Loads a server's text channels when the user opens it.
   Future<void> loadChannels(String guildId) async {
+    final revision = ++_listRequest;
     final found = await api.call('GET', '/guilds/$guildId/channels');
-    if (_closed) return;
+    if (_closed || revision < (_guildChannels[guildId]?.revision ?? 0)) {
+      return;
+    }
     if (found is List) {
-      _guildChannels[guildId] = [
+      final channels = [
         for (final channel in found.take(maxDiscordChannels))
           ?_channel(channel, guildId: guildId),
       ];
+      _guildChannels[guildId] = (
+        channels: channels,
+        ids: _completeIds(found, maxDiscordChannels, channels: true),
+        revision: revision,
+      );
       notifyListeners();
     }
   }
@@ -442,6 +483,8 @@ class DiscordClient extends ChangeNotifier {
 
   void closeClient() {
     _closed = true;
+    _completeGuildIds = _completeDmIds = null;
+    _guildChannels.clear();
     _polling.clear();
     api.close();
   }

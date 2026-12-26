@@ -97,6 +97,45 @@ void main() {
     expect(me.sent, isEmpty);
   });
 
+  test(
+    'a late Discord list response cannot replace a newer snapshot',
+    () async {
+      final c = client();
+      await c.start();
+      final reachedDms = Completer<void>();
+      final releaseDms = Completer<void>();
+      hub.hold = (method, path) async {
+        if (path == '/users/@me/channels') {
+          reachedDms.complete();
+          await releaseDms.future;
+        }
+      };
+      me.guilds.clear();
+      final older = c.refreshLists();
+      await reachedDms.future;
+      hub.hold = null;
+      me.guilds[guildId] = 'Club';
+      await c.refreshLists();
+      final current = c.guilds;
+      expect(current.single.id, guildId);
+      releaseDms.complete();
+      await older;
+      expect(c.guilds, same(current));
+
+      final releaseChannels = Completer<void>();
+      hub.hold = (method, path) => releaseChannels.future;
+      final olderChannels = c.loadChannels(guildId);
+      hub.hold = null;
+      await c.loadChannels(guildId);
+      final currentChannels = c.channelsOf(guildId);
+      expect(currentChannels.single.id, general);
+      me.guildChannels[guildId]!.clear();
+      releaseChannels.complete();
+      await olderChannels;
+      expect(c.channelsOf(guildId), same(currentChannels));
+    },
+  );
+
   test('a bot token is not a user account', () async {
     final bot = hub.addBot('b');
     final c = DiscordClient(api: hub.network.api(bot.token, DiscordAuth.user));
