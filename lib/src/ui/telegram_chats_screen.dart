@@ -664,12 +664,16 @@ class _TelegramChatScreenState extends State<_ChatSession>
     ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<void> _run(
+    Future<void> Function() action, {
+    bool Function()? stillCurrent,
+  }) async {
+    if (stillCurrent != null && !stillCurrent()) return;
     setState(() => _busy = true);
     try {
       await action();
     } catch (error) {
-      if (_current()) _toast(error);
+      if (_current() && (stillCurrent?.call() ?? true)) _toast(error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -1051,11 +1055,55 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
   }
 
-  Widget _content(TgMessage message, ThemeData theme) {
+  Future<void> _useAttachment(
+    TelegramClient client,
+    TgChat chat,
+    TgMessage message,
+    TgFile file,
+  ) async {
+    bool current() {
+      // The local login proof retires before TDLib reports sign-out.
+      if (!mounted ||
+          !identical(client, _client) ||
+          client.bridgeLogin == null ||
+          !identical(chat, client.chats[widget.chatId]) ||
+          !_visible) {
+        return false;
+      }
+      final row = client.visibleMessage(chat.id, message.id);
+      final attached = row?.content.file;
+      return row != null &&
+          row.senderId == message.senderId &&
+          row.outgoing == message.outgoing &&
+          row.content.kind == message.content.kind &&
+          attached != null &&
+          attached.id == file.id &&
+          attached.id > 0 &&
+          attached.path == file.path &&
+          (attached.downloaded || !attached.downloading);
+    }
+
+    final path = file.path;
+    if (path == null) {
+      await _run(() => client.download(file), stillCurrent: current);
+      return;
+    }
+    if (!current()) return;
+    try {
+      await widget.controller.openExternalUrl(Uri.file(path));
+    } catch (error) {
+      if (current()) _toast(error);
+    }
+  }
+
+  Widget _content(
+    TelegramClient client,
+    TgChat chat,
+    TgMessage message,
+    ThemeData theme,
+  ) {
     final l10n = l10nOf(context);
     final content = message.content;
-    final client = _client;
-    if (client == null) return const SizedBox.shrink();
     if (content.kind == TgContentKind.deleted) {
       return Text(
         l10n.telegramDeletedBySender,
@@ -1075,7 +1123,6 @@ class _TelegramChatScreenState extends State<_ChatSession>
             !file.downloaded
         ? client.files[file.id]
         : null;
-    final chat = transfer == null ? null : client.chats[widget.chatId];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1097,8 +1144,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                   key: ValueKey('telegram-open-${message.id}'),
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.open_in_new, size: 18),
-                  onPressed: () =>
-                      widget.controller.openExternalUrl(Uri.file(file.path!)),
+                  onPressed: () => _useAttachment(client, chat, message, file),
                 )
               else if (file.downloading)
                 SizedBox.square(
@@ -1113,7 +1159,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
               else
                 TextButton(
                   key: ValueKey('telegram-download-${message.id}'),
-                  onPressed: () => _run(() => client.download(file)),
+                  onPressed: () => _useAttachment(client, chat, message, file),
                   child: Text(l10n.telegramDownload),
                 ),
             ],
@@ -1121,10 +1167,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         else if (content.kind != TgContentKind.text &&
             content.kind != TgContentKind.sticker)
           Text(content.typeName.isEmpty ? '…' : content.typeName),
-        if (chat != null &&
-            transfer != null &&
-            transfer.downloading &&
-            !transfer.downloaded)
+        if (transfer != null && transfer.downloading && !transfer.downloaded)
           ValueListenableBuilder<int>(
             valueListenable: _stopCount,
             builder: (context, _, _) => TextButton(
@@ -1303,7 +1346,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       ),
                     ),
                   ),
-                _content(message, theme),
+                _content(client, chat, message, theme),
                 if (wrapReactions)
                   Wrap(
                     crossAxisAlignment: WrapCrossAlignment.center,

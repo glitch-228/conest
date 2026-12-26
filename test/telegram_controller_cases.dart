@@ -41,6 +41,10 @@ class _HeldChatEngine extends FakeTdEngine {
       requests.add(request);
       throw StateError('attachment refused');
     }
+    if (hold == 'logOut' && request['@type'] == hold && !entered.isCompleted) {
+      entered.complete();
+      await released.future;
+    }
     final answer = await super.send(request, timeout: timeout);
     if (request['@type'] == hold &&
         (holdHistoryAfter == null ||
@@ -826,6 +830,7 @@ void _telegramControllerTests() {
       int? inboxMarker,
       List<Map<String, dynamic>>? rows,
       _HeldChatEngine? replacement,
+      PlatformBridge? platformBridge,
     }) async {
       final engine = _HeldChatEngine()
         ..hold = hold
@@ -875,6 +880,7 @@ void _telegramControllerTests() {
         final c = await _createController(
           relayClient: _FakeRelayClient(),
           displayName: 'Owner',
+          platformBridge: platformBridge,
           telegramApiKeys: keys,
           telegramDirectory: () async => dir,
           tdEngineFactory: () {
@@ -1343,6 +1349,145 @@ void _telegramControllerTests() {
       expect(engine.count('downloadFile'), 1);
       expect(engine.count('cancelDownloadFile'), 0);
       return engine;
+    }
+
+    for (final downloaded in [false, true]) {
+      for (final scenario in [
+        'refresh',
+        'replace',
+        'covered',
+        'logout',
+        'revoked',
+      ]) {
+        testWidgets(
+          'Telegram attachment action follows $scenario, downloaded=$downloaded',
+          (tester) async {
+            const originalPath = '/tmp/fake/77.bin';
+            const replacementPath = '/tmp/fake/replacement.bin';
+            final platform = _RecordingPlatformBridge();
+            Map<String, dynamic> content(
+              int id, {
+              String path = originalPath,
+            }) => {
+              '@type': 'messageDocument',
+              'document': {
+                'file_name': 'example.pdf',
+                'document': {
+                  'id': id,
+                  'size': 100,
+                  'local': {
+                    'path': path,
+                    'is_downloading_completed': downloaded,
+                  },
+                },
+              },
+            };
+            final (owner, engine) = await openFixture(
+              tester,
+              canary: true,
+              nested: scenario == 'covered',
+              platformBridge: platform,
+              rows: [
+                FakeTdEngine.message(id: 101, chatId: 10, content: content(77)),
+              ],
+            );
+            if (!downloaded) engine.downloadsFinish = Completer<void>();
+            final button = find.byKey(
+              ValueKey('telegram-${downloaded ? 'open' : 'download'}-101'),
+            );
+            final captured = downloaded
+                ? tester.widget<IconButton>(button).onPressed!
+                : tester.widget<TextButton>(button).onPressed!;
+            final context = tester.element(button);
+            final navigator = Navigator.of(context, rootNavigator: true);
+            var fileId = 77;
+            var path = originalPath;
+            Future<void>? logout;
+            switch (scenario) {
+              case 'replace':
+                if (downloaded) {
+                  path = replacementPath;
+                } else {
+                  fileId = 88;
+                }
+                continue refresh;
+              refresh:
+              case 'refresh':
+                engine.emit({
+                  '@type': 'updateMessageContent',
+                  'chat_id': 10,
+                  'message_id': 101,
+                  'new_content': content(fileId, path: path),
+                });
+              case 'covered':
+                unawaited(
+                  showDialog<void>(
+                    context: context,
+                    builder: (_) => const AlertDialog(title: Text('Dialog')),
+                  ),
+                );
+              case 'logout':
+                engine.hold = 'logOut';
+                logout = owner.telegram.client!.logOut();
+                await engine.entered.future;
+                expect(owner.telegram.client!.auth, TgAuth.ready);
+              case 'revoked':
+                engine.emit({
+                  '@type': 'updateAuthorizationState',
+                  'authorization_state': {'@type': 'authorizationStateClosed'},
+                });
+            }
+            await tester.pumpAndSettle();
+            captured();
+            await tester.pumpAndSettle();
+            if (logout != null) {
+              engine.released.complete();
+              await logout;
+              await tester.pumpAndSettle();
+            }
+
+            if (scenario != 'refresh') {
+              expect(platform.opened, isEmpty);
+              expect(engine.count('downloadFile'), 0);
+              if (scenario == 'logout' || scenario == 'revoked') {
+                await tester.pumpWidget(const SizedBox.shrink());
+                return;
+              }
+              if (scenario == 'covered') {
+                navigator.pop();
+                await tester.pumpAndSettle();
+              }
+              await tester.tap(button);
+              await tester.pumpAndSettle();
+            }
+            if (downloaded) {
+              expect(platform.opened, [Uri.file(path)]);
+            } else {
+              expect(engine.count('downloadFile'), 1);
+              expect(
+                engine.requests.singleWhere(
+                  (r) => r['@type'] == 'downloadFile',
+                )['file_id'],
+                fileId,
+              );
+              expect(
+                find.byKey(const ValueKey('telegram-stop-101')),
+                findsOneWidget,
+              );
+              captured();
+              await tester.pumpAndSettle();
+              expect(engine.count('downloadFile'), 1);
+              engine.downloadsFinish.complete();
+              await tester.pumpAndSettle();
+              expect(
+                find.byKey(const ValueKey('telegram-open-101')),
+                findsOneWidget,
+              );
+            }
+            await tester.pumpWidget(const SizedBox.shrink());
+          },
+        );
+      }
     }
 
     testWidgets('Telegram stable offers no canary download stop action', (
