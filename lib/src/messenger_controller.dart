@@ -3111,18 +3111,6 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  void _recordDebugFileConfirmation(
-    String messageId,
-    String recipientDeviceId,
-    ChatMessage? message,
-  ) {
-    _debugFileTimings.recordConfirmation(
-      messageId,
-      recipientDeviceId,
-      _debugElapsedSinceCreated(message),
-    );
-  }
-
   /// A projected manifest can briefly exist before its durable session opens.
   /// Keep that window distinguishable from "no provider is available" so the
   /// chat tile does not claim a file is waiting while authorization/storage
@@ -26772,11 +26760,16 @@ class MessengerController extends ChangeNotifier {
     }
     final state = _outboundAttachments[attachmentId];
     if (state != null && state.peerDeviceId != sender.deviceId) return;
-    if (state != null) {
-      _recordDebugFileConfirmation(
+    // One authenticated completion, even when several paths carried bytes.
+    final observedAt = _now().toUtc();
+    if (state != null && _debugFileTimings.capturing) {
+      final message = _messageById(sender.deviceId, state.messageId);
+      _debugFileTimings.recordConfirmation(
         state.messageId,
         sender.deviceId,
-        _messageById(sender.deviceId, state.messageId),
+        message == null
+            ? null
+            : observedAt.difference(message.createdAt).inMilliseconds,
       );
     }
     // The file is whole: the relays need not keep its blobs.
@@ -26802,7 +26795,9 @@ class MessengerController extends ChangeNotifier {
         RouteTrace(
           route: route,
           mark: MessageRouteMark.confirmed,
-          at: _now().toUtc(),
+          at: observedAt,
+          observedAt: observedAt,
+          receiptDeviceId: sender.deviceId,
           bytes: min(bytes, state.descriptor.sizeBytes),
         ),
       );

@@ -1750,6 +1750,19 @@ void registerMessengerControllerShard13() {
           .messagesFor(bobId)
           .singleWhere((m) => m.attachment != null);
       expect(alice.debugFileConfirmationMs(outbound.id), hasLength(1));
+      final routes = outbound.routeTrace.where((t) => (t.bytes ?? 0) > 0);
+      expect(routes, isNotEmpty);
+      for (final trace in routes) {
+        expect(trace.mark, MessageRouteMark.confirmed);
+        expect(trace.observedAt, trace.at);
+        expect(trace.receiptDeviceId, bobId);
+        final row = debugRouteTraceForTesting(trace, outbound);
+        expect(row['device'], bobId);
+        expect(
+          row['senderReceiptMs'],
+          alice.debugFileConfirmationMs(outbound.id).single,
+        );
+      }
     });
 
     test('photos go without their location unless the user keeps it, '
