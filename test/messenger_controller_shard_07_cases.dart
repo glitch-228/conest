@@ -433,13 +433,19 @@ void registerMessengerControllerShard07() {
         _FakeRelayClient,
       )
     >
-    linkedPair({_MemoryVaultStore? aliceVault}) async {
+    linkedPair({
+      _MemoryVaultStore? aliceVault,
+      TransportRegistry? registry,
+    }) async {
       final network = _FakeCarrierNetwork();
       final relay = _FakeRelayClient();
       final alice = await _createController(
         relayClient: relay,
         displayName: 'Alice',
         vaultStore: aliceVault,
+        transportRegistryFactory: registry == null
+            ? null
+            : (_) async => registry,
       );
       final bob = await _createController(
         relayClient: relay,
@@ -454,47 +460,60 @@ void registerMessengerControllerShard07() {
       return (alice, bob, network, relay);
     }
 
-    test(
-      'retired carrier keeps direct text pending until forced retry',
-      () async {
-        final (alice, bob, network, relay) = await linkedPair();
-        final contact = alice.contacts.single;
-        final adapter = alice.carrierTransport(TransportKind.nostr)!;
-        final channel = adapter.channel!;
-        final previous = adapter.limiter;
-        final held = _HeldCarrierTurn();
-        adapter.limiter = held;
-        addTearDown(held.close);
-        relay.shouldFailStore = (_, _, _, _, _) => true;
-        final before = network.frames.length;
-        final first = alice.sendMessage(
-          contact: contact,
-          body: 'retired pending',
-        );
-        await held.entered.future.timeout(const Duration(seconds: 5));
-        await adapter.stop();
-        held.release.complete();
-        await first;
-        expect(
-          alice.messagesFor(contact.deviceId).single.state,
-          DeliveryState.pending,
-        );
-        expect(network.frames, hasLength(before));
-        expect(bob.messagesFor(alice.identity!.deviceId), isEmpty);
-        adapter
-          ..limiter = previous
-          ..attach(channel);
-        await adapter.start();
-        await alice.retryUnacknowledgedMessagesNow();
-        await _waitForIroh(
-          () => bob.messagesFor(alice.identity!.deviceId).isNotEmpty,
-        );
-        expect(
-          bob.messagesFor(alice.identity!.deviceId).single.body,
-          'retired pending',
-        );
-      },
-    );
+    for (final change in ['stop', 'replace']) {
+      test(
+        'retired carrier keeps direct text pending until forced retry ($change)',
+        () async {
+          final registry = change == 'replace'
+              ? TransportRegistry(const [])
+              : null;
+          final (alice, bob, network, relay) = await linkedPair(
+            registry: registry,
+          );
+          final contact = alice.contacts.single;
+          final adapter = alice.carrierTransport(TransportKind.nostr)!;
+          final channel = adapter.channel!;
+          final previous = adapter.limiter;
+          final held = _HeldCarrierTurn();
+          adapter.limiter = held;
+          addTearDown(held.close);
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          final before = network.frames.length;
+          final first = alice.sendMessage(
+            contact: contact,
+            body: 'retired pending',
+          );
+          await held.entered.future.timeout(const Duration(seconds: 5));
+          if (registry != null) {
+            expect(registry.adapterFor(adapter.kind), same(adapter));
+            registry.register(adapter);
+          } else {
+            await adapter.stop();
+          }
+          held.release.complete();
+          await first;
+          expect(
+            alice.messagesFor(contact.deviceId).single.state,
+            DeliveryState.pending,
+          );
+          expect(network.frames, hasLength(before));
+          expect(bob.messagesFor(alice.identity!.deviceId), isEmpty);
+          adapter.limiter = previous;
+          if (registry == null) {
+            adapter.attach(channel);
+            await adapter.start();
+          }
+          await alice.retryUnacknowledgedMessagesNow();
+          await _waitForIroh(
+            () => bob.messagesFor(alice.identity!.deviceId).isNotEmpty,
+          );
+          expect(
+            bob.messagesFor(alice.identity!.deviceId).single.body,
+            'retired pending',
+          );
+        },
+      );
+    }
 
     for (final change in ['permissions', 'pairing', 'signing key']) {
       test('a waiting profile rechecks changed contact $change', () async {

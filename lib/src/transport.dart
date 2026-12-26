@@ -273,6 +273,32 @@ class TransportRegistration {
   TransportRegistration._(this.instance, [Object? binding]) : _binding = binding ?? Object();
   final TransportInstanceKey instance;
   final Object _binding;
+  bool _retired = false;
+}
+
+/// One registry send. Queued carrier calls also see retirement through
+/// the same wait probe, without retaining the adapter or registry.
+final class TransportAttempt extends LimiterWaitProbe {
+  TransportAttempt._(this._registration);
+
+  final TransportRegistration _registration;
+  bool _watched = false;
+
+  @override
+  bool get abandoned => _registration._retired || super.abandoned;
+
+  /// Call before the first wait and check [abandoned] before each handoff.
+  /// This takes over timeout cancellation for this attempt only. Cancelling
+  /// by envelope ID could also stop a retry already using the same account.
+  static TransportAttempt? watch(TransportKind kind) {
+    final attempt = Zone.current[LimiterWaitProbe.zoneKey];
+    if (attempt is! TransportAttempt ||
+        attempt._registration.instance.$1 != kind) {
+      return null;
+    }
+    attempt._watched = true;
+    return attempt;
+  }
 }
 
 class TransportRegistry {
@@ -377,13 +403,14 @@ class TransportRegistry {
   /// Matrix after sign-in). The caller starts it.
   void register(TransportAdapter adapter) {
     final kind = adapter.kind;
+    _registrations[kind]?._retired = true;
     _adapters[kind] = adapter;
     _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
     _registeredAt[kind] = ++_generation;
   }
 
   TransportAdapter? unregister(TransportKind kind) {
-    _registrations.remove(kind);
+    _registrations.remove(kind)?._retired = true;
     return _adapters.remove(kind);
   }
 
@@ -392,8 +419,10 @@ class TransportRegistry {
     final stopped = ++_generation;
     for (final kind in _adapters.keys) {
       _registeredAt[kind] = stopped;
+      final previous = _registrations[kind]!.._retired = true;
       _registrations[kind] = TransportRegistration._(
-        defaultTransportInstance(kind), _registrations[kind]!._binding,
+        defaultTransportInstance(kind),
+        previous._binding,
       );
     }
     return Future.wait(
@@ -509,7 +538,8 @@ class TransportRegistry {
       final instance = route.instance;
       if (instance != defaultTransportInstance(route.transport)) continue;
       final registration = registrationFor(instance);
-      final adapter = registration == null ? null : adapterForRegistration(registration);
+      if (registration == null) continue;
+      final adapter = adapterForRegistration(registration);
       if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
@@ -523,10 +553,10 @@ class TransportRegistry {
       };
       final queued = turns != null && turns.projectedWait > Duration.zero;
       // Raised by the limiter while THIS send waits for its turn.
-      final waiting = LimiterWaitProbe();
+      final waiting = TransportAttempt._(registration);
       // The caller's stillWanted hook can synchronously retire this route.
       if (!_current(route.transport, discovery) ||
-          !identical(adapterForRegistration(registration!), adapter)) {
+          !identical(adapterForRegistration(registration), adapter)) {
         continue;
       }
       try {
@@ -556,20 +586,26 @@ class TransportRegistry {
         if (receipt.accepted) {
           final took = completedAt.difference(startedAt);
           final small = envelope.bytes.length <= _latencySampleBytes;
-          _recordSuccess(
-            peer.deviceId,
-            route.transport,
-            small && !queued ? took : null,
-            bytes: small || queued ? null : envelope.bytes.length,
-            transferTook: small || queued ? null : took,
-          );
+          // Keep the result of a frame already issued, but never credit
+          // it to a new registration of the same kind.
+          if (!registration._retired) {
+            _recordSuccess(
+              peer.deviceId,
+              route.transport,
+              small && !queued ? took : null,
+              bytes: small || queued ? null : envelope.bytes.length,
+              transferTook: small || queued ? null : took,
+            );
+          }
           return TransportDeliveryResult(
             receipt: receipt,
             attempts: List.unmodifiable(attempts),
           );
         }
         lastError = receipt.detail ?? 'Transport rejected the envelope.';
-        _recordFailure(peer.deviceId, route.transport, lastError);
+        if (!registration._retired) {
+          _recordFailure(peer.deviceId, route.transport, lastError);
+        }
       } on TransportSendCancelled {
         rethrow;
       } catch (error) {
@@ -579,24 +615,24 @@ class TransportRegistry {
         var limiterHeld =
             error is LimiterRefused || serverSlowDownOf(error) != null;
         if (error is TimeoutException) {
-          // The attempt ran out: stop the send, so it does not go on
-          // sending frames the caller has given up on.
-          unawaited(
-            adapter
-                .cancel(transportOperationId(peer.deviceId, envelope.id))
-                .catchError((Object _) {}),
-          );
+          waiting.abandoned = true;
+          if (!waiting._watched && !registration._retired) {
+            unawaited(
+              adapter
+                  .cancel(transportOperationId(peer.deviceId, envelope.id))
+                  .catchError((Object _) {}),
+            );
+          }
           // Only this send still waiting for its turn behind the account's
           // limiter says nothing about the route; other chats queued there
           // do not excuse a network call that hung.
           limiterHeld = waiting.excusesTimeout;
-          // Whatever still waits for this send (a channel's queue) must not
-          // start a network call for it.
-          waiting.abandoned = true;
         }
         // The account's own limiter holding a send back says nothing about
         // the route: the next route goes, and this one is not marked failed.
-        if (!limiterHeld && error is! TransportRegistrationRetired) {
+        if (!registration._retired &&
+            !limiterHeld &&
+            error is! TransportRegistrationRetired) {
           _recordFailure(peer.deviceId, route.transport, error);
         }
         attempts.add(

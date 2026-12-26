@@ -401,6 +401,123 @@ void main() {
       },
     );
 
+    for (final scenario in ['replace', 'remove', 'other']) {
+      test(
+        'carrier registry ownership during sealing after $scenario',
+        () async {
+          await adapter.start();
+          final fallback = _StaticAdapter(TransportKind.tor);
+          final registry = TransportRegistry([adapter, fallback]);
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          final result = registry.deliverEnvelope(
+            peer: peer,
+            policies: const {TransportKind.nostr: TransportPolicy.preferred},
+            envelope: TransportEnvelope(
+              id: 'm',
+              recipientDeviceId: peer.deviceId,
+              bytes: pattern(100),
+              createdAt: DateTime.utc(2026),
+              seal: () async {
+                entered.complete();
+                await release.future;
+                return pattern(80);
+              },
+            ),
+          );
+          await entered.future;
+          switch (scenario) {
+            case 'replace':
+              registry.register(adapter);
+            case 'remove':
+              registry.unregister(adapter.kind);
+            case 'other':
+              registry.register(fallback);
+          }
+          release.complete();
+          final sent = await result;
+          if (scenario == 'other') {
+            expect(sent.receipt.route.transport, adapter.kind);
+            expect(channel.sent, hasLength(1));
+          } else {
+            expect(channel.sent, isEmpty);
+            expect(sent.receipt.route.transport, fallback.kind);
+            expect(
+              sent.attempts.first.error,
+              isA<TransportRegistrationRetired>(),
+            );
+            expect(registry.statsFor(peer.deviceId, adapter.kind), isNull);
+          }
+        },
+      );
+    }
+
+    for (final replace in [false, true]) {
+      testWidgets(
+        'carrier registry timeout isolates same-id retry replace=$replace',
+        (tester) async {
+          final now = tester.binding.clock.now;
+          final limiter = NetworkLimiter(
+            const LimiterBudget(name: 'retry', gap: Duration(seconds: 1)),
+            now: now,
+          );
+          addTearDown(limiter.close);
+          final lazy = _LazyChannel(channel.localAddress);
+          final carrier =
+              CarrierTransportAdapter(
+                  kind: adapter.kind,
+                  sealer: sealer,
+                  framing: CarrierFraming.nostr,
+                  now: now,
+                )
+                ..attach(lazy)
+                ..limiter = limiter;
+          await carrier.start();
+          final registry = TransportRegistry([carrier], now: now);
+          final seals = <String>[];
+          Future<TransportDeliveryResult> send(String name, Duration timeout) =>
+              registry.deliverEnvelope(
+                peer: peer,
+                policies: const {},
+                attemptTimeout: timeout,
+                envelope: TransportEnvelope(
+                  id: 'same',
+                  recipientDeviceId: peer.deviceId,
+                  bytes: pattern(100),
+                  createdAt: now(),
+                  seal: () async {
+                    seals.add(name);
+                    return pattern(80);
+                  },
+                ),
+              );
+          final expired = expectLater(
+            send('old', const Duration(milliseconds: 10)),
+            throwsStateError,
+          );
+          await tester.pump();
+          if (replace) registry.register(carrier);
+          final retry = send('new', const Duration(seconds: 2)).then(
+            (result) => result.receipt.accepted,
+            onError: (Object _) => false,
+          );
+          await tester.pump();
+          expect(limiter.queueLength, 1);
+          // The channel asks for the first frame at 30 ms, past its deadline.
+          await tester.pump(const Duration(milliseconds: 40));
+          await expired;
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(milliseconds: 30));
+          final accepted = await retry;
+          await registry.stop();
+          expect(seals, ['new']);
+          expect(accepted, isTrue);
+          expect(lazy.sent, hasLength(1));
+          expect(limiter.queueLength, 0);
+        },
+      );
+    }
+
     for (final scenario in ['stop', 'replace', 'same', 'lazy', 'unchanged']) {
       test('carrier ownership after sealing with $scenario', () async {
         if (scenario == 'lazy') {

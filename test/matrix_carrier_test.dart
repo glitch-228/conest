@@ -479,6 +479,65 @@ void main() {
       );
     }
 
+    for (final timeout in [false, true]) {
+      test(
+        'Matrix registry ownership during a held turn timeout=$timeout',
+        () async {
+          final limiter = _HeldMatrixTurn();
+          addTearDown(limiter.close);
+          final sent = <(MatrixAddress, Map<String, Object?>)>[];
+          final adapter =
+              MatrixTransportAdapter(
+                  sealer: _PrefixSealer('alice'),
+                  channel: _RecordingChannel(sent),
+                )
+                ..attach(localSession())
+                ..limiter = limiter;
+          final registry = TransportRegistry([adapter]);
+          final target = peer('dev-bob', 'bob');
+          var seals = 0;
+          Future<TransportDeliveryResult> send({Duration? deadline}) =>
+              registry.deliverEnvelope(
+                peer: target,
+                policies: const {},
+                attemptTimeout: deadline,
+                envelope: TransportEnvelope(
+                  id: 'm',
+                  recipientDeviceId: target.deviceId,
+                  bytes: Uint8List(20),
+                  createdAt: DateTime.utc(2026),
+                  seal: () async {
+                    seals++;
+                    return Uint8List(10);
+                  },
+                ),
+              );
+          final old = expectLater(
+            send(deadline: timeout ? Duration.zero : null),
+            throwsStateError,
+          );
+          await limiter.entered.future;
+          if (timeout) {
+            await old;
+          } else {
+            registry.register(adapter);
+          }
+          limiter.release.complete();
+          await old;
+          await Future<void>.delayed(Duration.zero);
+          expect(sent, isEmpty);
+          expect(seals, 0);
+          final health = registry.statsFor(target.deviceId, adapter.kind);
+          // The extra gate holds after the limiter has issued its turn.
+          expect(health?.failureStreak, timeout ? 1 : null);
+          expect((await send()).receipt.accepted, isTrue);
+          expect(sent, hasLength(1));
+          expect(seals, 1);
+          await registry.stop();
+        },
+      );
+    }
+
     test('Matrix frame ownership after a rate limit', () async {
       final http = _RateLimitedHttp();
       final adapter = MatrixTransportAdapter(

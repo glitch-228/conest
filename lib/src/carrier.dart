@@ -683,6 +683,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     required RouteCandidate route,
     required TransportEnvelope envelope,
   }) async {
+    final attempt = TransportAttempt.watch(kind);
     final generation = _generation;
     if (route is! _CarrierRoute || !identical(route.generation, generation)) {
       throw TransportRegistrationRetired(kind);
@@ -693,7 +694,10 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
       throw StateError('${kind.label} is not available for this contact.');
     }
     bool current() =>
-        _started && generation == _generation && identical(channel, _channel);
+        _started &&
+        generation == _generation &&
+        identical(channel, _channel) &&
+        attempt?.abandoned != true;
     void requireCurrent() {
       if (!current()) throw TransportRegistrationRetired(kind);
     }
