@@ -8,17 +8,19 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ProviderDescriptor _object({
-  String membership = 'membership',
+  String? membership = 'membership',
   String recipient = 'peer',
+  int length = 2,
+  String? digest,
 }) => ProviderDescriptor(
   providerId: 'email',
   transferId: 'transfer',
   objectId: 'piece',
   recipientId: recipient,
-  length: 2,
-  digest: sha256.convert([1, 2]).toString(),
+  length: length,
+  digest: digest ?? sha256.convert([1, 2]).toString(),
   expiresAtMs: 2000,
-  groupId: 'group',
+  groupId: membership == null ? null : 'group',
   membershipId: membership,
 );
 
@@ -87,13 +89,19 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   Uint8List? message = Uint8List.fromList([7, 8, 9]);
   Uint8List? decoded = Uint8List.fromList([1, 2]);
   final encoding = Completer<void>();
-  int expectedLength = 2;
   final calls = <String>[];
   Future<void>? stop;
   void Function()? onSubmit;
   final queued = Completer<void>();
   Completer<void>? release;
   bool Function()? lastCheck;
+  Object selection = Object();
+  late String receivedBinding = pinned.binding;
+  final waitingToRead = Completer<void>();
+  Completer<void>? readTurn;
+  final reading = Completer<void>();
+  Completer<void>? delayPeek;
+  final decoding = Completer<void>();
   Completer<void>? delayDecode;
 
   @override
@@ -135,9 +143,13 @@ final class _Mail implements ObjectSmtp, ObjectImap {
 
   @override
   Future<Uint8List?> peek(int maxBytes, Future<void> cancelled) async {
-    calls.add('peek');
     stop = cancelled;
     expect(maxBytes, maxCarrierMailBytes);
+    if (!waitingToRead.isCompleted) waitingToRead.complete();
+    if (readTurn != null) await readTurn!.future;
+    calls.add('peek');
+    if (!reading.isCompleted) reading.complete();
+    if (delayPeek != null) await delayPeek!.future;
     return message;
   }
 
@@ -151,9 +163,10 @@ final class _Mail implements ObjectSmtp, ObjectImap {
     expect(cancelled, same(stop));
     expect(bytes, message);
     expect(bytes, isNot(same(message)));
-    expect(maxBytes, expectedLength);
+    expect(maxBytes, pinned.length);
+    if (!decoding.isCompleted) decoding.complete();
     await delayDecode?.future;
-    return decoded;
+    return receivedBinding == pinned.binding ? decoded : null;
   }
 }
 
@@ -211,7 +224,9 @@ void main() {
     const size = 65537;
     final bytes = Uint8List(size);
     final hash = sha256.convert(bytes).toString();
-    mail.expectedLength = size;
+    mail = _Mail(
+      pinned: _object(length: size, digest: hash, membership: null),
+    );
     mail.decoded = bytes;
     final copy = await EmailObjectIo(size, hash, () => true).fetch(mail);
     bytes.last = 1;
@@ -348,10 +363,16 @@ void main() {
     expect(mail.calls, ['peek', 'decode', 'peek', 'decode', 'peek', 'decode']);
   });
 
+  test('identical bytes from another signed offer fail decoding', () async {
+    mail.receivedBinding = _object(recipient: 'other').binding;
+    expect(await io.fetch(mail), isNull);
+    expect(mail.calls, ['peek', 'decode']);
+  });
+
   test('late decode is discarded and restart reads a fresh copy', () async {
     final gate = mail.delayDecode = Completer<void>();
     final pending = io.fetch(mail);
-    await Future<void>.delayed(Duration.zero);
+    await mail.decoding.future;
     expect(mail.calls, ['peek', 'decode']);
     io.cancel();
     gate.complete();
