@@ -167,6 +167,9 @@ import 'storage_capacity.dart';
 import 'tor_carrier.dart';
 import 'transport.dart';
 import 'transfer/block_sources.dart';
+import 'transfer/file_providers/email_object_io.dart' show ObjectImap;
+import 'transfer/file_providers/provider.dart';
+import 'transfer/file_providers/provider_session.dart';
 import 'transfer/gateway_election.dart';
 import 'sync/hybrid_clock.dart';
 import 'transfer/own_device_serve_gate.dart';
@@ -188,6 +191,7 @@ part 'relay_spool_recovery.dart';
 part 'early_blob_offers.dart';
 part 'linked_history_editor.dart';
 part 'history_continuation.dart';
+part 'transfer/file_providers/direct_email_block.dart';
 part 'voice_settings_controller.dart';
 
 /// Receiving in the background on Android: in every build since v0.4.2
