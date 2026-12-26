@@ -168,15 +168,15 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
       fullscreenAppBar: fullscreen
           ? AppBar(
               backgroundColor: widget.toolbarColor,
-              foregroundColor: Colors.white,
+              foregroundColor: theme.colorScheme.onSurface,
               surfaceTintColor: Colors.transparent,
               leading: BackButton(
-                color: Colors.white,
+                color: theme.colorScheme.onSurface,
                 onPressed: () => Navigator.pop(context),
               ),
               title: Text(
                 l10n.autoMediaTitle,
-                style: const TextStyle(color: Colors.white),
+                style: TextStyle(color: theme.colorScheme.onSurface),
               ),
             )
           : null,

@@ -2,20 +2,69 @@ import 'dart:io';
 import 'dart:convert';
 
 import 'package:conest/src/conest_theme.dart';
+import 'package:conest/src/ui/seal_avatar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('a circular chat photo takes priority over the chosen seal', (
+    tester,
+  ) async {
+    final palette = ConestPalette();
+    const photo = ColoredBox(color: Colors.blue);
+    Widget avatar(Widget? image) => chatAvatar(
+      avatar: image,
+      seed: 'peer',
+      label: 'Contact',
+      palette: palette,
+      size: 52,
+      style: SealAvatarStyle.sigil,
+    );
+
+    await tester.pumpWidget(avatar(photo));
+    expect(find.byType(SealAvatar), findsNothing);
+    expect(
+      find.ancestor(of: find.byWidget(photo), matching: find.byType(ClipOval)),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(avatar(null));
+    final seal = tester.widget<SealAvatar>(find.byType(SealAvatar));
+    expect(seal.style, SealAvatarStyle.sigil);
+    expect(seal.animate, isFalse);
+  });
+
   test('default Courier text remains legible on both bubble colors', () {
     final controller = ConestThemeController.memory();
     addTearDown(controller.dispose);
     for (final brightness in Brightness.values) {
       final palette = controller.resolve(platformBrightness: brightness);
       expect(palette.brightness, brightness);
+      final original = ConestPalette.resolve(
+        mode: ConestThemeMode.system,
+        platformBrightness: brightness,
+      );
+      expect(palette.appBackground, original.appBackground);
+      expect(palette.panel, original.panel);
+      expect(palette.primary, original.primary);
+      expect(palette.unread, original.unread);
+      expect(palette.selection, original.selection);
+      expect(palette.outboundBubbleGradient, original.outboundBubbleGradient);
+      expect(palette.inboundBubble, original.inboundBubble);
       for (final (text, background) in [
         (palette.textPrimary, palette.panel),
         (palette.textMuted, palette.panel),
-        (palette.primary, palette.panel),
+        (
+          palette
+              .themeData(courier: true)
+              .textButtonTheme
+              .style!
+              .foregroundColor!
+              .resolve({})!,
+          palette.panel,
+        ),
+        (palette.textPrimary, palette.panelStrong),
+        (palette.textMuted, palette.panelStrong),
+        (palette.onSecondary, palette.unread),
         (palette.onPrimary, palette.primary),
         (palette.inboundMeta, palette.inboundBubble),
         (palette.outboundText, palette.outboundBubble),

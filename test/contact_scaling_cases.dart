@@ -439,7 +439,26 @@ void _registerContactScaling() {
       await tester.pump();
       expect(find.text('unknown'), findsNothing);
       expect(find.text('Hello from Courier'), findsWidgets);
-      expect(find.text('B'), config.$1 > 920 ? findsNWidgets(2) : findsOneWidget);
+      final seals = find.byWidgetPredicate(
+        (w) => w is SealAvatar && w.seed == alice.contacts.first.deviceId,
+      );
+      expect(seals, config.$1 > 920 ? findsNWidgets(2) : findsOneWidget);
+      for (final seal in tester.widgetList<SealAvatar>(seals)) {
+        expect(seal.style, SealAvatarStyle.seal);
+        expect(seal.animate, isFalse);
+        expect(seal.label, 'Bob');
+      }
+      expect(
+        find.ancestor(
+          of: find.byTooltip('Search messages').first,
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is Material &&
+                w.color == (config.$1 > 920 ? palette.panel : palette.panelStrong),
+          ),
+        ),
+        findsWidgets,
+      );
       final send = tester.widget<IconButton>(find.byWidgetPredicate((w) => w is IconButton && w.tooltip == 'Send'));
       expect(send.style!.foregroundColor!.resolve({}), palette.onPrimary);
       expect(send.onPressed, isNotNull);
@@ -583,6 +602,13 @@ void _registerContactScaling() {
       await tester.pump();
       await tester.tap(find.text(group ? 'Team test' : 'Bob').first);
       await tester.pumpAndSettle();
+      final title = group ? 'Team test' : 'Bob';
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is SealAvatar && w.label == title && !w.animate,
+        ),
+        findsNWidgets(2),
+      );
       Future<void> click(String text, LogicalKeyboardKey modifier) async {
         await tester.sendKeyDownEvent(modifier);
         final rect = tester.getRect(find.text(text).last);

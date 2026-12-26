@@ -69,6 +69,26 @@ class SealParams {
   final int counter;
 }
 
+/// Keep supplied photos circular. The fallback stays static in scrolling lists
+/// and in the conversation header.
+Widget chatAvatar({
+  required Widget? avatar,
+  required String seed,
+  required String label,
+  required ConestPalette palette,
+  required double size,
+  SealAvatarStyle style = SealAvatarStyle.seal,
+}) {
+  if (avatar != null) return ClipOval(child: avatar);
+  return SealAvatar(
+    seed: seed,
+    palette: palette,
+    size: size,
+    label: label,
+    style: style,
+  );
+}
+
 /// Animated cryptographic seal avatar. Concentric notched rings (counter-
 /// rotating glyph cluster within) are the canonical Conest identity mark;
 /// [style] selects alternatives. [animate] drives the rotation — keep it off

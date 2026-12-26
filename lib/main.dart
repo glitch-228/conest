@@ -4666,7 +4666,7 @@ class _CourierHomeState extends State<_CourierHome> {
             color: selected ? widget.palette.primary : Colors.transparent, width: 3))),
           alignment: Alignment.center,
           child: Text(label, style: TextStyle(fontWeight: FontWeight.w600,
-            color: selected ? widget.palette.primary : widget.palette.inkSoft)),
+            color: selected ? widget.palette.primaryInk : widget.palette.inkSoft)),
         ),
       ),
     );
@@ -4689,11 +4689,11 @@ class _CourierHomeState extends State<_CourierHome> {
                 color: selected ? widget.palette.primary : Colors.transparent, width: 3)),
             ),
             child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(icon, color: selected ? widget.palette.primary : null),
+              Icon(icon, color: selected ? widget.palette.primaryInk : null),
               const SizedBox(height: 4),
               Padding(padding: const EdgeInsets.symmetric(horizontal: 3), child: Text(
                 label, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: selected ? widget.palette.primary : null),
+                style: TextStyle(fontSize: 11, color: selected ? widget.palette.primaryInk : null),
               )),
             ]),
           ),
@@ -5454,15 +5454,15 @@ class _CourierHomeState extends State<_CourierHome> {
           Expanded(child: Column(
         children: [
           Container(
-            color: widget.wide ? null : _courierBarColor(widget.palette),
+            color: widget.wide ? null : widget.palette.panelStrong,
             child: IconTheme.merge(
-            data: IconThemeData(color: widget.wide ? null : Colors.white),
+            data: IconThemeData(color: widget.wide ? null : widget.palette.ink),
             child: Padding(
             padding: const EdgeInsets.fromLTRB(8, 8, 12, 4),
             child: Row(
               children: [
                 IconButton(
-                  color: widget.wide ? null : Colors.white,
+                  color: widget.wide ? null : widget.palette.ink,
                   tooltip: _showArchived
                       ? l10nOf(context).uiBackToChats8DE6F6
                       : l10nOf(context).uiNavigationMenu6609F1,
@@ -5485,7 +5485,7 @@ class _CourierHomeState extends State<_CourierHome> {
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleLarge?.copyWith(
                       fontWeight: FontWeight.w600,
-                      color: widget.wide ? null : Colors.white,
+                      color: widget.wide ? null : widget.palette.ink,
                     ),
                   ),
                 ),
@@ -5499,7 +5499,7 @@ class _CourierHomeState extends State<_CourierHome> {
                   ),
                 if (!widget.wide) IconButton(
                   key: const ValueKey('courier-open-search'),
-                  color: Colors.white,
+                  color: widget.palette.ink,
                   tooltip: l10nOf(context).actionSearch,
                   onPressed: _searchOpen ? _closeSearch : _openSearch,
                   icon: Icon(_searchOpen ? Icons.close : Icons.search),
@@ -5837,36 +5837,6 @@ Widget _savedMessagesRow(
   );
 }
 
-/// A short name remains easy to scan when a contact has no profile photo.
-/// Identity seals stay on the contact and verification screens.
-class _ChatInitials extends StatelessWidget {
-  const _ChatInitials({required this.seed, required this.name});
-  final String seed;
-  final String name;
-
-  static const _colors = [
-    Color(0xff3378ad), Color(0xffa74d59), Color(0xff6952a6),
-    Color(0xff227a73), Color(0xff9b6224), Color(0xff4660ac),
-  ];
-  static final _space = RegExp(r'\s+');
-
-  @override
-  Widget build(BuildContext context) {
-    final words = name.trim().split(_space);
-    final initials = words.first.isEmpty ? '?' : [
-      words.first.characters.first,
-      if (words.length > 1) words.last.characters.first,
-    ].join().toUpperCase();
-    return ExcludeSemantics(child: ColoredBox(
-      color: _colors[seed.hashCode % _colors.length],
-      child: Center(child: FittedBox(fit: BoxFit.scaleDown, child: Text(
-        initials,
-        style: const TextStyle(fontSize: 19, color: Colors.white, fontWeight: FontWeight.w500),
-      ))),
-    ));
-  }
-}
-
 class _CourierRow extends StatelessWidget {
   const _CourierRow({
     super.key,
@@ -5932,8 +5902,13 @@ class _CourierRow extends StatelessWidget {
                 child: Stack(
                   children: [
                     Positioned.fill(
-                      child: ClipOval(child: avatar ??
-                          _ChatInitials(seed: seed!, name: title)),
+                      child: chatAvatar(
+                        avatar: avatar,
+                        seed: seed!,
+                        palette: palette,
+                        size: 52,
+                        label: title,
+                      ),
                     ),
                     if (isGroup && memberCount > 0)
                       Positioned.directional(
@@ -5953,8 +5928,8 @@ class _CourierRow extends StatelessWidget {
                           ),
                           child: Text(
                             "${(memberCount)}",
-                            style: const TextStyle(
-                              color: Colors.white,
+                            style: TextStyle(
+                              color: palette.onSecondary,
                               fontSize: 9,
                               fontWeight: FontWeight.w700,
                             ),
@@ -5969,10 +5944,11 @@ class _CourierRow extends StatelessWidget {
                 width: 52,
                 height: 52,
                 decoration: BoxDecoration(
-                  color: pinned ? const Color(0xff327fb9) : const Color(0xff45847b),
+                  color: palette.panel2,
+                  border: Border.all(color: palette.border),
                   shape: BoxShape.circle,
                 ),
-                child: Icon(icon, color: Colors.white, size: 26),
+                child: Icon(icon, color: palette.primaryInk, size: 26),
               ),
             const SizedBox(width: 14),
             Expanded(
@@ -8675,9 +8651,6 @@ InputDecoration _chatComposerDecoration({
   );
 }
 
-Color _courierBarColor(ConestPalette palette) =>
-    palette.isDark ? const Color(0xff213849) : const Color(0xff3273a7);
-
 class _TelegramChatHeader extends StatelessWidget {
   const _TelegramChatHeader({
     required this.palette,
@@ -8710,7 +8683,7 @@ class _TelegramChatHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Material(
-    color: onBack == null ? palette.panel : _courierBarColor(palette),
+    color: onBack == null ? palette.panel : palette.panelStrong,
     child: ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 60),
       child: Padding(
@@ -8721,7 +8694,7 @@ class _TelegramChatHeader extends StatelessWidget {
             IconButton(
               tooltip: l10nOf(context).actionBack,
               onPressed: onBack,
-              color: Colors.white,
+              color: palette.ink,
               icon: const Icon(Icons.arrow_back),
             ),
           SizedBox(width: onBack == null ? 16 : 4),
@@ -8733,8 +8706,12 @@ class _TelegramChatHeader extends StatelessWidget {
                   SizedBox(
                     width: 40,
                     height: 40,
-                    child: ClipOval(
-                      child: avatar ?? _ChatInitials(seed: seed, name: title),
+                    child: chatAvatar(
+                      avatar: avatar,
+                      seed: seed,
+                      palette: palette,
+                      size: 40,
+                      label: title,
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -8750,7 +8727,7 @@ class _TelegramChatHeader extends StatelessWidget {
                           style: Theme.of(context).textTheme.titleMedium
                               ?.copyWith(
                                 fontWeight: FontWeight.w600,
-                                color: onBack == null ? palette.ink : Colors.white,
+                                color: palette.ink,
                               ),
                         ),
                         if (subtitle.isNotEmpty)
@@ -8759,7 +8736,7 @@ class _TelegramChatHeader extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: onBack == null ? palette.inkSoft : Colors.white),
+                                ?.copyWith(color: palette.inkSoft),
                           ),
                       ],
                     ),
@@ -8771,19 +8748,19 @@ class _TelegramChatHeader extends StatelessWidget {
           IconButton(
             tooltip: l10nOf(context).uiSearchMessagesABEA65,
             onPressed: onSearch,
-            color: onBack == null ? null : Colors.white,
+            color: palette.ink,
             icon: const Icon(Icons.search),
           ),
           if (onCall != null)
             IconButton(
               tooltip: l10nOf(context).uiStartVoiceCallExperimental6DE320,
               onPressed: onCall,
-              color: onBack == null ? null : Colors.white,
+              color: palette.ink,
               icon: const Icon(Icons.call_outlined),
             ),
           PopupMenuButton<String>(
             tooltip: l10nOf(context).uiChatOptionsA40D0F,
-            iconColor: onBack == null ? null : Colors.white,
+            iconColor: palette.ink,
             icon: const Icon(Icons.more_vert),
             onSelected: (action) {
               switch (action) {
@@ -10286,7 +10263,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   ]
                 : null,
             border: selected
-                ? Border.all(color: palette.primary, width: 2)
+                ? Border.all(
+                    color: outbound ? palette.outboundText : palette.primaryInk,
+                    width: 2,
+                  )
                 : (outbound
                       ? null
                       : Border.all(
@@ -10449,7 +10429,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         openUrl: controller.openExternalUrl,
                         linkColor: outbound
                             ? palette.outboundText
-                            : palette.primary,
+                            : palette.primaryInk,
                         style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                           color: outbound
                               ? palette.outboundText
@@ -10473,7 +10453,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         openUrl: controller.openExternalUrl,
                         accent: outbound
                             ? palette.outboundText
-                            : palette.primary,
+                            : palette.primaryInk,
                         textColor: outbound
                             ? palette.outboundText
                             : palette.inboundText,
@@ -12444,7 +12424,10 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                   ]
                 : null,
             border: selected
-                ? Border.all(color: palette.primary, width: 2)
+                ? Border.all(
+                    color: outbound ? palette.outboundText : palette.primaryInk,
+                    width: 2,
+                  )
                 : (outbound
                       ? null
                       : Border.all(
@@ -12493,7 +12476,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         openUrl: controller.openExternalUrl,
                         linkColor: outbound
                             ? palette.outboundText
-                            : palette.primary,
+                            : palette.primaryInk,
                         style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                           color: outbound
                               ? palette.outboundText
@@ -12514,7 +12497,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         openUrl: controller.openExternalUrl,
                         accent: outbound
                             ? palette.outboundText
-                            : palette.primary,
+                            : palette.primaryInk,
                         textColor: outbound
                             ? palette.outboundText
                             : palette.inboundText,
@@ -12930,10 +12913,12 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                     : reachabilityLabel(context, reachabilityState),
                 seed: contact.deviceId,
                 onSchedule: contact.canSendOutbound ? _scheduleText : null,
-                avatar: saved ? const ColoredBox(
-                  color: Color(0xff327fb9),
-                  child: Icon(Icons.bookmark_outline, color: Colors.white),
-                ) : null,
+                avatar: saved
+                    ? ColoredBox(
+                        color: palette.panel2,
+                        child: Icon(Icons.bookmark_outline, color: palette.primaryInk),
+                      )
+                    : null,
                 onBack: widget.onBack,
                 onDetails: saved ? () {} : widget.onShowProfile,
                 onRouting: !saved && widget.canaryFeatures && controller.userMode.showsNetworkDetail
@@ -15995,13 +15980,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
       selected: selected,
       contentPadding: _classic && !wide ? EdgeInsets.zero : null,
       selectedTileColor: _classic ? widget.palette.selection : null,
+      selectedColor: _classic ? widget.palette.primaryInk : null,
       leading: Icon(
         _classic && category == 'Danger'
             ? Icons.restart_alt
             : _settingsCategoryIcon(category),
         color: !_classic ? null : category == 'Danger'
             ? widget.palette.danger
-            : widget.palette.primary,
+            : widget.palette.primaryInk,
       ),
       title: Text(_settingsCategoryLabel(context, category)),
       subtitle: _classic && !wide
@@ -16326,7 +16312,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
       trailing: const Icon(Icons.chevron_right),
       onTap: _busy ? null : () => AutomaticDownloadSettings.show(
         context, widget.controller,
-        toolbarColor: classic ? _courierBarColor(widget.palette) : null,
+        toolbarColor: classic ? widget.palette.panelStrong : null,
       ),
     );
 
@@ -16386,7 +16372,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   title,
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,
-                    color: widget.palette.primary,
+                    color: widget.palette.primaryInk,
                   ),
                 ),
               ),
@@ -16399,17 +16385,17 @@ class _SettingsDialogState extends State<SettingsDialog> {
       backgroundColor: classic ? widget.palette.panel : null,
       fullscreenAppBar: fullscreen
           ? AppBar(
-              backgroundColor: _courierBarColor(widget.palette),
-              foregroundColor: Colors.white,
+              backgroundColor: widget.palette.panelStrong,
+              foregroundColor: widget.palette.ink,
               surfaceTintColor: Colors.transparent,
               title: Text(
                 inCategory
                     ? _settingsCategoryLabel(context, _settingsCategory)
                     : l10nOf(context).tabSettings,
-                style: const TextStyle(color: Colors.white),
+                style: TextStyle(color: widget.palette.ink),
               ),
               leading: BackButton(
-                color: Colors.white,
+                color: widget.palette.ink,
                 key: inCategory ? const ValueKey('settings-back') : null,
                 onPressed: inCategory
                     ? () => setState(() => _settingsPageOpen = false)
@@ -24246,7 +24232,7 @@ class _UnreadBadge extends StatelessWidget {
       child: Text(
         label,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: Colors.white,
+          color: palette.onSecondary,
           fontWeight: FontWeight.w800,
         ),
       ),
