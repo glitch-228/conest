@@ -156,6 +156,69 @@ class _MalformedUnreadEngine extends FakeTdEngine {
   }
 }
 
+class _UnreadContinuationEngine extends _SwitchingActorEngine {
+  _UnreadContinuationEngine({this.mode, this.holdOlder = false});
+
+  final String? mode;
+  final bool holdOlder;
+  final olderEntered = Completer<void>();
+  final releaseOlder = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    final from = request['from_message_id'];
+    if (request['@type'] != 'getChatHistory' || from == 0) return result;
+    if (!olderEntered.isCompleted) olderEntered.complete();
+    if (holdOlder) await releaseOlder.future;
+    if (mode == 'offline') throw const TdError(503, 'offline');
+    if (mode == 'timeout') throw const TdError(0, 'getChatHistory timed out');
+
+    final rows = result['messages'] as List;
+    final cursor = (history[request['chat_id']]!).singleWhere(
+      (row) => row['id'] == from,
+    );
+    return {
+      ...result,
+      'messages': switch (mode) {
+        'inclusive' => [cursor, ...rows.take((request['limit'] as int) - 1)],
+        'overlap' => [
+          FakeTdEngine.message(id: (from as int) + 1, chatId: 10),
+          ...rows,
+        ],
+        'stalled' => [cursor],
+        'foreign' => [
+          FakeTdEngine.message(id: (from as int) - 1, chatId: 11),
+          ...rows.skip(1),
+        ],
+        _ => rows,
+      },
+    };
+  }
+}
+
+void _seedUnreadHistory(FakeTdEngine engine, int count) {
+  final chat = engine.addChat(
+    10,
+    'Group',
+    type: 'group',
+    unread: count - 2,
+    messages: [
+      for (var id = 100; id < 100 + count; id++)
+        FakeTdEngine.message(
+          id: id,
+          chatId: 10,
+          text: 'message $id',
+          outgoing: id == 101,
+        ),
+    ],
+  );
+  chat['last_read_inbox_message_id'] = 100;
+}
+
 /// A signed-in client with two chats loaded.
 Future<(TelegramClient, FakeTdEngine)> signedIn({
   TelegramMods? mods,
@@ -847,7 +910,7 @@ void main() {
     });
 
     test(
-      'first unread requires the marker inside the returned history page',
+      'first unread requires the exact marker inside returned history',
       () async {
         final (client, engine) = await signedIn();
         engine.emit({
@@ -885,37 +948,112 @@ void main() {
       },
     );
 
-    for (final count in [50, 51]) {
-      test('first unread uses a single bounded page of $count rows', () async {
-        final engine = FakeTdEngine(loggedIn: true);
-        final chat = engine.addChat(
-          10,
-          'Alice',
-          unread: count - 2,
-          messages: [
-            for (var id = 100; id < 100 + count; id++)
-              FakeTdEngine.message(
-                id: id,
-                chatId: 10,
-                text: 'message $id',
-                outgoing: id == 101,
-              ),
-          ],
-        );
-        chat['last_read_inbox_message_id'] = 100;
+    for (final count in [50, 51, 100, 101]) {
+      test(
+        'restored first unread respects the lookback limit of $count rows',
+        () async {
+          final engine = _UnreadContinuationEngine(mode: 'inclusive');
+          _seedUnreadHistory(engine, count);
+          final client = await startClient(engine);
+          await until(
+            () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+          );
+          expect(await client.openChat(10, captureUnread: true), count <= 100);
+          expect(client.firstUnreadAnchor(10), count <= 100 ? 102 : null);
+          expect(client.messagesOf(10), hasLength(count <= 100 ? count : 50));
+          final requests = engine.requests.where(
+            (r) => r['@type'] == 'getChatHistory',
+          );
+          expect(requests.map((r) => r['from_message_id']), [
+            0,
+            if (count > 50) count + 50,
+          ]);
+          expect(requests.map((r) => r['limit']), [50, if (count > 50) 51]);
+        },
+      );
+    }
+
+    test('first unread works with a non-overlapping older page', () async {
+      final engine = _UnreadContinuationEngine();
+      _seedUnreadHistory(engine, 100);
+      final client = await startClient(engine);
+      await until(() => client.chats.containsKey(10));
+
+      expect(await client.openChat(10, captureUnread: true), isTrue);
+      expect(client.firstUnreadAnchor(10), 102);
+      expect(
+        client.messagesOf(10).map((row) => row.id),
+        List.generate(100, (i) => 100 + i),
+      );
+    });
+
+    for (final mode in [
+      'overlap',
+      'stalled',
+      'foreign',
+      'offline',
+      'timeout',
+    ]) {
+      test('unread continuation preserves the latest page on $mode', () async {
+        final engine = _UnreadContinuationEngine(mode: mode);
+        _seedUnreadHistory(engine, 51);
         final client = await startClient(engine);
-        await until(
-          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        await until(() => client.chats.containsKey(10));
+
+        expect(await client.openChat(10, captureUnread: true), isFalse);
+        expect(engine.olderEntered.isCompleted, isTrue);
+        expect(client.firstUnreadAnchor(10), isNull);
+        expect(
+          client.messagesOf(10).map((row) => row.id),
+          List.generate(50, (i) => 101 + i),
         );
-        expect(await client.openChat(10, captureUnread: true), isTrue);
-        expect(client.firstUnreadAnchor(10), count == 50 ? 102 : null);
-        expect(client.messagesOf(10), hasLength(50));
-        final requests = engine.requests.where(
-          (r) => r['@type'] == 'getChatHistory',
-        );
-        expect(requests.single['from_message_id'], 0);
-        expect(requests.single['limit'], 50);
+        expect(client.readTarget(10)?.id, 150);
       });
+    }
+
+    for (final accountChanges in [false, true]) {
+      test(
+        'a held unread continuation retires when ${accountChanges ? 'the account switches' : 'the marker moves'}',
+        () async {
+          final engine = _UnreadContinuationEngine(holdOlder: true);
+          _seedUnreadHistory(engine, 51);
+          final client = await startClient(engine);
+          await until(() => client.chats.containsKey(10));
+          final opening = client.openChat(10, captureUnread: true);
+          await until(() => engine.olderEntered.isCompleted);
+          expect(client.messagesOf(10).first.id, 101);
+
+          if (accountChanges) {
+            engine.nextActor = 42;
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateReady'},
+            });
+            await engine.waiting.future;
+            engine.resume.complete();
+            await until(() => client.selfUserId == 42);
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': {...engine.chats[10]!, 'title': 'New account'},
+            });
+            await until(() => client.chats[10]?.title == 'New account');
+          } else {
+            engine.emit({
+              '@type': 'updateChatReadInbox',
+              'chat_id': 10,
+              'last_read_inbox_message_id': 102,
+              'unread_count': 46,
+            });
+            await until(() => client.chats[10]?.currentInboxMarker == 102);
+          }
+
+          engine.releaseOlder.complete();
+          expect(await opening, isFalse);
+          expect(client.firstUnreadAnchor(10), isNull);
+          expect(client.visibleMessage(10, 100), isNull);
+          expect(client.messagesOf(10), hasLength(accountChanges ? 0 : 50));
+        },
+      );
     }
 
     test('a held unread page cannot cross chat replacement', () async {

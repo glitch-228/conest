@@ -145,7 +145,7 @@ class TelegramClient extends ChangeNotifier {
   final _unreadAnchors =
       <int, ({TgChat chat, int actor, int marker, int id})>{};
 
-  /// Only a single ordered latest-history page containing the exact inbox
+  /// Only ordered history fetched from the latest row through the exact inbox
   /// marker can prove an anchor. Sparse cached IDs cannot.
   int? firstUnreadAnchor(int chatId) {
     final anchor = _unreadAnchors[chatId];
@@ -966,14 +966,26 @@ class TelegramClient extends ChangeNotifier {
     TgChat chat,
     int actor,
     int marker,
-    bool Function()? stillCurrent,
+    bool Function() stillCurrent,
   ) async {
     const limit = 50;
     final id = chat.id;
+    final generation = _startupGeneration;
     final turn = Object();
     _historyTurns[id] = turn;
     _unreadAnchors.remove(id);
+
+    bool current() =>
+        stillCurrent() &&
+        _startupCurrent(generation) &&
+        identical(_historyTurns[id], turn) &&
+        selfUserId == actor &&
+        identical(chats[id], chat) &&
+        chat.currentInboxMarker == marker &&
+        chat.unread > 0;
+
     try {
+      if (!current()) return false;
       final answer = await engine.send({
         '@type': 'getChatHistory',
         'chat_id': id,
@@ -982,6 +994,7 @@ class TelegramClient extends ChangeNotifier {
         'limit': limit,
         'only_local': false,
       });
+      if (!current()) return false;
       final page = answer['messages'];
       if (answer['@type'] != 'messages' ||
           page is! List ||
@@ -1000,19 +1013,30 @@ class TelegramClient extends ChangeNotifier {
         if (rows.isNotEmpty && message.id >= rows.last.id) orderedPage = false;
         rows.add(message);
       }
-      if (rows.isEmpty ||
-          !(stillCurrent?.call() ?? true) ||
-          _closed ||
-          !identical(_historyTurns[id], turn) ||
-          auth != TgAuth.ready ||
-          selfUserId != actor ||
-          !identical(chats[id], chat) ||
-          chat.currentInboxMarker != marker ||
-          chat.unread <= 0) {
-        return false;
+      if (rows.isEmpty) return false;
+
+      List<TgMessage>? olderRows;
+      if (orderedPage && rows.last.id > marker) {
+        // Show the latest history while TDLib looks for the unread boundary.
+        // A failed or outdated continuation never takes this page away.
+        _mergeHistoryPage(chat, rows, valid: true, latest: true);
+        notifyListeners();
+        if (!current() || _needsLatest(id)) return false;
+        olderRows = await _olderUnreadRows(id, rows.last.id, limit, current);
+        if (!current() ||
+            olderRows == null ||
+            !olderRows.any((message) => message.id == marker)) {
+          return false;
+        }
+        rows.addAll(olderRows);
       }
 
-      _mergeHistoryPage(chat, rows, valid: orderedPage, latest: true);
+      _mergeHistoryPage(
+        chat,
+        olderRows ?? rows,
+        valid: orderedPage,
+        latest: olderRows == null,
+      );
       final markerIndex = orderedPage && !_needsLatest(id)
           ? rows.indexWhere((message) => message.id == marker)
           : -1;
@@ -1031,14 +1055,52 @@ class TelegramClient extends ChangeNotifier {
         break;
       }
       notifyListeners();
-      return orderedPage &&
-          !_needsLatest(id) &&
-          identical(_historyTurns[id], turn);
+      return current() && firstUnreadAnchor(id) != null;
     } finally {
       if (identical(_historyTurns[id], turn)) {
         _historyTurns.remove(id);
       }
     }
+  }
+
+  Future<List<TgMessage>?> _olderUnreadRows(
+    int chatId,
+    int cursor,
+    int limit,
+    bool Function() current,
+  ) async {
+    final Map<String, dynamic> answer;
+    try {
+      answer = await engine.send({
+        '@type': 'getChatHistory',
+        'chat_id': chatId,
+        'from_message_id': cursor,
+        'offset': 0,
+        // Leave room for TDLib to repeat the cursor at the start of the page.
+        'limit': limit + 1,
+        'only_local': false,
+      });
+    } catch (_) {
+      return null;
+    }
+    if (!current()) return null;
+    final page = answer['messages'];
+    if (answer['@type'] != 'messages' ||
+        page is! List ||
+        page.length > limit + 1) {
+      return null;
+    }
+    final rows = <TgMessage>[];
+    var previous = cursor;
+    for (var index = 0; index < page.length; index++) {
+      final row = _historyRow(page[index], chatId);
+      if (row == null) return null;
+      if (index == 0 && row.id == cursor) continue;
+      if (row.id >= previous) return null;
+      if (rows.length < limit) rows.add(row);
+      previous = row.id;
+    }
+    return rows;
   }
 
   Future<void> closeChat(int chatId) async {

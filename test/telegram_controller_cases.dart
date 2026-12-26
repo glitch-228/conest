@@ -15,6 +15,7 @@ class _HeldChatEngine extends FakeTdEngine {
   _HeldChatEngine() : super(loggedIn: true);
 
   String? hold;
+  int? holdHistoryAfter;
   bool malformedHistory = false;
   String? refuseOpen;
   String? refuseList;
@@ -41,7 +42,10 @@ class _HeldChatEngine extends FakeTdEngine {
       throw StateError('attachment refused');
     }
     final answer = await super.send(request, timeout: timeout);
-    if (request['@type'] == hold && !entered.isCompleted) {
+    if (request['@type'] == hold &&
+        (holdHistoryAfter == null ||
+            request['from_message_id'] == holdHistoryAfter) &&
+        !entered.isCompleted) {
       entered.complete();
       await released.future;
     }
@@ -814,6 +818,7 @@ void _telegramControllerTests() {
     Future<(MessengerController, _HeldChatEngine)> openFixture(
       WidgetTester tester, {
       String? hold,
+      int? holdHistoryAfter,
       bool writable = false,
       bool groupChat = false,
       bool canary = false,
@@ -822,7 +827,9 @@ void _telegramControllerTests() {
       List<Map<String, dynamic>>? rows,
       _HeldChatEngine? replacement,
     }) async {
-      final engine = _HeldChatEngine()..hold = hold;
+      final engine = _HeldChatEngine()
+        ..hold = hold
+        ..holdHistoryAfter = holdHistoryAfter;
       var created = false;
       engine.addChat(
         11,
@@ -1792,6 +1799,165 @@ void _telegramControllerTests() {
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
+
+    testWidgets(
+      'Telegram shows latest while looking for an unread row in older history',
+      (tester) async {
+        final (_, engine) = await openFixture(
+          tester,
+          hold: 'getChatHistory',
+          holdHistoryAfter: 101,
+          canary: true,
+          groupChat: true,
+          inboxMarker: 100,
+          rows: [
+            for (var id = 100; id <= 150; id++)
+              FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+          ],
+        );
+        expect(engine.entered.isCompleted, isTrue);
+        final newest = find.byKey(const ValueKey('telegram-message-150'));
+        final unread = find.byKey(const ValueKey('telegram-message-101'));
+        expect(newest, findsOneWidget);
+        expect(unread, findsNothing);
+        expect(engine.count('viewMessages'), 0);
+
+        engine.released.complete();
+        await tester.pumpAndSettle();
+        expect(newest, findsNothing);
+        expect(unread, findsOneWidget);
+        final viewport = tester.getRect(find.byType(CustomScrollView).last);
+        expect(
+          tester.getRect(unread).bottom,
+          lessThanOrEqualTo(viewport.bottom),
+        );
+        expect(engine.count('viewMessages'), 0);
+        expect(engine.count('getChatHistory'), 2);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    for (final withinLookback in [true, false]) {
+      testWidgets(
+        'Telegram waits for latest navigation after ${withinLookback ? 'a scroll during lookback' : 'an unproved unread anchor'}',
+        (tester) async {
+          final latest = withinLookback ? 150 : 200;
+          final (_, engine) = await openFixture(
+            tester,
+            hold: 'getChatHistory',
+            holdHistoryAfter: latest - 49,
+            canary: true,
+            groupChat: true,
+            inboxMarker: 100,
+            rows: [
+              for (var id = 100; id <= latest; id++)
+                FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+            ],
+          );
+          expect(engine.entered.isCompleted, isTrue);
+          final newest = find.byKey(ValueKey('telegram-message-$latest'));
+          expect(newest, findsOneWidget);
+          final history = find.byType(ListView).last;
+          final position = tester
+              .widget<ListView>(history)
+              .controller!
+              .position;
+          if (withinLookback) {
+            await tester.drag(history, const Offset(0, 460));
+            await tester.pumpAndSettle();
+            expect(position.pixels, greaterThan(0));
+          }
+          final before = position.pixels;
+
+          engine.released.complete();
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('telegram-unread-center')),
+            findsNothing,
+          );
+          expect(position.pixels, before);
+          expect(engine.count('viewMessages'), 0);
+
+          if (!withinLookback) {
+            await tester.drag(history, const Offset(0, 460));
+            await tester.pumpAndSettle();
+          }
+          await tester.drag(history, const Offset(0, -900));
+          await tester.pumpAndSettle();
+          expect(newest, findsOneWidget);
+          expect(engine.count('viewMessages'), 1);
+          expect(
+            engine.requests.lastWhere(
+              (r) => r['@type'] == 'viewMessages',
+            )['message_ids'],
+            [latest],
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    for (final covered in [true, false]) {
+      testWidgets(
+        'Telegram preserves unread when lookback finishes ${covered ? 'under a dialog' : 'while inactive'}',
+        (tester) async {
+          final (_, engine) = await openFixture(
+            tester,
+            hold: 'getChatHistory',
+            holdHistoryAfter: 101,
+            canary: true,
+            inboxMarker: 100,
+            rows: [
+              for (var id = 100; id <= 150; id++)
+                FakeTdEngine.message(id: id, chatId: 10, text: 'message $id'),
+            ],
+          );
+          expect(engine.entered.isCompleted, isTrue);
+          final newest = find.byKey(const ValueKey('telegram-message-150'));
+          expect(newest, findsOneWidget);
+          final context = tester.element(newest);
+          final navigator = Navigator.of(context, rootNavigator: true);
+          if (covered) {
+            unawaited(
+              showDialog<void>(
+                context: context,
+                builder: (_) => const AlertDialog(title: Text('Dialog')),
+              ),
+            );
+            await tester.pumpAndSettle();
+          } else {
+            addTearDown(
+              () => tester.binding.handleAppLifecycleStateChanged(
+                AppLifecycleState.resumed,
+              ),
+            );
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+          }
+
+          engine.released.complete();
+          await tester.pumpAndSettle();
+          expect(engine.count('viewMessages'), 0);
+
+          if (covered) {
+            navigator.pop();
+          } else {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            );
+          }
+          await tester.pumpAndSettle();
+          expect(newest, findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('telegram-unread-center')),
+            findsNothing,
+          );
+          expect(engine.count('viewMessages'), 0);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
 
     for (final nested in [true, false]) {
       testWidgets(
