@@ -287,6 +287,11 @@ final class TransportAttempt extends LimiterWaitProbe {
   @override
   bool get abandoned => _registration._retired || super.abandoned;
 
+  @override
+  Object? get queueCancellation => _watched && abandoned
+      ? TransportRegistrationRetired(_registration.instance.$1)
+      : null;
+
   /// Call before the first wait and check [abandoned] before each handoff.
   /// This takes over timeout cancellation for this attempt only. Cancelling
   /// by envelope ID could also stop a retry already using the same account.
