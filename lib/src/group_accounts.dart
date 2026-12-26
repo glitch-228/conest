@@ -158,6 +158,19 @@ class PinnedListStore {
 
   AccountDeviceList? get(String digest) => _lists[digest];
 
+  /// The list the signed account entry names. Never infer an approval
+  /// from the first or most recent list that happened to arrive.
+  AccountDeviceList? pinnedListFor(GroupAccountMember entry) {
+    final list = _lists[entry.listDigest];
+    if (list == null ||
+        list.accountId != entry.accountId ||
+        list.version != entry.listVersion ||
+        !isPinned(entry.listDigest)) {
+      return null;
+    }
+    return list;
+  }
+
   /// Stores [list] and returns its digest. Never refuses.
   String put(AccountDeviceList list) {
     final digest = deviceListDigest(list);
@@ -581,6 +594,17 @@ class _AccountState {
   final cutoffs = <String, AccountCutoff>{};
 }
 
+/// Same identity fields as membership validation. Names and link times
+/// may change without replacing the device that was approved.
+bool matchesGroupDevicePin(DeviceCert current, DeviceCert? pinned) =>
+    pinned != null &&
+    current.deviceId == pinned.deviceId &&
+    current.accountId == pinned.accountId &&
+    current.signingKeyBase64 == pinned.signingKeyBase64 &&
+    current.encryptionKeyBase64 == pinned.encryptionKeyBase64 &&
+    (current.irohEndpointId ?? signingKeyHex(current.signingKeyBase64)) ==
+        (pinned.irohEndpointId ?? signingKeyHex(pinned.signingKeyBase64));
+
 /// The group profile of a device as its certificate vouches for it; routes
 /// and capabilities come from [announced] when its keys are the certificate's.
 /// Null when the certificate's Iroh endpoint is not the hex of its signing key
@@ -656,6 +680,7 @@ class GroupResolution {
 GroupResolution resolveGroup(
   GroupRecord signed,
   DeviceListView view, {
+  PinnedListStore? pinnedLists,
   bool Function(String deviceId, DeviceCert cert)? conflictsWithKnownIdentity,
   bool Function(GroupAccountMember entry)? accountKeyConflicts,
   Map<String, GroupMemberProfile> announces = const {},
@@ -728,11 +753,24 @@ GroupResolution resolveGroup(
         suppressed.add(profile.deviceId);
       }
     }
+    Map<String, DeviceCert>? pins;
     for (final cert in effective) {
       final owner = claimed[cert.deviceId];
       if (owner != null && owner != entry.accountId) continue;
       claimed[cert.deviceId] = entry.accountId;
       if (projected.contains(cert.deviceId)) continue;
+      if (signed.confirmNewDevices) {
+        pins ??= {
+          for (final pin
+              in pinnedLists?.pinnedListFor(entry)?.devices ??
+                  const <DeviceCert>[])
+            pin.deviceId: pin,
+        };
+        if (!matchesGroupDevicePin(cert, pins[cert.deviceId])) {
+          unverified.add(cert.deviceId);
+          continue;
+        }
+      }
       if (conflictsWithKnownIdentity?.call(cert.deviceId, cert) ?? false) {
         unverified.add(cert.deviceId);
         continue;

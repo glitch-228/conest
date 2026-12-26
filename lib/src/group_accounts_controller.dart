@@ -199,6 +199,7 @@ extension GroupAccountsController on MessengerController {
     final resolution = resolveGroup(
       signed,
       view,
+      pinnedLists: _pinnedLists,
       conflictsWithKnownIdentity: _deviceIdentityConflicts,
       accountKeyConflicts: _groupAccountKeyConflicts,
       announces: _siblingAnnounces[signed.groupId] ?? const {},
