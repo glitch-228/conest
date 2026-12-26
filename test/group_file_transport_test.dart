@@ -8,6 +8,115 @@ import 'package:conest/src/group_file_transport.dart';
 
 void main() {
   test(
+    'provider queue is bounded and rechecks access before reading',
+    () async {
+      final release = Completer<void>();
+      final reads = <String>[];
+      var revoked = false;
+      final server = GroupFileTransport(
+        groupId: 'group',
+        eventId: 'event',
+        authorized: (peer) => !revoked || peer != 'removed',
+        availablePieces: (peer) async {
+          reads.add(peer);
+          await release.future;
+          return {0};
+        },
+        sendEncrypted: (_, _, _) async {},
+        cancelAndDrain: (_, _) async {},
+      );
+      Future<bool> ask(String peer, int index) {
+        final metadata = utf8.encode(
+          jsonEncode({
+            'version': 1,
+            'groupId': 'group',
+            'eventId': 'event',
+            'requestId': index.toString().padLeft(32, '0'),
+            'type': 'availability_request',
+          }),
+        );
+        final frame = Uint8List(4 + metadata.length)..setAll(4, metadata);
+        ByteData.sublistView(frame).setUint32(0, metadata.length);
+        return server.receive(peer, frame);
+      }
+
+      final requests = [
+        for (var i = 0; i < 4; i++) ask('first', i),
+        ask('removed', 4),
+        for (var i = 5; i < 8; i++) ask('second', i),
+      ];
+      expect(await ask('overflow', 8), isFalse);
+      expect(reads, List.filled(4, 'first'));
+      revoked = true;
+      release.complete();
+      await Future.wait(requests);
+      expect(reads.where((peer) => peer == 'second'), hasLength(3));
+      expect(reads, isNot(contains('removed')));
+      await server.close();
+    },
+  );
+
+  test('two full receiver windows share four provider slots', () async {
+    final clients = <String, GroupFileTransport>{};
+    final release = Completer<void>();
+    final full = Completer<void>();
+    var reading = 0;
+    var peak = 0;
+    final server = GroupFileTransport(
+      groupId: 'group',
+      eventId: 'event',
+      authorized: clients.containsKey,
+      readPiece: (peer, piece) async {
+        reading++;
+        if (reading > peak) peak = reading;
+        if (reading == 4 && !full.isCompleted) full.complete();
+        await release.future;
+        reading--;
+        return Uint8List.fromList([piece]);
+      },
+      sendEncrypted: (peer, id, frame) async {
+        await clients[peer]!.receive('server', frame);
+      },
+      cancelAndDrain: (_, _) async {},
+    );
+    Future<List<Uint8List>> requestWindow(String peer) {
+      final client = clients[peer] = GroupFileTransport(
+        groupId: 'group',
+        eventId: 'event',
+        authorized: (peer) => peer == 'server',
+        timeout: const Duration(seconds: 2),
+        sendEncrypted: (_, _, frame) async {
+          if (!await server.receive(peer, frame)) {
+            throw StateError('Provider dropped a request.');
+          }
+        },
+        cancelAndDrain: (_, _) async {},
+      );
+      return Future.wait([
+        for (var i = 0; i < 4; i++) client.requestPiece('server', i, 1),
+      ]);
+    }
+
+    final first = requestWindow('first');
+    await full.future;
+    final windows = Future.wait([first, requestWindow('second')]);
+    // Let both clients dispatch before any read can finish.
+    await Future<void>.delayed(Duration.zero);
+    release.complete();
+    try {
+      for (final pieces in await windows) {
+        expect(pieces.map((piece) => piece.single), [0, 1, 2, 3]);
+      }
+      expect(peak, 4);
+    } finally {
+      await server.close();
+      for (final client in clients.values) {
+        await client.close();
+      }
+    }
+  });
+
+  test(
     'availability window includes requests still draining after timeout',
     () async {
       final drain = Completer<void>();

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -42,6 +43,10 @@ class GroupFileTransport {
   late final GroupFileWire _wire;
   final _queries = <String, _AvailabilityRequest>{};
   final _serving = <String>{};
+  // Two recipients can each request a four-piece window at once. Queue
+  // one window of control requests without reading more pieces into RAM.
+  static const _window = 4;
+  final _waiting = Queue<Completer<void>>();
   final _tasks = <Future<void>>{};
   final _sends = <String, String>{};
   final _random = Random.secure();
@@ -179,7 +184,7 @@ class GroupFileTransport {
           return true;
         case 'availability_request':
         case 'piece_request':
-          if (bytes.isNotEmpty || _serving.length >= 4) return false;
+          if (bytes.isNotEmpty || _serving.length >= 2 * _window) return false;
           final piece = header['piece'];
           if (header['type'] == 'piece_request' &&
               (piece is! int || piece < 0 || piece >= 512)) {
@@ -187,7 +192,7 @@ class GroupFileTransport {
           }
           final key = '$peer:$id';
           if (!_serving.add(key)) return false;
-          final task = _serve(
+          final task = _serveWhenReady(
             peer,
             id,
             header['type'] as String,
@@ -199,6 +204,7 @@ class GroupFileTransport {
           } finally {
             _tasks.remove(task);
             _serving.remove(key);
+            if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
           }
           return true;
         default:
@@ -209,7 +215,18 @@ class GroupFileTransport {
     }
   }
 
-  Future<void> _serve(String peer, String id, String type, int? piece) async {
+  Future<void> _serveWhenReady(
+    String peer,
+    String id,
+    String type,
+    int? piece,
+  ) async {
+    if (_serving.length > _window) {
+      final ready = Completer<void>();
+      _waiting.add(ready);
+      await ready.future;
+      if (_closed || !await authorized(peer) || _closed) return;
+    }
     if (type == 'availability_request') {
       final pieces = await availablePieces?.call(peer) ?? <int>{};
       if (pieces.length > 512 || pieces.any((p) => p < 0 || p >= 512)) {
