@@ -18,6 +18,143 @@ class _GroupPublicationVault extends _MemoryVaultStore {
 }
 
 void registerMessengerControllerShard04() {
+  for (final outcome in ['catch-up', 'busy', 'reconnect']) {
+    test('late group file notice during an active scan: $outcome', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      var clock = DateTime.now();
+      Future<MessengerController> member(String name) async {
+        final result = await _createController(
+          relayClient: relay,
+          displayName: name,
+          internetRelayHost: null,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => clock,
+        );
+        addTearDown(result.dispose);
+        await result.updateGlobalConnectivity(_irohOnlyConnectivity);
+        result.groupHistoryTimerForTesting = (_, run) =>
+            Timer(const Duration(hours: 1), run);
+        return result;
+      }
+
+      final alice = await member('Alice');
+      final bob = await member('Bob');
+      await _pairControllers(alice, bob);
+      final scheduled = <(Duration, Future<void> Function())>[];
+      bob.groupHistoryTimerForTesting = (delay, run) {
+        final timer = Timer(const Duration(hours: 1), run);
+        scheduled.add((
+          delay,
+          () {
+            timer.cancel();
+            clock = clock.add(delay);
+            return run();
+          },
+        ));
+        return timer;
+      };
+
+      final crypto = CryptoService(identityProvider: () => bob.identity!);
+      final held = Completer<RelayEnvelope>();
+      var scans = 0;
+      network.holdEnvelope = (envelope) async {
+        if (envelope.kind != 'group_history' ||
+            envelope.senderDeviceId != alice.identity!.deviceId) {
+          return false;
+        }
+        final message =
+            jsonDecode(
+                  await crypto.decryptMessage(
+                    contact: bob.contacts.single,
+                    envelope: envelope,
+                  ),
+                )
+                as Map<String, dynamic>;
+        if (message['type'] == 'response' &&
+            message['operation'] == 'inventory') {
+          scans++;
+          if (outcome == 'busy') {
+            envelope =
+                await CryptoService(
+                  identityProvider: () => alice.identity!,
+                ).encryptPayloadEnvelope(
+                  kind: envelope.kind,
+                  messageId: envelope.messageId,
+                  conversationId: envelope.conversationId,
+                  senderAccountId: envelope.senderAccountId,
+                  senderDeviceId: envelope.senderDeviceId,
+                  recipientDeviceId: envelope.recipientDeviceId,
+                  contact: alice.contacts.single,
+                  plaintext: jsonEncode(
+                    {...message, 'error': 'busy'}..remove('payload'),
+                  ),
+                );
+            if (held.isCompleted) {
+              network.inject(
+                bob.identity!,
+                alice.identity!.irohEndpointId!,
+                envelope,
+              );
+              return true;
+            }
+          }
+          if (!held.isCompleted) {
+            held.complete(envelope);
+            return true;
+          }
+        }
+        return false;
+      };
+      final group = await alice.createGroup(
+        title: 'Catch-up',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => scheduled.isNotEmpty);
+      expect(scheduled.single.$1, const Duration(seconds: 1));
+      final first = scheduled.removeAt(0).$2();
+      final reply = await held.future.timeout(const Duration(seconds: 10));
+      final dir = _tempDirRemovedAfterTest('late-group-file-');
+      final file = await File('${dir.path}/late.bin').writeAsBytes([1, 2, 3]);
+      final id = await alice.publishGroupFile(
+        groupId: group.groupId,
+        path: file.path,
+        fileName: 'late.bin',
+        mimeType: 'application/octet-stream',
+      );
+      await _waitForIroh(() => scheduled.isNotEmpty);
+      expect(scheduled.single.$1, const Duration(seconds: 5));
+      final next = scheduled.removeAt(0).$2();
+      // The timer is due, but the author's previous answer is still in flight.
+      for (var i = 0; i < 20; i++) {
+        bob.requestGroupHistoryCatchUp(group.groupId);
+      }
+      expect(scans, 1);
+      expect(scheduled, isEmpty);
+      if (outcome == 'reconnect') {
+        bob.onConnectivityChanged(interfaceLabel: 'wifi');
+        await Future.wait([first, next]);
+        expect(scans, 1);
+        expect(scheduled.single.$1, const Duration(seconds: 1));
+        await bob.leaveGroup(group.groupId);
+        await scheduled.removeAt(0).$2();
+        expect(scans, 1);
+        expect(scheduled, isEmpty);
+        return;
+      }
+      network.inject(bob.identity!, alice.identity!.irohEndpointId!, reply);
+      await Future.wait([first, next]);
+      expect(scans, 2);
+      expect(
+        bob.messagesForGroup(group.groupId).where((m) => m.id == id),
+        outcome == 'busy' ? isEmpty : hasLength(1),
+      );
+      expect(scheduled, isEmpty);
+      bob.requestGroupHistoryCatchUp(group.groupId);
+      expect(scheduled.single.$1, const Duration(seconds: 5));
+    });
+  }
+
   for (final (scenario, failFirst, stop) in [
     ('new file', false, false),
     ('retry failed save', true, false),

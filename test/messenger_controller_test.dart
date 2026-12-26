@@ -1699,6 +1699,7 @@ class _InProcessIrohNetwork {
   final blockedEnvelopePairs = <(String, String)>{};
   final heldHelloPairs = <(String, String)>{};
   final heldHellos = <(String, RelayEnvelope)>[];
+  Future<bool> Function(RelayEnvelope)? holdEnvelope;
 
   /// Pairs whose sends are accepted and lost (a firewall dropping what
   /// arrives while the other way works).
@@ -1867,6 +1868,15 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
             : decoded,
       );
       network.envelopes.add(envelope);
+      if (network.holdEnvelope case final hold?) {
+        if (await hold(envelope)) {
+          return IrohBridgeReceipt(
+            endpointId: remoteEndpointId,
+            relayed: network.relayed,
+            accepted: true,
+          );
+        }
+      }
       if (envelope.kind == 'ratchet_hello' &&
           network.heldHelloPairs.contains((endpointId, remoteEndpointId))) {
         network.heldHellos.add((endpointId, envelope));

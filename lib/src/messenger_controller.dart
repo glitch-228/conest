@@ -2764,6 +2764,8 @@ class MessengerController extends ChangeNotifier {
   }
 
   final _groupHistoryTimers = <String, Timer>{};
+  @visibleForTesting
+  Timer Function(Duration, Future<void> Function())? groupHistoryTimerForTesting;
   final _groupHistoryLastSync = <String, DateTime>{};
   final _groupLegacyMigrations = <String, Future<void>>{};
   final _groupDepartureCheckpointChecks = <String>{};
@@ -2947,17 +2949,34 @@ class MessengerController extends ChangeNotifier {
     String peer, {
     bool passOn = true,
   }) {
+    if (_disposed) return;
     final key = jsonEncode([groupId, peer]);
     if (passOn) _groupHistoryPassOn.add(key);
-    if (_disposed || _groupHistoryTimers.containsKey(key)) return;
+    if (_groupHistoryTimers.containsKey(key)) return;
     final elapsed = _now().difference(
       _groupHistoryLastSync[key] ?? DateTime.fromMillisecondsSinceEpoch(0),
     );
     final delay = elapsed < const Duration(seconds: 5)
         ? const Duration(seconds: 5) - elapsed
         : const Duration(seconds: 1);
-    _groupHistoryTimers[key] = Timer(delay, () async {
+    late final Timer timer;
+    Future<void> run() async {
+      if (!identical(_groupHistoryTimers[key], timer)) return;
+      // The active pull may already have scanned this notice's author. Keep
+      // one slot while it settles so further notices join this follow-up.
+      var imported = 0;
+      final active = _groupHistoryService?.activePull(groupId, peer);
+      if (active != null && _groupHistoryPassOn.contains(key)) {
+        try {
+          imported = await active;
+        } catch (_) {
+          // The original caller handles its error. This notice still gets
+          // its one scheduled pull, even if the previous pull failed.
+        }
+        if (!identical(_groupHistoryTimers[key], timer)) return;
+      }
       _groupHistoryTimers.remove(key);
+      final passOn = _groupHistoryPassOn.remove(key);
       final group = _groupById(groupId);
       final me = _snapshot.identity;
       if (_disposed ||
@@ -2969,7 +2988,9 @@ class MessengerController extends ChangeNotifier {
         return;
       }
       _groupHistoryLastSync[key] = _now();
-      final passOn = _groupHistoryPassOn.remove(key);
+      if (imported > 0 && passOn) {
+        _announceGroupChangeSoon(groupId, except: peer);
+      }
       try {
         await synchronizeGroupHistory(
           groupId: groupId,
@@ -2979,7 +3000,10 @@ class MessengerController extends ChangeNotifier {
       } catch (error) {
         if (!_disposed) appendDebugLog('Group catch-up waiting: $error');
       }
-    });
+    }
+
+    timer = (groupHistoryTimerForTesting ?? Timer.new)(delay, run);
+    _groupHistoryTimers[key] = timer;
   }
 
   GroupHistoryCoordinator get _groupHistory =>
@@ -13369,6 +13393,7 @@ class MessengerController extends ChangeNotifier {
       timer.cancel();
     }
     _groupHistoryTimers.clear();
+    _groupHistoryPassOn.clear();
     for (final timer in _ratchetControlRetries.values) {
       timer.cancel();
     }
@@ -19055,6 +19080,7 @@ class MessengerController extends ChangeNotifier {
       timer.cancel();
     }
     _groupHistoryTimers.clear();
+    _groupHistoryPassOn.clear();
     final label = interfaceLabel ?? 'unknown';
     final normalizedLabel = label.toLowerCase();
     _networkCostClass = normalizedLabel.contains('none')
@@ -46660,6 +46686,7 @@ class MessengerController extends ChangeNotifier {
       timer.cancel();
     }
     _groupHistoryTimers.clear();
+    _groupHistoryPassOn.clear();
     for (final timer in _groupAnnounceTimers.values) {
       timer.cancel();
     }

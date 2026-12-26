@@ -968,6 +968,9 @@ class GroupHistoryCoordinator {
     return _wire(id).handle(peer, payload);
   }
 
+  Future<int>? activePull(String id, String peer) =>
+      _pulls[jsonEncode([id, peer])];
+
   Future<int> synchronize(String id, String peer) {
     final key = jsonEncode([id, peer]);
     return _pulls.putIfAbsent(key, () {
