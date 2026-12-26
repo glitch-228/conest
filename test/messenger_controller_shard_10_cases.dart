@@ -2352,6 +2352,80 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final change in ['reload', 'revoke', 'revoke and reload']) {
+        test('live sync after decrypt and $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, bob, phone, _, _, _) = await linkedPair(
+            aliceVault: vault,
+          );
+          final me = alice.identity!.deviceId;
+          final chat = bob.identity!.deviceId;
+          final peer = phone.identity!;
+          final crypto = CryptoService(identityProvider: () => peer);
+          final target = phone.ownDevices.singleWhere((d) => d.deviceId == me);
+          await alice.flushPendingChanges();
+          final snapshot = vault._snapshot.toJson();
+
+          const all = ['saved', 'sent', 'rx'];
+          final kinds = change == 'revoke' ? ['saved'] : all;
+          Future<void> deliver(String batch) async {
+            final envelope = await crypto.encryptPayloadEnvelope(
+              kind: 'account_sync',
+              messageId: 'live-$batch',
+              conversationId: crypto.conversationIdFor(me),
+              senderAccountId: peer.accountId,
+              senderDeviceId: peer.deviceId,
+              recipientDeviceId: me,
+              contact: target,
+              plaintext: jsonEncode({
+                'events': [
+                  for (final kind in kinds)
+                    {
+                      'type': kind == 'rx' ? 'rx' : 'sent',
+                      'chat': kind == 'saved' ? 'saved' : chat,
+                      'id': '$batch-$kind',
+                      'payload': kind,
+                    },
+                ],
+              }),
+            );
+            await alice.processEnvelopesForTesting([
+              envelope,
+            ], failOnProcessingError: true);
+          }
+
+          var interrupted = false;
+          alice.afterOwnSyncDecryptionForTesting = (type) async {
+            if (type != 'sent') return;
+            alice.afterOwnSyncDecryptionForTesting = null;
+            if (change != 'reload') {
+              await alice.revokeAccountDevice(peer.deviceId);
+              expect(alice.accountDevices!.deviceFor(peer.deviceId), isNull);
+            }
+            if (change != 'revoke') {
+              vault._snapshot = VaultSnapshot.fromJson(snapshot);
+              await alice.initialize();
+              expect(alice.accountDevices!.deviceFor(peer.deviceId), isNotNull);
+            }
+            interrupted = true;
+          };
+          await deliver('pending');
+          expect(interrupted, isTrue);
+          List<String> rows(String batch) => [
+            for (final kind in kinds)
+              if (alice
+                  .messagesFor(kind == 'saved' ? me : chat)
+                  .any((m) => m.id == '$batch-$kind'))
+                kind,
+          ];
+          expect(rows('pending'), change == 'reload' ? all : isEmpty);
+          if (change != 'revoke') {
+            await deliver('fresh');
+            expect(rows('fresh'), all);
+          }
+        });
+      }
+
       for (final change in ['same profile', 'revoke then restore']) {
         test('history dispatch after decrypt and $change', () async {
           final vault = _MemoryVaultStore();
@@ -2482,6 +2556,12 @@ void registerMessengerControllerShard10() {
               'attachment': {'descriptor': file.toJson()},
             },
             {
+              'type': 'sent',
+              'chat': me,
+              'id': 'live-after-wait',
+              'payload': 'Saved after wait',
+            },
+            {
               'type': 'history_page',
               'chat': 'saved',
               'messages': [jsonEncode(note.toJson())],
@@ -2500,6 +2580,7 @@ void registerMessengerControllerShard10() {
           expect(alice.accountDevices!.deviceFor(peer) == null, revoke);
           final rows = alice.messagesFor(me);
           expect(rows.any((m) => m.id == 'before-wait'), isTrue);
+          expect(rows.any((m) => m.id == 'live-after-wait'), !revoke);
           expect(rows.any((m) => m.id == note.id), !revoke);
         });
       }

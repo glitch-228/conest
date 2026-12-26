@@ -45974,6 +45974,8 @@ class MessengerController extends ChangeNotifier {
             attachment: file?.descriptor,
             albumId: file?.albumId,
           );
+          // Decryption or an earlier event in the batch can outlive the link.
+          if (!currentLink()) continue;
           _upsertMessage(chat, sentMessage);
           if (file != null) {
             await _fetchFileFromOwnDevice(sender, chat, sentMessage);
@@ -46048,6 +46050,7 @@ class MessengerController extends ChangeNotifier {
             attachment: file?.descriptor,
             albumId: file?.albumId,
           );
+          if (!currentLink()) continue;
           _upsertMessage(chat, receivedMessage);
           if (file != null) {
             await _fetchFileFromOwnDevice(sender, chat, receivedMessage);
