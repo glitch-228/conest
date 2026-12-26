@@ -83,6 +83,7 @@ import 'meshtastic_carrier.dart';
 import 'meshcore_carrier.dart';
 import 'isolated_contact_timing.dart';
 import 'isolated_file_returns.dart';
+import 'isolated_group_pulls.dart';
 import 'isolated_lab_files.dart';
 import 'automatic_downloads.dart';
 import 'models.dart';
@@ -3054,12 +3055,16 @@ class MessengerController extends ChangeNotifier {
     String peer, {
     bool passOn = true,
     bool directNotice = false,
+    IsolatedGroupPulls? noticeCapture,
   }) {
     if (_disposed) return;
     final key = jsonEncode([groupId, peer]);
     if (passOn) _groupHistoryPassOn.add(key);
     final pending = _groupHistoryTimers[key];
     if (pending != null) {
+      if (isolatedGroupPullsEnabled && directNotice) {
+        noticeCapture?.notice(pending.timer);
+      }
       // A direct notice can arrive during the one-second debounce for chat
       // open or ordinary text. Run that same pull now. Never shorten a
       // cooldown or restart a callback already waiting for an active pull.
@@ -3088,6 +3093,9 @@ class MessengerController extends ChangeNotifier {
       var imported = 0;
       final active = _groupHistoryService?.activePull(groupId, peer);
       if (active != null && _groupHistoryPassOn.contains(key)) {
+        if (isolatedGroupPullsEnabled) {
+          _fileReturns?.groupPulls?.waitingForActive(timer);
+        }
         try {
           imported = await active;
         } catch (_) {
@@ -3106,19 +3114,25 @@ class MessengerController extends ChangeNotifier {
           group.localRemovedAt != null ||
           !group.hasActiveMember(me.deviceId) ||
           !group.hasActiveMember(peer)) {
+        if (isolatedGroupPullsEnabled) _fileReturns?.groupPulls?.cancel(timer);
         return;
       }
       _groupHistoryLastSync[key] = _now();
       if (imported > 0 && passOn) {
         _announceGroupChangeSoon(groupId, except: peer);
       }
+      final sample = isolatedGroupPullsEnabled
+          ? _fileReturns?.groupPulls?.begin(timer)
+          : null;
       try {
         await synchronizeGroupHistory(
           groupId: groupId,
           peerDeviceId: peer,
           passOn: passOn,
+          sample: sample,
         );
       } catch (error) {
+        if (isolatedGroupPullsEnabled) sample?.failed();
         if (!_disposed) appendDebugLog('Group catch-up waiting: $error');
       }
     }
@@ -3128,6 +3142,14 @@ class MessengerController extends ChangeNotifier {
       timer: timer,
       expedite: !directNotice && elapsed >= cooldown ? run : null,
     );
+    if (isolatedGroupPullsEnabled) {
+      _fileReturns?.groupPulls?.scheduled(
+        timer,
+        delay,
+        cooldown: elapsed < cooldown,
+      );
+      if (directNotice) noticeCapture?.notice(timer);
+    }
   }
 
   GroupHistoryCoordinator get _groupHistory =>
@@ -3243,6 +3265,14 @@ class MessengerController extends ChangeNotifier {
       identical(owner, _receiptDiagnostics) && !owner.closed
           ? _fileReturns?.report()
           : null;
+
+  Map<String, Object>? isolatedGroupPulls(ReceiptDiagnostics owner) =>
+      isolatedGroupPullsEnabled &&
+          identical(owner, _receiptDiagnostics) &&
+          !owner.closed &&
+          _labFiles?.active == true
+      ? _fileReturns?.groupPulls?.report()
+      : null;
 
   List<Map<String, Object>>? debugFileReturnControls(ChatMessage message) {
     final group = message.groupFile != null;
@@ -4564,8 +4594,13 @@ class MessengerController extends ChangeNotifier {
     required String groupId,
     required String peerDeviceId,
     bool passOn = true,
+    IsolatedGroupPull? sample,
   }) async {
-    final count = await _groupHistory.synchronize(groupId, peerDeviceId);
+    final count = await _groupHistory.synchronize(
+      groupId,
+      peerDeviceId,
+      sample: sample,
+    );
     await _adoptMembershipHead(groupId);
     await _saveSnapshotSilently();
     // New to this device: other members may not have it either (their
@@ -5331,6 +5366,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _handleGroupHistory(RelayEnvelope envelope) async {
+    final capture = isolatedGroupPullsEnabled ? _fileReturns?.groupPulls : null;
     final group = _groupOrPending(envelope.conversationId);
     final me = _snapshot.identity;
     if (group == null ||
@@ -5395,6 +5431,7 @@ class MessengerController extends ChangeNotifier {
           _scheduleGroupHistorySync(
             group.groupId,
             sender.deviceId,
+            noticeCapture: capture,
             directNotice:
                 route == MessageRoute.lanDirect ||
                 route == MessageRoute.irohDirect,
@@ -14242,10 +14279,13 @@ class MessengerController extends ChangeNotifier {
       _labFiles!.expire();
     }
     _labFiles = next;
-    _fileReturns = next != null &&
+    final trace = _receiptDiagnostics;
+    _fileReturns =
+        next != null &&
             _debugFileTimings.capturing &&
-            _receiptDiagnostics?.closed == false
-        ? IsolatedFileReturns.start()
+            trace != null &&
+            !trace.closed
+        ? IsolatedFileReturns.start(micros: () => trace.now)
         : null;
     if (next != null) addListener(_checkLabPeers);
   }
@@ -19880,6 +19920,9 @@ class MessengerController extends ChangeNotifier {
     _groupHistoryService?.onConnectivityChanged();
     _groupHistoryLastSync.clear();
     for (final pending in _groupHistoryTimers.values) {
+      if (isolatedGroupPullsEnabled) {
+        _fileReturns?.groupPulls?.cancel(pending.timer);
+      }
       pending.timer.cancel();
     }
     _groupHistoryTimers.clear();

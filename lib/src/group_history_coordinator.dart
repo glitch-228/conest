@@ -13,6 +13,7 @@ import 'group_history_sync.dart';
 import 'group_history_wire.dart';
 import 'group_membership_history.dart';
 import 'group_message_projection.dart';
+import 'isolated_group_pulls.dart';
 import 'models.dart';
 import 'storage.dart';
 
@@ -1031,7 +1032,7 @@ class GroupHistoryCoordinator {
   Future<int>? activePull(String id, String peer) =>
       _pulls[jsonEncode([id, peer])];
 
-  Future<int> synchronize(String id, String peer) {
+  Future<int> synchronize(String id, String peer, {IsolatedGroupPull? sample}) {
     final key = jsonEncode([id, peer]);
     return _pulls.putIfAbsent(key, () {
       final result = () async {
@@ -1046,9 +1047,12 @@ class GroupHistoryCoordinator {
         final count = await replica.pullFrom(
           _wire(id).remote(peer),
           carrierDeviceId: peer,
+          sample: sample,
         );
+        if (isolatedGroupPullsEnabled) sample?.imported(count);
         // Bounded initial projection; older pages are exposed separately below.
         await projectPage(id);
+        if (isolatedGroupPullsEnabled) sample?.projected();
         // A mutation may precede the newest page. Query the worker index
         // in batches and decrypt only the affected originals. Keep the
         // normal membership and mutation checks at projection time.
