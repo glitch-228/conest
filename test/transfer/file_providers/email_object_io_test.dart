@@ -95,7 +95,10 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   final queued = Completer<void>();
   Completer<void>? release;
   bool Function()? lastCheck;
+  @override
   Object selection = Object();
+  bool skipReadGrant = false;
+  bool Function()? readGrant;
   late String receivedBinding = pinned.binding;
   final waitingToRead = Completer<void>();
   Completer<void>? readTurn;
@@ -103,6 +106,22 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   Completer<void>? delayPeek;
   final decoding = Completer<void>();
   Completer<void>? delayDecode;
+
+  Future<void> blockRead(String phase, Completer<void> gate) {
+    switch (phase) {
+      case 'paced':
+        readTurn = gate;
+        return waitingToRead.future;
+      case 'peek':
+        delayPeek = gate;
+        return reading.future;
+      case 'decode':
+        delayDecode = gate;
+        return decoding.future;
+      default:
+        throw ArgumentError(phase);
+    }
+  }
 
   @override
   Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled) async {
@@ -142,11 +161,18 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   }
 
   @override
-  Future<Uint8List?> peek(int maxBytes, Future<void> cancelled) async {
+  Future<Uint8List?> peek(
+    int maxBytes,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  }) async {
     stop = cancelled;
+    readGrant = authorize;
     expect(maxBytes, maxCarrierMailBytes);
     if (!waitingToRead.isCompleted) waitingToRead.complete();
     if (readTurn != null) await readTurn!.future;
+    if (skipReadGrant) return message;
+    if (!authorize()) return null;
     calls.add('peek');
     if (!reading.isCompleted) reading.complete();
     if (delayPeek != null) await delayPeek!.future;
@@ -182,17 +208,27 @@ void main() {
     io = EmailObjectIo(2, digest, () => allowed);
   });
 
+  Future<Uint8List?> readAgain({String? digest}) {
+    final offer = mail.pinned;
+    final reader = EmailObjectIo(
+      offer.length,
+      digest ?? offer.digest,
+      () => allowed,
+    );
+    return reader.fetch(mail, descriptor: offer);
+  }
+
   test('invalid lengths and denied access never touch a port', () async {
     for (final length in [0, -1, maxCarrierMailBytes + 1]) {
       final attempt = EmailObjectIo(length, digest, () => true);
-      expect(await attempt.fetch(mail), isNull);
+      expect(await attempt.fetch(mail, descriptor: mail.pinned), isNull);
     }
     expect(
       await io.send(mail, Uint8List(1), descriptor: mail.pinned),
       MailSubmission.skipped,
     );
     allowed = false;
-    expect(await EmailObjectIo(2, digest, () => allowed).fetch(mail), isNull);
+    expect(await readAgain(), isNull);
     expect(mail.calls, isEmpty);
   });
 
@@ -203,7 +239,7 @@ void main() {
         await sender.send(mail, mail.piece, descriptor: mail.pinned),
         MailSubmission.skipped,
       );
-      expect(await EmailObjectIo(2, value, () => true).fetch(mail), isNull);
+      expect(await readAgain(digest: value), isNull);
     }
     expect(mail.calls, isEmpty);
   });
@@ -216,7 +252,7 @@ void main() {
     );
     expect(mail.calls, isEmpty);
     mail.decoded = other;
-    expect(await EmailObjectIo(2, digest, () => true).fetch(mail), isNull);
+    expect(await readAgain(), isNull);
     expect(mail.calls, ['peek', 'decode']);
   });
 
@@ -228,10 +264,10 @@ void main() {
       pinned: _object(length: size, digest: hash, membership: null),
     );
     mail.decoded = bytes;
-    final copy = await EmailObjectIo(size, hash, () => true).fetch(mail);
+    final copy = await readAgain();
     bytes.last = 1;
     expect(copy?.last, 0);
-    expect(await EmailObjectIo(size, hash, () => true).fetch(mail), isNull);
+    expect(await readAgain(), isNull);
   });
 
   test('revocation while verifying stops encoding', () async {
@@ -340,16 +376,164 @@ void main() {
     expect(mail.calls, ['encode', 'submit']);
   });
 
+  test('a different offer or piece cannot start a mailbox read', () async {
+    for (final other in [
+      _object(membership: 'other'),
+      _object(recipient: 'other'),
+      _object(membership: null),
+    ]) {
+      final reader = EmailObjectIo(2, digest, () => true);
+      expect(await reader.fetch(mail, descriptor: other), isNull);
+    }
+    for (final reader in [
+      EmailObjectIo(1, digest, () => true),
+      EmailObjectIo(2, sha256.convert([2, 1]).toString(), () => true),
+    ]) {
+      expect(await reader.fetch(mail, descriptor: mail.pinned), isNull);
+    }
+    expect(mail.waitingToRead.isCompleted, isFalse);
+    expect(mail.calls, isEmpty);
+  });
+
+  test('an IMAP response without a read grant cannot be decoded', () async {
+    mail.skipReadGrant = true;
+    expect(await io.fetch(mail, descriptor: mail.pinned), isNull);
+    expect(mail.readGrant!(), isFalse);
+    expect(mail.calls, isEmpty);
+  });
+
+  test('failed read queue retires its unused grant', () async {
+    final turn = mail.readTurn = Completer<void>();
+    final attempt = io.fetch(mail, descriptor: mail.pinned);
+    await mail.waitingToRead.future;
+    turn.completeError(TimeoutException('queue'));
+    await expectLater(attempt, throwsA(isA<TimeoutException>()));
+    expect(mail.readGrant!(), isFalse);
+    expect(mail.calls, isEmpty);
+  });
+
+  test('fresh reads each have exactly one grant and a new snapshot', () async {
+    final gate = mail.delayPeek = Completer<void>();
+    final first = io.fetch(mail, descriptor: mail.pinned);
+    await mail.reading.future;
+    expect(mail.readGrant!(), isFalse);
+    gate.complete();
+    final bytes = await first;
+    expect(bytes, [1, 2]);
+    bytes![0] = 4;
+    expect(await io.fetch(mail, descriptor: mail.pinned), isNull);
+    for (var i = 0; i < 2; i++) {
+      final next = EmailObjectIo(2, digest, () => true);
+      expect(await next.fetch(mail, descriptor: mail.pinned), [1, 2]);
+      expect(mail.readGrant!(), isFalse);
+    }
+    expect(mail.calls, ['peek', 'decode', 'peek', 'decode', 'peek', 'decode']);
+  });
+
+  for (final phase in ['admission', 'paced', 'peek', 'decode']) {
+    for (final reason in [
+      if (phase != 'admission') ...['account', 'selection'],
+      'membership',
+      'retention',
+      'signature',
+      'expiry',
+      'policy',
+    ]) {
+      test('IMAP refuses loss of $reason at $phase', () async {
+        void revoke() {
+          switch (reason) {
+            case 'account':
+              mail.incarnation = Object();
+            case 'selection':
+              mail.selection = Object();
+            case 'membership':
+              mail.member = false;
+            case 'retention':
+              mail.retention = false;
+            case 'signature':
+              mail.signed = false;
+            case 'expiry':
+              mail.now = mail.pinned.expiresAtMs;
+            default:
+              allowed = false;
+          }
+        }
+
+        final gate = Completer<void>();
+        final blocked = phase == 'admission'
+            ? null
+            : mail.blockRead(phase, gate);
+        if (blocked == null) revoke();
+        final attempt = io.fetch(mail, descriptor: mail.pinned);
+        if (blocked != null) {
+          await blocked;
+          revoke();
+          gate.complete();
+        }
+        expect(await attempt, isNull);
+        expect(mail.waitingToRead.isCompleted, phase != 'admission');
+        expect(mail.calls, [
+          if (phase == 'peek' || phase == 'decode') 'peek',
+          if (phase == 'decode') 'decode',
+        ]);
+      });
+    }
+  }
+
+  test('expiry while hashing a large piece prevents publication', () async {
+    final bytes = Uint8List(65537);
+    final hash = sha256.convert(bytes).toString();
+    mail = _Mail(
+      pinned: _object(length: bytes.length, digest: hash, membership: null),
+    )..decoded = bytes;
+    final reader = EmailObjectIo(bytes.length, hash, () {
+      if (mail.decoding.isCompleted) {
+        scheduleMicrotask(() => mail.now = mail.pinned.expiresAtMs);
+      }
+      return true;
+    });
+    expect(await reader.fetch(mail, descriptor: mail.pinned), isNull);
+    expect(mail.calls, ['peek', 'decode']);
+    expect(mail.now, mail.pinned.expiresAtMs);
+  });
+
+  for (final phase in ['paced', 'peek', 'decode']) {
+    test(
+      'IMAP cancellation ends blocked $phase and absorbs late errors',
+      () async {
+        final gate = Completer<void>();
+        final blocked = mail.blockRead(phase, gate);
+        var finished = false;
+        final attempt = io
+            .fetch(mail, descriptor: mail.pinned)
+            .whenComplete(() => finished = true);
+        await blocked;
+        expect(finished, isFalse);
+        io.cancel();
+        await pumpEventQueue(times: 1);
+        expect(finished, isTrue);
+        expect(await attempt, isNull);
+        expect(mail.readGrant!(), isFalse);
+        gate.completeError(TimeoutException('late'));
+        await pumpEventQueue(times: 1);
+        expect(mail.calls, [
+          if (phase != 'paced') 'peek',
+          if (phase == 'decode') 'decode',
+        ]);
+      },
+    );
+  }
+
   test('missing, empty and oversized mail never reaches decode', () async {
     for (final size in [null, 0, maxCarrierMailBytes + 1]) {
       mail.message = size == null ? null : Uint8List(size);
-      expect(await EmailObjectIo(2, digest, () => true).fetch(mail), isNull);
+      expect(await readAgain(), isNull);
     }
     expect(mail.calls, ['peek', 'peek', 'peek']);
   });
 
   test('authorization lost during peek prevents decoding', () async {
-    final pending = io.fetch(mail);
+    final pending = io.fetch(mail, descriptor: mail.pinned);
     allowed = false;
     expect(await pending, isNull);
     expect(mail.calls, ['peek']);
@@ -358,27 +542,27 @@ void main() {
   test('rejects failed authentication and wrong decoded lengths', () async {
     for (final size in [null, 1, 3]) {
       mail.decoded = size == null ? null : Uint8List(size);
-      expect(await EmailObjectIo(2, digest, () => true).fetch(mail), isNull);
+      expect(await readAgain(), isNull);
     }
     expect(mail.calls, ['peek', 'decode', 'peek', 'decode', 'peek', 'decode']);
   });
 
   test('identical bytes from another signed offer fail decoding', () async {
     mail.receivedBinding = _object(recipient: 'other').binding;
-    expect(await io.fetch(mail), isNull);
+    expect(await io.fetch(mail, descriptor: mail.pinned), isNull);
     expect(mail.calls, ['peek', 'decode']);
   });
 
   test('late decode is discarded and restart reads a fresh copy', () async {
     final gate = mail.delayDecode = Completer<void>();
-    final pending = io.fetch(mail);
+    final pending = io.fetch(mail, descriptor: mail.pinned);
     await mail.decoding.future;
     expect(mail.calls, ['peek', 'decode']);
     io.cancel();
     gate.complete();
     expect(await pending, isNull);
-    expect(await io.fetch(mail), isNull);
-    final copy = await EmailObjectIo(2, digest, () => allowed).fetch(mail);
+    expect(await io.fetch(mail, descriptor: mail.pinned), isNull);
+    final copy = await readAgain();
     mail.decoded![0] = 5;
     expect(copy, [1, 2]);
     expect(mail.calls, ['peek', 'decode', 'peek', 'decode']);
