@@ -39,6 +39,7 @@ class GroupFileDownload {
   GroupFileDownloadState state = GroupFileDownloadState.checking;
   Object? lastError;
   File? completedFile;
+  FileStat? _assembledStat;
   Future<void>? _running;
   bool _recovered = false;
   bool _recovering = false;
@@ -75,12 +76,50 @@ class GroupFileDownload {
       });
     }
     if (active != null) return active;
-    // A second availability reply can wake a finished session. Nothing has
-    // changed on disk, and eviction resets the state before removing bytes.
-    if (state == GroupFileDownloadState.complete) return Future.value();
-    final result = _pump();
+    final result = _resume();
     _running = result;
     return result.whenComplete(() => _running = null);
+  }
+
+  Future<void> _resume() async {
+    // A late availability reply can wake a finished session. Check the
+    // published copy once per wake, never while rendering progress.
+    final file = completedFile;
+    if (file != null) {
+      final stat = await file.stat();
+      if (_paused) return;
+      if (stat.type == FileSystemEntityType.file &&
+          stat.size == store.manifest.sizeBytes &&
+          stat.modified == _assembledStat?.modified &&
+          stat.changed == _assembledStat?.changed) {
+        if (state != GroupFileDownloadState.complete) {
+          state = GroupFileDownloadState.complete;
+          lastError = null;
+          onChanged?.call();
+        }
+        return;
+      }
+      // Cache cleanup can remove pieces too. Verify what remains on disk
+      // and request only missing pieces under the current receive policy.
+      completedFile = null;
+      _assembledStat = null;
+      scheduler.reset(keepProviders: true);
+      _recovered = false;
+      state = GroupFileDownloadState.checking;
+      onChanged?.call();
+    }
+    await _pump();
+  }
+
+  Future<void> _assemble() async {
+    final file = await store.assemble();
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size != store.manifest.sizeBytes) {
+      throw StateError('Assembled group file is missing or incomplete.');
+    }
+    _assembledStat = stat;
+    completedFile = file;
   }
 
   /// Reads back the pieces already verified on disk, without asking anyone:
@@ -113,7 +152,7 @@ class GroupFileDownload {
       }
       if (seeded ||
           (scheduler.complete && state != GroupFileDownloadState.complete)) {
-        completedFile = await store.assemble();
+        await _assemble();
         if (seeded) {
           scheduler.restoreVerified(
             Iterable<int>.generate(store.manifest.pieceHashes.length),
@@ -151,6 +190,7 @@ class GroupFileDownload {
     await store.evict();
     scheduler.reset();
     completedFile = null;
+    _assembledStat = null;
     lastError = null;
     _recovered = true;
     _paused = false;
@@ -181,7 +221,7 @@ class GroupFileDownload {
         await Future.wait(requests.map(_receiveHedged));
       }
       if (!_paused && scheduler.complete) {
-        completedFile = await store.assemble();
+        await _assemble();
         state = GroupFileDownloadState.complete;
         lastError = null;
       }

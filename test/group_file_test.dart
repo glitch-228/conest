@@ -332,6 +332,20 @@ void main() {
         expect(download.state, GroupFileDownloadState.complete);
         expect(await store.recover(), {0});
 
+        // The OS may purge the assembled copy, or the entire directory,
+        // without the app explicitly evicting this session.
+        await download.completedFile!.delete();
+        await download.resume();
+        expect(await download.completedFile!.readAsBytes(), bytes);
+        await store.directory.delete(recursive: true);
+        await download.resume();
+        expect(download.completedFile, isNull);
+        expect(download.verifiedBytes, 0);
+        expect(download.state, GroupFileDownloadState.waiting);
+        download.scheduler.updateProvider('peer', [0], lan: true);
+        await download.resume();
+        expect(await download.completedFile!.readAsBytes(), bytes);
+
         await download.evict();
 
         expect(download.state, GroupFileDownloadState.waiting);

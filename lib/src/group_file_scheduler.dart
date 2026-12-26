@@ -40,8 +40,8 @@ class GroupFileScheduler {
 
   /// Drop runtime availability after a deliberate local cache eviction. The
   /// signed manifest remains owned by the session and can be downloaded again.
-  void reset() {
-    _providers.clear();
+  void reset({bool keepProviders = false}) {
+    if (!keepProviders) _providers.clear();
     _requests.clear();
     _hedges.clear();
     _verified.clear();
