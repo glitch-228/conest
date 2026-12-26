@@ -391,7 +391,10 @@ Future<void> _runConestWithProfile(
     store: ThemePreferenceStore.forRoot(profile.dataRoot),
   );
   await themeController.initialize();
-  final instanceLock = AppInstanceLock(directory: profile.dataRoot);
+  final instanceLock = AppInstanceLock(
+    directory: profile.dataRoot,
+    vaultStore: vaultStore,
+  );
   if (!await instanceLock.acquire()) {
     // The running one may be hidden in the tray: it comes forward.
     await instanceLock.requestShow();

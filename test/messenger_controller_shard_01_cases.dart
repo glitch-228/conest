@@ -1460,6 +1460,68 @@ void registerMessengerControllerShard01() {
   );
 
   test(
+    'profile lock drains the closing draft before a fresh store can load',
+    () async {
+      final root = _tempDirRemovedAfterTest('conest_draft_lock_');
+      final writing = Completer<void>();
+      final resume = Completer<void>();
+      var hold = false;
+      VaultStore open() => VaultStore(
+        vaultFileProvider: () async {
+          if (hold) {
+            hold = false;
+            writing.complete();
+            await resume.future;
+          }
+          return File(p.join(root.path, 'vault'));
+        },
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File(p.join(root.path, 'key')),
+        ),
+      );
+      final vault = open();
+      final lock = AppInstanceLock(directory: root, vaultStore: vault);
+      expect(await lock.acquire(), isTrue);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      await controller.flushPendingChanges();
+      hold = true;
+      final closing = controller.setConversationDraft(
+        ConversationKind.direct,
+        'peer',
+        'final edit',
+      );
+      controller.dispose();
+      final releasing = lock.release();
+      try {
+        await writing.future.timeout(const Duration(seconds: 5));
+        expect(lock.release(), same(releasing));
+        await expectLater(vault.save(VaultSnapshot.empty()), throwsStateError);
+        await expectLater(vault.load(), throwsStateError);
+        await expectLater(vault.clear(), throwsStateError);
+        expect(await File(p.join(root.path, 'conest.lock')).exists(), isTrue);
+      } finally {
+        resume.complete();
+        await releasing;
+        await closing;
+      }
+      expect(await File(p.join(root.path, 'conest.lock')).exists(), isFalse);
+      final fresh = open();
+      final next = AppInstanceLock(directory: root, vaultStore: fresh);
+      expect(await next.acquire(), isTrue);
+      try {
+        await expectLater(vault.save(VaultSnapshot.empty()), throwsStateError);
+        expect((await fresh.load()).conversations.single.draft, 'final edit');
+      } finally {
+        await next.release();
+      }
+    },
+  );
+
+  test(
     'conversation drafts isolate destinations and survive controller restart',
     () async {
       final vault = _MemoryVaultStore();

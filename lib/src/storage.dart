@@ -71,13 +71,18 @@ Future<void> _restrictOwnerOnly(File file) async {
 }
 
 class AppInstanceLock {
-  AppInstanceLock({Directory? directory}) : _directory = directory;
+  AppInstanceLock({Directory? directory, VaultStore? vaultStore})
+    : _directory = directory,
+      _vaultStore = vaultStore;
 
   final Directory? _directory;
+  final VaultStore? _vaultStore;
+  Future<void>? _releasing;
   RandomAccessFile? _lockFile;
   File? _lockFilePath;
 
   Future<bool> acquire() async {
+    if (_releasing != null) await _releasing;
     final directory = _directory ?? await getApplicationSupportDirectory();
     await directory.create(recursive: true);
     final file = File('${directory.path}/conest.lock');
@@ -204,11 +209,20 @@ class AppInstanceLock {
     }
   }
 
-  Future<void> release() async {
+  Future<void> release() {
+    return _releasing ??= _release().whenComplete(() {
+      _releasing = null;
+    });
+  }
+
+  Future<void> _release() async {
     final lockFile = _lockFile;
     if (lockFile == null) {
       return;
     }
+    // Disposal can enqueue a last debounced draft. Keep ownership until
+    // all accepted commits and recovery writes have settled.
+    await _vaultStore?._closeSnapshots();
     _lockFile = null;
     try {
       await lockFile.unlock();
@@ -358,7 +372,9 @@ class VaultStore {
   /// more, so a reset never leaves session state behind.
   int _ratchetEpoch = 0;
   final Set<Future<void>> _ratchetWrites = <Future<void>>{};
-  Future<void> _saveTail = Future<void>.value();
+  Future<void> _snapshotTail = Future<void>.value();
+  Future<void>? _clearing;
+  bool _snapshotsClosed = false;
   final _groupJournals = <String, Future<GroupHistoryJournal>>{};
   Future<void> _groupCloseTail = Future<void>.value();
 
@@ -504,7 +520,27 @@ class VaultStore {
     await deleteDirectoryWithRetries(Directory('${vault.path}.tor'));
   }
 
-  Future<VaultSnapshot> load() async {
+  // Loading can repair a corrupt primary. Serialize it with saves and
+  // reset. The barrier tracks completion only, leaving the full result
+  // (including any error) on the future returned to each caller.
+  Future<T> _ordered<T>(Future<T> Function() work) {
+    final before = _snapshotTail;
+    final done = Completer<void>();
+    _snapshotTail = done.future;
+    return before.then((_) => work()).whenComplete(done.complete);
+  }
+
+  Future<void> _closeSnapshots() {
+    _snapshotsClosed = true;
+    return _snapshotTail;
+  }
+
+  Future<VaultSnapshot> load() {
+    if (_snapshotsClosed) return Future.error(StateError('Vault is closed.'));
+    return _ordered(_load);
+  }
+
+  Future<VaultSnapshot> _load() async {
     final file = await _vaultFile();
     final backup = File('${file.path}.bak');
     if (!await file.exists() && !await backup.exists()) {
@@ -563,12 +599,11 @@ class VaultStore {
   }
 
   Future<void> save(VaultSnapshot snapshot) {
+    if (_snapshotsClosed || _clearing != null) {
+      return Future.error(StateError('Vault is closed or resetting.'));
+    }
     final snapshotJson = snapshot.toJson();
-    final operation = _saveTail
-        .catchError((_) {})
-        .then((_) => _saveSnapshotJson(snapshotJson));
-    _saveTail = operation;
-    return operation;
+    return _ordered(() => _saveSnapshotJson(snapshotJson));
   }
 
   Future<void> _saveSnapshotJson(Map<String, dynamic> snapshotJson) async {
@@ -649,8 +684,14 @@ class VaultStore {
     }
   }
 
-  Future<void> clear() async {
-    await _saveTail.catchError((_) {});
+  Future<void> clear() {
+    if (_snapshotsClosed) return Future.error(StateError('Vault is closed.'));
+    return _clearing ??= _ordered(_clear).whenComplete(() {
+      _clearing = null;
+    });
+  }
+
+  Future<void> _clear() async {
     await closeGroupHistory();
     // Session writes already under way finish first; any later one is
     // refused (a write landing mid-delete failed it, or brought it back).
