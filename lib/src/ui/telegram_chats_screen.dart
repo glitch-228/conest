@@ -412,6 +412,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool _openedInTd = false;
   bool _openFailed = false;
   int? _initialUnreadAnchor;
+  bool _scrolledWhileOpening = false;
   bool _anchorPositioned = false;
   bool _blockAutoRead = false;
   bool _requireScrollAfterHistory = false;
@@ -465,6 +466,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
       if (!_current() || !_openFailed || !_visible) return;
       setState(() => _openFailed = false);
     }
+    bool needsUnreadAnchor() {
+      final chat = client.chats[widget.chatId];
+      return widget.canaryFeatures &&
+          chat != null &&
+          chat.unread > 0 &&
+          (chat.currentInboxMarker ?? 0) > 0;
+    }
+
+    final openingWithUnread = needsUnreadAnchor();
     try {
       final admitted = _openedInTd
           ? await client.loadOpeningPage(
@@ -480,11 +490,16 @@ class _TelegramChatScreenState extends State<_ChatSession>
               onOpened: () => _openedInTd = true,
             );
       if (!_current()) return;
+      final positionUnread =
+          admitted &&
+          widget.canaryFeatures &&
+          !_scrolledWhileOpening &&
+          _visible;
       setState(() {
-        _initialUnreadAnchor = admitted && widget.canaryFeatures
+        _initialUnreadAnchor = positionUnread
             ? client.firstUnreadAnchor(widget.chatId)
             : null;
-        _blockAutoRead = !admitted || _initialUnreadAnchor != null;
+        _blockAutoRead = !admitted || openingWithUnread || needsUnreadAnchor();
         _ready = true;
       });
       final ads = await client.sponsoredFor(widget.chatId);
@@ -559,7 +574,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }
 
   bool _historyScroll(ScrollNotification notification) {
-    if (!_blockAutoRead || notification.depth != 0) return false;
+    if (notification.depth != 0) return false;
+    if (!_ready &&
+        (notification is ScrollStartNotification &&
+                notification.dragDetails != null ||
+            notification is UserScrollNotification &&
+                notification.direction != ScrollDirection.idle)) {
+      _scrolledWhileOpening = true;
+    }
+    if (!_blockAutoRead) return false;
     if (notification is UserScrollNotification) {
       _scrollingHistory = notification.direction != ScrollDirection.idle;
     } else if (notification is ScrollUpdateNotification && _scrollingHistory) {
@@ -1137,7 +1160,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final messages = client.messagesOf(widget.chatId).reversed.toList();
     if (!_anchorPositioned &&
         _initialUnreadAnchor != null &&
-        client.firstUnreadAnchor(widget.chatId) != _initialUnreadAnchor) {
+        (!_visible ||
+            client.firstUnreadAnchor(widget.chatId) != _initialUnreadAnchor)) {
       _initialUnreadAnchor = null;
     }
     _renderedNewest = messages.firstOrNull;
