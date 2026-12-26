@@ -21,16 +21,17 @@ List<int> _secureRandomBytes(int length) {
   return List<int>.generate(length, (_) => random.nextInt(256));
 }
 
-/// Payload for the off-main-isolate vault encryption pass. Only sendable
-/// plain data crosses the isolate boundary (the JSON map, raw key bytes,
-/// and a pre-generated nonce).
+/// Resolve the profile path and key on the caller. Only plain data goes to
+/// the save worker, never the provider or the controller.
 class _VaultEncryptRequest {
   const _VaultEncryptRequest({
+    required this.path,
     required this.snapshotJson,
     required this.key,
     required this.nonce,
   });
 
+  final String path;
   final Map<String, dynamic> snapshotJson;
   final List<int> key;
   final List<int> nonce;
@@ -533,8 +534,14 @@ class VaultStore {
     throw primaryError ?? const FormatException('Vault backup is corrupt.');
   }
 
-  Future<VaultSnapshot> _decodeVaultFile(File file, List<int> key) async {
-    final decodedEnvelope = jsonDecode(await file.readAsString());
+  static Future<VaultSnapshot> _decodeVaultFile(
+    File file,
+    List<int> key, {
+    List<int>? bytes,
+  }) async {
+    final decodedEnvelope = jsonDecode(
+      bytes == null ? await file.readAsString() : utf8.decode(bytes),
+    );
     if (decodedEnvelope is! Map<String, dynamic>) {
       throw const FormatException('Vault envelope must be a JSON object.');
     }
@@ -568,33 +575,64 @@ class VaultStore {
     final file = await _vaultFile();
     await file.parent.create(recursive: true);
     final key = await _readOrCreateVaultKey();
-    // JSON-encode + encrypt + base64 of the whole history runs off the UI
-    // isolate; only the (sendable) snapshot map crosses the boundary. The
-    // nonce is generated here so the isolate stays deterministic-in,
-    // deterministic-out.
-    final envelope = await compute(
-      _encodeAndEncryptVault,
+    // Keep the entire commit on the same worker. Verifying the prior
+    // primary also decrypts and reconstructs the full message history.
+    // The save tail still waits through both flushes and replacements.
+    await compute(
+      _commitVault,
       _VaultEncryptRequest(
+        path: file.absolute.path,
         snapshotJson: snapshotJson,
         key: key,
         nonce: _secureRandomBytes(Chacha20.poly1305Aead().nonceLength),
       ),
       debugLabel: 'conest-vault-save',
     );
+  }
+
+  static Future<void> _commitVault(_VaultEncryptRequest request) async {
+    final file = File(request.path);
+    final envelope = await _encodeAndEncryptVault(request);
     final temporary = File('${file.path}.tmp');
     await _writeFlushed(temporary, envelope);
 
     // Preserve only a cryptographically valid last-good primary. A corrupt
     // primary must not overwrite an older usable backup.
-    if (await file.exists()) {
-      try {
-        await _decodeVaultFile(file, key);
+    final previous = await file.stat();
+    if (previous.type == FileSystemEntityType.file) {
+      // Avoid opening and reading small vaults a second time. For a
+      // large vault retain no extra ciphertext across validation.
+      final bytes = previous.size <= 1024 * 1024
+          ? await file.readAsBytes()
+          : null;
+      if (await _validPrimary(file, request.key, bytes)) {
         final backupTemporary = File('${file.path}.bak.tmp');
-        await _copyFlushed(file, backupTemporary);
+        await _copyFlushed(file, backupTemporary, validated: bytes);
         await _atomicReplace(backupTemporary, File('${file.path}.bak'));
-      } catch (_) {}
+      }
     }
     await _atomicReplace(temporary, file);
+  }
+
+  // Only bad content can skip rotation. Propagate I/O and worker failures
+  // so a failed backup or validation cannot acknowledge a new commit.
+  static Future<bool> _validPrimary(
+    File file,
+    List<int> key,
+    List<int>? bytes,
+  ) async {
+    try {
+      await _decodeVaultFile(file, key, bytes: bytes);
+      return true;
+    } on SecretBoxAuthenticationError {
+      return false;
+    } on FormatException {
+      return false;
+    } on TypeError {
+      return false;
+    } on ArgumentError {
+      return false;
+    }
   }
 
   /// Deletes [directory] with everything in it. A write that was already
@@ -642,7 +680,7 @@ class VaultStore {
     await _keyProvider.clear();
   }
 
-  Future<void> _writeFlushed(File file, String contents) async {
+  static Future<void> _writeFlushed(File file, String contents) async {
     await file.parent.create(recursive: true);
     await file.create();
     await _restrictOwnerOnly(file);
@@ -687,13 +725,21 @@ class VaultStore {
     );
   }
 
-  Future<void> _copyFlushed(File source, File target) async {
+  static Future<void> _copyFlushed(
+    File source,
+    File target, {
+    List<int>? validated,
+  }) async {
     await target.create(recursive: true);
     await _restrictOwnerOnly(target);
     final handle = await target.open(mode: FileMode.write);
     try {
-      await for (final chunk in source.openRead()) {
-        await handle.writeFrom(chunk);
+      if (validated != null) {
+        await handle.writeFrom(validated);
+      } else {
+        await for (final chunk in source.openRead()) {
+          await handle.writeFrom(chunk);
+        }
       }
       await handle.flush();
     } finally {
@@ -702,7 +748,7 @@ class VaultStore {
     await _restrictOwnerOnly(target);
   }
 
-  Future<void> _atomicReplace(File source, File target) async {
+  static Future<void> _atomicReplace(File source, File target) async {
     try {
       await source.rename(target.path);
       return;
@@ -786,13 +832,13 @@ class _FileRatchetStore implements RatchetStore {
       final temporary = File('${file.path}.tmp');
       final timings = EnvelopeStageTimings.currentOperation;
       if (timings == null) {
-        await _vault._writeFlushed(temporary, contents);
-        await _vault._atomicReplace(temporary, file);
+        await VaultStore._writeFlushed(temporary, contents);
+        await VaultStore._atomicReplace(temporary, file);
       } else {
         await _vault._writeFlushedMeasured(temporary, contents, timings);
         await timings.measure(
           EnvelopeStage.ratchetFileCommit,
-          () => _vault._atomicReplace(temporary, file),
+          () => VaultStore._atomicReplace(temporary, file),
         );
       }
     }();
