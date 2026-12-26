@@ -100,34 +100,47 @@ class GroupFileScheduler {
       _end(request);
       _block(request.peer, request.piece, now);
     }
-    _dropRequests((r) => !allowed(r.peer, _providers[r.peer]?.lan ?? false));
+    // Eligibility depends on the peer and route, not on the piece. Take one
+    // snapshot for this synchronous reservation only. The download checks
+    // live policy again before fetching and before storing each piece.
+    final eligible = {
+      for (final entry in _providers.entries)
+        if (entry.value.pieces.isNotEmpty &&
+            allowed(entry.key, entry.value.lan))
+          entry.key: entry.value,
+    };
+    _dropRequests((r) => !eligible.containsKey(r.peer));
     final result = <GroupPieceRequest>[];
-    while (_requests.length < 4) {
+    while (eligible.isNotEmpty && _requests.length < 4) {
       final active = _requests.values.map((r) => r.peer).toSet();
-      final candidates = <int, List<String>>{};
-      for (var piece = 0; piece < manifest.pieceHashes.length; piece++) {
-        if (_verified.contains(piece) || _requests.containsKey(piece)) continue;
-        final peers = _providers.keys
-            .where(
-              (peer) =>
-                  _providers[peer]!.pieces.contains(piece) &&
-                  !_isBlocked(peer, piece, now) &&
-                  allowed(peer, _providers[peer]!.lan) &&
-                  (active.length < 3 || active.contains(peer)),
-            )
-            .toList();
-        if (peers.isNotEmpty) candidates[piece] = peers;
+      // Scan in index order so the first equally scarce piece wins. A
+      // single source is the rarest possible match, so stop there.
+      int? piece;
+      final peers = <String>[];
+      final candidates = <String>[];
+      for (var i = 0; i < manifest.pieceHashes.length; i++) {
+        if (_verified.contains(i) || _requests.containsKey(i)) continue;
+        candidates.clear();
+        for (final entry in eligible.entries) {
+          final peer = entry.key;
+          if ((active.length < 3 || active.contains(peer)) &&
+              entry.value.pieces.contains(i) &&
+              !_isBlocked(peer, i, now)) {
+            candidates.add(peer);
+            if (candidates.length == peers.length) break;
+          }
+        }
+        if (candidates.isEmpty ||
+            (peers.isNotEmpty && candidates.length >= peers.length)) {
+          continue;
+        }
+        piece = i;
+        peers
+          ..clear()
+          ..addAll(candidates);
+        if (peers.length == 1) break;
       }
-      if (candidates.isEmpty) break;
-      final pieces = candidates.keys.toList()
-        ..sort((a, b) {
-          final scarcity = candidates[a]!.length.compareTo(
-            candidates[b]!.length,
-          );
-          return scarcity != 0 ? scarcity : a.compareTo(b);
-        });
-      final piece = pieces.first;
-      final peers = candidates[piece]!;
+      if (piece == null) break;
       peers.sort(_byScore);
       final request = GroupPieceRequest(
         piece,
@@ -297,6 +310,7 @@ class GroupFileScheduler {
   String _key(String peer, int piece) => '$peer|$piece';
 
   bool _isBlocked(String peer, int piece, DateTime now) {
+    if (_blockedRequests.isEmpty) return false;
     final until = _blockedRequests[_key(peer, piece)];
     return until != null && now.isBefore(until);
   }

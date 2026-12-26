@@ -426,20 +426,45 @@ void main() {
     );
   });
 
+  test('a reservation checks policy once per provider, never across calls', () {
+    final scheduler = GroupFileScheduler(manifest(GroupFileManifest.maxSize));
+    final pieces = Iterable<int>.generate(512);
+    scheduler.updateProvider('a', pieces, lan: true);
+    scheduler.updateProvider('b', pieces, lan: true);
+    var checks = 0;
+    var permitted = 'a';
+    bool allowed(String peer, bool lan) {
+      checks++;
+      return peer == permitted;
+    }
+
+    final now = DateTime.utc(2026);
+    final first = scheduler.reserve(now, allowed: allowed);
+    expect(first.map((r) => r.peer), List.filled(4, 'a'));
+    expect(checks, 2);
+    permitted = 'b';
+    expect(scheduler.stillAllowed(first.first, allowed), isFalse);
+    checks = 0;
+    final next = scheduler.reserve(now, allowed: allowed);
+    expect(next.map((r) => r.peer), List.filled(4, 'b'));
+    expect(checks, 2);
+    expect(scheduler.markDurable(first.first), isFalse);
+  });
+
   test('bounded scarce-first reservations and unique durable progress', () {
     final scheduler = GroupFileScheduler(
       manifest(8 * GroupFileManifest.pieceSize),
     );
     scheduler.updateProvider('a', [0, 1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('b', [1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('c', [1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('d', [1, 2, 3, 4, 5, 6, 7], lan: true);
+    scheduler.updateProvider('b', [0, 1, 2, 3, 4, 5, 6], lan: true);
+    scheduler.updateProvider('c', [0, 1, 2, 3, 4, 5, 6], lan: true);
+    scheduler.updateProvider('d', [0, 1, 2, 3, 4, 5, 6], lan: true);
     final requests = scheduler.reserve(
       DateTime.utc(2026),
       allowed: (_, _) => true,
     );
     expect(requests.length, 4);
-    expect(requests.first.piece, 0);
+    expect(requests.map((request) => request.piece), [7, 0, 1, 2]);
     expect(requests.map((r) => r.peer).toSet().length, lessThanOrEqualTo(3));
     expect(
       scheduler.reserve(DateTime.utc(2026), allowed: (_, _) => true),
