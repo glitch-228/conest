@@ -75,6 +75,9 @@ class GroupFileDownload {
       });
     }
     if (active != null) return active;
+    // A second availability reply can wake a finished session. Nothing has
+    // changed on disk, and eviction resets the state before removing bytes.
+    if (state == GroupFileDownloadState.complete) return Future.value();
     final result = _pump();
     _running = result;
     return result.whenComplete(() => _running = null);
@@ -82,16 +85,18 @@ class GroupFileDownload {
 
   /// Reads back the pieces already verified on disk, without asking anyone:
   /// a file this device has whole (its own, or one finished before a
-  /// restart) completes here. Returns whether it is complete.
-  Future<bool> recoverLocal() async {
+  /// restart) completes here. After seeding every piece, go straight to
+  /// assembly, which itself verifies every piece and the final file.
+  Future<bool> recoverLocal({bool seeded = false}) async {
     final active = _running;
     if (active != null) {
       await active;
+      if (seeded) return recoverLocal(seeded: true);
       return state == GroupFileDownloadState.complete;
     }
     // Holds the same slot as the pump, so the two never overlap.
     _recovering = true;
-    final result = _recoverLocal();
+    final result = _recoverLocal(seeded: seeded);
     _running = result;
     await result.whenComplete(() {
       _running = null;
@@ -100,14 +105,21 @@ class GroupFileDownload {
     return state == GroupFileDownloadState.complete;
   }
 
-  Future<void> _recoverLocal() async {
+  Future<void> _recoverLocal({required bool seeded}) async {
     try {
-      if (!_recovered) {
+      if (!seeded && !_recovered) {
         scheduler.restoreVerified(await store.recover());
         _recovered = true;
       }
-      if (scheduler.complete && state != GroupFileDownloadState.complete) {
+      if (seeded ||
+          (scheduler.complete && state != GroupFileDownloadState.complete)) {
         completedFile = await store.assemble();
+        if (seeded) {
+          scheduler.restoreVerified(
+            Iterable<int>.generate(store.manifest.pieceHashes.length),
+          );
+          _recovered = true;
+        }
         state = GroupFileDownloadState.complete;
         lastError = null;
         onChanged?.call();

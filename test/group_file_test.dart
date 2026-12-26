@@ -279,6 +279,16 @@ void main() {
         );
         await inconsistent.writePiece(0, bytes);
         await expectLater(inconsistent.assemble(), throwsFormatException);
+        final seed = GroupFileDownload(
+          store: inconsistent,
+          allowed: (_, _) => true,
+          authorize: (_) async => true,
+          fetch: (_) async => fail('Local seeding cannot request pieces.'),
+        );
+        expect(await seed.recoverLocal(seeded: true), isFalse);
+        expect(seed.lastError, isA<FormatException>());
+        expect(seed.completedFile, isNull);
+        expect(seed.verifiedBytes, 0);
         expect(
           await File('${inconsistent.directory.path}/complete').exists(),
           isFalse,

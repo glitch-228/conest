@@ -274,10 +274,10 @@ class GroupFileSession {
     } finally {
       await input.close();
     }
-    final completed = await store.assemble();
-    download.scheduler.restoreVerified(await store.recover());
-    _changed();
-    return completed;
+    if (!await download.recoverLocal(seeded: true)) {
+      throw download.lastError ?? StateError('Group file assembly failed.');
+    }
+    return download.completedFile!;
   }
 
   void removeProvider(String peer) => download.scheduler.removeProvider(peer);
