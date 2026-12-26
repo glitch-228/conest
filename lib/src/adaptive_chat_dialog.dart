@@ -14,6 +14,8 @@ class AdaptiveChatDialog extends StatelessWidget {
       vertical: 24,
     ),
     this.fullscreenOnMobile = false,
+    this.fullscreenAppBar,
+    this.backgroundColor,
   });
   final Widget title;
   final Widget content;
@@ -21,11 +23,14 @@ class AdaptiveChatDialog extends StatelessWidget {
   final bool scrollable;
   final EdgeInsets insetPadding;
   final bool fullscreenOnMobile;
+  final PreferredSizeWidget? fullscreenAppBar;
+  final Color? backgroundColor;
 
   @override
   Widget build(BuildContext context) {
     if (!fullscreenOnMobile || MediaQuery.sizeOf(context).width >= 700) {
       return AlertDialog(
+        backgroundColor: backgroundColor,
         title: title,
         content: content,
         actions: actions,
@@ -35,7 +40,8 @@ class AdaptiveChatDialog extends StatelessWidget {
     }
     return Dialog.fullscreen(
       child: Scaffold(
-        appBar: AppBar(
+        backgroundColor: backgroundColor,
+        appBar: fullscreenAppBar ?? AppBar(
           title: title,
           leading: IconButton(
             tooltip: 'Back',

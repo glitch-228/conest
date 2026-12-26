@@ -6,6 +6,17 @@ import 'limits/network_limiter.dart';
 import 'path_stats.dart';
 import 'transport_models.dart';
 
+/// Compatibility identity for the one existing local adapter of each kind.
+/// This does not register additional instances or persist account metadata.
+typedef TransportInstanceKey = (TransportKind, String);
+
+final List<TransportInstanceKey> _defaultInstances = List.unmodifiable([
+  for (final kind in TransportKind.values) (kind, 'legacy:${kind.name}'),
+]);
+
+TransportInstanceKey defaultTransportInstance(TransportKind kind) =>
+    _defaultInstances[kind.index];
+
 class TransportCapabilities {
   const TransportCapabilities({
     required this.requiresPeerOnline,
@@ -74,6 +85,8 @@ class RouteCandidate {
   final int? maximumPayloadBytes;
   final String? detail;
 
+  TransportInstanceKey get instance => defaultTransportInstance(transport);
+
   bool permitsPayload(int byteLength) =>
       maximumPayloadBytes == null || byteLength <= maximumPayloadBytes!;
 }
@@ -102,7 +115,13 @@ class TransportEnvelope {
     this.expiresAt,
     this.seal,
     this.sealIsStale,
+    this.beforeHandoff,
   });
+
+  /// Local validity and accounting check immediately before a send. May
+  /// throw [TransportSendCancelled] after a limiter wait or a route change.
+  /// Never serialized. Applies to every frame, including adapter retries.
+  final void Function()? beforeHandoff;
 
   /// True when the bytes sealed earlier should not be sent again.
   final bool Function()? sealIsStale;
@@ -148,12 +167,21 @@ class AttachmentRange {
     required this.offset,
     required this.bytes,
     required this.sha256Base64,
+    this.mayRetry,
+    this.beforeHandoff,
   });
 
   final String attachmentId;
   final int offset;
   final Uint8List bytes;
   final String sha256Base64;
+
+  /// Local cancellation check before an adapter retries the same range.
+  /// It is never included in the encoded block.
+  final bool Function()? mayRetry;
+
+  /// Runs after frame preparation, at the same boundary as an envelope.
+  final void Function()? beforeHandoff;
 }
 
 class DeliveryReceipt {
@@ -222,6 +250,13 @@ abstract interface class TransportAdapter {
   Future<void> cancel(String operationId);
 }
 
+/// This account stopped or was replaced before the next frame. The
+/// attempt failed locally, but the route itself has not failed.
+class TransportRegistrationRetired extends StateError {
+  TransportRegistrationRetired(TransportKind kind)
+    : super('${kind.label} stopped while sending.');
+}
+
 /// What the registry has seen of one transport to one contact: how fast
 /// sends complete and whether it has been failing.
 /// A send stopped on purpose (its message arrived another way): not a
@@ -233,14 +268,34 @@ class TransportSendCancelled implements Exception {
   String toString() => message;
 }
 
+/// A short-lived registration observation; it grants no access after retirement.
+class TransportRegistration {
+  TransportRegistration._(this.instance, [Object? binding]) : _binding = binding ?? Object();
+  final TransportInstanceKey instance;
+  final Object _binding;
+}
+
 class TransportRegistry {
   TransportRegistry(
     Iterable<TransportAdapter> adapters, {
     DateTime Function()? now,
   }) : _adapters = {for (final adapter in adapters) adapter.kind: adapter},
-       _now = now ?? DateTime.now;
+       _now = now ?? DateTime.now {
+    for (final kind in _adapters.keys) {
+      _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
+    }
+  }
 
   final Map<TransportKind, TransportAdapter> _adapters;
+  final Map<TransportKind, TransportRegistration> _registrations = {};
+
+  // Discovery and ordered fallback can span account replacement. Even the
+  // same adapter object may be registered again with another account.
+  int _generation = 0;
+  final Map<TransportKind, int> _registeredAt = {};
+
+  bool _current(TransportKind kind, int discovery) =>
+      _adapters.containsKey(kind) && (_registeredAt[kind] ?? 0) <= discovery;
 
   /// Told of every send's outcome (for the network history).
   void Function(TransportKind kind, bool ok, Object? error, String deviceId)?
@@ -289,30 +344,83 @@ class TransportRegistry {
   Iterable<TransportAdapter> get adapters => _adapters.values;
   TransportAdapter? adapterFor(TransportKind kind) => _adapters[kind];
 
+  /// Only the current legacy/default instance is wired in this registry.
+  TransportAdapter? adapterForInstance(TransportInstanceKey instance) =>
+      instance == defaultTransportInstance(instance.$1)
+      ? _adapters[instance.$1]
+      : null;
+
+  TransportRegistration? registrationFor(TransportInstanceKey instance) {
+    if (instance != defaultTransportInstance(instance.$1)) return null;
+    return _registrations[instance.$1];
+  }
+
+  /// Valid only for this registry and the exact still-current registration.
+  TransportAdapter? adapterForRegistration(TransportRegistration registration) {
+    final kind = registration.instance.$1;
+    if (!identical(_registrations[kind], registration)) return null;
+    return adapterForInstance(registration.instance);
+  }
+
+  /// Remove only the observed adapter binding, even across a registry stop.
+  bool unregisterBinding(TransportRegistration registration, TransportAdapter expected) {
+    final current = _registrations[registration.instance.$1];
+    if (current == null || !identical(current._binding, registration._binding) ||
+        !identical(adapterForInstance(registration.instance), expected)) {
+      return false;
+    }
+    unregister(registration.instance.$1);
+    return true;
+  }
+
   /// Adds an adapter that becomes available after startup (for example
   /// Matrix after sign-in). The caller starts it.
-  void register(TransportAdapter adapter) => _adapters[adapter.kind] = adapter;
+  void register(TransportAdapter adapter) {
+    final kind = adapter.kind;
+    _adapters[kind] = adapter;
+    _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
+    _registeredAt[kind] = ++_generation;
+  }
 
-  TransportAdapter? unregister(TransportKind kind) => _adapters.remove(kind);
+  TransportAdapter? unregister(TransportKind kind) {
+    _registrations.remove(kind);
+    return _adapters.remove(kind);
+  }
 
   Future<void> start() => Future.wait(_adapters.values.map((a) => a.start()));
-  Future<void> stop() => Future.wait(_adapters.values.map((a) => a.stop()));
+  Future<void> stop() {
+    final stopped = ++_generation;
+    for (final kind in _adapters.keys) {
+      _registeredAt[kind] = stopped;
+      _registrations[kind] = TransportRegistration._(
+        defaultTransportInstance(kind), _registrations[kind]!._binding,
+      );
+    }
+    return Future.wait(
+      _adapters.values.toList(growable: false).map((a) => a.stop()),
+    );
+  }
 
   Future<List<RouteCandidate>> routesFor(
     TransportPeer peer, {
     required Map<TransportKind, TransportPolicy> policies,
     bool includeManual = false,
   }) async {
+    final discovery = _generation;
     final batches = await Future.wait(
-      _adapters.values.map((adapter) async {
-        final policy = policies[adapter.kind] ?? TransportPolicy.automatic;
+      _adapters.values.toList(growable: false).map((adapter) async {
+        final kind = adapter.kind;
+        final policy = policies[kind] ?? TransportPolicy.automatic;
         if (policy == TransportPolicy.disabled ||
             (!includeManual && policy == TransportPolicy.askBeforeUse) ||
-            (!includeManual && adapter.capabilities.requiresUserAction)) {
+            (!includeManual && adapter.capabilities.requiresUserAction) ||
+            !_current(kind, discovery) ||
+            !identical(adapter, _adapters[kind])) {
           return const <RouteCandidate>[];
         }
         try {
-          return await adapter.discoverRoutes(peer);
+          final routes = await adapter.discoverRoutes(peer);
+          return routes.where((route) => route.transport == kind);
         } catch (_) {
           return const <RouteCandidate>[];
         }
@@ -321,7 +429,11 @@ class TransportRegistry {
     final routes = batches
         .expand((entries) => entries)
         .where((route) {
-          if (!route.healthy) return false;
+          if (!route.healthy ||
+              route.instance != defaultTransportInstance(route.transport) ||
+              !_current(route.transport, discovery)) {
+            return false;
+          }
           if (!peer.allowRelay && route.path == TransportPathKind.relayed) {
             return false;
           }
@@ -385,6 +497,7 @@ class TransportRegistry {
     // a slow route was still trying): no further route is tried.
     bool Function()? stillWanted,
   }) async {
+    final discovery = _generation;
     final routes = [
       for (final route in await routesFor(peer, policies: policies))
         if (!skipRouteIds.contains(route.routeId)) route,
@@ -393,8 +506,11 @@ class TransportRegistry {
     Object? lastError;
     for (final route in routes) {
       if (!route.permitsPayload(envelope.bytes.length)) continue;
-      final adapter = _adapters[route.transport];
-      if (adapter == null) continue;
+      final instance = route.instance;
+      if (instance != defaultTransportInstance(route.transport)) continue;
+      final registration = registrationFor(instance);
+      final adapter = registration == null ? null : adapterForRegistration(registration);
+      if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
       }
@@ -408,6 +524,11 @@ class TransportRegistry {
       final queued = turns != null && turns.projectedWait > Duration.zero;
       // Raised by the limiter while THIS send waits for its turn.
       final waiting = LimiterWaitProbe();
+      // The caller's stillWanted hook can synchronously retire this route.
+      if (!_current(route.transport, discovery) ||
+          !identical(adapterForRegistration(registration!), adapter)) {
+        continue;
+      }
       try {
         final receipt =
             await runZoned(
@@ -475,7 +596,7 @@ class TransportRegistry {
         }
         // The account's own limiter holding a send back says nothing about
         // the route: the next route goes, and this one is not marked failed.
-        if (!limiterHeld) {
+        if (!limiterHeld && error is! TransportRegistrationRetired) {
           _recordFailure(peer.deviceId, route.transport, error);
         }
         attempts.add(

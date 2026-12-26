@@ -17,9 +17,126 @@ GroupFileManifest _manifest(int pieces) => GroupFileManifest(
   pieceHashes: List.filled(pieces, 'b' * 64),
 );
 
+class _QueuedStore extends GroupFileStore {
+  _QueuedStore({required super.root, required super.manifest});
+  late void Function() onQueued;
+
+  @override
+  Future<void> writePiece(
+    int index,
+    Uint8List bytes, {
+    bool Function()? stillWanted,
+  }) {
+    final write = super.writePiece(index, bytes, stillWanted: stillWanted);
+    onQueued();
+    return write;
+  }
+}
+
 void main() {
   final t0 = DateTime.utc(2026);
   bool allowAll(String _, bool _) => true;
+
+  for (final lan in [true, false]) {
+    for (final loss in ['provider', 'policy', 'membership']) {
+      test(
+        'queued group piece loses $loss before publication, lan=$lan',
+        () async {
+          final root = await Directory.systemTemp.createTemp('group-queue-');
+          addTearDown(() => root.delete(recursive: true));
+          final bytes = Uint8List.fromList([1, 2, 3]);
+          final hash = sha256.convert(bytes).toString();
+          final manifest = GroupFileManifest(
+            fileName: 'queued.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: bytes.length,
+            fileHash: hash,
+            pieceHashes: [hash],
+          );
+          final store = _QueuedStore(root: root, manifest: manifest);
+          var permitted = true;
+          var queued = 0;
+          var verified = 0;
+          final download = GroupFileDownload(
+            store: store,
+            allowed: (_, route) =>
+                route == lan && (loss != 'policy' || permitted),
+            authorize: (_) async => true,
+            fetch: (_) async => bytes,
+            authorizeWrite: loss == 'membership'
+                ? (_) async =>
+                      () => permitted
+                : null,
+            onVerified: (_, _) => verified++,
+          );
+          store.onQueued = () {
+            queued++;
+            if (loss == 'provider') {
+              download.scheduler.removeProvider('sender');
+            } else {
+              permitted = false;
+            }
+          };
+          download.scheduler.updateProvider('sender', [0], lan: lan);
+          await download.resume();
+          expect(queued, 1);
+          final reopened = GroupFileStore(root: root, manifest: manifest);
+          final restarted = GroupFileDownload(
+            store: reopened,
+            allowed: (_, _) => false,
+            authorize: (_) async => false,
+            fetch: (_) => throw StateError('Unexpected fetch on restart'),
+          );
+          expect(await restarted.recoverLocal(), isFalse);
+          expect(await reopened.recover(), isEmpty);
+          expect(download.verifiedBytes, 0);
+          expect(verified, 0);
+          expect(download.completedFile, isNull);
+        },
+      );
+    }
+  }
+
+  test(
+    'lost piece authority after flush preserves previously verified data',
+    () async {
+      final root = await Directory.systemTemp.createTemp('group-queued-stage-');
+      addTearDown(() => root.delete(recursive: true));
+      final bytes = Uint8List.fromList([7, 11, 13]);
+      final hash = sha256.convert(bytes).toString();
+      final store = GroupFileStore(
+        root: root,
+        manifest: GroupFileManifest(
+          fileName: 'staged.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: bytes.length,
+          fileHash: hash,
+          pieceHashes: [hash],
+        ),
+      );
+      final staged = File('${store.directory.path}/0.pending');
+      var sawStage = false;
+      bool permitted() {
+        sawStage = staged.existsSync();
+        return !sawStage;
+      }
+
+      await expectLater(
+        store.writePiece(0, bytes, stillWanted: permitted),
+        throwsStateError,
+      );
+      expect(sawStage, isTrue);
+      expect(await staged.exists(), isFalse);
+      expect(await store.recover(), isEmpty);
+      await store.writePiece(0, bytes, stillWanted: () => true);
+      await expectLater(
+        store.writePiece(0, bytes, stillWanted: permitted),
+        throwsStateError,
+      );
+      expect(await store.readPiece(0), bytes);
+      expect(await store.recover(), {0});
+    },
+  );
 
   test('a measured slow provider is passed over for a fast one', () {
     final scheduler = GroupFileScheduler(_manifest(4));

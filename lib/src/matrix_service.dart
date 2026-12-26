@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'matrix_oauth.dart';
 import 'matrix_timeline.dart';
+import 'posix_permissions.dart';
 
 /// What [MatrixClientService] needs from the native client; tests supply a
 /// fake.
@@ -96,8 +97,12 @@ class MatrixClientService extends ChangeNotifier {
 
   MatrixClientState _state = MatrixClientState.signedOut;
   Map<String, dynamic>? _session;
+  Object? _sessionIncarnation;
+  Object? _revocationTurn;
+  int _roomRequestSequence = 0;
   String? _lastError;
   final Map<String, MatrixRoom> _rooms = {};
+  final Map<String, Object> _roomIncarnations = {};
   final Map<String, MatrixTimeline> _timelines = {};
   final Map<String, String?> _olderFrom = {};
   final Set<String> _exhausted = {};
@@ -119,6 +124,23 @@ class MatrixClientService extends ChangeNotifier {
   String? get lastError => _lastError;
   bool get signedIn => _state == MatrixClientState.ready;
 
+  /// Opaque identity for one locally active session, never credentials.
+  Object? get sessionIncarnation => signedIn ? _sessionIncarnation : null;
+
+  /// A carrier attachment may outlive the account behind the native client.
+  /// Only a live matching sign-in can own new sends, even during revocation.
+  Object? sessionIncarnationFor(String user, String device, Uri homeserver) {
+    final current = _session;
+    final server = current?['homeserver'];
+    if (server is! String ||
+        current?['userId'] != user ||
+        current?['deviceId'] != device ||
+        (server != homeserver.toString() && Uri.tryParse(server) != homeserver)) {
+      return null;
+    }
+    return sessionIncarnation;
+  }
+
   /// Joined rooms first by unread count, then invites.
   List<MatrixRoom> get rooms {
     final list = _rooms.values.toList()
@@ -130,6 +152,12 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   MatrixRoom? room(String roomId) => _rooms[roomId];
+
+  /// Stable across summary refreshes, retired on observed removal or invite change.
+  Object? roomIncarnation(String roomId) => _roomIncarnations[roomId];
+
+  /// Read an already loaded timeline without creating one as a side effect.
+  MatrixTimeline? loadedTimeline(String roomId) => _timelines[roomId];
 
   MatrixTimeline timeline(String roomId) =>
       _timelines.putIfAbsent(roomId, MatrixTimeline.new);
@@ -232,12 +260,28 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   Future<void> _started(Map<String, dynamic> session) async {
+    // A successful new login must not expose the preceding account's rooms.
+    _clearLocal();
+    final incarnation = Object();
+    _sessionIncarnation = incarnation;
     _session = session;
-    await _onSession(session);
-    await _api.request('start_sync');
+    try {
+      await _onSession(session);
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      await _api.request('start_sync');
+    } catch (_) {
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      rethrow;
+    }
+    if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
     _lastError = null;
     _setState(MatrixClientState.ready);
-    await refreshRooms();
+    try {
+      await refreshRooms();
+    } catch (_) {
+      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      rethrow;
+    }
   }
 
   /// Revokes this device on the server, then drops it locally. When the
@@ -281,9 +325,13 @@ class MatrixClientService extends ChangeNotifier {
   static const Map<String, dynamic> _none = {};
 
   void _clearLocal() {
+    _revocationTurn = null;
+    _sessionIncarnation = null;
+    _roomRequestSequence++;
     _previewed.clear();
     _session = null;
     _rooms.clear();
+    _roomIncarnations.clear();
     _timelines.clear();
     _olderFrom.clear();
     _exhausted.clear();
@@ -292,29 +340,55 @@ class MatrixClientService extends ChangeNotifier {
   /// Where decrypted media is cached: inside this login's store, so it goes
   /// with the store at sign-out and never sits in a shared temp directory.
   Future<Directory?> mediaCacheDirectory() async {
-    final session = _session;
-    if (session == null) return null;
+    final owner = sessionIncarnation;
+    if (owner == null) return null;
+    final name = _session?['store'] as String? ?? '';
+    if (name.isNotEmpty && !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(name)) {
+      throw const FileSystemException('Invalid Matrix store.');
+    }
     final store = await _store();
-    final name = session['store'] as String? ?? '';
-    final directory = Directory(
-      name.isEmpty
-          ? '${store.path}/media-cache'
-          : '${store.path}/$name/media-cache',
-    );
-    await directory.create(recursive: true);
-    return directory;
+    if (!identical(owner, sessionIncarnation)) return null;
+    final login = name.isEmpty ? store.path : '${store.path}/$name';
+    final directory = Directory('$login/media-cache');
+    for (final path in {store.path, login, directory.path}) {
+      final type = await FileSystemEntity.type(path, followLinks: false);
+      if (!identical(owner, sessionIncarnation)) return null;
+      if (type == FileSystemEntityType.notFound) {
+        await Directory(path).create();
+      } else if (type != FileSystemEntityType.directory) {
+        throw const FileSystemException('Invalid Matrix media directory.');
+      }
+    }
+    if (!identical(owner, sessionIncarnation)) return null;
+    if ((Platform.isLinux || Platform.isMacOS) &&
+        (await setPosixMode(directory.path, 0x1c0)).exitCode != 0) {
+      throw const FileSystemException('Cannot protect Matrix media.');
+    }
+    return identical(owner, sessionIncarnation) ? directory : null;
   }
 
   Future<void> refreshRooms() async {
+    final session = sessionIncarnation;
+    if (session == null || _disposed) return;
+    final sequence = ++_roomRequestSequence;
     final result = await _api.request('rooms');
-    _rooms
-      ..clear()
-      ..addEntries(
-        (result['rooms'] as List? ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .map(MatrixRoom.fromJson)
-            .map((room) => MapEntry(room.roomId, room)),
-      );
+    if (_disposed || !identical(sessionIncarnation, session) ||
+        sequence != _roomRequestSequence) {
+      return;
+    }
+    final next = {
+      for (final room in (result['rooms'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>().map(MatrixRoom.fromJson))
+        room.roomId: room,
+    };
+    final incarnations = <String, Object>{
+      for (final entry in next.entries)
+        entry.key: _rooms[entry.key]?.invited == entry.value.invited
+            ? (_roomIncarnations[entry.key] ?? Object())
+            : Object(),
+    };
+    _rooms..clear()..addAll(next);
+    _roomIncarnations..clear()..addAll(incarnations);
     _notify();
     unawaited(_prefetchPreviews());
   }
@@ -328,24 +402,31 @@ class MatrixClientService extends ChangeNotifier {
   Future<void> _prefetchPreviews() async {
     if (_prefetching) return;
     _prefetching = true;
+    final session = sessionIncarnation;
     try {
       final pending = [
         for (final room in _rooms.values)
           if (!room.invited &&
               timeline(room.roomId).items.isEmpty &&
               _previewed.add(room.roomId))
-            room.roomId,
+            (room.roomId, _roomIncarnations[room.roomId]),
       ];
       const parallel = 4;
       for (var start = 0; start < pending.length; start += parallel) {
-        if (_disposed || !signedIn) return;
+        if (_disposed || session == null || !identical(sessionIncarnation, session)) return;
         await Future.wait([
-          for (final roomId in pending.skip(start).take(parallel))
-            loadOlder(roomId, limit: 10).catchError((Object _) => false),
+          for (final entry in pending.skip(start).take(parallel))
+            if (_rooms[entry.$1]?.invited == false &&
+                identical(_roomIncarnations[entry.$1], entry.$2))
+              loadOlder(entry.$1, limit: 10).catchError((Object _) => false),
         ]);
       }
     } finally {
       _prefetching = false;
+      if (!_disposed && session != null && sessionIncarnation != null &&
+          !identical(sessionIncarnation, session)) {
+        unawaited(_prefetchPreviews());
+      }
     }
   }
 
@@ -645,7 +726,7 @@ class MatrixClientService extends ChangeNotifier {
       case 'sync_error':
         final error = event['error'] as String? ?? '';
         _lastError = error;
-        if (signedIn && error.contains('M_UNKNOWN_TOKEN')) {
+        if (_sessionIncarnation != null && error.contains('M_UNKNOWN_TOKEN')) {
           // Signed out elsewhere: stop syncing and drop the session.
           unawaited(_sessionRevoked());
           return;
@@ -654,12 +735,14 @@ class MatrixClientService extends ChangeNotifier {
       case 'session':
         // The SDK refreshed the access token; keep the stored copy current.
         final session = event['session'];
-        if (signedIn && session is Map<String, dynamic>) {
+        if (signedIn && _sessionIncarnation != null && session is Map<String, dynamic> &&
+            userId != null && deviceId != null &&
+            session['userId'] == userId && session['deviceId'] == deviceId) {
           _session = session;
           unawaited(_onSession(session).catchError((Object _) {}));
         }
       case 'session_revoked':
-        if (signedIn) unawaited(_sessionRevoked());
+        if (_sessionIncarnation != null) unawaited(_sessionRevoked());
       case 'verification_request' || 'verification':
         _verification.add(event);
         if (event['state'] == 'done') resetTimelines();
@@ -670,12 +753,22 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   Future<void> _sessionRevoked() async {
+    if (_sessionIncarnation == null) return;
+    final turn = Object();
+    _revocationTurn = turn;
+    _sessionIncarnation = null;
+    _roomRequestSequence++;
+    _notify();
     try {
       final store = await _store();
+      if (!identical(_revocationTurn, turn)) return;
       await _api.request('forget', {'storePath': store.path});
     } catch (_) {}
+    if (!identical(_revocationTurn, turn)) return;
     _clearLocal();
+    _revocationTurn = turn;
     await _onSession(null);
+    if (!identical(_revocationTurn, turn)) return;
     _lastError = 'The Matrix sign-in expired. Sign in again.';
     _setState(MatrixClientState.signedOut);
   }
@@ -699,6 +792,9 @@ class MatrixClientService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _sessionIncarnation = null;
+    _revocationTurn = null;
+    _roomRequestSequence++;
     _roomRefresh?.cancel();
     _browserSignIn?.cancel();
     unawaited(_events.cancel());

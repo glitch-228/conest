@@ -71,6 +71,28 @@ TransportPeer _peer(String id) => TransportPeer(
 );
 
 void main() {
+  test('a cancelled frame cannot reach the media worker', () async {
+    final bridge = _OneAtATimeBridge(delay: Duration.zero);
+    final adapter = IrohTransportAdapter(
+      bridge: bridge,
+      secretKeySeed: Uint8List(32),
+      relayEnabled: true,
+    );
+    await adapter.start();
+    addTearDown(adapter.stop);
+    final frame = Uint8List.fromList([1]);
+    var wanted = true;
+    final queued = adapter.sendCallDatagram(
+      peer: _peer('old'),
+      bytes: frame,
+      stillWanted: () => wanted,
+    );
+    wanted = false;
+    await expectLater(queued, throwsA(isA<TransportSendCancelled>()));
+    await adapter.sendCallDatagram(peer: _peer('fresh'), bytes: frame);
+    expect(bridge.sent, ['fresh']);
+  });
+
   test('call datagrams to several members at once all get through', () async {
     final bridge = _OneAtATimeBridge();
     final adapter = IrohTransportAdapter(

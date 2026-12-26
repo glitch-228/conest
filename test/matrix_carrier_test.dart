@@ -5,11 +5,13 @@ import 'dart:typed_data';
 import 'package:conest/src/limits/network_limiter.dart';
 import 'package:conest/src/matrix_carrier.dart';
 import 'package:conest/src/matrix_client.dart';
+import 'package:conest/src/matrix_service.dart';
 import 'package:conest/src/transport.dart';
 import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_homeserver.dart';
+import 'support/fake_matrix_native.dart';
 
 void main() {
   late FakeHomeserver server;
@@ -299,6 +301,209 @@ void main() {
       },
     );
 
+    MatrixSession localSession() => MatrixSession(
+      homeserver: Uri.parse('https://hs.example'),
+      userId: '@alice:fake.test',
+      deviceId: 'CONEST_alice',
+      accessToken: 'unused',
+    );
+
+    for (final scenario in [
+      'stale route',
+      'stop',
+      'reattach',
+      'handoff',
+      'second',
+      'issued',
+    ]) {
+      test('Matrix frame ownership after $scenario', () async {
+        final sent = <(MatrixAddress, Map<String, Object?>)>[];
+        final channel = _RecordingChannel(sent);
+        final session = localSession();
+        final adapter = MatrixTransportAdapter(
+          sealer: _PrefixSealer('alice'),
+          channel: channel,
+        )..attach(session);
+        final target = peer('dev-bob', 'bob');
+        final route = (await adapter.discoverRoutes(target)).single;
+        if (scenario == 'stale route') adapter.attach(session);
+        if (scenario == 'issued') channel.afterSend = adapter.detach;
+        final entered = Completer<void>();
+        final released = Completer<void>();
+        final held = scenario == 'stop' || scenario == 'reattach';
+        final sending = adapter.sendEnvelope(
+          peer: target,
+          route: route,
+          envelope: TransportEnvelope(
+            id: 'm',
+            recipientDeviceId: target.deviceId,
+            bytes: Uint8List(scenario == 'second' ? 100 * 1024 : 100),
+            createdAt: DateTime.utc(2026),
+            seal: held
+                ? () async {
+                    entered.complete();
+                    await released.future;
+                    return Uint8List(80);
+                  }
+                : null,
+            beforeHandoff: () {
+              if (scenario == 'handoff' ||
+                  (scenario == 'second' && sent.length == 1)) {
+                adapter.detach();
+              }
+            },
+          ),
+        );
+        if (held) {
+          await entered.future;
+          if (scenario == 'stop') {
+            await adapter.stop();
+            expect(await adapter.discoverRoutes(target), isEmpty);
+            await adapter.start();
+            expect(await adapter.discoverRoutes(target), hasLength(1));
+          } else {
+            adapter.attach(session);
+          }
+          released.complete();
+        }
+        if (scenario == 'issued') {
+          expect((await sending).accepted, isTrue);
+          expect(sent, hasLength(1));
+        } else {
+          await expectLater(
+            sending,
+            throwsA(isA<TransportRegistrationRetired>()),
+          );
+          expect(sent, hasLength(scenario == 'second' ? 1 : 0));
+        }
+      });
+    }
+
+    for (final change in ['relogin', 'refresh', 'revoked', 'server']) {
+      test(
+        'Matrix frame ownership across client $change while waiting for a turn',
+        () async {
+          final native = FakeMatrixNative(FakeMatrixHub());
+          final service = MatrixClientService(
+            api: native,
+            store: () async => (path: '/unused', passphrase: 'unused'),
+            onSession: (_) async {},
+          );
+          addTearDown(service.dispose);
+          final current = localSession();
+          Future<void> loginAgain() => service.signInWithPassword(
+            homeserver: current.homeserver.toString(),
+            user: 'alice',
+            password: 'unused',
+            deviceId: current.deviceId,
+          );
+          final sent = <(MatrixAddress, Map<String, Object?>)>[];
+          final limiter = _HeldMatrixTurn();
+          final adapter =
+              MatrixTransportAdapter(
+                  sealer: _PrefixSealer('alice'),
+                  channel: _RecordingChannel(sent),
+                  sessionOwner: service.sessionIncarnationFor,
+                )
+                ..attach(current)
+                ..limiter = limiter;
+          final target = peer('dev-bob', 'bob');
+          expect(await adapter.discoverRoutes(target), isEmpty);
+          await loginAgain();
+          expect(
+            service.sessionIncarnationFor(
+              'other',
+              current.deviceId,
+              current.homeserver,
+            ),
+            isNull,
+          );
+          expect(
+            service.sessionIncarnationFor(
+              current.userId,
+              'other',
+              current.homeserver,
+            ),
+            isNull,
+          );
+          final route = (await adapter.discoverRoutes(target)).single;
+          final sending = adapter.sendEnvelope(
+            peer: target,
+            route: route,
+            envelope: TransportEnvelope(
+              id: 'm',
+              recipientDeviceId: target.deviceId,
+              bytes: Uint8List(20),
+              createdAt: DateTime.utc(2026),
+            ),
+          );
+          await limiter.entered.future;
+          if (change == 'relogin') {
+            await service.signOut(force: true);
+            await loginAgain();
+          } else {
+            native.emit(
+              change == 'revoked'
+                  ? {'type': 'session_revoked'}
+                  : {
+                      'type': 'session',
+                      'session': <String, dynamic>{
+                        ...service.session!,
+                        if (change == 'server')
+                          'homeserver': 'https://other.invalid',
+                        'accessToken': 'updated',
+                      },
+                    },
+            );
+            await Future<void>.delayed(Duration.zero);
+            if (change == 'refresh') {
+              expect(service.session!['accessToken'], 'updated');
+            }
+          }
+          limiter.release.complete();
+          if (change == 'refresh') {
+            expect((await sending).accepted, isTrue);
+            expect(sent, hasLength(1));
+          } else {
+            await expectLater(
+              sending,
+              throwsA(isA<TransportRegistrationRetired>()),
+            );
+            expect(sent, isEmpty);
+          }
+          expect(
+            (await adapter.discoverRoutes(target)).isEmpty,
+            change == 'server' || change == 'revoked',
+          );
+        },
+      );
+    }
+
+    test('Matrix frame ownership after a rate limit', () async {
+      final http = _RateLimitedHttp();
+      final adapter = MatrixTransportAdapter(
+        sealer: _PrefixSealer('alice'),
+        clientFactory: (session) => MatrixClient(session, http: http),
+      )..attach(localSession());
+      final target = peer('dev-bob', 'bob');
+      final route = (await adapter.discoverRoutes(target)).single;
+      final sending = adapter.sendEnvelope(
+        peer: target,
+        route: route,
+        envelope: TransportEnvelope(
+          id: 'rate',
+          recipientDeviceId: target.deviceId,
+          bytes: Uint8List(20),
+          createdAt: DateTime.utc(2026),
+        ),
+      );
+      await http.entered.future;
+      adapter.attach(localSession());
+      http.release.complete();
+      await expectLater(sending, throwsA(isA<TransportRegistrationRetired>()));
+      expect(http.sends, 1);
+    });
+
     test('a later frame never waits past the attempt timeout', () async {
       final limiter = NetworkLimiter(
         const LimiterBudget(name: 'matrix', maxWait: Duration(seconds: 30)),
@@ -509,5 +714,53 @@ class _RecordingChannel implements MatrixCarrierChannel {
   ) async {
     sent.add((to, frame));
     afterSend?.call();
+  }
+}
+
+class _RateLimitedHttp implements MatrixHttp {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  int sends = 0;
+
+  @override
+  Future<MatrixHttpResponse> send(
+    String method,
+    Uri uri, {
+    Map<String, String> headers = const {},
+    List<int>? body,
+    required Duration timeout,
+  }) async {
+    sends++;
+    if (sends == 1) {
+      entered.complete();
+      await release.future;
+      return MatrixHttpResponse(
+        status: 429,
+        body: utf8.encode('{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":1}'),
+      );
+    }
+    return MatrixHttpResponse(status: 200, body: utf8.encode('{}'));
+  }
+
+  @override
+  void close() {}
+}
+
+class _HeldMatrixTurn extends NetworkLimiter {
+  _HeldMatrixTurn()
+    : super(const LimiterBudget(name: 'held carrier', gap: Duration.zero));
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> acquire({
+    int cost = 1,
+    Duration? maxWait,
+    LimiterPriority priority = LimiterPriority.interactive,
+  }) async {
+    await super.acquire(cost: cost, maxWait: maxWait, priority: priority);
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
   }
 }

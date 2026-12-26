@@ -204,7 +204,7 @@ Future<void> _runBlockWorker(SendPort replies) async {
       replies.send([
         id,
         TransferableTypedData.fromList([output]),
-        hash,
+        if (encrypt) hash,
       ]);
     } catch (error) {
       replies.send([id, error.toString()]);

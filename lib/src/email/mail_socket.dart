@@ -59,6 +59,7 @@ MailConnector chatmailFallback({
   Duration greetingWait = const Duration(seconds: 15),
   void Function(String line)? log,
   Set<String>? viaHttps,
+  bool Function()? stillWanted,
 }) {
   // Servers reached only on 443: tried there first next time, not after the
   // blocked port's whole timeout. The app shares one set (see
@@ -78,6 +79,7 @@ MailConnector chatmailFallback({
       try {
         return await viaHttpsPort(host, alpn);
       } catch (error) {
+        if (stillWanted?.call() == false) rethrow;
         log?.call('$host:443 ($alpn) failed after ${took()}: $error');
         reached.remove(host);
         watch.reset();
@@ -88,16 +90,22 @@ MailConnector chatmailFallback({
       // stays silent is blocked too, and its silence is not waited out.
       return await _speaking(await direct(host, port, tls: tls), greetingWait);
     } catch (error) {
+      if (stillWanted?.call() == false) rethrow;
       log?.call(
         '$host:$port failed after ${took()}: $error; trying port 443 ($alpn)',
       );
       watch.reset();
       try {
         final socket = await viaHttpsPort(host, alpn);
+        if (stillWanted?.call() == false) {
+          await socket.close();
+          rethrow;
+        }
         log?.call('$host reached over port 443 ($alpn) in ${took()}');
         reached.add(host);
         return socket;
       } catch (httpsError) {
+        if (stillWanted?.call() == false) rethrow;
         log?.call('$host:443 ($alpn) failed after ${took()}: $httpsError');
         // The mail port's error says more than 443's.
         Error.throwWithStackTrace(error, StackTrace.current);

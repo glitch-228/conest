@@ -30,6 +30,7 @@ void main() {
   tearDown(() => root.delete(recursive: true));
 
   Future<GroupHistoryEvent> event({
+    GroupEventKind kind = GroupEventKind.message,
     String author = 'alice',
     int sequence = 1,
     GroupHistoryEvent? previous,
@@ -45,7 +46,7 @@ void main() {
     previousEventId: previous?.eventId,
     lamport: lamport ?? sequence,
     membershipId: membership,
-    kind: GroupEventKind.message,
+    kind: kind,
     payload: payload ?? {'text': 'Private message $sequence'},
   );
 
@@ -335,6 +336,79 @@ void main() {
       }
     },
   );
+
+  test('mutation index resolves exact sources across restart', () async {
+    final original = await event(payload: {'messageId': 'same', 'body': 'one'});
+    final unrelated = await event(
+      author: 'bob',
+      payload: {'messageId': 'same', 'body': 'two'},
+    );
+    Future<GroupHistoryEvent> edit(GroupHistoryEvent previous, String text) =>
+        event(
+          author: previous.authorDeviceId,
+          kind: GroupEventKind.edit,
+          sequence: previous.sequence + 1,
+          previous: previous,
+          payload: {
+            'targetEventId': original.eventId,
+            'body': text,
+            'changedAt': DateTime.utc(2026).toIso8601String(),
+          },
+        );
+    final first = await edit(original, 'earlier');
+    final latest = await edit(first, 'later');
+    final other = await edit(unrelated, 'other');
+    var journal = await open();
+    try {
+      await journal.append(original);
+      await journal.append(unrelated);
+      expect(await journal.hasMutations(), isFalse);
+      await journal.append(first);
+      await journal.append(other);
+      await journal.append(latest);
+      for (final restart in [false, true]) {
+        if (restart) {
+          await journal.close();
+          journal = await open();
+        }
+        expect(await journal.hasMutations(), isTrue);
+        expect(
+          await journal.mutatedSourceIds([
+            ('bob', 'same'),
+            ('bob', original.eventId),
+            ('alice', unrelated.eventId),
+            ('alice', 'missing'),
+          ]),
+          isEmpty,
+        );
+        expect(await journal.mutatedSourceIds([('alice', original.eventId)]), [
+          original.eventId,
+        ]);
+        expect(await journal.mutatedSourceIds([('alice', 'same')]), [
+          original.eventId,
+        ]);
+        expect(
+          (await journal.messageMutations(original)).single.eventId,
+          latest.eventId,
+        );
+        expect(
+          (await journal.targetMutations(
+            original.eventId,
+          )).map((e) => e.eventId),
+          unorderedEquals([latest.eventId, other.eventId]),
+        );
+        expect(await journal.targetMutations(unrelated.eventId), isEmpty);
+        final full = List.filled(128, ('alice', 'same'));
+        expect(await journal.mutatedSourceIds(full), [original.eventId]);
+        await expectLater(
+          journal.mutatedSourceIds([...full, full.first]),
+          throwsStateError,
+        );
+      }
+    } finally {
+      await journal.close();
+    }
+  });
 
   test(
     'same-author forks and contradictory predecessors are rejected',

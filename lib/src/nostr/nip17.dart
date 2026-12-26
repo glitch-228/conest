@@ -235,7 +235,7 @@ abstract final class Nip17 {
     return [
       for (final tag in list.tags)
         if (tag.length >= 2 && tag[0] == 'relay')
-          if (Uri.tryParse(tag[1]) case final uri?
+          if (Uri.tryParse(tag[1]) case Uri uri
               when uri.scheme == 'wss' && uri.host.isNotEmpty)
             uri,
     ].take(8).toList();

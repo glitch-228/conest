@@ -30,6 +30,13 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTT
 # Disable Windows macros that collide with C++ standard library functions.
 target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 
+# An explicitly requested, profile-only native probe for disposable lab runs.
+if("$ENV{CONEST_LAB_NATIVE_FRAME_OBSERVER}" STREQUAL "1" AND
+   "$ENV{CONEST_ISOLATED_LAB}" STREQUAL "true")
+  target_compile_definitions(${BINARY_NAME} PRIVATE
+    "$<$<CONFIG:Profile>:CONEST_LAB_NATIVE_FRAME_OBSERVER=1>")
+endif()
+
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)

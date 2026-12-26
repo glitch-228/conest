@@ -16,6 +16,22 @@ String deliveryStateLabel(BuildContext? context, DeliveryState value) =>
       DeliveryState.failed => l10nOf(context).callFailed,
     };
 
+/// A handed-off file offer alone does not establish a stored file copy.
+String messageDeliveryLabel(
+  BuildContext? context,
+  ChatMessage message, {
+  bool relayCopyAnnounced = false,
+}) {
+  if (message.outbound &&
+      message.attachment != null &&
+      message.state.awaitsRecipientAck) {
+    return relayCopyAnnounced
+        ? l10nOf(context).fileCopyUploaded
+        : l10nOf(context).fileWaitingDelivery;
+  }
+  return deliveryStateLabel(context, message.state);
+}
+
 String reachabilityLabel(
   BuildContext? context,
   ContactReachabilityState value,
@@ -25,6 +41,13 @@ String reachabilityLabel(
   ContactReachabilityState.known => l10nOf(context).reachabilityKnown,
   ContactReachabilityState.unknown => l10nOf(context).statusUnknown,
 };
+
+String transferErrorLabel(BuildContext? context, String error) =>
+    switch (error) {
+      TransferSession.verifyRetry => l10nOf(context).transferVerifyRetry,
+      TransferSession.verifyDownload => l10nOf(context).transferVerifyDownload,
+      _ => error,
+    };
 
 String transferPhaseLabel(BuildContext? context, TransferPhase value) =>
     switch (value) {

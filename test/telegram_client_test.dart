@@ -42,6 +42,120 @@ Future<TelegramClient> startClient(
   return client;
 }
 
+class _DelayedStartupEngine extends FakeTdEngine {
+  _DelayedStartupEngine(this.target) : super(loggedIn: true);
+
+  final String target;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  int get loads => requests.where((r) => r['@type'] == 'loadChats').length;
+
+  void transition(String state) => emit({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {'@type': state},
+  });
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == target && !entered.isCompleted) {
+      entered.complete();
+      await release.future;
+      if (target == 'getMe') return {...result, 'id': 42};
+    }
+    return result;
+  }
+}
+
+class _SwitchingActorEngine extends FakeTdEngine {
+  _SwitchingActorEngine() : super(loggedIn: true);
+  int? nextActor;
+  final waiting = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final answer = await super.send(request, timeout: timeout);
+    if (request['@type'] != 'getMe' || nextActor == null) return answer;
+    waiting.complete();
+    await resume.future;
+    return {...answer, 'id': nextActor};
+  }
+}
+
+class _EarlierEngine extends FakeTdEngine {
+  _EarlierEngine() : super(loggedIn: true);
+  Map<String, dynamic>? historyAnswer;
+  List<Object?>? overrideRows;
+  bool hold = false;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == 'getChatHistory') {
+      if (hold) {
+        entered.complete();
+        await release.future;
+      }
+      if (historyAnswer != null) return historyAnswer!;
+      if (overrideRows != null) return {...result, 'messages': overrideRows};
+    }
+    return result;
+  }
+}
+
+class _HeldUnreadEngine extends FakeTdEngine {
+  _HeldUnreadEngine() : super(loggedIn: true);
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] == 'getChatHistory') {
+      entered.complete();
+      await release.future;
+    }
+    return result;
+  }
+}
+
+class _MalformedUnreadEngine extends FakeTdEngine {
+  _MalformedUnreadEngine(this.mode) : super(loggedIn: true);
+  final String mode;
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final result = await super.send(request, timeout: timeout);
+    if (request['@type'] != 'getChatHistory') return result;
+    final rows = [
+      for (final row in result['messages'] as List)
+        Map<String, dynamic>.from(row as Map),
+    ];
+    if (mode == 'direction') rows.first.remove('is_outgoing');
+    if (mode == 'hex') rows.first['id'] = '0x65';
+    if (mode == 'foreign') rows.first['chat_id'] = 999;
+    if (mode == 'order') return {...result, 'messages': rows.reversed.toList()};
+    return {...result, 'messages': rows};
+  }
+}
+
 /// A signed-in client with two chats loaded.
 Future<(TelegramClient, FakeTdEngine)> signedIn({
   TelegramMods? mods,
@@ -88,6 +202,146 @@ void main() {
   });
 
   group('sign-in', () {
+    for (final event in ['closed', 'replaced', 'disposed', 'archive']) {
+      test(
+        'Telegram retired startup ignores delayed result after $event',
+        () async {
+          final engine = _DelayedStartupEngine(
+            event == 'archive' ? 'loadChats' : 'getMe',
+          );
+          final client = TelegramClient(
+            engine: engine,
+            keys: _keys,
+            databaseDirectory: '/tmp/fake/db',
+            filesDirectory: '/tmp/fake/files',
+            databaseKey: _dbKey,
+          );
+          if (event != 'disposed') addTearDown(client.dispose);
+          await client.start();
+          await engine.entered.future;
+          if (event == 'disposed') {
+            client.dispose();
+          } else {
+            engine.transition('authorizationStateClosed');
+            await until(() => client.auth == TgAuth.loggedOut);
+            if (event == 'replaced') {
+              engine.transition('authorizationStateReady');
+              await until(
+                () => client.selfUserId == engine.selfId && engine.loads == 2,
+              );
+            }
+          }
+          final before = engine.loads;
+          var notifications = 0;
+          if (event != 'disposed') client.addListener(() => notifications++);
+          engine.release.complete();
+          await Future<void>.delayed(Duration.zero);
+          expect(client.userNames.containsKey(42), isFalse);
+          expect(client.selfUserId, event == 'replaced' ? engine.selfId : 0);
+          expect(engine.loads, before);
+          expect(notifications, 0);
+        },
+      );
+    }
+
+    for (final sameActor in [false, true]) {
+      test('Telegram cache waits for the current actor, same=$sameActor', () async {
+        final engine = _SwitchingActorEngine();
+        engine.addChat(10, 'Previous', messages: [
+          FakeTdEngine.message(id: 1, chatId: 10, text: 'cached'),
+        ]);
+        final client = await startClient(engine);
+        await until(() => client.chats.isNotEmpty && client.folders.isNotEmpty);
+        await client.openChat(10);
+        await client.loadOlder(10);
+        client.botUsers.add(1234);
+        expect(client.historyComplete(10), isTrue);
+        engine.nextActor = sameActor ? engine.selfId : 22;
+        for (final state in [
+          'authorizationStateLoggingOut',
+          'authorizationStateReady',
+        ]) {
+          engine.emit({
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': state},
+          });
+        }
+        await engine.waiting.future;
+        expect(client.chatList(), isEmpty);
+        expect(client.selfName, isEmpty);
+        expect(client.messagesOf(10), isEmpty);
+        engine.resume.complete();
+        await until(() => client.bridgeLogin != null);
+        expect(client.selfUserId, engine.nextActor);
+        expect(client.botUsers.contains(1234), sameActor);
+        expect(client.folders.isNotEmpty, sameActor);
+        expect(client.historyComplete(10), sameActor);
+        expect(client.chats.containsKey(10), sameActor);
+        if (!sameActor) {
+          engine.emit({
+            '@type': 'updateNewChat',
+            'chat': engine.addChat(10, 'Current', messages: [
+              FakeTdEngine.message(id: 2, chatId: 10, text: 'current'),
+            ]),
+          });
+          await until(() => client.chats.containsKey(10));
+        }
+        await client.openChat(10);
+        expect(client.messagesOf(10).single.content.text,
+            sameActor ? 'cached' : 'current');
+      });
+    }
+
+    test('Telegram own name proof tracks the current login and name', () async {
+      final (client, engine) = await signedIn();
+      final first = client.ownNameRevision;
+      expect(first, isNotNull);
+      expect(client.selfName, 'Me Self');
+      Future<void> rename(int id, String name) async {
+        engine.emit({
+          '@type': 'updateUser',
+          'user': {'@type': 'user', 'id': id, 'first_name': name},
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await rename(2, 'Other');
+      await rename(engine.selfId, 'Me Self');
+      expect(client.ownNameRevision, same(first));
+      await rename(engine.selfId, 'Changed');
+      expect(client.selfName, 'Changed');
+      expect(client.ownNameRevision, isNotNull);
+      expect(client.ownNameRevision, isNot(same(first)));
+      await rename(engine.selfId, 'Me Self');
+      expect(client.ownNameRevision, isNot(same(first)));
+      await rename(engine.selfId, '   ');
+      expect(client.ownNameRevision, isNull);
+      await rename(engine.selfId, 'Current');
+      expect(client.ownNameRevision, isNotNull);
+      await client.close();
+      expect(client.ownNameRevision, isNull);
+    });
+
+    test('Telegram own name needs getMe from this ready transition', () async {
+      final engine = _DelayedStartupEngine('getMe');
+      final client = await startClient(engine);
+      await engine.entered.future;
+      expect(client.ownNameRevision, isNull);
+      engine.transition('authorizationStateReady');
+      await until(() => client.ownNameRevision != null);
+      final current = client.ownNameRevision;
+      engine.release.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(client.ownNameRevision, same(current));
+      expect(client.selfUserId, engine.selfId);
+      engine.transition('authorizationStateLoggingOut');
+      await until(() => client.auth == TgAuth.loggedOut);
+      expect(client.ownNameRevision, isNull);
+      engine.transition('authorizationStateReady');
+      await until(() => client.ownNameRevision != null);
+      expect(client.ownNameRevision, isNot(same(current)));
+    });
+
     test('phone, code, then the 2FA password', () async {
       final engine = FakeTdEngine(password: 'secret');
       final client = await startClient(engine);
@@ -159,6 +413,298 @@ void main() {
   });
 
   group('chats', () {
+    for (final scenario in [
+      'edit',
+      'notice',
+      'remove',
+      'outgoing',
+      'replacement',
+    ]) {
+      test('unopened Telegram preview follows $scenario', () async {
+        final mods = TelegramMods()..deletedNotice = scenario != 'remove';
+        final (client, engine) = await signedIn(
+          mods: mods,
+          seed: (fake) => fake.addChat(
+            -42,
+            'Group',
+            type: 'group',
+            unread: 2,
+            messages: [
+              FakeTdEngine.message(
+                id: 713,
+                chatId: -42,
+                text: 'Original',
+                outgoing: scenario == 'outgoing',
+              ),
+            ],
+          ),
+        );
+        await until(() => client.chats[-42] != null);
+        final chat = client.chats[-42]!;
+        final before = chat.lastMessage!;
+        final requests = engine.requests.length;
+        expect(client.messagesOf(-42), isEmpty);
+        var changes = 0;
+        client.addListener(() => changes++);
+        void remove({bool permanent = true, bool cached = false}) =>
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': -42,
+              'message_ids': [713],
+              'is_permanent': permanent,
+              'from_cache': cached,
+            });
+        void edit(int chat, int id) => engine.emit({
+          '@type': 'updateMessageContent',
+          'chat_id': chat,
+          'message_id': id,
+          'new_content': FakeTdEngine.message(
+            id: id,
+            chatId: chat,
+            text: 'Edited',
+          )['content'],
+        });
+        edit(10, 713);
+        edit(-42, 714);
+        remove(permanent: false);
+        remove(cached: true);
+        await pump(0);
+        expect(chat.lastMessage, same(before));
+        expect(changes, 0);
+        if (scenario == 'replacement') {
+          engine.emit({
+            '@type': 'updateChatLastMessage',
+            'chat_id': -42,
+            'last_message': FakeTdEngine.message(
+              id: 715,
+              chatId: -42,
+              text: 'New',
+            ),
+          });
+        }
+        if (scenario != 'edit') remove();
+        edit(-42, 713);
+        await pump(0);
+        expect(changes, 1);
+        switch (scenario) {
+          case 'edit':
+            expect(chat.lastMessage!.content.text, 'Edited');
+          case 'notice':
+            expect(chat.lastMessage!.content.kind, TgContentKind.deleted);
+            expect(chat.lastMessage!.content.text, isEmpty);
+          case 'replacement':
+            expect(chat.lastMessage!.content.text, 'New');
+          default:
+            expect(chat.lastMessage, isNull);
+        }
+        expect(chat.unread, 2);
+        expect(client.messagesOf(-42), isEmpty);
+        expect(engine.requests, hasLength(requests));
+      });
+    }
+
+    test('invalid edit date cannot change a cached Telegram row', () async {
+      final (client, engine) = await signedIn();
+      await client.openChat(10);
+      final before = client.visibleMessage(10, 101)!;
+      engine.emit({
+        '@type': 'updateMessageEdited',
+        'chat_id': 10,
+        'message_id': 101,
+        'edit_date': 8640000000001,
+      });
+      await pump(0);
+      expect(client.visibleMessage(10, 101), same(before));
+      engine.emit({
+        '@type': 'updateMessageEdited',
+        'chat_id': 10,
+        'message_id': 101,
+        'edit_date': 123,
+      });
+      await pump(0);
+      expect(client.visibleMessage(10, 101)!.editedAt!.millisecondsSinceEpoch, 123000);
+    });
+
+    test('later content cannot restore a deleted Telegram notice', () async {
+      final (client, engine) = await signedIn();
+      await client.openChat(10);
+      engine.emit({
+        '@type': 'updateDeleteMessages',
+        'chat_id': 10,
+        'message_ids': [101],
+        'is_permanent': true,
+      });
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 101,
+        'new_content': FakeTdEngine.message(
+          id: 101,
+          chatId: 10,
+          text: 'Late',
+        )['content'],
+      });
+      await pump(0);
+      final row = client.visibleMessage(10, 101)!;
+      expect(row.content.kind, TgContentKind.deleted);
+      expect(row.content.text, isEmpty);
+      expect(client.chats[10]!.lastMessage!.id, 102);
+    });
+
+    for (final scenario in ['confirmed', 'between', 'newer', 'other chat']) {
+      test('Telegram temporary preview handles $scenario', () async {
+        final (client, engine) = await signedIn();
+        final chat = client.chats[10]!;
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': {
+            ...FakeTdEngine.message(
+              id: 9000,
+              chatId: 10,
+              text: 'Pending',
+              outgoing: true,
+              sender: 1,
+            ),
+            'sending_state': {'@type': 'messageSendingStatePending'},
+          },
+        });
+        if (scenario == 'between' || scenario == 'newer') {
+          engine.emit({
+            '@type': 'updateNewMessage',
+            'message': FakeTdEngine.message(
+              id: scenario == 'between' ? 8000 : 9500,
+              chatId: 10,
+              text: 'Incoming',
+            ),
+          });
+        }
+        await pump(0);
+        final old = chat.lastMessage!;
+        if (scenario != 'newer') {
+          expect(old.sendState, TgSendState.sending);
+        }
+        final confirmed = {
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 9000,
+          'message': FakeTdEngine.message(
+            id: 1000,
+            chatId: scenario == 'other chat' ? 11 : 10,
+            text: 'Sent',
+            outgoing: true,
+            sender: 1,
+          ),
+        };
+        engine.emit(confirmed);
+        await pump(0);
+        final tail = chat.lastMessage!;
+        expect(tail, same(client.messagesOf(10).last));
+        expect(tail.content.text, switch (scenario) {
+          'confirmed' => 'Sent',
+          'other chat' => 'Pending',
+          _ => 'Incoming',
+        });
+        engine.emit(confirmed);
+        await pump(0);
+        expect(chat.lastMessage!.id, tail.id);
+        expect(chat.unread, 2);
+      });
+    }
+
+    test('failed outgoing preview updates without opening history', () async {
+      final (client, engine) = await signedIn();
+      final chat = client.chats[10]!;
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': {
+          ...FakeTdEngine.message(
+            id: 9000,
+            chatId: 10,
+            text: 'Pending',
+            outgoing: true,
+            sender: 1,
+          ),
+          'sending_state': {'@type': 'messageSendingStatePending'},
+        },
+      });
+      await pump(0);
+      expect(client.messagesOf(10), isEmpty);
+      expect(chat.lastMessage!.sendState, TgSendState.sending);
+      final requests = engine.requests.length;
+      void fail(int chatId, int id) => engine.emit({
+        '@type': 'updateMessageSendFailed',
+        'chat_id': chatId,
+        'old_message_id': id,
+        'message': {
+          ...FakeTdEngine.message(
+            id: id,
+            chatId: chatId,
+            outgoing: true,
+            sender: 1,
+          ),
+          'sending_state': {'@type': 'messageSendingStateFailed'},
+        },
+      });
+      fail(11, 9000);
+      fail(10, 8999);
+      engine.emit({
+        '@type': 'updateMessageSendFailed',
+        'chat_id': 10,
+        'old_message_id': 9000,
+        'message': FakeTdEngine.message(
+          id: 9000,
+          chatId: 11,
+          outgoing: true,
+          sender: 1,
+        ),
+      });
+      await pump(0);
+      expect(chat.lastMessage!.sendState, TgSendState.sending);
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage!.sendState, TgSendState.failed);
+      expect(client.messagesOf(10), isEmpty);
+      expect(engine.requests, hasLength(requests));
+      final failed = chat.lastMessage;
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(failed));
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': FakeTdEngine.message(
+          id: 9000,
+          chatId: 10,
+          text: 'Sent',
+          outgoing: true,
+          sender: 1,
+        ),
+      });
+      await pump(0);
+      final sent = chat.lastMessage;
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(sent));
+      expect(chat.lastMessage!.sendState, TgSendState.sent);
+      engine.emit({
+        '@type': 'updateChatLastMessage',
+        'chat_id': 10,
+        'last_message': {
+          ...FakeTdEngine.message(id: 9000, chatId: 10, text: 'Pending', outgoing: true, sender: 1),
+          'sending_state': {'@type': 'messageSendingStatePending'},
+        },
+      });
+      await pump(0);
+      final beforeChallenge = chat.lastMessage;
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateWaitCode'},
+      });
+      fail(10, 9000);
+      await pump(0);
+      expect(chat.lastMessage, same(beforeChallenge));
+    });
+
     test('lists come newest first, with Saved Messages and folders', () async {
       final (client, _) = await signedIn();
       expect(client.chatList().map((c) => c.title), [
@@ -229,6 +775,328 @@ void main() {
       }
       await until(() => client.chats.containsKey(5000 + maxTelegramChats + 19));
       expect(client.chats.length, maxTelegramChats);
+    });
+
+    test(
+      'Telegram permission updates can withdraw but never grant posting',
+      () async {
+        final (client, engine) = await signedIn();
+        Future<void> permission(int id, Object allowed) async {
+          engine.emit({
+            '@type': 'updateChatPermissions',
+            'chat_id': id,
+            'permissions': {'can_send_basic_messages': allowed},
+          });
+          await Future<void>.delayed(Duration.zero);
+        }
+
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(11, true);
+        expect(client.chats[11]!.canPost, isFalse);
+        await permission(10, 'false');
+        expect(client.chats[10]!.canPost, isTrue);
+        await permission(10, false);
+        expect(client.chats[10]!.canPost, isFalse);
+        await permission(10, true);
+        expect(client.chats[10]!.canPost, isFalse);
+        expect(client.chats[1]!.canPost, isTrue);
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': engine.addChat(10, 'Fresh'),
+        });
+        await until(() => client.chats[10]!.title == 'Fresh');
+        expect(client.chats[10]!.canPost, isTrue);
+      },
+    );
+
+    test('Telegram inbox updates retain only valid current counts', () async {
+      final (client, engine) = await signedIn();
+      Future<void> read(Object? marker, Object count, int expected) async {
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': marker,
+          'unread_count': count,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.chats[10]!.unread, expected, reason: 'marker $marker');
+      }
+
+      await read('100', 3, 3);
+      await read(99, 9, 3);
+      await read(100, 4, 4);
+      await read(101, -1, 4);
+      await read(101, 'oops', 4);
+      await read(100, 5, 5);
+      await read('0x100', 8, 5);
+      await read(null, 0, 5);
+      await read(-1, 0, 5);
+      await read(102, 0, 0);
+      var markerNotifications = 0;
+      void changed() => markerNotifications++;
+      client.addListener(changed);
+      await read(103, 0, 0);
+      client.removeListener(changed);
+      expect(markerNotifications, 1);
+      await read(102, 2, 0);
+      expect(client.chats[11]!.unread, 0);
+      expect(
+        engine.requests.where((r) => r['@type'] == 'viewMessages'),
+        isEmpty,
+      );
+    });
+
+    test(
+      'first unread requires the marker inside the returned history page',
+      () async {
+        final (client, engine) = await signedIn();
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 100,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        var publications = 0;
+        void published() => publications++;
+        client.addListener(published);
+        await client.openChat(10, captureUnread: true);
+        client.removeListener(published);
+        expect(publications, 1);
+        expect(client.firstUnreadAnchor(10), 101);
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 101,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.firstUnreadAnchor(10), isNull);
+        await client.openChat(10, captureUnread: true);
+        expect(client.firstUnreadAnchor(10), isNull);
+        engine.emit({
+          '@type': 'updateChatReadInbox',
+          'chat_id': 10,
+          'last_read_inbox_message_id': 99,
+          'unread_count': 2,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.firstUnreadAnchor(10), isNull);
+      },
+    );
+
+    for (final count in [50, 51]) {
+      test('first unread uses a single bounded page of $count rows', () async {
+        final engine = FakeTdEngine(loggedIn: true);
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: count - 2,
+          messages: [
+            for (var id = 100; id < 100 + count; id++)
+              FakeTdEngine.message(
+                id: id,
+                chatId: 10,
+                text: 'message $id',
+                outgoing: id == 101,
+              ),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        expect(await client.openChat(10, captureUnread: true), isTrue);
+        expect(client.firstUnreadAnchor(10), count == 50 ? 102 : null);
+        expect(client.messagesOf(10), hasLength(50));
+        final requests = engine.requests.where(
+          (r) => r['@type'] == 'getChatHistory',
+        );
+        expect(requests.single['from_message_id'], 0);
+        expect(requests.single['limit'], 50);
+      });
+    }
+
+    test('a held unread page cannot cross chat replacement', () async {
+      final engine = _HeldUnreadEngine();
+      final chat = engine.addChat(
+        10,
+        'Alice',
+        unread: 2,
+        messages: [
+          FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+          FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 100;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      final opening = client.openChat(10, captureUnread: true);
+      await engine.entered.future;
+      final previous = client.chats[10];
+      engine.emit({'@type': 'updateNewChat', 'chat': {...chat}});
+      await until(() => !identical(previous, client.chats[10]));
+      engine.release.complete();
+      expect(await opening, isFalse);
+      expect(client.firstUnreadAnchor(10), isNull);
+      expect(client.visibleMessage(10, 101), isNull);
+    });
+
+    test(
+      'a held history page cannot restore an anchor after a live deletion',
+      () async {
+        final engine = _HeldUnreadEngine();
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        final opening = client.openChat(10, captureUnread: true);
+        await engine.entered.future;
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 10,
+          'message_ids': [101],
+          'is_permanent': true,
+          'from_cache': false,
+        });
+        await Future<void>.delayed(Duration.zero);
+        engine.release.complete();
+        await opening;
+        expect(client.firstUnreadAnchor(10), isNull);
+        expect(client.visibleMessage(10, 101), isNull);
+      },
+    );
+
+    test(
+      'a held unread page cannot cross an authorization transition',
+      () async {
+        final engine = _HeldUnreadEngine();
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        final opening = client.openChat(10, captureUnread: true);
+        await engine.entered.future;
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateClosed'},
+        });
+        await until(() => client.chats.isEmpty);
+        engine.release.complete();
+        await opening;
+        expect(client.firstUnreadAnchor(10), isNull);
+        expect(client.visibleMessage(10, 101), isNull);
+      },
+    );
+
+    for (final mode in ['direction', 'hex', 'order', 'foreign']) {
+      test('malformed $mode history cannot prove an unread anchor', () async {
+        final engine = _MalformedUnreadEngine(mode);
+        final chat = engine.addChat(
+          10,
+          'Alice',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(id: 100, chatId: 10, text: 'read'),
+            FakeTdEngine.message(id: 101, chatId: 10, text: 'unread'),
+          ],
+        );
+        chat['last_read_inbox_message_id'] = 100;
+        final client = await startClient(engine);
+        await until(
+          () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+        );
+        await client.openChat(10, captureUnread: true);
+        expect(client.firstUnreadAnchor(10), isNull);
+      });
+    }
+
+    test('a negative Telegram chat ID can have a proved anchor', () async {
+      final engine = FakeTdEngine(loggedIn: true);
+      const id = -100123;
+      final chat = engine.addChat(
+        id,
+        'Group',
+        type: 'group',
+        unread: 2,
+        messages: [
+          FakeTdEngine.message(id: 100, chatId: id, text: 'read'),
+          FakeTdEngine.message(id: 101, chatId: id, text: 'unread'),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 100;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(id),
+      );
+      await client.openChat(id, captureUnread: true);
+      expect(client.firstUnreadAnchor(id), 101);
+    });
+
+    test('Telegram inbox snapshots respect the chat lifetime', () async {
+      final (client, engine) = await signedIn();
+      Future<void> snapshot(
+        int id,
+        int marker,
+        int unread,
+        String title,
+      ) async {
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': {
+            ...engine.addChat(id, title, unread: unread),
+            'last_read_inbox_message_id': marker,
+          },
+        });
+        await until(() => client.chats[id]?.title == title);
+      }
+
+      await snapshot(10, 100, 5, 'Latest');
+      await snapshot(10, 90, 8, 'New title');
+      expect(client.chats[10]!.unread, 5);
+      await snapshot(10, 101, -1, 'Invalid');
+      expect(client.chats[10]!.unread, 5);
+      await snapshot(11, 1, 7, 'Other');
+      expect(client.chats[11]!.unread, 7);
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateClosed'},
+      });
+      await until(() => client.chats.isEmpty);
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'},
+      });
+      // FakeTdEngine emits the initial list only once. Deliver the next
+      // session's snapshot explicitly after authorization and getMe.
+      await until(
+        () => client.auth == TgAuth.ready && client.selfUserId == engine.selfId,
+      );
+      await snapshot(10, 1, 2, 'New session');
+      expect(client.chats[10]!.unread, 2);
     });
 
     test('new messages and read counts update the list', () async {
@@ -437,7 +1305,745 @@ void main() {
     });
   });
 
+  group('ordinary Telegram history', () {
+    Future<(TelegramClient, _EarlierEngine)> ready() async {
+      final engine = _EarlierEngine();
+      engine.addChat(
+        10,
+        'History',
+        messages: [
+          for (var i = 1; i <= 100; i++)
+            FakeTdEngine.message(id: i, chatId: 10, text: 'm$i'),
+        ],
+      );
+      final client = await startClient(engine);
+      await until(
+        () =>
+            client.auth == TgAuth.ready &&
+            client.selfUserId > 0 &&
+            client.chats.containsKey(10),
+      );
+      return (client, engine);
+    }
+
+    test('eviction releases history and its pagination state', () async {
+      final (client, engine) = await ready();
+      await client.openChat(10);
+      await client.loadOlder(10);
+      await client.loadOlder(10);
+      expect(client.historyComplete(10), isTrue);
+      for (var id = 101; id < 100 + maxTelegramChats; id++) {
+        client.chats[id] = TgChat.parse(
+          engine.addChat(id, 'Chat', order: 999),
+          selfUserId: client.selfUserId,
+        )!;
+      }
+      engine.emit({
+        '@type': 'updateNewChat',
+        'chat': engine.addChat(100, 'New'),
+      });
+      await until(() => !client.chats.containsKey(10));
+      expect(client.messagesOf(10), isEmpty);
+      expect(client.historyComplete(10), isFalse);
+      engine.emit({
+        '@type': 'updateNewChat',
+        'chat': engine.addChat(10, 'Returned', messages: [
+          FakeTdEngine.message(id: 101, chatId: 10, text: 'latest'),
+        ]),
+      });
+      await until(() => client.chats.containsKey(10));
+      expect(await client.openChat(10), isTrue);
+      expect(client.messagesOf(10).single.content.text, 'latest');
+    });
+
+    test('only an empty messages page ends history', () async {
+      final (client, engine) = await ready();
+      var live = 0;
+      client.onLiveMessage = (_, _) => live++;
+      final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+      for (final answer in <Map<String, dynamic>>[
+        {'@type': 'error', 'messages': []},
+        {'@type': 'messages'},
+        {'@type': 'messages', 'messages': false},
+        for (final bad in [
+          null,
+          {'id': 12},
+          {...row, 'chat_id': 11},
+          {...row, 'id': 0},
+          {...row, 'id': '0x14'},
+          {...row, 'date': 9999999999999},
+          {...row, 'is_outgoing': 'false'},
+        ])
+          {
+            '@type': 'messages',
+            'messages': [bad],
+          },
+        {'@type': 'messages', 'messages': List.filled(51, row)},
+      ]) {
+        engine.historyAnswer = answer;
+        expect(await client.openChat(10), isFalse);
+        expect(client.historyComplete(10), isFalse);
+        expect(client.messagesOf(10), isEmpty);
+      }
+      engine.historyAnswer = {'@type': 'messages', 'messages': []};
+      expect(await client.openChat(10), isTrue);
+      expect(client.historyComplete(10), isTrue);
+      expect(live, 0);
+    });
+
+    test(
+      'history rejects excessive pages against the actual requested limit',
+      () async {
+        final (client, engine) = await ready();
+        final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+        for (final limit in [0, 2, 200]) {
+          engine.overrideRows = List.filled(limit.clamp(1, 100) + 1, row);
+          await client.loadOlder(10, limit: limit);
+          expect(client.historyComplete(10), isFalse);
+          expect(client.messagesOf(10), isEmpty);
+        }
+      },
+    );
+
+    test('decimal strings and negative chat IDs are admitted', () async {
+      final (client, engine) = await ready();
+      engine.emit({
+        '@type': 'updateNewChat',
+        'chat': engine.addChat(-77, 'Group'),
+      });
+      await until(() => client.chats.containsKey(-77));
+      engine.overrideRows = [
+        {
+          ...FakeTdEngine.message(id: 20, chatId: -77, text: 'valid'),
+          'chat_id': '-77',
+          'id': '20',
+        },
+      ];
+      expect(await client.openChat(-77), isTrue);
+      expect(client.messagesOf(-77).single.content.text, 'valid');
+    });
+
+    test(
+      'partial display stays unread until exact latest validation',
+      () async {
+        final (client, engine) = await ready();
+        final row = FakeTdEngine.message(id: 55, chatId: 10, text: 'valid');
+        engine.overrideRows = [null, row];
+        expect(await client.openChat(10), isFalse);
+        expect(client.messagesOf(10).single.content.text, 'valid');
+        await client.markRead(10);
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: 56, chatId: 10, text: 'newer'),
+        });
+        await pump(0);
+        engine.overrideRows = [row];
+        await client.loadOlder(10);
+        await client.markRead(10);
+        expect(await client.openChat(10), isFalse);
+        expect(client.readTarget(10), isNull);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+        engine.overrideRows = [
+          FakeTdEngine.message(id: 56, chatId: 10, text: 'newer'),
+          row,
+        ];
+        expect(await client.openChat(10), isTrue);
+        expect(client.readTarget(10)?.id, 56);
+        await client.markRead(10);
+        expect(
+          engine.requests
+              .where((r) => r['@type'] == 'viewMessages')
+              .single['message_ids'],
+          [56],
+        );
+      },
+    );
+
+    test('100 rows publish once and never reach the live bridge', () async {
+      final (client, engine) = await ready();
+      var live = 0;
+      client.onLiveMessage = (_, _) => live++;
+      final seen = <int>[];
+      client.addListener(() => seen.add(client.messagesOf(10).length));
+      await client.loadOlder(10, limit: 100);
+      expect(seen, [100]);
+      engine.overrideRows = [
+        FakeTdEngine.message(id: 101, chatId: 10, text: 'old'),
+        FakeTdEngine.message(id: 103, chatId: 11, text: 'other'),
+        FakeTdEngine.message(id: 101, chatId: 10, text: 'new'),
+      ];
+      await client.loadOlder(10);
+      expect(seen, [100, 101]);
+      expect(client.chats[10]!.lastMessage!.content.text, 'new');
+      expect(
+        client.messagesOf(10).map((m) => m.id),
+        orderedEquals(List.generate(101, (i) => i + 1)),
+      );
+      expect(live, 0);
+    });
+
+    test(
+      'no partial page is observable even if a listener replaces the chat',
+      () async {
+        final (client, _) = await ready();
+        final seen = <int>[];
+        client.addListener(() {
+          seen.add(client.messagesOf(10).length);
+          client.chats.remove(10);
+        });
+        expect(await client.openChat(10), isFalse);
+        expect(seen, [50]);
+      },
+    );
+
+    for (final kind in [
+      'edit',
+      'delete',
+      'marker',
+      'logout',
+      'replacement',
+      'live',
+      'preview',
+    ]) {
+      test('held page retired on $kind', () async {
+        final (client, engine) = await ready();
+        engine.hold = true;
+        final opening = client.openChat(10);
+        await engine.entered.future;
+        final row = FakeTdEngine.message(id: 100, chatId: 10, text: 'live');
+        engine.emit(switch (kind) {
+          'edit' => {
+            '@type': 'updateMessageContent',
+            'chat_id': 10,
+            'message_id': 100,
+            'new_content': row['content'],
+          },
+          'delete' => {
+            '@type': 'updateDeleteMessages',
+            'chat_id': 10,
+            'is_permanent': true,
+            'message_ids': [100],
+          },
+          'marker' => {
+            '@type': 'updateChatReadInbox',
+            'chat_id': 10,
+            'last_read_inbox_message_id': 80,
+            'unread_count': 20,
+          },
+          'logout' => {
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': 'authorizationStateClosed'},
+          },
+          'replacement' => {
+            '@type': 'updateNewChat',
+            'chat': engine.addChat(10, 'Replacement'),
+          },
+          'preview' => {
+            '@type': 'updateChatLastMessage',
+            'chat_id': 10,
+            'last_message': row,
+          },
+          _ => {'@type': 'updateNewMessage', 'message': row},
+        });
+        await pump(0);
+        engine.release.complete();
+        expect(await opening, isFalse);
+        expect(client.historyComplete(10), isFalse);
+        expect(
+          client.messagesOf(10).map((m) => m.content.text),
+          kind == 'live' ? ['live'] : isEmpty,
+        );
+        if (kind == 'preview') {
+          expect(client.chats[10]!.lastMessage!.content.text, 'live');
+        }
+      });
+    }
+  });
+
+  group('earlier Telegram history', () {
+    Future<(TelegramClient, _EarlierEngine)> full() async {
+      final engine = _EarlierEngine();
+      engine.addChat(
+        10,
+        'History',
+        messages: [
+          for (var i = 1; i <= 500; i++)
+            FakeTdEngine.message(id: i, chatId: 10, text: 'm$i'),
+        ],
+      );
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      for (var i = 0; i < 4; i++) {
+        await client.loadOlder(10, limit: 100);
+      }
+      expect(client.messagesOf(10).first.id, 101);
+      return (client, engine);
+    }
+
+    test('only eligible chats expose the earlier-page viewer', () async {
+      final (client, engine) = await full();
+      final old = client.chats[10]!;
+      for (final type in ['channel', 'secret', 'group', 'private']) {
+        engine.emit({
+          '@type': 'updateNewChat',
+          'chat': engine.addChat(10, 'Replacement', type: type, userId: 1),
+        });
+        await pump(0);
+        final chat = client.chats[10]!;
+        expect(client.canBrowseEarlier(old), isFalse);
+        expect(
+          client.canBrowseEarlier(chat),
+          type == 'group' || type == 'private',
+        );
+      }
+    });
+
+    test(
+      'strict cursor skips inclusive boundary and never writes live rows',
+      () async {
+        final (client, engine) = await full();
+        final latest = client.messagesOf(10);
+        final page = client.earlierHistory(client.chats[10]!)!;
+        expect(client.earlierHistory(client.chats[10]!), isNull);
+        engine.overrideRows = [101, 100, 99]
+            .map((id) => FakeTdEngine.message(id: id, chatId: 10, text: 'm$id'))
+            .toList();
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.visibleRows.map((row) => row.id), [100, 99]);
+        client.mods.hiddenWords = ['m'];
+        expect(page.visibleRows, isEmpty);
+        engine.overrideRows = null;
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.visibleRows, isEmpty);
+        client.mods.hiddenWords = [];
+        expect(page.visibleRows, hasLength(50));
+        expect(page.visibleRows.first.id, 98);
+        expect(page.visibleRows.last.id, 49);
+        expect(client.messagesOf(10), latest);
+        expect(client.historyComplete(10), isFalse);
+        engine.overrideRows = [];
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.canContinue, isFalse);
+        expect(page.visibleRows.last.id, 49);
+        expect(
+          engine.requests
+              .where((r) => r['@type'] == 'getChatHistory')
+              .skip(4)
+              .map((r) => r['from_message_id']),
+          [101, 99, 49],
+        );
+        expect(
+          engine.requests.where(
+            (r) =>
+                ['openChat', 'closeChat', 'viewMessages'].contains(r['@type']),
+          ),
+          isEmpty,
+        );
+        page.close();
+        expect(page.visibleRows, isEmpty);
+      },
+    );
+
+    test(
+      'malformed, overlap and oversized pages cannot advance the cursor',
+      () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        Map<String, dynamic> row(int id) =>
+            FakeTdEngine.message(id: id, chatId: 10);
+        for (final invalid in <List<Object?>>[
+          [row(100), row(100)],
+          [row(100), row(101)],
+          [row(99), row(100)],
+          [row(102)],
+          [row(100), row(0)],
+          [
+            row(100),
+            {...row(99), 'chat_id': 11},
+          ],
+          [
+            row(100),
+            {...row(99), 'id': '0x63'},
+          ],
+          [
+            row(100),
+            {...row(99), 'is_outgoing': null},
+          ],
+          [row(100), null],
+          [for (var i = 100; i >= 50; i--) row(i)],
+        ]) {
+          engine.overrideRows = invalid;
+          expect(await page.load(stillCurrent: () => true), isFalse);
+          expect(page.visibleRows, isEmpty);
+          expect(engine.requests.last['from_message_id'], 101);
+        }
+        engine.overrideRows = [row(101)];
+        expect(await page.load(stillCurrent: () => true), isTrue);
+        expect(page.canContinue, isFalse);
+        expect(page.visibleRows, isEmpty);
+      },
+    );
+
+    test(
+      'dismissing a held request cannot multiply in-flight page loads',
+      () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        engine.hold = true;
+        final request = page.load(stillCurrent: () => true);
+        await engine.entered.future;
+        page.close();
+        engine.hold = false;
+        final fresh = client.earlierHistory(client.chats[10]!)!;
+        expect(await fresh.load(stillCurrent: () => true), isFalse);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'getChatHistory'),
+          hasLength(5),
+        );
+        engine.release.complete();
+        expect(await request, isFalse);
+        expect(await fresh.load(stillCurrent: () => true), isTrue);
+        expect(fresh.visibleRows.first.id, 100);
+      },
+    );
+
+    test(
+      'retiring the owner during a callback never publishes or requests another page',
+      () async {
+        final (client, engine) = await full();
+        final first = client.earlierHistory(client.chats[10]!)!;
+        expect(
+          await first.load(
+            stillCurrent: () {
+              first.close();
+              return true;
+            },
+          ),
+          isFalse,
+        );
+        expect(
+          engine.requests.where((r) => r['@type'] == 'getChatHistory'),
+          hasLength(4),
+        );
+        final fresh = client.earlierHistory(client.chats[10]!)!;
+        expect(await fresh.load(stillCurrent: () => true), isTrue);
+        client.refresh();
+        expect(fresh.visibleRows, isEmpty);
+      },
+    );
+
+    for (final scenario in [
+      'pop',
+      'route',
+      'chat',
+      'auth',
+      'delete',
+      'edit',
+      'live',
+    ]) {
+      test('held earlier page respects $scenario', () async {
+        final (client, engine) = await full();
+        final page = client.earlierHistory(client.chats[10]!)!;
+        var visible = true;
+        engine.hold = true;
+        final request = page.load(stillCurrent: () => visible);
+        await engine.entered.future;
+        expect(await page.load(stillCurrent: () => true), isFalse);
+        switch (scenario) {
+          case 'pop':
+            page.close();
+          case 'route':
+            visible = false;
+          case 'chat':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': {...engine.chats[10]!},
+            });
+          case 'auth':
+            engine.emit({
+              '@type': 'updateAuthorizationState',
+              'authorization_state': {'@type': 'authorizationStateClosed'},
+            });
+          case 'delete':
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': 10,
+              'message_ids': [99],
+              'is_permanent': true,
+            });
+          case 'edit':
+            engine.emit({
+              '@type': 'updateMessageContent',
+              'chat_id': 10,
+              'message_id': 99,
+              'new_content': {},
+            });
+          case 'live':
+            engine.emit({
+              '@type': 'updateNewMessage',
+              'message': FakeTdEngine.message(id: 501, chatId: 10),
+            });
+        }
+        await pump(0);
+        engine.release.complete();
+        expect(await request, scenario == 'live');
+        if (scenario == 'live') {
+          expect(client.messagesOf(10).last.id, 501);
+          expect(page.visibleRows.first.id, 100);
+          engine.emit({
+            '@type': 'updateDeleteMessages',
+            'chat_id': 10,
+            'message_ids': [99],
+            'is_permanent': true,
+          });
+          await pump(0);
+        }
+        expect(page.visibleRows, isEmpty);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+      });
+    }
+  });
+
   group('files', () {
+    Map<String, dynamic> document(int id, String name) => {
+      '@type': 'messageDocument',
+      'document': {
+        'file_name': name,
+        'document': {'id': id, 'size': 100, 'local': {}},
+      },
+    };
+
+    void addFile(FakeTdEngine engine, int chat, int message, int file) {
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(
+          id: message,
+          chatId: chat,
+          content: document(file, '$chat-$message.pdf'),
+        ),
+      });
+    }
+
+    void progress(FakeTdEngine engine, int id, int bytes) {
+      engine.emit({
+        '@type': 'updateFile',
+        'file': {
+          'id': id,
+          'size': 100,
+          'local': {'is_downloading_active': true, 'downloaded_size': bytes},
+        },
+      });
+    }
+
+    for (final capture in [false, true]) {
+      test(
+        'held page cannot undo current progress (capture $capture)',
+        () async {
+          final engine = _EarlierEngine();
+          final chat = engine.addChat(10, 'History', unread: 1);
+          chat['last_read_inbox_message_id'] = 2;
+          final client = await startClient(engine);
+          await until(
+            () =>
+                client.auth == TgAuth.ready &&
+                client.selfUserId > 0 &&
+                client.chats.containsKey(10),
+          );
+          addFile(engine, 10, 3, 77);
+          progress(engine, 77, 10);
+          await pump(0);
+          engine.overrideRows = [
+            FakeTdEngine.message(
+              id: 3,
+              chatId: 10,
+              content: document(77, 'stale'),
+            ),
+            FakeTdEngine.message(id: 2, chatId: 10, text: 'older'),
+          ];
+          engine.hold = true;
+          final page = capture
+              ? client.openChat(10, captureUnread: true)
+              : client.loadOlder(10);
+          await engine.entered.future;
+          progress(engine, 77, 70);
+          await pump(0);
+          engine.release.complete();
+          await page;
+          expect(
+            client.visibleMessage(10, 3)!.content.file!.downloadedBytes,
+            70,
+          );
+          expect(client.firstUnreadAnchor(10), isNull);
+          expect(client.visibleMessage(10, 2), isNull);
+        },
+      );
+    }
+
+    test(
+      'progress reaches duplicate rows, insertions and edited references',
+      () async {
+        final (client, engine) = await signedIn();
+        addFile(engine, 10, 4, 77);
+        addFile(engine, 11, 4, 77);
+        addFile(engine, 11, 5, 88);
+        await pump(0);
+        var notices = 0;
+        client.addListener(() {
+          if (++notices == 1) progress(engine, 77, 20);
+        });
+        progress(engine, 77, 10);
+        await pump(0);
+        expect(notices, 2);
+        expect(client.cachedFileRowsForTesting(77), 2);
+        TgFile? file(int chat, int row) =>
+            client.visibleMessage(chat, row)?.content.file;
+        for (final chat in [10, 11]) {
+          expect(file(chat, 4)?.downloadedBytes, 20);
+          expect(file(chat, 4)?.name, '$chat-4.pdf');
+        }
+        addFile(engine, 10, 2, 88);
+        addFile(engine, 11, 6, 77);
+        progress(engine, 77, 30);
+        await pump(0);
+        expect(file(10, 2)?.downloadedBytes, 0);
+        expect(file(10, 4)?.downloadedBytes, 30);
+        expect(file(11, 6)?.downloadedBytes, 30);
+        engine.emit({
+          '@type': 'updateMessageContent',
+          'chat_id': 11,
+          'message_id': 5,
+          'new_content': document(77, 'edited.pdf'),
+        });
+        progress(engine, 77, 40);
+        await pump(0);
+        expect(file(11, 5)?.downloadedBytes, 40);
+        expect(client.cachedFileRowsForTesting(77), 4);
+        engine.emit({
+          '@type': 'updateDeleteMessages',
+          'chat_id': 11,
+          'message_ids': [4],
+          'is_permanent': true,
+        });
+        progress(engine, 77, 50);
+        await pump(0);
+        expect(file(11, 4), isNull);
+        expect(file(11, 5)?.downloadedBytes, 50);
+        expect(client.cachedFileRowsForTesting(77), 3);
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateClosed'},
+        });
+        await pump(0);
+        expect(client.cachedFileRowsForTesting(77), isNull);
+        expect(client.messagesOf(11), isEmpty);
+      },
+    );
+
+    test('progress never uses a partial or evicted location list', () async {
+      final (client, engine) = await signedIn();
+      for (var i = 1; i <= 257; i++) {
+        addFile(engine, 10, i, 77);
+      }
+      for (var i = 1; i <= 9; i++) {
+        addFile(engine, 11, i, i);
+      }
+      progress(engine, 77, 10);
+      progress(engine, 77, 20);
+      for (var i = 1; i <= 9; i++) {
+        progress(engine, i, 10);
+      }
+      await pump(0);
+      expect(client.cachedFileRowsForTesting(77), isNull);
+      expect(client.messagesOf(10), hasLength(257));
+      expect(
+        client
+            .messagesOf(10)
+            .every((m) => m.content.file!.downloadedBytes == 20),
+        isTrue,
+      );
+      expect(client.cachedFileRowsForTesting(1), isNull);
+      expect(client.cachedFileRowsForTesting(2), 1);
+      progress(engine, 1, 30);
+      await pump(0);
+      expect(client.visibleMessage(11, 1)?.content.file?.downloadedBytes, 30);
+      expect(client.cachedFileRowsForTesting(1), 1);
+      expect(client.cachedFileRowsForTesting(2), isNull);
+    });
+
+    test(
+      'trim and send success refresh the exact remaining file rows',
+      () async {
+        final (client, engine) = await signedIn();
+        for (var i = 1; i <= maxTelegramMessagesPerChat; i++) {
+          addFile(engine, 10, i, i == 1 || i == 3 ? 77 : 88);
+        }
+        progress(engine, 77, 10);
+        addFile(engine, 10, 401, 88);
+        progress(engine, 77, 20);
+        await pump(0);
+        expect(client.cachedFileRowsForTesting(77), 1);
+        expect(client.visibleMessage(10, 1), isNull);
+        expect(client.visibleMessage(10, 2)?.content.file?.downloadedBytes, 0);
+        expect(client.visibleMessage(10, 3)?.content.file?.downloadedBytes, 20);
+        engine.emit({
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 2,
+          'message': FakeTdEngine.message(
+            id: 402,
+            chatId: 10,
+            outgoing: true,
+            content: document(77, 'sent.pdf'),
+          ),
+        });
+        progress(engine, 77, 30);
+        await pump(0);
+        expect(client.visibleMessage(10, 2), isNull);
+        expect(
+          client.visibleMessage(10, 402)?.content.file?.downloadedBytes,
+          30,
+        );
+        expect(client.cachedFileRowsForTesting(77), 2);
+      },
+    );
+
+    test('a captured page replaces cached empty file locations', () async {
+      final engine = FakeTdEngine(loggedIn: true);
+      final chat = engine.addChat(
+        10,
+        'Alice',
+        unread: 1,
+        messages: [
+          FakeTdEngine.message(id: 1, chatId: 10),
+          FakeTdEngine.message(
+            id: 2,
+            chatId: 10,
+            content: document(77, 'new.pdf'),
+          ),
+        ],
+      );
+      chat['last_read_inbox_message_id'] = 1;
+      final client = await startClient(engine);
+      await until(
+        () => client.auth == TgAuth.ready && client.chats.containsKey(10),
+      );
+      progress(engine, 77, 10);
+      await pump(0);
+      expect(client.cachedFileRowsForTesting(77), 0);
+      await client.openChat(10, captureUnread: true);
+      progress(engine, 77, 20);
+      await pump(0);
+      expect(client.visibleMessage(10, 2)?.content.file?.downloadedBytes, 20);
+      expect(client.cachedFileRowsForTesting(77), 1);
+    });
+
     test('a download shows progress, then its path', () async {
       final (client, engine) = await signedIn(
         seed: (engine) {
@@ -662,6 +2268,53 @@ void main() {
   });
 
   group('stopping and starting', () {
+    for (final change in ['dispose', 'profile', 'account', 'disable']) {
+      test('a held startup is abandoned after $change', () async {
+        final root = Completer<Directory>();
+        final requested = Completer<void>();
+        var owner = Object();
+        var key = _dbKey;
+        var created = 0;
+        final service = TelegramService(
+          keys: _keys,
+          bridgeOwner: () => owner,
+          engineFactory: () {
+            created++;
+            return FakeTdEngine();
+          },
+          directory: () {
+            if (!requested.isCompleted) requested.complete();
+            return root.future;
+          },
+          readAccount: () => {'enabled': true, 'dbKey': key},
+          writeAccount: (_) async {},
+          readMods: () => null,
+          writeMods: (_) {},
+        );
+        final starting = service.start();
+        await requested.future;
+        final dir = await Directory.systemTemp.createTemp('tg-held-');
+        addTearDown(() => dir.delete(recursive: true));
+        Future<void>? disabling;
+        switch (change) {
+          case 'dispose':
+            service.dispose();
+          case 'profile':
+            owner = Object();
+          case 'account':
+            key = 'replacement';
+          case 'disable':
+            disabling = service.disable();
+        }
+        root.complete(dir);
+        await starting;
+        await disabling;
+        expect(created, 0);
+        expect(service.client, isNull);
+        if (change != 'dispose') service.dispose();
+      });
+    }
+
     test('a start during a close waits: one TDLib client at a time', () async {
       var live = 0;
       var maxLive = 0;
@@ -755,7 +2408,258 @@ void main() {
     });
   });
 
+  group('Telegram pending bridge owner', () {
+    test('retiring during flush leaves new account events pending', () async {
+      final engine = FakeTdEngine(loggedIn: true)..addChat(10, 'First');
+      final dir = await Directory.systemTemp.createTemp('tg-batch-');
+      addTearDown(() => dir.delete(recursive: true));
+      final batches = <Map<String, Object?>>[];
+      late final TelegramService service;
+      void admit(int id) {
+        final client = service.client!;
+        client.onLiveMessage!(client.visibleMessage(10, id)!, client.chats[10]!);
+      }
+
+      service = TelegramService(
+        keys: _keys,
+        engineFactory: () => engine,
+        directory: () async => dir,
+        readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+        writeAccount: (_) async {},
+        readMods: () => null,
+        writeMods: (_) async {},
+        readBridge: () => {
+          'chats': [10],
+        },
+        bridgeOut: (batch) {
+          batches.add(batch);
+          if (batches.length == 1) {
+            service.retireBridgeBatches();
+            admit(2);
+          }
+        },
+      );
+      await service.start();
+      await until(() => service.client?.chats.containsKey(10) == true);
+      for (final id in [1, 2]) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: 10, text: 'row$id'),
+        });
+      }
+      await pump(0);
+      service.retireBridgeBatches();
+      expect(batches, isEmpty);
+      for (var i = 0; i < 20; i++) {
+        admit(1);
+      }
+      expect(batches, hasLength(1));
+      expect(batches.single['items'], hasLength(20));
+      service.dispose();
+      expect(batches, hasLength(2));
+      expect((batches.last['items'] as List).single['text'], 'row2');
+    });
+
+    for (final scenario in [
+      'stop',
+      'restart',
+      'actor change',
+      'same actor login',
+      'challenge',
+      'unknown startup',
+      'name',
+      'logout',
+      'disable',
+      'unproved restart',
+      'profile',
+      'profile restart',
+      'profile missing',
+      'login challenge same user',
+    ]) {
+      test(scenario, () async {
+        final first = FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'First')
+          ..addChat(11, 'Second');
+        final held = _DelayedStartupEngine('getMe');
+        final next = scenario == 'unproved restart'
+            ? held
+            : FakeTdEngine(
+                loggedIn: scenario != 'challenge',
+                selfId: scenario == 'actor change' ? 2 : 1,
+              );
+        next.addChat(10, 'First', userId: 55);
+        final dir = await Directory.systemTemp.createTemp('tg-turn-');
+        addTearDown(() => dir.delete(recursive: true));
+        final batches = <Map<String, Object?>>[];
+        var created = 0;
+        Object? profile = Object();
+        final service = TelegramService(
+          bridgeOwner: () => profile,
+          keys: _keys,
+          engineFactory: () => created++ == 0 ? first : next,
+          directory: () async => dir,
+          readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+          writeAccount: (_) async {},
+          readMods: () => null,
+          writeMods: (_) async {},
+          readBridge: () => {
+            'chats': [10, 11],
+          },
+          bridgeOut: batches.add,
+        );
+        await service.start();
+        await until(() => service.client?.chats.length == 2);
+        void emit(FakeTdEngine engine, int chat, int id) => engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(id: id, chatId: chat, text: 'row$id'),
+        });
+        void auth(String type) => first.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': type},
+        });
+        emit(first, 10, 1);
+        emit(first, 11, 2);
+        await pump(0);
+        expect(batches, isEmpty);
+        switch (scenario) {
+          case 'profile' || 'profile missing':
+            profile = scenario == 'profile' ? Object() : null;
+            emit(first, 10, 3);
+          case 'profile restart':
+            await service.stop();
+            profile = Object();
+            await service.start();
+            await until(() => service.client?.chats.containsKey(10) == true);
+          case 'login challenge same user':
+            auth('authorizationStateWaitPhoneNumber');
+            auth('authorizationStateReady');
+            await pump(0);
+            emit(first, 10, 3);
+          case 'logout':
+            await service.client!.logOut();
+          case 'disable':
+            await service.disable();
+          case 'same actor login':
+            auth('authorizationStateLoggingOut');
+            auth('authorizationStateReady');
+            await pump(0);
+            emit(first, 10, 3);
+          case 'unknown startup':
+            auth('authorizationStateUnknown');
+          case 'name':
+            first.emit({
+              '@type': 'updateUser',
+              'user': {'@type': 'user', 'id': 1, 'first_name': 'Renamed'},
+            });
+          default:
+            await service.stop();
+            if (scenario != 'stop') {
+              await service.start();
+              if (scenario == 'unproved restart') {
+                await held.entered.future;
+              } else if (scenario == 'challenge') {
+                await until(() => service.client?.auth == TgAuth.waitPhone);
+              } else {
+                await until(
+                  () => service.client?.chats.containsKey(10) == true,
+                );
+                emit(next, 10, 3);
+              }
+            }
+        }
+        await pump(0);
+        expect(batches, isEmpty);
+        service.dispose();
+        if (scenario == 'unproved restart') held.release.complete();
+        final texts = [
+          for (final batch in batches)
+            for (final item in batch['items'] as List) (item as Map)['text'],
+        ];
+        expect(texts, switch (scenario) {
+          'stop' || 'name' => ['row1', 'row2'],
+          'restart' => ['row1', 'row2', 'row3'],
+          'same actor login' ||
+          'actor change' ||
+          'login challenge same user' => ['row3'],
+          _ => <String>[],
+        });
+      });
+    }
+  });
+
   group('the bridge respects mods', () {
+    for (final scenario in ['mixed', 'saved', 'all off', 'capacity']) {
+      test('unissued Telegram relay respects $scenario changes', () async {
+        final engine = FakeTdEngine(loggedIn: true)
+          ..addChat(10, 'First')
+          ..addChat(11, 'Second')
+          ..addChat(12, 'Saved', userId: 1);
+        final relayed = <Map<String, Object?>>[];
+        final service = TelegramService(
+          keys: _keys,
+          engineFactory: () => engine,
+          directory: () async => Directory.systemTemp,
+          readAccount: () => {'enabled': true, 'dbKey': _dbKey},
+          writeAccount: (_) async {},
+          readMods: () => null,
+          writeMods: (_) async {},
+          readBridge: () => {
+            'saved': true,
+            'chats': [10, 11],
+          },
+          bridgeOut: relayed.add,
+        );
+        await service.start();
+        await until(() => service.client?.chats.length == 3);
+        expect(service.client!.chats[12]!.kind, TgChatKind.saved);
+        void emit(int chatId, int id) => engine.emit({
+          '@type': 'updateNewMessage',
+          'message': FakeTdEngine.message(
+            id: id,
+            chatId: chatId,
+            text: 'row$id',
+          ),
+        });
+        emit(10, 1);
+        emit(11, 2);
+        emit(12, 3);
+        await pump(0);
+        expect(relayed, isEmpty);
+        final settings = service.bridge;
+        if (scenario != 'saved') settings.setChat(10, false);
+        if (scenario == 'all off') settings.setChat(11, false);
+        if (scenario == 'saved' || scenario == 'all off') {
+          settings.savedMessages = false;
+        }
+        service.saveBridge();
+        if (scenario == 'mixed' || scenario == 'capacity') {
+          settings.setChat(10, true);
+        }
+        if (scenario == 'saved') settings.savedMessages = true;
+        service.saveBridge();
+        emit(scenario == 'saved' ? 12 : 10, 4);
+        if (scenario == 'capacity') {
+          for (var id = 5; id <= 20; id++) {
+            emit(11, id);
+          }
+        }
+        await pump(0);
+        expect(relayed.length, scenario == 'capacity' ? 1 : 0);
+        service.dispose();
+        final texts = [
+          for (final batch in relayed)
+            for (final item in batch['items'] as List) (item as Map)['text'],
+        ];
+        expect(texts, switch (scenario) {
+          'mixed' => ['row2', 'row3', 'row4'],
+          'capacity' => [for (var id = 2; id <= 20; id++) 'row$id'],
+          'saved' => ['row1', 'row2', 'row4'],
+          _ => <String>[],
+        });
+        if (scenario == 'all off') expect(relayed, isEmpty);
+      });
+    }
+
     test('messages hidden by the user are not relayed', () async {
       final engine = FakeTdEngine(loggedIn: true)
         ..addChat(10, 'Alice', order: 300);
@@ -810,6 +2714,15 @@ void main() {
       expect(TgContent.parse({'@type': 'messagePoll'}).typeName, 'messagePoll');
       expect(tdInt('9007199254740993'), 9007199254740993);
       expect(tdText('a' * 500, 10).length, 10);
+    });
+
+    test('out-of-range message and edit dates are rejected', () {
+      final message = FakeTdEngine.message(id: 1, chatId: 10, text: 'safe');
+      expect(TgMessage.parse({...message, 'date': 8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'date': -8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'date': 8640000000000}), isNotNull);
+      expect(TgMessage.parse({...message, 'edit_date': 8640000000001}), isNull);
+      expect(TgMessage.parse({...message, 'edit_date': 0})!.editedAt, isNull);
     });
 
     test('reactions are bounded', () {

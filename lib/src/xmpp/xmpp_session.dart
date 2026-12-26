@@ -400,6 +400,7 @@ Future<void> registerXmppAccount({
   XmppSocketConnector connector = connectXmppSocket,
   XmppWebSocketConnector webSocketConnector = connectXmppWebSocket,
   XmppCaptchaSolver? captchaSolver,
+  void Function()? beforeSubmit,
 }) async {
   final wire = await openXmppWire(
     endpoint,
@@ -477,6 +478,7 @@ Future<void> registerXmppAccount({
       // Nothing is sent to a server that misbehaved meanwhile.
       queue.ensureHealthy();
     }
+    beforeSubmit?.call();
     await iq(
       'set',
       registrationSubmission(

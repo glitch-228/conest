@@ -9,6 +9,204 @@ class AppLocalizationsRu extends AppLocalizations {
   AppLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
+  String get autoMediaLimitHelp => 'Максимальный размер файла';
+
+  @override
+  String get autoMediaTitle => 'Автозагрузка';
+
+  @override
+  String get autoMediaHelp =>
+      'Выберите лимиты для безлимитных подключений на этом устройстве. Загрузку можно запустить вручную.';
+
+  @override
+  String get autoMediaLegacy =>
+      'Профиль использует прежние правила загрузки. Выберите настройки по умолчанию, чтобы задать лимиты.';
+
+  @override
+  String get autoMediaUseDefaults => 'Использовать по умолчанию';
+
+  @override
+  String get autoMediaEnabled => 'Автозагрузка';
+
+  @override
+  String get autoMediaDirect => 'Личные чаты';
+
+  @override
+  String get autoMediaGroups => 'Группы';
+
+  @override
+  String get autoMediaPhotos => 'Фото';
+
+  @override
+  String get autoMediaVideos => 'Видео';
+
+  @override
+  String get autoMediaVoice => 'Голосовые сообщения';
+
+  @override
+  String get autoMediaMusic => 'Музыка';
+
+  @override
+  String get autoMediaFiles => 'Файлы';
+
+  @override
+  String get autoMediaOff => 'Выключено';
+
+  @override
+  String get autoMediaReset => 'Сбросить настройки';
+
+  @override
+  String get autoMediaPaidPreset => 'Профиль для платной сети';
+
+  @override
+  String get autoMediaManual => 'Вручную';
+
+  @override
+  String bulkExportProgress(int saved, int total, int failed) {
+    return 'Сохранено $saved из $total · Ошибок $failed';
+  }
+
+  @override
+  String bulkMonitorSummary(int ready, int waiting, int unavailable) {
+    return 'Готово: $ready · Ожидание: $waiting · Недоступно: $unavailable';
+  }
+
+  @override
+  String bulkMonitorPaused(int count) {
+    return 'На паузе: $count. Повторите действие для выбранных файлов, чтобы возобновить загрузку.';
+  }
+
+  @override
+  String bulkAlreadySaved(int count) {
+    return 'Уже сохранено: $count. В этот раз пропущено.';
+  }
+
+  @override
+  String get bulkMonitorStop => 'Остановить отслеживание';
+
+  @override
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Уже загружено: $completed; запрошено: $requested; ожидание: $waiting; недоступно: $unavailable; ошибок: $failed.';
+  }
+
+  @override
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Возобновлено: $resumed; ожидание: $waiting; недоступно: $unavailable; ошибок: $failed. Выберите снова, чтобы повторить или сохранить загруженные файлы.';
+  }
+
+  @override
+  String get courierSelectChat => 'Выберите чат';
+
+  @override
+  String get beamNoteMenu => 'Conest Beam · USB и QR';
+
+  @override
+  String get beamNoteAction =>
+      'Сохраните или откройте зашифрованную заметку. Её можно скопировать по USB-кабелю.';
+
+  @override
+  String get beamNoteNoContacts =>
+      'Чтобы обмениваться заметками, добавьте контакт и подтвердите его личность.';
+
+  @override
+  String get beamNoteTitle => 'Файл с зашифрованной запиской';
+
+  @override
+  String get beamNoteIntro =>
+      'Сохраните новый файл .beam. Разблокируйте Android и выберите «Передача файлов» для USB. Скопируйте файл через Проводник Windows. На другом устройстве откройте Beam, выберите отправителя и откройте копию.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Выберите локальную папку. Из синхронизируемой папки файл может попасть в облако. Текст зашифрован, но идентификаторы, время и размер видны.';
+
+  @override
+  String get beamNoteText => 'Записка (до 4096 байт UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'Выбрать место сохранения';
+
+  @override
+  String get beamNoteOpen => 'Открыть записку от этого контакта';
+
+  @override
+  String get beamNoteConfirm =>
+      'Сохранить зашифрованную записку в выбранном месте?';
+
+  @override
+  String get beamNoteSaved =>
+      'Файл сохранён. Скопируйте его на другое устройство.';
+
+  @override
+  String get beamNoteError =>
+      'Не удалось завершить операцию. Проверьте файл, контакт и размер записки.';
+
+  @override
+  String get beamNoteRetired =>
+      'Контакт или профиль изменился. Откройте обмен заново.';
+
+  @override
+  String get beamNoteUncertain =>
+      'Возможно, файл уже сохранён. Проверьте папку перед повтором.';
+
+  @override
+  String get beamNoteEmpty =>
+      'При отмене или сбое может остаться пустой или неполный файл. Проверьте папку перед повтором.';
+
+  @override
+  String groupAccountsHeading(int count) {
+    return 'Аккаунты участников ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Устройства ($count) · Владелец: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Аккаунт $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Устройств в группе: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Ключ аккаунта не совпадает с ключом контакта';
+
+  @override
+  String get groupAccountFork => 'Списки устройств противоречат друг другу';
+
+  @override
+  String get groupAwaitingDevices => 'Некоторые устройства ожидают одобрения.';
+
+  @override
+  String get groupUnverifiedDevices =>
+      'Не удалось проверить некоторые устройства.';
+
+  @override
+  String get groupAccountUnknown => 'Статус аккаунтов недоступен';
+
+  @override
+  String get jumpToCarrierSettings => 'Перейти к настройкам транспорта';
+
+  @override
+  String get savedCarrierSettings => 'Настройки сохранены';
+
+  @override
   String get modeChooseTitle => 'Как должен выглядеть Conest?';
 
   @override
@@ -246,6 +444,103 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get actionSearch => 'Поиск';
+
+  @override
+  String get settingsProfileHint => 'Имя, язык и оформление';
+
+  @override
+  String get settingsVoiceHint => 'Микрофон и звук';
+
+  @override
+  String get settingsDevicesHint => 'Подключить или отключить устройство';
+
+  @override
+  String get settingsConnectivityHint => 'Сети, аккаунты и лимиты файлов';
+
+  @override
+  String get settingsRelayHint => 'Добавить или проверить ретранслятор Conest';
+
+  @override
+  String get settingsStorageHint => 'Автозагрузка и свободное место';
+
+  @override
+  String get settingsUpdatesHint => 'Версия приложения и обновления';
+
+  @override
+  String get settingsResetHint => 'Сбросить Conest на этом устройстве';
+
+  @override
+  String get settingsLocalNetwork => 'Локальная сеть (LAN)';
+
+  @override
+  String get settingsLocalHint =>
+      'Находите устройства и общайтесь в одной сети без интернета.';
+
+  @override
+  String get settingsOnlineHint =>
+      'Отправляйте сообщения и файлы через интернет.';
+
+  @override
+  String get settingsRelayFallback =>
+      'Использовать ретранслятор при необходимости';
+
+  @override
+  String get settingsRelayFallbackHint =>
+      'Если напрямую связаться не удастся, используйте ретранслятор Iroh. Оба устройства должны быть в сети.';
+
+  @override
+  String get settingsFileLimitHint =>
+      'Отключите для больших файлов. Передача через интернет может занять больше времени. В локальной сети лимит выше.';
+
+  @override
+  String get settingsRouteHint =>
+      'В чатах доступны только разрешённые здесь способы связи.';
+
+  @override
+  String get settingsActionFailed =>
+      'Не удалось применить изменение. Попробуйте ещё раз.';
+
+  @override
+  String get settingsPortRange => 'Укажите порт от 1 до 65535.';
+
+  @override
+  String get inviteInputHint =>
+      'Отсканируйте QR-код, вставьте приглашение или введите текущую кодовую фразу.';
+
+  @override
+  String get inviteInvalid =>
+      'Не удалось проверить приглашение. Попросите новое.';
+
+  @override
+  String get inviteNoMatch =>
+      'Попросите собеседника оставить приглашение открытым и проверьте текущую кодовую фразу.';
+
+  @override
+  String get inviteOwnDevice =>
+      'Это ваше приглашение. Попросите собеседника прислать своё.';
+
+  @override
+  String get inviteAlreadyAdded => 'Этот человек уже в ваших контактах.';
+
+  @override
+  String get inviteAddFailed =>
+      'Не удалось добавить контакт. Проверьте приглашение и повторите попытку.';
+
+  @override
+  String get inviteTextLabel => 'Текст приглашения или QR-код';
+
+  @override
+  String get inviteTrustLabel => 'Доверять приглашению';
+
+  @override
+  String get autoMediaUnmetered => 'Безлимитный интернет';
+
+  @override
+  String get autoMediaLocalGroups =>
+      'Для файлов в группах эти лимиты действуют и в локальной сети. Вне неё файлы групп от 15 МиБ требуют подтверждения.';
+
+  @override
+  String get autoMediaMetered => 'Платный трафик и роуминг';
 
   @override
   String get settingsPersonal => 'Личное';
@@ -1190,7 +1485,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get uiOneHTTPSURLPerLineDA8E70 =>
-      'По одному URL HTTPS в строке; пустое поле использует стандартные ретрансляторы N0.';
+      'Один HTTPS-адрес в строке. Оставьте поле пустым для стандартных ретрансляторов.';
 
   @override
   String get uiSaveIrohRelaysC144AD => 'Сохранить ретрансляторы Iroh';
@@ -5229,6 +5524,14 @@ class AppLocalizationsRu extends AppLocalizations {
   String get transferTapRetry => 'нажмите для повтора';
 
   @override
+  String get transferVerifyRetry =>
+      'Не удалось проверить загруженный файл. Нажмите «Повторить».';
+
+  @override
+  String get transferVerifyDownload =>
+      'Не удалось проверить сохранённый файл. Нажмите «Скачать», чтобы загрузить его заново.';
+
+  @override
   String get transferRerouting => 'Смена маршрута';
 
   @override
@@ -5368,6 +5671,16 @@ class AppLocalizationsRu extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get chatDayToday => 'Сегодня';
+
+  @override
+  String get chatDayYesterday => 'Вчера';
+
+  @override
+  String get forwardRetryRemaining =>
+      'Не удалось переслать оставшиеся сообщения. Попробуйте ещё раз.';
 
   @override
   String forwardedSummary(int count) {
@@ -5613,7 +5926,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get contentRoutingHelp =>
-      'Локальная сеть всегда передаёт всё. Ваши контакты узнают об этом выборе: то, что исключено, ждёт транспорт, которому это разрешено.';
+      'Готовые настройки не ограничивают передачу в локальной сети. Контакты получат ваши настройки. Сообщения и файлы дождутся разрешённого соединения.';
 
   @override
   String get contentRoutingEverything => 'Всё';
@@ -5641,13 +5954,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get contentClassHistory => 'История';
 
   @override
-  String get contentClassFileSmall => 'Файлы до 1 МБ';
+  String get contentClassFileSmall => 'Файлы · До 1 МиБ';
 
   @override
-  String get contentClassFileMedium => 'Файлы до 30 МБ';
+  String get contentClassFileMedium => 'Файлы · Свыше 1 до 30 МиБ';
 
   @override
-  String get contentClassFileLarge => 'Файлы больше';
+  String get contentClassFileLarge => 'Файлы · Свыше 30 МиБ';
 
   @override
   String get contentClassCallSignal => 'Звонки';
@@ -6206,6 +6519,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramConnecting => 'Подключение…';
 
   @override
+  String get telegramFilterBlocked => 'Фильтр сообщений заблокировал отправку.';
+
+  @override
+  String get telegramStaleTarget =>
+      'Исходное сообщение изменено или удалено. Выберите его заново.';
+
+  @override
   String get telegramMods => 'Настройки модов';
 
   @override
@@ -6234,6 +6554,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramSendSilently => 'Отправить без звука';
 
   @override
+  String get telegramChooseFutureTime => 'Выберите допустимое время в будущем.';
+
+  @override
   String get telegramSchedule => 'Отправить позже…';
 
   @override
@@ -6247,6 +6570,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get telegramDeleteForMe => 'Удалить у меня';
+
+  @override
+  String get telegramStopDownload =>
+      'Остановить загрузку этого файла во всех чатах';
 
   @override
   String get telegramDownload => 'Скачать';
@@ -6300,6 +6627,26 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'Загрузки';
+
+  @override
+  String get telegramLatestMessages => 'К последним сообщениям';
+
+  @override
+  String get telegramEarlierMessages => 'Более ранние сообщения';
+
+  @override
+  String get telegramNoEarlier => 'Нет более ранних сообщений для показа.';
+
+  @override
+  String telegramHistoryLimit(int limit) {
+    return 'В этом чате уже загружен максимум сообщений ($limit).';
+  }
+
+  @override
+  String get telegramRetryOpen => 'Загрузить сообщения ещё раз';
+
+  @override
+  String get telegramRetryList => 'Загрузить чаты ещё раз';
 
   @override
   String get telegramLoadOlder => 'Загрузить более старые сообщения';
@@ -6359,6 +6706,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get discordDirectMessages => 'Личные сообщения';
+
+  @override
+  String get discordListSearch =>
+      'Поиск по личным чатам, серверам и загруженным каналам';
 
   @override
   String get discordNoChats => 'Чатов Discord пока нет';
@@ -6517,6 +6868,70 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get linkLeaveAndContinue => 'Выйти из того аккаунта и продолжить';
+
+  @override
+  String get devicesCheckSync => 'Проверить синхронизацию';
+
+  @override
+  String devicesSyncWaiting(int count) {
+    return 'Чатов в очереди за историей $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'Очередь запросов истории слишком длинная для подсчёта.';
+
+  @override
+  String get devicesSyncRefresh => 'Обновить';
+
+  @override
+  String get devicesSyncRetired =>
+      'Снова откройте «Устройства», чтобы проверить состояние синхронизации.';
+
+  @override
+  String get devicesSyncSnapshot => 'Состояние при последней проверке';
+
+  @override
+  String devicesSyncDeferred(int count) {
+    return 'Чатов с запланированным повторным запросом истории: $count';
+  }
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'В очереди обновлений $queued · Активные запросы истории $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => 'Пустая очередь не подтверждает доставку.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'История · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint =>
+      'На этом устройстве синхронизация приостановлена.';
+
+  @override
+  String get devicesSyncCold =>
+      'В холодном режиме откройте приложение для синхронизации истории и файлов.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'Для синхронизации истории и файлов зарядите устройство.';
+
+  @override
+  String get devicesSyncSaver =>
+      'Экономия заряда приостановила синхронизацию истории и файлов.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Для передачи файлов и быстрой синхронизации нужна безлимитная сеть.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'Подтвердите быструю синхронизацию ещё раз.';
 
   @override
   String get devicesSyncSpeed => 'Синхронизация с моими устройствами';
@@ -6832,4 +7247,202 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get reportProblemSaveTitle => 'Сохранить отчёт';
+
+  @override
+  String get cableLinksTitle => 'Кабель и USB';
+
+  @override
+  String get cableLinksSwitchTitle => 'Искать по кабелю и USB';
+
+  @override
+  String get cableLinksSwitchHint =>
+      'Находить контакты по кабелю или USB-модему, без роутера и без интернета.';
+
+  @override
+  String get cableLinksNone => 'Кабель или USB-соединение не найдены.';
+
+  @override
+  String get cableLinksKindUsb => 'USB-модем';
+
+  @override
+  String get cableLinksKindCable => 'Кабель Ethernet';
+
+  @override
+  String get cableLinksKindWifi => 'Wi-Fi';
+
+  @override
+  String get cableLinksKindOther => 'Сетевое соединение';
+
+  @override
+  String cableLinksContacts(String names) {
+    return 'Доступны: $names';
+  }
+
+  @override
+  String get cableLinksLooking => 'Ищем контакты';
+
+  @override
+  String get cableLinksOpenTethering => 'Открыть настройки модема';
+
+  @override
+  String get cableLinksHelpPlug =>
+      'Подключите кабель или включите USB-модем. Conest сам найдёт контакты, без роутера и без интернета.';
+
+  @override
+  String get cableLinksHelpLinux =>
+      'В Linux без роутера включите «Только локальная связь» (link-local) в сетевых настройках на обоих концах.';
+
+  @override
+  String get cableLinksHelpWindows =>
+      'Windows может спросить, разрешить ли Conest в этой сети: выберите «Да».';
+
+  @override
+  String get cableLinksOff => 'Выключено';
+
+  @override
+  String get profileImportTelegramName => 'Импортировать имя из Telegram';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'Политика после сохранения: $policy';
+  }
+
+  @override
+  String get linkedHistory => 'История чатов';
+
+  @override
+  String get linkedHistoryScope =>
+      'Ограничьте срок обмена историей личных чатов и «Избранного» со связанными устройствами. Уже полученные сообщения останутся. На новые сообщения это не влияет.';
+
+  @override
+  String get linkedHistorySaved => 'Без ограничения по дате для «Избранного»';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Разрешить обмен более ранними сообщениями со связанными устройствами?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Не удалось сохранить ограничения истории. Проверьте настройки.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Запросить историю «Избранного» с другого моего устройства';
+
+  @override
+  String get savedHistoryStarted =>
+      'На этом устройстве начат запрос истории «Избранного».';
+
+  @override
+  String get savedHistoryBusy =>
+      'Не удалось начать запрос. Проверьте состояние синхронизации и повторите позже.';
+
+  @override
+  String get setupName => 'Выберите имя';
+
+  @override
+  String get setupNameHint =>
+      'Это имя увидят ваши контакты. Номер телефона не нужен.';
+
+  @override
+  String get setupOptions => 'Другие варианты';
+
+  @override
+  String get setupConnect => 'Как подключиться?';
+
+  @override
+  String get setupAutoHelp =>
+      'Использовать устройства поблизости и интернет. Conest может создать отдельные аккаунты Chatmail и XMPP. Bluetooth и Tor могут увеличить расход батареи.';
+
+  @override
+  String get setupGuided => 'Пошагово';
+
+  @override
+  String get setupGuidedHint =>
+      'Выбирайте способы связи по очереди с подсказками.';
+
+  @override
+  String get setupManual => 'Вручную';
+
+  @override
+  String get setupManualHint =>
+      'Задайте параметры, аккаунты и устройства самостоятельно.';
+
+  @override
+  String get setupSkip => 'Пропустить и настроить автоматически в фоне';
+
+  @override
+  String get setupChats => 'К чатам';
+
+  @override
+  String get setupResults => 'Настройка подключений';
+
+  @override
+  String get setupRunning => 'Настраиваем подключения…';
+
+  @override
+  String get setupConfigured => 'Настроено';
+
+  @override
+  String get setupInput => 'Нужно ваше участие';
+
+  @override
+  String get setupFailed => 'Не удалось настроить';
+
+  @override
+  String get setupYes => 'Да';
+
+  @override
+  String get setupNo => 'Нет';
+
+  @override
+  String get setupRecommended => 'Рекомендуется';
+
+  @override
+  String get setupNearby => 'Общайтесь в одной локальной сети без интернета.';
+
+  @override
+  String get setupDirect =>
+      'Прямое соединение через интернет, когда это возможно.';
+
+  @override
+  String get setupRelay =>
+      'Если прямой связи нет, используйте настроенные серверы.';
+
+  @override
+  String get setupTor =>
+      'Отправляйте сообщения через сеть Tor. Постоянное соединение расходует больше заряда.';
+
+  @override
+  String get setupBattery =>
+      'Ищите устройства поблизости по Bluetooth. Поиск расходует больше заряда и может потребовать разрешения.';
+
+  @override
+  String get setupSignup =>
+      'Conest может создать отдельный аккаунт. Может появиться капча.';
+
+  @override
+  String get setupService =>
+      'Войдите или настройте аккаунт для этого способа связи.';
+
+  @override
+  String get setupRadio =>
+      'Требуется совместимое устройство или локальная служба.';
+
+  @override
+  String get setupOptical => 'Обмен данными при встрече через камеру и экран.';
+
+  @override
+  String get setupNostr =>
+      'Отправка через независимые ретрансляторы без входа в аккаунт.';
+
+  @override
+  String get setupUnavailable => 'Недоступно на этом устройстве';
+
+  @override
+  String get fileCopyUploaded =>
+      'Зашифрованная копия загружена · Ожидание доставки';
+
+  @override
+  String get fileWaitingDelivery => 'Ожидание доставки файла';
 }

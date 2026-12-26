@@ -23,14 +23,33 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
   final _relays = TextEditingController();
   bool _busy = false;
   String? _error;
+  Object _operation = Object();
+  late Object _owner;
 
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
+    _owner = widget.controller.nostrSettingsOwner;
     _relays.text =
         (widget.controller.nostrCarrierConfig?.relays ?? defaultNostrRelays)
             .join('\n');
+  }
+
+  @override
+  void didUpdateWidget(NostrCarrierPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_changed);
+      _operation = Object();
+      _owner = widget.controller.nostrSettingsOwner;
+      _busy = false;
+      _error = null;
+      widget.controller.addListener(_changed);
+      _relays.text = (widget.controller.nostrCarrierConfig?.relays ??
+              defaultNostrRelays)
+          .join('\n');
+    }
   }
 
   @override
@@ -41,10 +60,29 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (!identical(_owner, widget.controller.nostrSettingsOwner)) {
+      _owner = widget.controller.nostrSettingsOwner;
+      _operation = Object();
+      _busy = false;
+      _error = null;
+      _relays.text = (widget.controller.nostrCarrierConfig?.relays ??
+              defaultNostrRelays)
+          .join('\n');
+    }
+    setState(() {});
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<void> _run(MessengerController controller, Object owner,
+      Future<void> Function() action) async {
+    if (!mounted || !identical(widget.controller, controller) ||
+        !identical(controller.nostrSettingsOwner, owner)) {
+      return;
+    }
+    final operation = _operation = Object();
+    bool current() => mounted && identical(widget.controller, controller) &&
+        identical(controller.nostrSettingsOwner, owner) &&
+        identical(_operation, operation);
     setState(() {
       _busy = true;
       _error = null;
@@ -52,26 +90,35 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
     try {
       await action();
     } catch (error) {
-      if (mounted) {
+      if (current()) {
         setState(() => _error = describeActionError(error));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (current()) setState(() => _busy = false);
     }
   }
 
   /// The untouched defaults let the app pick the relays that answer here;
   /// the box then shows the ones it chose.
-  Future<void> _switchOn() async {
+  Future<void> _switchOn(MessengerController controller, Object owner) async {
+    if (!mounted || !identical(widget.controller, controller) ||
+        !identical(controller.nostrSettingsOwner, owner)) {
+      return;
+    }
+    final originalText = _relays.text;
     final lines = _relayLines;
     final untouched =
         lines.length == defaultNostrRelays.length &&
         lines.every(defaultNostrRelays.contains);
-    await widget.controller.enableNostrCarrier(
+    final applied = await controller.enableNostrCarrier(
       relays: untouched ? null : lines,
     );
-    final chosen = widget.controller.nostrCarrierConfig?.relays;
-    if (mounted && chosen != null) _relays.text = chosen.join('\n');
+    final chosen = controller.nostrCarrierConfig?.relays;
+    if (applied && mounted && identical(widget.controller, controller) &&
+        identical(controller.nostrSettingsOwner, owner) &&
+        _relays.text == originalText && chosen != null) {
+      _relays.text = chosen.join('\n');
+    }
   }
 
   List<String> get _relayLines => _relays.text
@@ -82,6 +129,7 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    final owner = controller.nostrSettingsOwner;
     final config = controller.nostrCarrierConfig;
     final channel = controller.nostrChannel;
     final theme = Theme.of(context);
@@ -96,8 +144,8 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
           subtitle: l10nOf(context).uiCarryMessagesThroughPublicNostr729B94,
           configured: config != null,
           busy: _busy,
-          run: _run,
-          onSetUp: _switchOn,
+          run: (action) => _run(controller, owner, action),
+          onSetUp: () => _switchOn(controller, owner),
           onRemove: controller.disableNostrCarrier,
         ),
         if (config != null) ...[
@@ -141,7 +189,7 @@ class _NostrCarrierPanelState extends State<NostrCarrierPanel> {
               FilledButton.tonal(
                 onPressed: _busy
                     ? null
-                    : () => _run(
+                    : () => _run(controller, owner,
                         () =>
                             controller.enableNostrCarrier(relays: _relayLines),
                       ),

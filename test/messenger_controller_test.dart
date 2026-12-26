@@ -1,5 +1,5 @@
-import 'dart:collection';
 import 'dart:async';
+import 'dart:collection' show ListBase, UnmodifiableListView;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -9,15 +9,23 @@ import 'bitchat_hidden_controller_cases.dart';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart'
-    show debugDefaultTargetPlatformOverride;
+    show debugDefaultTargetPlatformOverride, listEquals;
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryButton, kSecondaryMouseButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
+import 'package:conest/src/isolated_lab_files.dart';
+import 'package:conest/src/activity_counters.dart';
+import 'package:conest/src/ui/automatic_download_settings.dart';
+import 'package:conest/src/ui/localized_labels.dart' show deliveryStateLabel;
+import 'package:conest/src/group_account_member.dart';
+import 'support/group_accounts_fixture.dart';
+import 'support/synthetic_opus.dart';
 import 'package:conest/main.dart' as app;
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/ui/internet_transports.dart';
@@ -34,12 +42,13 @@ import 'package:conest/src/bitchat/packet.dart';
 import 'package:conest/src/bitchat_carrier.dart';
 import 'package:conest/src/bitchat_chats.dart';
 import 'package:conest/src/build_info.dart';
+import 'package:conest/src/beam_note_picker.dart';
+import 'package:conest/src/ui/beam_note_screen.dart';
 import 'package:conest/src/crash_catcher.dart';
 import 'package:conest/src/problem_report.dart';
 import 'package:conest/src/problem_report_sources.dart';
 import 'package:conest/src/carrier.dart';
 import 'package:conest/src/crypto_service.dart';
-import 'package:conest/src/feature_models.dart';
 import 'package:conest/src/email/mail_socket.dart';
 import 'package:conest/src/email_carrier.dart'
     show EmailCarrierState, defaultChatmailDomains;
@@ -50,6 +59,7 @@ import 'package:conest/src/account/account_model.dart';
 import 'package:conest/src/cold_mode.dart';
 import 'package:conest/src/ui/cold_mode_ui.dart';
 import 'package:conest/src/energy_policy.dart';
+import 'package:conest/src/sync/sync_prefs.dart';
 import 'package:conest/src/ui/devices_panel.dart';
 import 'package:conest/src/connection_map.dart';
 import 'package:conest/src/debug_auto_run.dart';
@@ -70,6 +80,10 @@ import 'support/fake_call_network.dart' show FakeCallMedia;
 import 'package:conest/src/group_file_download.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/iroh_ffi_bridge.dart';
+import 'package:conest/src/net/cable_links.dart';
+import 'package:conest/src/net/link_interfaces.dart';
+import 'package:conest/src/net/link_table.dart';
+import 'support/strict_link_fakes.dart';
 import 'package:conest/src/iroh_transport.dart';
 import 'package:conest/src/lan_direct.dart';
 import 'package:conest/src/local_relay_node.dart';
@@ -95,6 +109,7 @@ import 'package:conest/src/content_routing.dart';
 import 'package:conest/src/transfer/block_sources.dart';
 import 'package:conest/src/transfer/relay_blobs.dart';
 import 'package:conest/src/transfer/own_device_sync_policy.dart';
+import 'package:conest/src/automatic_downloads.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/network_history.dart';
 import 'package:conest/src/native_attachment_crypto.dart';
@@ -122,6 +137,7 @@ import 'package:conest/src/ui/app_mode_selector.dart';
 import 'package:conest/src/ui/matrix_home_screen.dart';
 import 'package:conest/src/update_service.dart';
 import 'package:conest/src/voice_call_service.dart';
+import 'package:conest/src/voice_call_sound_cues.dart';
 import 'package:conest/src/voice_settings.dart';
 import 'package:conest/src/notification_rules.dart';
 import 'package:conest/src/ui/voice_settings_panel.dart';
@@ -150,10 +166,15 @@ import 'package:conest/src/telegram/telegram_client.dart';
 import 'support/fake_td_engine.dart';
 import 'package:conest/src/telegram/telegram_bot_api.dart';
 import 'package:conest/src/telegram/telegram_carrier.dart';
+import 'package:conest/src/connection_setup.dart';
+import 'package:conest/src/ui/setup_routes.dart';
+import 'package:conest/src/xmpp/xmpp_servers.dart' show XmppServerEntry;
 import 'package:conest/src/xmpp/xmpp_carrier.dart';
+import 'package:conest/src/xmpp/xmpp_chats.dart';
 import 'package:conest/src/xmpp/xmpp_xml.dart';
 import 'package:conest/src/ui/discord_chats_screen.dart';
 import 'package:conest/src/ui/discord_client_panel.dart';
+import 'package:conest/src/ui/client_only_home.dart' show TelegramHomeScreen;
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:conest/src/ui/telegram_client_panel.dart';
 import 'package:conest/src/ui/xmpp_carrier_panel.dart';
@@ -167,9 +188,14 @@ part 'g9_nostr_timeout_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
+part 'contact_scaling_cases.dart';
+part 'large_history_benchmark_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
 part 'discord_controller_cases.dart';
+part 'cable_links_controller_cases.dart';
+part 'beam_note_controller_cases.dart';
+part 'group_accounts_controller_cases.dart';
 part 'messenger_controller_shard_01_cases.dart';
 part 'messenger_controller_shard_02_cases.dart';
 part 'messenger_controller_shard_03_cases.dart';
@@ -583,6 +609,7 @@ class _FakeRelayClient extends RelayClient {
   final Set<String> blobSecretsSeen = {};
   Uint8List Function(Uint8List bytes)? tamperBlobs;
   int blobGets = 0;
+  Future<void> Function()? afterBlobPut;
 
   /// While true no blob can be read (the receiver is not there yet).
   bool holdBlobGets = false;
@@ -619,6 +646,7 @@ class _FakeRelayClient extends RelayClient {
     blobSecretsSeen.add(secret);
     // As on a real relay, a blob held already keeps its secret.
     blobSecrets.putIfAbsent(hash, () => secret);
+    await afterBlobPut?.call();
     return true;
   }
 
@@ -733,6 +761,24 @@ class _FakeRelayClient extends RelayClient {
   Duration Function(RelayEnvelope envelope)? storeDelayFor;
   Future<void>? Function(RelayEnvelope envelope)? storeGateFor;
   final List<String> storeAttempts = <String>[];
+
+  /// Strict addressing for LAN hosts (private and link-local IPv4): a store
+  /// to a `host:port` that is not listed is refused (nobody is there), and
+  /// a store to a listed one reaches only the device that owns it. What a
+  /// store reaches nobody else: an address that belongs to someone else
+  /// (a forger, a proxy) takes the envelope and keeps it. Null: as before,
+  /// where every host delivers to whoever the envelope is for.
+  Map<String, String>? reachableAddresses;
+
+  /// What a proxy does with an envelope it took: hands it to [recipientId].
+  void deliverDirectly(String recipientId, RelayEnvelope envelope) {
+    _queues.putIfAbsent(recipientId, () => <RelayEnvelope>[]).add(envelope);
+  }
+
+  static bool _isLanHost(String host) =>
+      RegExp(
+        r'^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)',
+      ).hasMatch(host);
 
   /// An error to throw for stores to [host] (a network's own error).
   Object? Function(String host)? storeErrorFor;
@@ -1025,6 +1071,18 @@ class _FakeRelayClient extends RelayClient {
     }
     final key = _key(host, port, protocol);
     storeAttempts.add('$host:$port');
+    final addressed = reachableAddresses;
+    if (addressed != null && _isLanHost(host)) {
+      final owner = addressed['$host:$port'];
+      if (owner == null) {
+        throw StateError('Nobody answers at $host:$port');
+      }
+      if (owner != recipientDeviceId) {
+        // Taken by someone else: kept there, never delivered.
+        storedEnvelopes.add(envelope);
+        return true;
+      }
+    }
     if (!_isRouteAllowed(_storeAllowedHosts, host, port, protocol)) {
       throw StateError('Route unavailable for $key');
     }
@@ -1112,6 +1170,7 @@ class _FakeRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     inspectHealthAttempts.add('$host:$port');
     if (storeErrorFor?.call(host) case final error?) throw error;
@@ -1358,6 +1417,7 @@ class _HostScopedFakeRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     final ok = await health(
       host: host,
@@ -1412,6 +1472,8 @@ Future<MessengerController> _createController({
   Future<SignedRelayDefaults?> Function()? signedRelayDefaultsLoader,
   VaultStore? vaultStore,
   bool createIdentity = true,
+  bool interactiveStartup = false,
+  bool allowBeamNotes = false,
   bool enableLongPoll = false,
   LocalRelayNode? localRelayNode,
   Future<Directory> Function()? attachmentRootProvider,
@@ -1443,10 +1505,12 @@ Future<MessengerController> _createController({
   Future<Directory> Function()? telegramDirectory,
   Future<Directory> Function()? dataRoot,
   Future<Directory> Function()? legacyAttachmentRoot,
+  CableLinkEnvironment? cableLinkEnvironment,
 }) async {
   Directory? attachmentBase;
   final controller = MessengerController(
     keepErrorHistory: keepErrorHistory,
+    allowBeamNotes: allowBeamNotes,
     // No real XMPP server is ever contacted from tests.
     xmppNetwork: xmppNetwork ?? _unreachableXmppNetwork,
     // No real Telegram is ever contacted from tests (an empty hub: every
@@ -1475,8 +1539,10 @@ Future<MessengerController> _createController({
     signedRelayDefaultsLoader: signedRelayDefaultsLoader,
     enableLongPoll: enableLongPoll,
     enablePairingBeacon: false,
+    cableLinkEnvironment: cableLinkEnvironment,
     platformBridge: platformBridge,
     groupCallMedia: groupCallMedia,
+    voiceCallCuePlayer: const SilentVoiceCallCuePlayer(),
     lanDirectChannel: lanDirectChannel,
     transportRegistryFactory: transportRegistryFactory,
     debugBuildId: debugBuildId,
@@ -1508,7 +1574,10 @@ Future<MessengerController> _createController({
                 );
               }),
   );
-  await controller.initialize();
+  await controller.initialize(
+    requireUnlock: interactiveStartup,
+    deferNetwork: interactiveStartup,
+  );
   if (createIdentity) {
     await controller.createIdentity(
       displayName: displayName,
@@ -1627,9 +1696,20 @@ class _InProcessIrohNetwork {
   final bridges = <String, _InProcessIrohBridge>{};
   final envelopes = <RelayEnvelope>[];
   final groupFileHeaders = <GroupFileBinaryHeader>[];
+  bool Function((String, String) path)? dropFirstGroupProbeForTesting;
 
   /// 1:1 file blocks carried (binary Iroh ranges).
   int attachmentRanges = 0;
+  bool refuseDatagrams = false;
+  int datagramsRefused = 0;
+
+  /// Report the direction even when a test drops an accepted stream.
+  Future<void> Function(
+    (String, String) path,
+    IrohAttachmentRangeFrame range,
+    bool dropped,
+  )?
+  onAttachmentRange;
   void Function(IrohAttachmentRangeFrame range, bool allowRelay)?
       onAttachmentRangeAttempt;
 
@@ -1638,6 +1718,7 @@ class _InProcessIrohNetwork {
   final blockedEnvelopePairs = <(String, String)>{};
   final heldHelloPairs = <(String, String)>{};
   final heldHellos = <(String, RelayEnvelope)>[];
+  Future<bool> Function(RelayEnvelope)? holdEnvelope;
 
   /// Pairs whose sends are accepted and lost (a firewall dropping what
   /// arrives while the other way works).
@@ -1645,6 +1726,22 @@ class _InProcessIrohNetwork {
 
   /// Every envelope send tried over this network, delivered or not.
   final sendAttempts = <String, int>{};
+
+  /// The direct addresses an endpoint reports about itself (its status):
+  /// per endpoint, else [directAddresses].
+  final directAddressesOf = <String, List<String>>{};
+  List<String> directAddresses = const [];
+
+  /// The dial hints of every envelope send: (sender, recipient, hints).
+  final hintsSent = <(String, String, List<String>)>[];
+
+  /// Hints Rust would refuse (more than 8, or not a socket address with a
+  /// numeric zone at most). One of those fails the whole send there.
+  final refusedHints = <String>[];
+
+  static final _rustSocketAddress = RegExp(
+    r'^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:.]+(%\d+)?\]):\d{1,5}$',
+  );
 
   Future<TransportRegistry?> registry(IdentityRecord identity) async {
     final bridge = _InProcessIrohBridge(this, identity.irohEndpointId!);
@@ -1693,7 +1790,8 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     required List<String> relayUrls,
   }) async => IrohBridgeStatus(
     endpointId: endpointId,
-    directAddresses: const [],
+    directAddresses:
+        network.directAddressesOf[endpointId] ?? network.directAddresses,
     relayEnabled: relayEnabled,
   );
   @override
@@ -1707,6 +1805,14 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
         (network.relayed && !allowRelay) ||
         network.blockedPairs.contains((endpointId, remoteEndpointId))) {
       throw StateError('Peer unreachable');
+    }
+    if (network.refuseDatagrams) {
+      network.datagramsRefused++;
+      return IrohBridgeReceipt(
+        endpointId: remoteEndpointId,
+        relayed: network.relayed,
+        accepted: false,
+      );
     }
     if (!network.droppedPairs.contains((endpointId, remoteEndpointId))) {
       recipient._datagrams.add(
@@ -1731,13 +1837,27 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     required bool allowRelay,
     List<String> directAddresses = const [],
   }) async {
-    final observe = network.onAttachmentRangeAttempt;
-    if (observe != null) {
-      final range = decodeIrohAttachmentRangeFrame(bytes);
-      if (range != null && !isGroupFileBinary(range.bytes)) observe(range, allowRelay);
-    }
+    final range = decodeIrohAttachmentRangeFrame(bytes);
+    final directBlock = range != null && !isGroupFileBinary(range.bytes);
+    if (directBlock) network.onAttachmentRangeAttempt?.call(range, allowRelay);
     network.sendAttempts[endpointId] =
         (network.sendAttempts[endpointId] ?? 0) + 1;
+    network.hintsSent.add((
+      endpointId,
+      remoteEndpointId,
+      List.of(directAddresses),
+    ));
+    // As strict as Rust: one hint it cannot read fails the whole send.
+    if (directAddresses.length > 8) {
+      network.refusedHints.add('more than eight hints');
+      throw StateError('at most eight direct Iroh address hints');
+    }
+    for (final hint in directAddresses) {
+      if (!_InProcessIrohNetwork._rustSocketAddress.hasMatch(hint)) {
+        network.refusedHints.add(hint);
+        throw StateError('parse direct Iroh address hint $hint');
+      }
+    }
     if (!network.bridges.containsKey(endpointId)) {
       throw StateError('Sender offline');
     }
@@ -1750,18 +1870,25 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     if (network.blockedEnvelopePairs.contains((endpointId, remoteEndpointId))) {
       throw StateError('Envelope route unreachable');
     }
-    if (network.droppedPairs.contains((endpointId, remoteEndpointId))) {
+    final path = (endpointId, remoteEndpointId);
+    final dropped = network.droppedPairs.contains(path) ||
+        (range != null &&
+            !directBlock &&
+            network.dropFirstGroupProbeForTesting?.call(path) == true);
+    if (directBlock) {
+      if (!dropped) network.attachmentRanges++;
+      final hook = network.onAttachmentRange;
+      if (hook != null) await hook(path, range, dropped);
+    }
+    if (dropped) {
       return IrohBridgeReceipt(
         endpointId: remoteEndpointId,
         relayed: network.relayed,
         accepted: true,
       );
     }
-    final range = decodeIrohAttachmentRangeFrame(bytes);
-    if (range != null && isGroupFileBinary(range.bytes)) {
+    if (range != null && !directBlock) {
       network.groupFileHeaders.add(peekGroupFileBinary(range.bytes));
-    } else if (range != null) {
-      network.attachmentRanges++;
     }
     if (range == null) {
       final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
@@ -1771,6 +1898,15 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
             : decoded,
       );
       network.envelopes.add(envelope);
+      if (network.holdEnvelope case final hold?) {
+        if (await hold(envelope)) {
+          return IrohBridgeReceipt(
+            endpointId: remoteEndpointId,
+            relayed: network.relayed,
+            accepted: true,
+          );
+        }
+      }
       if (envelope.kind == 'ratchet_hello' &&
           network.heldHelloPairs.contains((endpointId, remoteEndpointId))) {
         network.heldHellos.add((endpointId, envelope));
@@ -2178,6 +2314,32 @@ class _FakeCarrierChannel implements CarrierChannel {
       _network.deliver(carrierSenderIdentity(localAddress), address, frame);
 }
 
+class _HeldCarrierStop implements ManagedCarrierChannel {
+  _HeldCarrierStop([this.localAddress = 'npub-old']);
+  final firstStop = Completer<void>();
+  final stopEntered = Completer<void>();
+  void Function()? onFirstStop;
+  int stops = 0;
+  @override
+  final String localAddress;
+  @override
+  String get routeLabel => 'fake';
+  @override
+  void start() {}
+  @override
+  Future<void> stop() {
+    stops++;
+    if (stops == 1) {
+      onFirstStop?.call();
+      stopEntered.complete();
+      return firstStop.future;
+    }
+    return Future.value();
+  }
+  @override
+  Future<void> sendFrame(String address, Uint8List frame) async {}
+}
+
 /// A device's view of a shared fake relay network: it reaches only the
 /// hosts in [reachable] (all of them while that is null).
 class _GatedRelayClient extends RelayClient {
@@ -2293,9 +2455,11 @@ class _GatedRelayClient extends RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
   }) async {
     _check(host);
     return shared.inspectHealth(
+      stageHealth: stageHealth,
       host: host,
       port: port,
       protocol: protocol,

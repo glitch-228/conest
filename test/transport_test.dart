@@ -124,6 +124,257 @@ void main() {
     );
   });
 
+  group('registry lifetime', () {
+    test('registration snapshots reject replacement, stop and foreign registries', () async {
+      final route = _route(TransportKind.telegram, TransportPathKind.storeForward);
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      final registry = TransportRegistry([adapter]);
+      final other = TransportRegistry([adapter]);
+      final initial = registry.registrationFor(route.instance)!;
+      expect(registry.adapterForRegistration(initial), same(adapter));
+      expect(other.adapterForRegistration(initial), isNull);
+      expect(other.unregisterBinding(initial, adapter), isFalse);
+      registry.register(_FakeAdapter(kind: TransportKind.lan,
+          route: _route(TransportKind.lan, TransportPathKind.local)));
+      expect(registry.adapterForRegistration(initial), same(adapter));
+      registry.unregister(TransportKind.telegram);
+      expect(registry.adapterForRegistration(initial), isNull);
+      registry.register(adapter);
+      expect(registry.adapterForRegistration(initial), isNull);
+      expect(registry.unregisterBinding(initial, adapter), isFalse);
+      final fresh = registry.registrationFor(route.instance)!;
+      expect(registry.adapterForRegistration(fresh), same(adapter));
+      await registry.stop();
+      expect(registry.adapterForRegistration(fresh), isNull);
+      expect(registry.adapterForRegistration(registry.registrationFor(route.instance)!), same(adapter));
+      expect(registry.unregisterBinding(fresh, adapter), isTrue);
+      expect(registry.registrationFor(route.instance), isNull);
+      registry.register(adapter);
+      expect(registry.unregisterBinding(fresh, adapter), isFalse);
+    });
+
+    test('default instance lookup binds the existing per-kind adapter', () async {
+      for (final kind in TransportKind.values) {
+        expect(defaultTransportInstance(kind), (kind, 'legacy:${kind.name}'));
+      }
+      final route = _route(TransportKind.telegram, TransportPathKind.storeForward);
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      final registry = TransportRegistry([adapter]);
+      expect(route.instance, (TransportKind.telegram, 'legacy:telegram'));
+      expect(registry.adapterForInstance(route.instance), same(adapter));
+      expect(registry.adapterForInstance((TransportKind.telegram, 'other')), isNull);
+      expect(registry.adapterForInstance((TransportKind.matrix, 'legacy:telegram')), isNull);
+      final result = await registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {});
+      expect(result.receipt.accepted, isTrue);
+      expect(result.receipt.route.instance, route.instance);
+      expect(adapter.sendCount, 1);
+      registry.unregister(TransportKind.telegram);
+      expect(registry.adapterForInstance(route.instance), isNull);
+    });
+
+    test('a candidate cannot redirect to a different instance', () async {
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: _SpoofedInstanceRoute());
+      final registry = TransportRegistry([adapter]);
+      expect(await registry.routesFor(peer, policies: const {}), isEmpty);
+      await expectLater(registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {}), throwsStateError);
+      expect(adapter.sendCount, 0);
+    });
+
+    test('a reentrant instance lookup cannot dispatch a retired adapter', () async {
+      late TransportRegistry registry;
+      final route = _RetiringInstanceRoute(() => registry.unregister(TransportKind.telegram));
+      final adapter = _FakeAdapter(kind: TransportKind.telegram, route: route);
+      registry = TransportRegistry([adapter]);
+      await expectLater(registry.deliverEnvelope(peer: peer, envelope: _envelope(), policies: const {}), throwsStateError);
+      expect(adapter.sendCount, 0);
+    });
+
+    _FakeAdapter account({Future<void> Function()? discover}) => _FakeAdapter(
+      kind: TransportKind.telegram,
+      route: _route(TransportKind.telegram, TransportPathKind.storeForward),
+      onDiscover: discover,
+    );
+
+    Future<TransportDeliveryResult> deliver(
+      TransportRegistry registry, {
+      bool Function()? stillWanted,
+    }) => registry.deliverEnvelope(
+      peer: peer,
+      envelope: _envelope(),
+      policies: const {TransportKind.lan: TransportPolicy.preferred},
+      stillWanted: stillWanted,
+    );
+
+    for (final scenario in ['replace', 'same', 'removed', 'error', 'stop']) {
+      test('stale discovery after $scenario cannot send', () async {
+        final entered = Completer<void>();
+        final released = Completer<void>();
+        final original = account(
+          discover: () async {
+            if (entered.isCompleted) return;
+            entered.complete();
+            await released.future;
+            if (scenario == 'error') throw StateError('stale discovery');
+          },
+        );
+        final next = scenario == 'same' ? original : account();
+        final registry = TransportRegistry([original]);
+        final result = deliver(registry);
+        await entered.future;
+        if (scenario == 'stop') {
+          await registry.stop();
+        } else {
+          if (scenario != 'replace') registry.unregister(original.kind);
+          if (scenario != 'removed') registry.register(next);
+        }
+        released.complete();
+        await expectLater(result, throwsStateError);
+        expect(original.sendCount, 0);
+        expect(next.sendCount, 0);
+        expect(registry.statsFor(peer.deviceId, original.kind), isNull);
+        if (scenario == 'removed' || scenario == 'stop') {
+          registry.register(next);
+        }
+        await deliver(registry);
+        expect(next.sendCount, 1);
+      });
+    }
+
+    test('synchronous removal retires discovery before it starts', () async {
+      var staleQueries = 0;
+      final second = account(
+        discover: () async {
+          staleQueries++;
+        },
+      );
+      late final TransportRegistry registry;
+      final first = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.lan, TransportPathKind.local),
+        onDiscover: () async {
+          registry.register(account());
+        },
+      );
+      registry = TransportRegistry([first, second]);
+      final result = await deliver(registry);
+      expect(result.receipt.route.transport, first.kind);
+      expect(staleQueries, 0);
+    });
+
+    test('a discovery result cannot claim another registered kind', () async {
+      final wrong = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.telegram, TransportPathKind.local),
+      );
+      final next = account();
+      final registry = TransportRegistry([wrong, next]);
+      await expectLater(
+        registry.deliverEnvelope(
+          peer: peer,
+          envelope: _envelope(),
+          policies: const {TransportKind.telegram: TransportPolicy.disabled},
+        ),
+        throwsStateError,
+      );
+      expect(next.sendCount, 0);
+      expect(wrong.sendCount, 0);
+    });
+
+    test(
+      'fresh discovery wins even when old discovery finishes later',
+      () async {
+        final released = Completer<void>();
+        final original = account(discover: () => released.future);
+        final next = account();
+        final registry = TransportRegistry([original]);
+        final stale = deliver(registry);
+        registry.register(next);
+        await deliver(registry);
+        released.complete();
+        await expectLater(stale, throwsStateError);
+        expect(next.sendCount, 1);
+        expect(original.sendCount, 0);
+      },
+    );
+
+    test('stale routes are absent from discovery results', () async {
+      final ready = Completer<void>();
+      final original = account(discover: () => ready.future);
+      final registry = TransportRegistry([original]);
+      final result = registry.routesFor(peer, policies: const {});
+      registry.register(account());
+      ready.complete();
+      expect(await result, isEmpty);
+      expect(await registry.routesFor(peer, policies: const {}), hasLength(1));
+    });
+
+    test(
+      'fallback skips retired registration but preserves other routes',
+      () async {
+        final original = account();
+        final next = account();
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        final first = _FakeAdapter(
+          kind: TransportKind.lan,
+          route: _route(TransportKind.lan, TransportPathKind.local),
+          fail: true,
+          onSend: entered.complete,
+          onAttempt: () => release.future,
+        );
+        final fallback = _FakeAdapter(
+          kind: TransportKind.tor,
+          route: _route(TransportKind.tor, TransportPathKind.storeForward),
+        );
+        final registry = TransportRegistry([first, original, fallback]);
+        final result = deliver(registry);
+        await entered.future;
+        registry.register(next);
+        release.complete();
+        final delivered = await result;
+        expect(original.sendCount, 0);
+        expect(next.sendCount, 0);
+        expect(delivered.attempts.map((a) => a.route.transport), [
+          first.kind,
+          fallback.kind,
+        ]);
+      },
+    );
+
+    test('final caller check can retire a registration', () async {
+      final original = account();
+      final registry = TransportRegistry([original]);
+      final result = deliver(
+        registry,
+        stillWanted: () {
+          registry.unregister(original.kind);
+          registry.register(original);
+          return true;
+        },
+      );
+      await expectLater(result, throwsStateError);
+      expect(original.sendCount, 0);
+    });
+
+    test('a previously issued attempt retains its real outcome', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final first = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.lan, TransportPathKind.local),
+        onSend: entered.complete,
+        onAttempt: () => release.future,
+      );
+      final registry = TransportRegistry([first]);
+      final result = deliver(registry);
+      await entered.future;
+      registry.unregister(first.kind);
+      release.complete();
+      expect((await result).receipt.accepted, isTrue);
+      expect(first.sendCount, 1);
+    });
+  });
+
   test(
     'registry prefers configured routes and falls back sequentially',
     () async {
@@ -172,6 +423,90 @@ void main() {
       expect(adapter.sendCount, 0);
     },
   );
+
+  test('LAN policy admission is preserved across stored settings', () async {
+    final adapter = _FakeAdapter(
+      kind: TransportKind.lan,
+      route: _route(TransportKind.lan, TransportPathKind.local),
+    );
+    final registry = TransportRegistry([adapter]);
+    const global = GlobalConnectivityPreferences();
+    for (final policy in TransportPolicy.values) {
+      final before = ContactRoutingPreferences(
+        transportPolicies: {TransportKind.lan: policy},
+      );
+      final restored = ContactRoutingPreferences.fromJson(before.toJson());
+      Map<TransportKind, TransportPolicy> effective(
+        ContactRoutingPreferences p,
+      ) => {
+        for (final kind in TransportKind.values)
+          kind: p.effectivePolicy(kind, global),
+      };
+      final oldPolicies = effective(before);
+      final restoredPolicies = effective(restored);
+      expect(
+        restoredPolicies[TransportKind.lan],
+        oldPolicies[TransportKind.lan],
+      );
+      final autoBefore = await registry.routesFor(peer, policies: oldPolicies);
+      final autoAfter = await registry.routesFor(
+        peer,
+        policies: restoredPolicies,
+      );
+      final manualAfter = await registry.routesFor(
+        peer,
+        policies: restoredPolicies,
+        includeManual: true,
+      );
+      final automatic =
+          policy == TransportPolicy.automatic ||
+          policy == TransportPolicy.preferred;
+      expect(autoBefore.length, automatic ? 1 : 0);
+      expect(autoAfter.length, autoBefore.length);
+      expect(manualAfter.length, policy == TransportPolicy.disabled ? 0 : 1);
+      final sends = adapter.sendCount;
+      if (automatic) {
+        final result = await registry.deliverEnvelope(
+          peer: peer,
+          envelope: _envelope(),
+          policies: restoredPolicies,
+        );
+        expect(result.receipt.accepted, isTrue);
+        expect(adapter.sendCount, sends + 1);
+      } else {
+        await expectLater(
+          registry.deliverEnvelope(
+            peer: peer,
+            envelope: _envelope(),
+            policies: restoredPolicies,
+          ),
+          throwsStateError,
+        );
+        expect(adapter.sendCount, sends);
+      }
+    }
+    final globalOff = global.copyWith(lanEnabled: false);
+    final restored = ContactRoutingPreferences.fromJson(
+      const ContactRoutingPreferences().toJson(),
+    );
+    final onPolicies = {
+      for (final kind in TransportKind.values)
+        kind: restored.effectivePolicy(kind, global),
+    };
+    expect(await registry.routesFor(peer, policies: onPolicies), hasLength(1));
+    final offPolicies = {
+      for (final kind in TransportKind.values)
+        kind: restored.effectivePolicy(kind, globalOff),
+    };
+    expect(
+      await registry.routesFor(
+        peer,
+        policies: offPolicies,
+        includeManual: true,
+      ),
+      isEmpty,
+    );
+  });
 
   test('no other route is tried once the receipt came', () async {
     // LAN took the message but reported failure (a lost answer); its
@@ -348,6 +683,65 @@ void main() {
     },
   );
 
+  test('Iroh checks a block before the first native send', () async {
+    final bridge = _FakeIrohBridge(endpointId: 'endpoint-peer');
+    final adapter = IrohTransportAdapter(
+      bridge: bridge,
+      secretKeySeed: Uint8List(32),
+      relayEnabled: true,
+      expectedEndpointId: 'endpoint-peer',
+    );
+    await adapter.start();
+    addTearDown(adapter.stop);
+    await expectLater(
+      adapter.sendAttachmentRange(
+        peer: peer,
+        route: _route(TransportKind.iroh, TransportPathKind.direct),
+        range: AttachmentRange(
+          attachmentId: 'attachment-1',
+          offset: 0,
+          bytes: Uint8List(1),
+          sha256Base64: base64Encode(Uint8List(32)),
+          beforeHandoff: () => throw const TransportSendCancelled('Paused'),
+        ),
+      ),
+      throwsA(isA<TransportSendCancelled>()),
+    );
+    expect(bridge.sendCalls, 0);
+  });
+
+  test('Iroh rechecks a sync update before the endpoint retry', () async {
+    final bridge = _FakeIrohBridge(endpointId: 'endpoint-peer')
+      ..failFirstSend = true;
+    final adapter = IrohTransportAdapter(
+      bridge: bridge,
+      secretKeySeed: Uint8List(32),
+      relayEnabled: true,
+      expectedEndpointId: 'endpoint-peer',
+    );
+    await adapter.start();
+    addTearDown(adapter.stop);
+    await expectLater(
+      adapter.sendEnvelope(
+        peer: peer,
+        route: _route(TransportKind.iroh, TransportPathKind.direct),
+        envelope: TransportEnvelope(
+          id: 'sync',
+          recipientDeviceId: peer.deviceId,
+          bytes: Uint8List(1),
+          createdAt: DateTime.utc(2026),
+          beforeHandoff: () {
+            if (bridge.sendCalls != 0) {
+              throw const TransportSendCancelled('Replaced');
+            }
+          },
+        ),
+      ),
+      throwsA(isA<TransportSendCancelled>()),
+    );
+    expect(bridge.sendCalls, 1);
+  });
+
   test('Iroh startup rejects an endpoint identity mismatch', () async {
     final bridge = _FakeIrohBridge(endpointId: 'unexpected');
     final adapter = IrohTransportAdapter(
@@ -388,6 +782,7 @@ void main() {
       expect(decoded.offset, 8 * 1024 * 1024);
       expect(decoded.bytes, [4, 5, 6, 7]);
       expect(decoded.sha256, hash);
+      expect(decoded.sha256.buffer.lengthInBytes, hash.length);
       expect(
         decodeIrohAttachmentRangeFrame(Uint8List.fromList([0x7b, 0x7d])),
         isNull,
@@ -530,6 +925,28 @@ void main() {
   );
 }
 
+class _SpoofedInstanceRoute extends RouteCandidate {
+  _SpoofedInstanceRoute() : super(transport: TransportKind.telegram,
+      path: TransportPathKind.storeForward, routeId: 'spoof', label: 'spoof',
+      trust: TransportTrustState.verifiedContact);
+
+  @override
+  TransportInstanceKey get instance => (TransportKind.telegram, 'other');
+}
+
+class _RetiringInstanceRoute extends RouteCandidate {
+  _RetiringInstanceRoute(this.retire) : super(transport: TransportKind.telegram,
+      path: TransportPathKind.storeForward, routeId: 'retire', label: 'retire',
+      trust: TransportTrustState.verifiedContact);
+  final void Function() retire;
+  int reads = 0;
+  @override
+  TransportInstanceKey get instance {
+    if (++reads == 2) retire();
+    return defaultTransportInstance(transport);
+  }
+}
+
 TransportEnvelope _envelope() => TransportEnvelope(
   id: 'message-1',
   recipientDeviceId: 'peer',
@@ -553,6 +970,8 @@ class _FakeAdapter implements TransportAdapter {
     this.fail = false,
     this.sendDelay = Duration.zero,
     this.onSend,
+    this.onDiscover,
+    this.onAttempt,
   });
 
   @override
@@ -561,6 +980,8 @@ class _FakeAdapter implements TransportAdapter {
   bool fail;
   final Duration sendDelay;
   final void Function()? onSend;
+  final Future<void> Function()? onDiscover;
+  final Future<void> Function()? onAttempt;
   int sendCount = 0;
 
   @override
@@ -584,9 +1005,10 @@ class _FakeAdapter implements TransportAdapter {
   @override
   Future<void> cancel(String operationId) async {}
   @override
-  Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async => [
-    route,
-  ];
+  Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async {
+    if (onDiscover != null) await onDiscover!();
+    return [route];
+  }
 
   @override
   Future<DeliveryReceipt> sendEnvelope({
@@ -596,6 +1018,7 @@ class _FakeAdapter implements TransportAdapter {
   }) async {
     sendCount++;
     onSend?.call();
+    if (onAttempt != null) await onAttempt!();
     if (sendDelay > Duration.zero) await Future<void>.delayed(sendDelay);
     if (fail) throw StateError('unavailable');
     return DeliveryReceipt(

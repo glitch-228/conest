@@ -68,7 +68,7 @@ class NostrDirectConfig {
       relays: [
         for (final relay in relays)
           if (relay is String)
-            if (Uri.tryParse(relay) case final uri? when uri.scheme == 'wss')
+            if (Uri.tryParse(relay) case Uri uri when uri.scheme == 'wss')
               uri,
       ],
       since: json['since'] as int?,

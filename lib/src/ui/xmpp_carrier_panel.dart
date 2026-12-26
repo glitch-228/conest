@@ -30,6 +30,8 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
   bool _busy = false;
   bool _editing = false;
   String? _error;
+  late Object _owner;
+  Object _operation = Object();
 
   // Servers that sign people up on a website, after a failed set-up.
   List<XmppServerOutcome> _webSignups = const [];
@@ -37,7 +39,25 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
   @override
   void initState() {
     super.initState();
+    _owner = widget.controller.xmppCarrierSettingsOwner;
     widget.controller.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(XmppCarrierPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_changed);
+      _owner = widget.controller.xmppCarrierSettingsOwner;
+      _operation = Object();
+      _busy = _editing = _ownAccount = false;
+      _error = null;
+      _webSignups = const [];
+      _server.clear();
+      _jid.clear();
+      _password.clear();
+      widget.controller.addListener(_changed);
+    }
   }
 
   @override
@@ -50,10 +70,25 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (!identical(_owner, widget.controller.xmppCarrierSettingsOwner)) {
+      _owner = widget.controller.xmppCarrierSettingsOwner;
+      _operation = Object();
+      _busy = _editing = _ownAccount = false;
+      _error = null;
+      _webSignups = const [];
+      _server.clear();
+      _jid.clear();
+      _password.clear();
+    }
+    setState(() {});
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<void> _run(MessengerController controller, Object owner,
+      Future<void> Function() action) async {
+    if (!_current(controller, owner)) return;
+    final operation = _operation = Object();
+    bool current() => _current(controller, owner) && identical(_operation, operation);
     setState(() {
       _busy = true;
       _error = null;
@@ -62,7 +97,7 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
     try {
       await action();
     } catch (error) {
-      if (mounted) {
+      if (current()) {
         setState(() {
           _error = describeActionError(error);
           if (error is XmppAccountCreationException) {
@@ -71,24 +106,38 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
         });
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (current()) setState(() => _busy = false);
     }
   }
 
-  Future<void> _setUp() async {
+  bool _current(MessengerController controller, Object owner) => mounted &&
+      identical(widget.controller, controller) &&
+      identical(controller.xmppCarrierSettingsOwner, owner);
+
+  Future<void> _setUp(MessengerController controller, Object owner) async {
+    if (!_current(controller, owner)) return;
+    final originalServer = _server.text;
+    final originalJid = _jid.text;
+    final originalPassword = _password.text;
+    final ownAccount = _ownAccount;
     final server = _server.text.trim().toLowerCase();
-    if (_ownAccount) {
-      await widget.controller.enableXmppCarrier(
+    final String? result;
+    if (ownAccount) {
+      result = await controller.enableXmppCarrier(
         jid: _jid.text,
         password: _password.text,
       );
     } else {
-      await widget.controller.enableXmppCarrier(
+      result = await controller.enableXmppCarrier(
         servers: server.isEmpty ? null : [server],
-        captchaSolver: _askCaptcha,
+        captchaSolver: (challenge) => showXmppCaptcha(
+          context, challenge, () => mounted && _current(controller, owner),
+        ),
       );
     }
-    if (mounted) {
+    if (result != null && _current(controller, owner) &&
+        _server.text == originalServer && _jid.text == originalJid &&
+        _password.text == originalPassword && _ownAccount == ownAccount) {
       setState(() {
         _editing = false;
         _password.clear();
@@ -96,78 +145,11 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
     }
   }
 
-  /// Shows a server's CAPTCHA picture; what the user typed, or null.
-  Future<String?> _askCaptcha(XmppCaptchaChallenge challenge) async {
-    if (!mounted) return null;
-    // Second layer: what the engine itself says the picture measures.
-    if (!await captchaImageFitsToShow(challenge.image)) {
-      throw StateError('The CAPTCHA picture is not one Conest will show.');
-    }
-    if (!mounted) return null;
-    final l10n = l10nOf(context);
-    final answer = TextEditingController();
-    try {
-      return await showDialog<String>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => AlertDialog(
-          title: Text(
-            '${l10n.xmppCaptchaTitle}: ${serverText(challenge.domain, 80)}',
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (challenge.instructions case final text?) ...[
-                Text(text),
-                const SizedBox(height: 8),
-              ],
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 140),
-                child: Image.memory(
-                  challenge.image,
-                  key: const ValueKey('xmpp-captcha-image'),
-                  fit: BoxFit.contain,
-                  cacheWidth: 400,
-                  errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                key: const ValueKey('xmpp-captcha-answer'),
-                controller: answer,
-                autofocus: true,
-                autocorrect: false,
-                decoration: InputDecoration(
-                  labelText: l10n.xmppCaptchaAnswerField,
-                  isDense: true,
-                ),
-                onSubmitted: (value) => Navigator.pop(context, value),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(l10n.actionCancel),
-            ),
-            FilledButton(
-              key: const ValueKey('xmpp-captcha-send'),
-              onPressed: () => Navigator.pop(context, answer.text),
-              child: Text(l10n.actionContinue),
-            ),
-          ],
-        ),
-      );
-    } finally {
-      answer.dispose();
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final l10n = l10nOf(context);
     final controller = widget.controller;
+    final owner = controller.xmppCarrierSettingsOwner;
     final config = controller.xmppCarrierConfig;
     final channel = controller.xmppChannel;
     final theme = Theme.of(context);
@@ -198,8 +180,8 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
           subtitle: l10n.xmppCarrierSubtitle,
           configured: config != null,
           busy: _busy,
-          run: _run,
-          onSetUp: _setUp,
+          run: (action) => _run(controller, owner, action),
+          onSetUp: () => _setUp(controller, owner),
           onRemove: controller.disableXmppCarrier,
         ),
         if (config != null)
@@ -279,7 +261,7 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
               children: [
                 FilledButton(
                   key: const ValueKey('xmpp-save-account'),
-                  onPressed: _busy ? null : () => _run(_setUp),
+                  onPressed: _busy ? null : () => _run(controller, owner, () => _setUp(controller, owner)),
                   child: Text(l10n.actionSave),
                 ),
                 const SizedBox(width: 8),
@@ -315,3 +297,73 @@ class _XmppCarrierPanelState extends State<XmppCarrierPanel> {
     );
   }
 }
+
+/// Use the same image validation and prompt in setup and in Settings.
+Future<String?> showXmppCaptcha(BuildContext context,
+    XmppCaptchaChallenge challenge, bool Function() current) async {
+    if (!context.mounted || !current()) return null;
+    // Second layer: what the engine itself says the picture measures.
+    if (!await captchaImageFitsToShow(challenge.image)) {
+      throw StateError('The CAPTCHA picture is not one Conest will show.');
+    }
+    if (!context.mounted || !current()) return null;
+    final l10n = l10nOf(context);
+    final answer = TextEditingController();
+    try {
+      final result = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: Text(
+            '${l10n.xmppCaptchaTitle}: ${serverText(challenge.domain, 80)}',
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (challenge.instructions case final text?) ...[
+                Text(text),
+                const SizedBox(height: 8),
+              ],
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 140),
+                child: Image.memory(
+                  challenge.image,
+                  key: const ValueKey('xmpp-captcha-image'),
+                  fit: BoxFit.contain,
+                  cacheWidth: 400,
+                  errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                key: const ValueKey('xmpp-captcha-answer'),
+                controller: answer,
+                autofocus: true,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: l10n.xmppCaptchaAnswerField,
+                  isDense: true,
+                ),
+                onSubmitted: (value) => Navigator.pop(context, value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(l10n.actionCancel),
+            ),
+            FilledButton(
+              key: const ValueKey('xmpp-captcha-send'),
+              onPressed: () => Navigator.pop(context, answer.text),
+              child: Text(l10n.actionContinue),
+            ),
+          ],
+        ),
+      );
+      return current() ? result : null;
+    } finally {
+      answer.dispose();
+    }
+  }

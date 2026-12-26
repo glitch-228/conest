@@ -29,6 +29,24 @@ void main() {
     );
   });
 
+  test('ambiguous installer fields do not select a pin or hidden route', () {
+    final base = RelayLink(
+      host: 'relay.example.org',
+      port: 7667,
+      relayId: 'relay-1',
+      identityKeyBase64: key,
+      hiddenAddress: 'wss://hidden.invalid/first-path',
+    ).toString();
+    for (final duplicate in [
+      'id=relay-2',
+      'id=%FF',
+      'key=${Uri.encodeQueryComponent(key)}',
+      'wss=wss%3A%2F%2Fhidden.invalid%2Fsecond-path',
+    ]) {
+      expect(RelayLink.tryParse('$base&$duplicate'), isNull);
+    }
+  });
+
   test('anything else is refused', () {
     for (final text in [
       'https://relay.example.org?id=r1&key=$key',

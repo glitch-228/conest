@@ -1,0 +1,246 @@
+part of 'messenger_controller.dart';
+
+/// One panel build. Resolve the conversation once so the first unread
+/// marker, visible rows and divider all see the same read position.
+class ChatTimeline {
+  ChatTimeline(this._controller, String id, {bool group = false})
+    : _chat = group
+          ? _controller._groupConversation(id)
+          : _controller._conversationFor(id);
+
+  final MessengerController _controller;
+  final ConversationRecord _chat;
+  late final messages = MessengerController._orderedMessages(_chat);
+
+  bool isUnread(ChatMessage message) =>
+      _controller._isUnreadMessageInConversation(_chat, message);
+}
+
+typedef _ChatPreview = ({ChatMessage? last, int unread});
+
+/// A single build's lookups. Keep the first match, just like the individual
+/// controller getters, and keep direct peers and groups in separate namespaces.
+/// Only previews for unchanged immutable histories are reused between builds.
+class ChatListIndex {
+  ChatListIndex(this._controller)
+    : _previews = _controller._chatPreviews,
+      _records = _controller._snapshot.reachabilityRecords {
+    final snapshot = _controller._snapshot;
+    for (final chat in snapshot.conversations) {
+      switch (chat.kind) {
+        case ConversationKind.direct:
+          _direct.putIfAbsent(chat.peerDeviceId, () => chat);
+        case ConversationKind.group:
+          _groups.putIfAbsent(chat.id, () => chat);
+        case ConversationKind.lanLobby:
+          _lobby ??= chat;
+      }
+    }
+  }
+
+  final MessengerController _controller;
+  final Expando<_ChatPreview> _previews;
+  final _direct = <String, ConversationRecord>{};
+  ConversationRecord? _lobby;
+  final _groups = <String, ConversationRecord>{};
+  final List<ContactReachabilityRecord> _records;
+
+  // Garrison has no presence chips. Keep the same snapshot but only pay for
+  // the lookup table in layouts that actually show presence.
+  late final _statuses = _indexStatuses();
+
+  Map<String, ContactReachabilityRecord> _indexStatuses() {
+    final statuses = <String, ContactReachabilityRecord>{};
+    for (final record in _records) {
+      statuses.putIfAbsent(record.deviceId, () => record);
+    }
+    return statuses;
+  }
+
+  ContactReachabilityState reachability(String id) =>
+      _controller._reachability.stateForRecord(_statuses[id]);
+
+  int get unreadLanLobbyCount {
+    final lobby = _lobby;
+    return lobby == null ? 0 : _controller._unreadCountForConversation(lobby);
+  }
+
+  // Garrison's rail only needs unread badges, never a sorted preview.
+  int unreadGroupCount(String id) {
+    final chat = _groups[id];
+    if (chat == null) return 0;
+    return _previews[chat]?.unread ??
+        _controller._unreadCountForConversation(chat);
+  }
+
+  ChatMessage? lastDirectMessage(String id) {
+    final chat = _direct[id];
+    if (chat == null || chat.messages.isEmpty) return null;
+    return _preview(chat, countUnread: false).last;
+  }
+
+  // Key by the whole conversation so even a read-mark-only change
+  // invalidates the count. Mutable caller-supplied histories always rescan.
+  _ChatPreview _preview(ConversationRecord chat, {bool countUnread = true}) {
+    final cacheable = _hasImmutableHistory(chat);
+    if (cacheable) {
+      final cached = _previews[chat];
+      if (cached != null) return cached;
+    }
+    final preview = chat.kind == ConversationKind.group
+        ? _groupPreview(chat)
+        : _directPreview(chat, countUnread: countUnread || cacheable);
+    if (cacheable) _previews[chat] = preview;
+    return preview;
+  }
+
+  // Direct timelines sort by timestamp alone. For a unique maximum there
+  // is no need to allocate and sort the retained history just for a preview.
+  _ChatPreview _directPreview(
+    ConversationRecord chat, {
+    required bool countUnread,
+  }) {
+    ActivityCounters.instance.noteRebuild('directChatSummary');
+    ChatMessage? last;
+    var tied = false;
+    var unread = 0;
+    for (final message in chat.messages) {
+      if (!MessengerController._isRenderableMessage(message)) continue;
+      if (countUnread &&
+          _controller._isUnreadMessageInConversation(chat, message)) {
+        unread++;
+      }
+      final order = last == null
+          ? 1
+          : message.createdAt.compareTo(last.createdAt);
+      if (order > 0) {
+        last = message;
+        tied = false;
+      } else if (order == 0) {
+        tied = true;
+      }
+    }
+    // Dart sort is unstable. Defer to the actual timeline for equal maxima.
+    if (tied) last = MessengerController._orderedMessages(chat).lastOrNull;
+    return (last: last, unread: unread);
+  }
+
+  // Group lists need only the last visible message and unread count. The
+  // comparator is transitive within all-journal or all-legacy histories;
+  // mixed histories retain the exact existing sort, as do equal keys.
+  _ChatPreview _groupPreview(ConversationRecord chat) {
+    ActivityCounters.instance.noteRebuild('groupChatSummary');
+    ChatMessage? last;
+    bool? orderedHistory;
+    var needsSort = false;
+    var unread = 0;
+    for (final message in chat.messages) {
+      if (!MessengerController._isRenderableMessage(message)) continue;
+      if (_controller._isUnreadMessageInConversation(chat, message)) unread++;
+      final ordered =
+          message.groupHistoryLamport != null &&
+          message.groupHistoryAuthorDeviceId != null &&
+          message.groupHistorySequence != null &&
+          message.groupHistoryEventId != null;
+      if (orderedHistory != null && orderedHistory != ordered) needsSort = true;
+      orderedHistory ??= ordered;
+      if (last == null) {
+        last = message;
+      } else {
+        final comparison = MessengerController._compareGroupTimelineMessages(
+          message,
+          last,
+        );
+        if (comparison == 0) needsSort = true;
+        if (comparison > 0) last = message;
+      }
+    }
+    if (needsSort) last = MessengerController._orderedMessages(chat).lastOrNull;
+    return (last: last, unread: unread);
+  }
+
+  ({
+    ChatMessage? last,
+    ChatMessage? match,
+    int unread,
+    bool pinned,
+    bool archived,
+    bool muted,
+    String draft,
+  })
+  summary(String id, {bool group = false, String query = ''}) {
+    final chat = group ? _groups[id] : _direct[id];
+    ChatMessage? last;
+    ChatMessage? match;
+    var unread = 0;
+    if (chat != null && chat.messages.isNotEmpty) {
+      if (query.isEmpty) {
+        final preview = _preview(chat);
+        last = preview.last;
+        unread = preview.unread;
+      } else {
+        // Search and preview share one pass. Sort only when the timeline's
+        // unstable ties or mixed group ordering can affect the result.
+        bool? orderedHistory;
+        var needsSort = false;
+        var lastTied = false;
+        var matchTied = false;
+        int compare(ChatMessage a, ChatMessage b) => group
+            ? MessengerController._compareGroupTimelineMessages(a, b)
+            : a.createdAt.compareTo(b.createdAt);
+        for (final message in chat.messages) {
+          if (!MessengerController._isRenderableMessage(message)) continue;
+          if (_controller._isUnreadMessageInConversation(chat, message)) {
+            unread++;
+          }
+          if (group) {
+            final ordered = message.groupHistoryLamport != null &&
+                message.groupHistoryAuthorDeviceId != null &&
+                message.groupHistorySequence != null &&
+                message.groupHistoryEventId != null;
+            if (orderedHistory != null && orderedHistory != ordered) {
+              needsSort = true;
+            }
+            orderedHistory ??= ordered;
+          }
+          final order = last == null ? 1 : compare(message, last);
+          if (order > 0) {
+            last = message;
+            lastTied = false;
+          } else if (order == 0) {
+            lastTied = true;
+          }
+          if (message.bodyPreview.toLowerCase().contains(query)) {
+            final matchOrder = match == null ? 1 : compare(message, match);
+            if (matchOrder > 0) {
+              match = message;
+              matchTied = false;
+            } else if (matchOrder == 0) {
+              matchTied = true;
+            }
+          }
+        }
+        if (needsSort || lastTied || matchTied) {
+          final messages = MessengerController._orderedMessages(chat);
+          last = messages.lastOrNull;
+          match = null;
+          for (final message in messages.reversed) {
+            if (message.bodyPreview.toLowerCase().contains(query)) {
+              match = message;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return (
+      last: last,
+      match: match,
+      unread: unread,
+      pinned: chat?.pinned ?? false,
+      archived: chat?.archived ?? false,
+      muted: chat?.mutedAt(_controller._now()) ?? false,
+      draft: chat?.draft ?? '',
+    );
+  }
+}

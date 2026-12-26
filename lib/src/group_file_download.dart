@@ -23,7 +23,9 @@ class GroupFileDownload {
     required this.fetch,
     required this.allowed,
     required this.authorize,
+    this.authorizeWrite,
     this.onChanged,
+    this.onVerified,
     Duration? hedgeMinDelay,
   }) : scheduler = GroupFileScheduler(
          store.manifest,
@@ -35,10 +37,16 @@ class GroupFileDownload {
   final Future<Uint8List> Function(GroupPieceRequest request) fetch;
   final bool Function(String peer, bool lan) allowed;
   final Future<bool> Function(String peer) authorize;
+
+  /// When provided this is the post-fetch authorization. Its proof remains
+  /// usable synchronously across disk queueing, verification and flush.
+  final Future<bool Function()?> Function(String peer)? authorizeWrite;
   final void Function()? onChanged;
+  final void Function(int piece, Uint8List bytes)? onVerified;
   GroupFileDownloadState state = GroupFileDownloadState.checking;
   Object? lastError;
   File? completedFile;
+  FileStat? _assembledStat;
   Future<void>? _running;
   bool _recovered = false;
   bool _recovering = false;
@@ -75,23 +83,66 @@ class GroupFileDownload {
       });
     }
     if (active != null) return active;
-    final result = _pump();
+    final result = _resume();
     _running = result;
     return result.whenComplete(() => _running = null);
   }
 
+  Future<void> _resume() async {
+    // A late availability reply can wake a finished session. Check the
+    // published copy once per wake, never while rendering progress.
+    final file = completedFile;
+    if (file != null) {
+      final stat = await file.stat();
+      if (_paused) return;
+      if (stat.type == FileSystemEntityType.file &&
+          stat.size == store.manifest.sizeBytes &&
+          stat.modified == _assembledStat?.modified &&
+          stat.changed == _assembledStat?.changed) {
+        if (state != GroupFileDownloadState.complete) {
+          state = GroupFileDownloadState.complete;
+          lastError = null;
+          onChanged?.call();
+        }
+        return;
+      }
+      // Cache cleanup can remove pieces too. Verify what remains on disk
+      // and request only missing pieces under the current receive policy.
+      completedFile = null;
+      _assembledStat = null;
+      scheduler.reset(keepProviders: true);
+      _recovered = false;
+      state = GroupFileDownloadState.checking;
+      onChanged?.call();
+    }
+    await _pump();
+  }
+
+  Future<void> _assemble() async {
+    final file = await store.assemble();
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size != store.manifest.sizeBytes) {
+      throw StateError('Assembled group file is missing or incomplete.');
+    }
+    _assembledStat = stat;
+    completedFile = file;
+  }
+
   /// Reads back the pieces already verified on disk, without asking anyone:
   /// a file this device has whole (its own, or one finished before a
-  /// restart) completes here. Returns whether it is complete.
-  Future<bool> recoverLocal() async {
+  /// restart) completes here. After seeding every piece, go straight to
+  /// assembly, which itself verifies every piece and the final file.
+  Future<bool> recoverLocal({bool seeded = false}) async {
     final active = _running;
     if (active != null) {
       await active;
+      if (seeded) return recoverLocal(seeded: true);
       return state == GroupFileDownloadState.complete;
     }
     // Holds the same slot as the pump, so the two never overlap.
     _recovering = true;
-    final result = _recoverLocal();
+    final result = _recoverLocal(seeded: seeded);
     _running = result;
     await result.whenComplete(() {
       _running = null;
@@ -100,14 +151,21 @@ class GroupFileDownload {
     return state == GroupFileDownloadState.complete;
   }
 
-  Future<void> _recoverLocal() async {
+  Future<void> _recoverLocal({required bool seeded}) async {
     try {
-      if (!_recovered) {
+      if (!seeded && !_recovered) {
         scheduler.restoreVerified(await store.recover());
         _recovered = true;
       }
-      if (scheduler.complete && state != GroupFileDownloadState.complete) {
-        completedFile = await store.assemble();
+      if (seeded ||
+          (scheduler.complete && state != GroupFileDownloadState.complete)) {
+        await _assemble();
+        if (seeded) {
+          scheduler.restoreVerified(
+            Iterable<int>.generate(store.manifest.pieceHashes.length),
+          );
+          _recovered = true;
+        }
         state = GroupFileDownloadState.complete;
         lastError = null;
         onChanged?.call();
@@ -139,6 +197,7 @@ class GroupFileDownload {
     await store.evict();
     scheduler.reset();
     completedFile = null;
+    _assembledStat = null;
     lastError = null;
     _recovered = true;
     _paused = false;
@@ -169,7 +228,7 @@ class GroupFileDownload {
         await Future.wait(requests.map(_receiveHedged));
       }
       if (!_paused && scheduler.complete) {
-        completedFile = await store.assemble();
+        await _assemble();
         state = GroupFileDownloadState.complete;
         lastError = null;
       }
@@ -244,30 +303,58 @@ class GroupFileDownload {
   static const int _maxStragglers = 2;
 
   Future<void> _receive(GroupPieceRequest request) async {
-    try {
-      if (_paused ||
-          !scheduler.stillAllowed(request, allowed) ||
-          !await authorize(request.peer)) {
+    var paused = false;
+    bool wanted() {
+      if (_paused) paused = true;
+      return !paused && scheduler.stillAllowed(request, allowed);
+    }
+
+    void retire() {
+      if (paused) {
+        scheduler.cancel(request);
+      } else {
         scheduler.failed(request);
+      }
+    }
+
+    try {
+      if (!wanted() || !await authorize(request.peer) || !wanted()) {
+        retire();
         return;
       }
       final bytes = await fetch(request);
-      // The piece came from another provider meanwhile: nothing to do.
-      if (!scheduler.isCurrent(request)) return;
-      // Authorization may change while data is in flight. Do not commit or
-      // advertise those bytes after learning about a removal.
-      if (_paused ||
-          !scheduler.stillAllowed(request, allowed) ||
-          !await authorize(request.peer)) {
-        scheduler.failed(request);
+      if (!wanted()) {
+        retire();
         return;
       }
-      await store.writePiece(request.piece, bytes);
-      scheduler.markDurable(request);
+      final capture = authorizeWrite;
+      final bool Function() current;
+      if (capture != null) {
+        final proof = await capture(request.peer);
+        if (proof == null) {
+          retire();
+          return;
+        }
+        current = () => wanted() && proof();
+      } else {
+        if (!await authorize(request.peer)) {
+          retire();
+          return;
+        }
+        current = wanted;
+      }
+      if (!current()) {
+        retire();
+        return;
+      }
+      await store.writePiece(request.piece, bytes, stillWanted: current);
+      if (scheduler.markDurable(request)) {
+        onVerified?.call(request.piece, bytes);
+      }
       onChanged?.call();
     } catch (error) {
-      lastError = error;
-      scheduler.failed(request);
+      if (!paused) lastError = error;
+      retire();
     }
   }
 }

@@ -1,6 +1,8 @@
 """Offline shell-level checks for release-gate lab status handling."""
 
+import json
 import os
+import sys
 import pathlib
 import shutil
 import subprocess
@@ -9,6 +11,8 @@ import unittest
 
 
 HERE = pathlib.Path(__file__).parent
+sys.path.insert(0, str(HERE))
+from test_call_evidence import call_reports  # noqa: E402
 
 
 class ReleaseGateShellTest(unittest.TestCase):
@@ -20,6 +24,9 @@ class ReleaseGateShellTest(unittest.TestCase):
         shutil.copy2(HERE / "release_gate.sh", self.tools / "release_gate.sh")
         shutil.copy2(HERE / "gate.py", self.tools / "gate.py")
         shutil.copy2(HERE / "deadlines.py", self.tools / "deadlines.py")
+        shutil.copy2(HERE / "call_evidence.py", self.tools / "call_evidence.py")
+        for device, report in call_reports().items():
+            (self.root / (device + ".calls")).write_text(json.dumps(report))
         lab = self.tools / "lab.sh"
         lab.write_text(
             """#!/usr/bin/env bash
@@ -32,6 +39,9 @@ run=$(printf 'run-%02d' "$count")
 mkdir -p "device-lab-reports/$run"
 for device in android linux windows; do
   printf '{"steps": [], "chats": []}\\n' > "device-lab-reports/$run/$device.json"
+  if [ "$RUN" = "calls" ]; then
+    cp "$device.calls" "device-lab-reports/$run/$device.json"
+  fi
 done
 [ "${FAIL_LAB_RUN:-}" != "$count" ] || exit 255
 """

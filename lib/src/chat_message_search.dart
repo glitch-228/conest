@@ -273,6 +273,25 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
   );
 }
 
+/// The timeline draws one album bubble keyed by its newest member so
+/// read receipts cover the whole album. Search and replies use the same key.
+String? chatBubbleId(List<ChatMessage> messages, String id) {
+  final index = messages.lastIndexWhere((message) => message.id == id);
+  if (index < 0) return null;
+  final message = messages[index];
+  if (message.albumId == null) return id;
+  var last = index;
+  while (last + 1 < messages.length) {
+    final next = messages[last + 1];
+    if (next.albumId != message.albumId ||
+        next.senderDeviceId != message.senderDeviceId) {
+      break;
+    }
+    last++;
+  }
+  return messages[last].id;
+}
+
 /// Locates a lazily built, variable-height row by progressively seeking its
 /// index. Each correction yields a frame; no history-wide widget build is needed.
 Future<bool> revealChatMessage({
@@ -282,12 +301,11 @@ Future<bool> revealChatMessage({
   required String messageId,
   required bool Function() isCurrent,
 }) async {
-  final indices = {
+  // A mounted target needs no history-wide map.
+  late final indices = {
     for (var i = 0; i < messages.length; i++)
       messages[i].id: messages.length - 1 - i,
   };
-  final target = indices[messageId];
-  if (target == null) return false;
   for (var attempt = 0; attempt < 48 && isCurrent(); attempt++) {
     if (!scroll.hasClients) return false;
     final context = keys[messageId]?.currentContext;
@@ -299,6 +317,8 @@ Future<bool> revealChatMessage({
       );
       return isCurrent();
     }
+    final target = indices[messageId];
+    if (target == null) return false;
     final mountedRows = <int>[];
     for (final entry in keys.entries) {
       final index = indices[entry.key];

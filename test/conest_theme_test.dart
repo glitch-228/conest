@@ -6,6 +6,39 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('default Courier text remains legible on both bubble colors', () {
+    final controller = ConestThemeController.memory();
+    addTearDown(controller.dispose);
+    for (final brightness in Brightness.values) {
+      final palette = controller.resolve(platformBrightness: brightness);
+      expect(palette.brightness, brightness);
+      for (final (text, background) in [
+        (palette.textPrimary, palette.panel),
+        (palette.textMuted, palette.panel),
+        (palette.primary, palette.panel),
+        (palette.onPrimary, palette.primary),
+        (palette.inboundMeta, palette.inboundBubble),
+        (palette.outboundText, palette.outboundBubble),
+        (palette.outboundMeta, palette.outboundBubble),
+      ]) {
+        final levels = [text.computeLuminance(), background.computeLuminance()]..sort();
+        expect((levels.last + .05) / (levels.first + .05), greaterThanOrEqualTo(4.5));
+      }
+    }
+  });
+
+  test('light Signature outgoing text contrasts with both gradient ends', () {
+    final palette = ConestPalette.resolve(
+      mode: ConestThemeMode.light, platformBrightness: Brightness.light,
+    );
+    for (final background in [palette.outboundBubble, palette.outboundBubbleEnd]) {
+      for (final foreground in [palette.outboundText, palette.outboundMeta]) {
+        final colors = [foreground.computeLuminance(), background.computeLuminance()]..sort();
+        expect((colors.last + .05) / (colors.first + .05), greaterThanOrEqualTo(4.5));
+      }
+    }
+  });
+
   test('theme mode storage codec falls back safely', () {
     expect(ConestThemeMode.fromStorage('light'), ConestThemeMode.light);
     expect(ConestThemeMode.fromStorage('dark'), ConestThemeMode.dark);

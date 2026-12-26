@@ -125,9 +125,23 @@ class CryptoService {
     required String eventId,
     required String requestId,
     required Uint8List bytes,
+  }) => sealGroupFile(
+    peer: peer,
+    groupId: groupId,
+    eventId: eventId,
+    requestId: requestId,
+    bytes: bytes,
+  ).then((frame) => frame.bytes);
+
+  Future<SealedGroupFileFrame> sealGroupFile({
+    required ContactRecord peer,
+    required String groupId,
+    required String eventId,
+    required String requestId,
+    required Uint8List bytes,
   }) async {
     final bulk = await groupFileSendKey?.call(peer);
-    return encryptGroupFileBinary(
+    return sealGroupFileBinary(
       pairwiseKey:
           bulk?.key ?? await (await sessionKeyFor(peer)).extractBytes(),
       header: GroupFileBinaryHeader(

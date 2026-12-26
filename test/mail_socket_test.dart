@@ -23,7 +23,11 @@ class _Socket implements MailSocket {
   void write(List<int> bytes) {}
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    closed = true;
+  }
+
+  bool closed = false;
 }
 
 void main() {
@@ -69,6 +73,57 @@ void main() {
       expect(plain.where, 'mail.test:1465');
     },
   );
+
+  for (final httpsFirst in [false, true]) {
+    test(
+      'cancelled signup stops after first port (HTTPS first $httpsFirst)',
+      () async {
+        var active = true;
+        var attempts = 0;
+        final reached = <String>{if (httpsFirst) 'mail.test'};
+        Future<MailSocket> fail() async {
+          attempts++;
+          active = false;
+          throw const SocketException('cancelled in flight');
+        }
+
+        final connect = chatmailFallback(
+          direct: (host, port, {required tls}) => fail(),
+          viaHttpsPort: (host, alpn) => fail(),
+          viaHttps: reached,
+          stillWanted: () => active,
+        );
+        await expectLater(
+          connect('mail.test', 993, tls: true),
+          throwsA(isA<SocketException>()),
+        );
+        expect(attempts, 1);
+        expect(reached.isNotEmpty, httpsFirst);
+      },
+    );
+  }
+
+  test('late fallback socket closes without changing port preference', () async {
+    var active = true;
+    final reached = <String>{};
+    final socket = _Socket('mail.test');
+    final connect = chatmailFallback(
+      direct: (host, port, {required tls}) async =>
+          throw const SocketException('port blocked'),
+      viaHttpsPort: (host, alpn) async {
+        active = false;
+        return socket;
+      },
+      viaHttps: reached,
+      stillWanted: () => active,
+    );
+    await expectLater(
+      connect('mail.test', 993, tls: true),
+      throwsA(isA<SocketException>()),
+    );
+    expect(socket.closed, isTrue);
+    expect(reached, isEmpty);
+  });
 
   test('a mail port that connects but never speaks falls back too', () async {
     final connect = chatmailFallback(

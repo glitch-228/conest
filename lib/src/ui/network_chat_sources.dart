@@ -26,14 +26,16 @@ class NetworkChat {
     required this.network,
     required this.id,
     required this.title,
-    required this.preview,
+    required String preview,
+    bool Function()? previewVisible,
     required this.open,
     this.at,
     this.unread = 0,
     this.isGroup = false,
     this.memberCount = 0,
     this.searchText,
-  });
+  }) : _preview = preview,
+       _previewVisible = previewVisible;
 
   /// The [NetworkChatSource.id] it comes from.
   final String network;
@@ -41,7 +43,9 @@ class NetworkChat {
   /// Unique within its network.
   final String id;
   final String title;
-  final String preview;
+  final String _preview;
+  final bool Function()? _previewVisible;
+  String get preview => (_previewVisible?.call() ?? true) ? _preview : '';
   final DateTime? at;
   final int unread;
   final bool isGroup;
@@ -77,14 +81,21 @@ abstract class NetworkChatSource {
 /// The networks available to [controller], whether shown or not.
 List<NetworkChatSource> networkChatSources(
   MessengerController controller,
-  ConestPalette palette,
-) => [
+  ConestPalette palette, {
+  bool canaryFeatures = false,
+  bool Function()? discordOwnerCurrent,
+  ValueNotifier<Object>? discordView,
+}) => [
   MatrixChatSource(controller, palette),
   NostrChatSource(controller),
   DeltaChatSource(controller),
   XmppChatSource(controller),
-  TelegramChatSource(controller),
-  DiscordChatSource(controller),
+  TelegramChatSource(controller, canaryFeatures: canaryFeatures),
+  DiscordChatSource(
+    controller,
+    ownerCurrent: discordOwnerCurrent,
+    view: discordView,
+  ),
   TelegramBridgeChatSource(controller),
   BitchatChatSource(controller),
   RadioChatSource(
@@ -259,10 +270,12 @@ class TelegramBridgeChatSource extends NetworkChatSource {
   String get label => 'Telegram';
 
   @override
-  bool get active => controller.telegramBridgeInbox.chats.isNotEmpty;
+  bool get active => controller.telegram.client?.auth != TgAuth.ready &&
+      controller.telegramBridgeInbox.chats.isNotEmpty;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) => [
+    if (active)
     for (final chat in controller.telegramBridgeInbox.chats.values)
       NetworkChat(
         network: id,
@@ -272,23 +285,34 @@ class TelegramBridgeChatSource extends NetworkChatSource {
         at: chat.messages.lastOrNull?.at.toLocal(),
         unread: chat.unread,
         searchText: () => chat.messages.map((m) => m.text).join('\n'),
-        open: (context) => unawaited(
-          Navigator.of(context).push<void>(
-            MaterialPageRoute(
-              builder: (_) => TelegramBridgedChatScreen(
-                controller: controller,
-                chatId: chat.id,
+        open: (context) {
+          if (!active ||
+              !identical(controller.telegramBridgeInbox.chats[chat.id], chat)) {
+            return;
+          }
+          unawaited(
+            Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) => TelegramBridgedChatScreen(
+                  controller: controller,
+                  chatId: chat.id,
+                  expectedChat: chat,
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
   ];
 }
 
 /// The user's Discord direct messages (M31), when the opt-in client is on.
 class DiscordChatSource extends NetworkChatSource {
-  const DiscordChatSource(this.controller);
+  const DiscordChatSource(this.controller, {this.ownerCurrent, this.view});
+
+  final ValueNotifier<Object>? view;
+
+  final bool Function()? ownerCurrent;
 
   final MessengerController controller;
 
@@ -305,6 +329,8 @@ class DiscordChatSource extends NetworkChatSource {
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.discord.client;
     if (client == null || !active) return const [];
+    final actor = client.selfId;
+    final lifetime = view?.value;
     return [
       for (final channel in client.dms)
         NetworkChat(
@@ -313,7 +339,17 @@ class DiscordChatSource extends NetworkChatSource {
           title: discordChannelTitle(channel),
           preview: client.messagesOf(channel.id).lastOrNull?.text ?? '',
           isGroup: channel.kind == DcChannelKind.groupDm,
-          open: (context) => openDiscordChannel(context, controller, channel),
+          open: (context) => openDiscordChannel(
+            context,
+            controller,
+            channel,
+            view: view,
+            ownerCurrent: () =>
+                identical(view?.value, lifetime) &&
+                identical(controller.discord.client, client) &&
+                client.selfId == actor &&
+                (ownerCurrent?.call() ?? true),
+          ),
         ),
     ];
   }
@@ -321,9 +357,10 @@ class DiscordChatSource extends NetworkChatSource {
 
 /// The user's Telegram chats (M30), when the client is signed in.
 class TelegramChatSource extends NetworkChatSource {
-  const TelegramChatSource(this.controller);
+  const TelegramChatSource(this.controller, {this.canaryFeatures = false});
 
   final MessengerController controller;
+  final bool canaryFeatures;
 
   @override
   String get id => 'telegram';
@@ -334,10 +371,21 @@ class TelegramChatSource extends NetworkChatSource {
   @override
   bool get active => controller.telegram.client?.auth == TgAuth.ready;
 
+  bool Function() _previewCheck(
+    TelegramClient client,
+    TelegramBridgeLogin? login,
+    TgChat chat,
+    TgMessage? last,
+  ) => () =>
+      identical(controller.telegram.client, client) &&
+      client.showsPreview(login, chat, last);
+
   @override
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.telegram.client;
     if (client == null || !active) return const [];
+    final actor = client.selfUserId;
+    final login = client.bridgeLogin;
     return [
       for (final chat in client.chatList())
         NetworkChat(
@@ -345,6 +393,7 @@ class TelegramChatSource extends NetworkChatSource {
           id: '${chat.id}',
           title: telegramChatTitle(context, chat),
           preview: telegramPreview(context, chat.lastMessage),
+          previewVisible: _previewCheck(client, login, chat, chat.lastMessage),
           at: chat.lastMessage?.date.toLocal(),
           unread: chat.unread,
           isGroup:
@@ -353,7 +402,14 @@ class TelegramChatSource extends NetworkChatSource {
               .messagesOf(chat.id)
               .map((message) => message.content.text)
               .join('\n'),
-          open: (context) => openTelegramChat(context, controller, chat.id),
+          open: (context) => openTelegramChat(
+            context,
+            controller,
+            chat.id,
+            client: client,
+            actor: actor,
+            canaryFeatures: canaryFeatures,
+          ),
         ),
     ];
   }

@@ -13,7 +13,7 @@ exempt: Reticulum, the Bluetooth mesh, radios, forwarding through a
 contact. Larger files are measured as throughput, without a deadline.
 
 Times come from the reports (debug_auto_run.dart): a sent message's
-marks, in ms after it was written, on the sender's own clock; contacts
+sender-local receipt observations (legacy remote-clock marks are omitted); contacts
 and members coming and going from each device's events, against the
 other device's clock (the lab devices are NTP-synced).
 """
@@ -64,12 +64,74 @@ def _confirmed(message):
         if trace.get("mark") not in ("confirmed", "reachedDevice"):
             continue
         key = trace.get("device")
-        ms = trace.get("ms")
-        if ms is None:
+        ms = (trace.get("senderReceiptMs") if trace.get("mark") == "confirmed"
+              else trace.get("ms"))
+        if type(ms) is not int or ms < 0:
             continue
         if key not in best or ms < best[key][0]:
             best[key] = (ms, trace.get("route"))
     return best
+
+
+def _group_file_copies(reports):
+    """Index the receiver's verified bytes. Duplicate copies are ambiguous."""
+    copies = {}
+    for r in reports.values():
+        for chat in r.get("chats", []):
+            if chat.get("group") is None or not chat.get("groupId"):
+                continue
+            for m in chat.get("messages", []):
+                if m.get("outbound") is not False or not m.get("file"):
+                    continue
+                key = (chat["groupId"], m.get("id"), r.get("deviceId"))
+                if not all(isinstance(part, str) and part for part in key):
+                    continue
+                copies[key] = None if key in copies else (r, m)
+    return copies
+
+
+def _group_file_confirmed(copies, report, chat, message, recipients):
+    """Join one authenticated completion per original recipient to its data path.
+
+    An ACK can take another route. Neither its ingress nor the untagged
+    fileConfirmationsMs list identifies how the member received the bytes.
+    """
+    sender = report.get("deviceId")
+    receipts = message.get("groupFileReceipts")
+    if (not all(isinstance(part, str) and part for part in
+                (sender, chat.get("groupId"), message.get("id"), message.get("file")))
+            or sender != message.get("fileAuthorDeviceId")
+            or type(message.get("bytes")) is not int or message["bytes"] <= 0
+            or message.get("fileTimingClockQuality") != "sender-local-wall-clock"
+            or not isinstance(receipts, dict) or not receipts.keys() <= recipients.keys()
+            or type(message.get("fileConfirmationExpected")) is not int
+            or message["fileConfirmationExpected"] != len(recipients)
+            or type(report.get("fileTimingSchema")) is not int or report["fileTimingSchema"] != 1
+            or not report.get("build") or not report.get("kind")
+            or report.get("deadlineReached")):
+        return {}
+    confirmed = {}
+    for peer, receipt in receipts.items():
+        copy = copies.get((chat["groupId"], message["id"], peer))
+        if not copy or not isinstance(receipt, dict) or not peer or peer == sender:
+            continue
+        receiver, item = copy
+        ms = receipt.get("senderReceiptMs")
+        route = item.get("verifiedDataRoute")
+        if (type(ms) is int and ms >= 0
+                and route in ("lanDirect", "irohDirect", "irohRelay")
+                and report.get("onlyTransport") in (None, "lan" if route == "lanDirect" else "iroh")
+                and item.get("fileAuthorDeviceId") == sender
+                and item.get("file") == message["file"]
+                and type(item.get("bytes")) is int and item["bytes"] == message["bytes"]
+                and item.get("available") is True
+                and type(item.get("fileCompletionMs")) is int and item["fileCompletionMs"] >= 0
+                and not receiver.get("deadlineReached")
+                and type(receiver.get("fileTimingSchema")) is int
+                and all(receiver.get(k) == report.get(k)
+                        for k in ("kind", "phase", "build", "onlyTransport", "fileTimingSchema"))):
+            confirmed[peer] = (ms, route)
+    return confirmed
 
 
 def samples(reports):
@@ -80,31 +142,42 @@ def samples(reports):
         out.setdefault((task, group), []).append(ms)
 
     by_device = {r.get("deviceId"): r for r in reports.values()}
+    copies = _group_file_copies(reports)
     for report in reports.values():
         group_of_run = run_group(report)
         for chat in report.get("chats", []):
             in_group = chat.get("group") is not None
             for m in chat.get("messages", []):
                 if not m.get("outbound"):
-                    # Group files: one way, from when it was written to
-                    # when it arrived here (two clocks).
-                    if in_group and m.get("file") and m.get("arrivedAt"):
-                        ms = (_at(m["arrivedAt"]) - _at(m["at"])) / \
-                            datetime.timedelta(milliseconds=1)
-                        size = m.get("bytes") or 0
-                        task = "file 1 MB" if size <= ONE_MB else \
-                            f"file {size // ONE_MB} MB"
-                        add(task, group_of_run, int(ms))
+                    # A received offer is neither a complete file nor a
+                    # sender-local elapsed time; it supplies no deadline sample.
                     continue
                 if m.get("body", "") == "lab-done":
                     continue
-                confirmed = _confirmed(m)
                 size = m.get("bytes")
                 if m.get("file"):
                     task = "file 1 MB" if (size or 0) <= ONE_MB else \
                         f"file {(size or 0) // ONE_MB} MB"
                 else:
                     task = "message"
+                recipients = m.get("recipients") if in_group else None
+                if in_group and (not isinstance(recipients, dict) or not recipients):
+                    add(task, group_of_run, None)
+                    continue
+                confirmed = (_group_file_confirmed(copies, report, chat, m, recipients)
+                             if in_group and m.get("file") else _confirmed(m))
+                if not in_group and m.get("state") not in ("delivered", "read"):
+                    add(task, group_of_run, None)
+                    continue
+                if isinstance(recipients, dict) and recipients:
+                    for peer, state in recipients.items():
+                        timing = confirmed.get(peer)
+                        if state not in ("delivered", "read") or timing is None:
+                            add(task, group_of_run, None)
+                        else:
+                            ms, route = timing
+                            add(task, route_group(route), ms)
+                    continue
                 if not confirmed:
                     add(task, group_of_run, None)
                     continue
@@ -157,7 +230,8 @@ def evaluate(reports):
     for (task, group), values in sorted(samples(reports).items()):
         deadline = DEADLINES_MS.get(task, {}).get(group)
         p95 = percentile(values, 0.95)
-        ok = deadline is None or (p95 is not None and p95 <= deadline)
+        ok = all(value is not None for value in values) and (
+            deadline is None or (p95 is not None and p95 <= deadline))
         rows.append((task, group, len(values), percentile(values, 0.5), p95,
                      percentile(values, 1.0), deadline, ok))
     return rows
@@ -178,7 +252,8 @@ def lines(reports):
 
 
 def missed(reports):
-    return [f"{task} {group} p95 {_fmt(p95)} > {_fmt(deadline)}"
+    return [f"{task} {group} missing timing evidence" if p95 is None or deadline is None
+            else f"{task} {group} incomplete or p95 {_fmt(p95)} > {_fmt(deadline)}"
             for task, group, _, _, p95, _, deadline, ok in evaluate(reports)
             if not ok]
 

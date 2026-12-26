@@ -276,6 +276,81 @@ void main() {
     await expectLater(service.startOutgoing('peer'), throwsStateError);
   });
 
+  for (final outcome in ['confirmed', 'failed', 'new call', 'hangup']) {
+    test('a late native unmute stays isolated after $outcome', () async {
+      final media = _OutOfOrderMuteMedia();
+      final service = VoiceCallService(
+        localDeviceId: 'me',
+        transport: _TestCallTransport(<VoiceCallSignal>[]),
+        media: media,
+      );
+      addTearDown(service.dispose);
+      final call = await service.startOutgoing('peer');
+      await service.onAccepted(callId: call.callId);
+      final old = service.applyMute(false);
+      await media.entered.future;
+      await service.applyMute(true);
+      final held = service.captureBlocked;
+      expect(media.muted, isTrue);
+      if (outcome == 'hangup') {
+        await service.endRemote(reason: 'Peer left');
+        expect(service.mediaBusy, isTrue);
+      }
+      media.refuse = outcome == 'failed' || outcome == 'new call';
+      media.release.complete();
+      if (media.refuse) {
+        await expectLater(old, throwsStateError);
+        expect(service.captureBlocked, isTrue);
+        media.refuse = false;
+        if (outcome == 'new call') {
+          await service.endRemote(reason: 'Peer left');
+          final next = await service.startOutgoing('new');
+          await service.onAccepted(callId: next.callId);
+          expect(service.active!.state, VoiceCallState.connected);
+          expect(media.muted, isFalse);
+          expect(service.captureBlocked, isFalse);
+          return;
+        }
+        await service.applyMute(true);
+      } else {
+        await old;
+      }
+      expect(held, isTrue);
+      if (outcome == 'hangup') {
+        expect(media.writes, 2);
+        expect(service.mediaBusy, isFalse);
+        final next = await service.startOutgoing('new');
+        await service.onAccepted(callId: next.callId);
+        expect(service.active!.state, VoiceCallState.connected);
+      } else {
+        expect(media.writes, outcome == 'failed' ? 4 : 3);
+        expect(media.muted, isTrue);
+      }
+      expect(service.captureBlocked, isFalse);
+    });
+  }
+
+  test('a new call confirms push-to-talk mute before connecting', () async {
+    final media = _GatedMuteMedia();
+    final service = VoiceCallService(
+      localDeviceId: 'me',
+      transport: _TestCallTransport(<VoiceCallSignal>[]),
+      media: media,
+      pushToTalkMuted: () => true,
+    );
+    addTearDown(service.dispose);
+    final call = await service.startOutgoing('peer');
+    final connecting = service.onAccepted(callId: call.callId);
+    await pumpEventQueue();
+    final waiting = (service.active!.state, service.captureBlocked);
+    media.gate.complete();
+    await connecting;
+    expect(media.entered.isCompleted, isTrue);
+    expect(waiting, (VoiceCallState.connecting, true));
+    expect(service.active!.state, VoiceCallState.connected);
+    expect(service.captureBlocked, isFalse);
+  });
+
   test('delayed mute cannot revive a call after hangup', () async {
     final media = _GatedMuteMedia();
     final signals = <VoiceCallSignal>[];
@@ -607,6 +682,129 @@ void main() {
       reason: 'the newer call now owns the media session',
     );
     await service.dispose();
+  });
+
+  for (final next in ['outgoing', 'incoming', 'already ringing']) {
+    test('late microphone cleanup cannot close the next $next call', () async {
+      final media = _RecordingGatedMedia()..holdOpen();
+      final service = VoiceCallService(
+        localDeviceId: 'me',
+        transport: _TestCallTransport(<VoiceCallSignal>[]),
+        media: media,
+        now: () => DateTime.utc(2026, 1, 1),
+      );
+      addTearDown(service.dispose);
+      final first = await service.startOutgoing('first');
+      final pending = service.onAccepted(callId: first.callId);
+      await media.openEntered.future;
+      await service.endRemote(reason: 'Peer left during setup');
+      Future<bool> ring() => service.receiveInvite(
+        VoiceCallSignal(
+          callId: 'other:1',
+          action: 'invite',
+          senderDeviceId: 'other',
+          recipientDeviceId: 'me',
+          issuedAt: DateTime.utc(2026, 1, 1),
+        ),
+      );
+
+      if (next == 'already ringing') expect(await ring(), isTrue);
+      media.holdClose();
+      media.releaseOpen();
+      await pending;
+      await pumpEventQueue();
+      expect(media.events.where((e) => e == 'close'), hasLength(2));
+      Future<void> connect() async {
+        if (next == 'outgoing') {
+          final call = await service.startOutgoing('other');
+          await service.onAccepted(callId: call.callId);
+        } else {
+          if (next == 'incoming') expect(await ring(), isTrue);
+          await service.accept();
+        }
+      }
+
+      final replacement = connect();
+      await pumpEventQueue();
+      final overlapping = media.events.where((e) => e == 'open').length;
+      media.releaseClose();
+      await replacement;
+      await pumpEventQueue();
+      expect(overlapping, 1);
+      expect(service.active!.peerDeviceId, 'other');
+      expect(service.active!.state, VoiceCallState.connected);
+      expect(media.isOpen, isTrue);
+    });
+  }
+
+  testWidgets('a stuck microphone close cannot hold call signaling', (
+    tester,
+  ) async {
+    final media = _RecordingGatedMedia()..holdClose();
+    final service = VoiceCallService(
+      localDeviceId: 'me',
+      transport: _TestCallTransport(<VoiceCallSignal>[]),
+      media: media,
+      now: tester.binding.clock.now,
+    );
+    final first = await service.startOutgoing('first');
+    await service.onAccepted(callId: first.callId);
+    var ended = false;
+    final ending = service
+        .endRemote(reason: 'Peer left')
+        .whenComplete(() => ended = true);
+    bool? rang;
+    final incoming = service
+        .receiveInvite(
+          VoiceCallSignal(
+            callId: 'other:1',
+            action: 'invite',
+            senderDeviceId: 'other',
+            recipientDeviceId: 'me',
+            issuedAt: tester.binding.clock.now(),
+          ),
+        )
+        .then((value) => rang = value);
+    var refused = false;
+    final waiting = service
+        .startOutgoing('next')
+        .then<void>(
+          (_) {},
+          onError: (Object error) => refused = error is StateError,
+        );
+    await tester.pump(const Duration(seconds: 2));
+    final blocked = (ended, rang, refused, service.mediaBusy);
+    media.releaseClose();
+    await tester.pump();
+    await ending;
+    await incoming;
+    await waiting;
+    expect(blocked, (true, false, true, true));
+    expect(service.active!.state, VoiceCallState.ended);
+    expect(service.mediaBusy, isFalse);
+    final next = await service.startOutgoing('fresh');
+    expect(next.peerDeviceId, 'fresh');
+    await service.dispose();
+  });
+
+  test('cancelling while teardown waits prevents a delayed dial', () async {
+    final media = _RecordingGatedMedia()..holdClose();
+    final signals = <VoiceCallSignal>[];
+    final service = VoiceCallService(
+      localDeviceId: 'me',
+      transport: _TestCallTransport(signals),
+      media: media,
+    );
+    addTearDown(service.dispose);
+    await service.startOutgoing('first');
+    final ending = service.endRemote(reason: 'Peer left');
+    await media.closeEntered.future;
+    final next = expectLater(service.startOutgoing('next'), throwsStateError);
+    final cancelled = service.end();
+    media.releaseClose();
+    await Future.wait([ending, cancelled, next]);
+    expect(service.active!.state, VoiceCallState.ended);
+    expect(signals.where((s) => s.action == 'invite'), hasLength(1));
   });
 
   test('an invite during teardown waits for cleanup and then rings', () async {
@@ -1023,6 +1221,24 @@ class _GatedPrepareMedia extends _WorkingMedia {
   Future<void> prepare() async {
     entered.complete();
     await gate.future;
+  }
+}
+
+class _OutOfOrderMuteMedia extends _WorkingMedia {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  bool muted = true;
+  bool refuse = false;
+  int writes = 0;
+
+  @override
+  Future<void> setMuted(bool muted) async {
+    if (++writes == 1) {
+      entered.complete();
+      await release.future;
+    }
+    if (refuse && muted) throw StateError('Mute unavailable');
+    this.muted = muted;
   }
 }
 

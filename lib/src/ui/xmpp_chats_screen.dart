@@ -12,6 +12,7 @@ import '../xmpp/xmpp_chat_client.dart';
 import '../xmpp/xmpp_chats.dart';
 import '../xmpp/xmpp_files.dart';
 import 'linked_text.dart';
+import 'route_visibility.dart';
 import 'xmpp_omemo_screens.dart';
 
 /// What to call [jid] in XMPP chats: the room's subject or the contact
@@ -134,8 +135,25 @@ class XmppChatScreen extends StatefulWidget {
   State<XmppChatScreen> createState() => _XmppChatScreenState();
 }
 
-class _XmppChatScreenState extends State<XmppChatScreen> {
+class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObserver {
   final _text = TextEditingController();
+  final _scroll = ScrollController();
+  final _viewportKey = GlobalKey();
+  final _newestKey = GlobalKey();
+  XmppChatClient? _readClient;
+  int? _readGeneration;
+  Object? _readChat;
+  XmppChatMessage? _renderedNewest;
+  Object? _renderedRevision;
+  bool _readScheduled = false;
+  bool _readPending = false;
+  Object _viewToken = Object();
+  XmppChatClient? _viewClient;
+  int? _viewGeneration;
+  Object? _viewChat;
+  Object? _attachmentTurn;
+  String _lastDraftText = '';
+  int _draftRevision = 0;
   XmppChatMessage? _replyTo;
   XmppChatMessage? _editing;
   bool _busy = false;
@@ -145,61 +163,207 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
 
   XmppChatClient? get _client => widget.controller.xmppChatClient;
 
+  void _noteDraft() {
+    if (_text.text != _lastDraftText) {
+      _lastDraftText = _text.text;
+      _draftRevision++;
+    }
+  }
+
+  void _bindComposerScope() {
+    _viewToken = Object();
+    _viewClient = widget.controller.xmppChatClient;
+    _viewGeneration = _viewClient?.readGeneration;
+    _viewChat = widget.controller.xmppChats.chats[widget.jid]?.incarnation;
+  }
+
+  bool _currentComposer(Object token) {
+    final client = _viewClient;
+    final chat = widget.controller.xmppChats.chats[widget.jid];
+    return mounted && identical(token, _viewToken) && client != null &&
+        identical(client, widget.controller.xmppChatClient) &&
+        _viewGeneration != null && client.readGeneration == _viewGeneration &&
+        chat != null && identical(chat.incarnation, _viewChat);
+  }
+
+  void _replaceComposerScope() {
+    _attachmentTurn = null;
+    _text.clear();
+    _replyTo = null;
+    _editing = null;
+    _busy = false;
+    _bindComposerScope();
+  }
+
+  void _bindReadScope() {
+    _readClient = widget.controller.xmppChatClient;
+    _readGeneration = _readClient?.readGeneration;
+    _readChat = widget.controller.xmppChats.chats[widget.jid]?.incarnation;
+    _renderedNewest = null;
+    _renderedRevision = null;
+    _seen = -1;
+  }
+
   @override
   void initState() {
     super.initState();
+    _bindReadScope();
+    _bindComposerScope();
+    _text.addListener(_noteDraft);
     widget.controller.addListener(_changed);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _markRead());
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_scheduleRead);
+    _requestRead();
+  }
+
+  @override
+  void didUpdateWidget(covariant XmppChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller) || oldWidget.jid != widget.jid) {
+      oldWidget.controller.removeListener(_changed);
+      widget.controller.addListener(_changed);
+      _replaceComposerScope();
+      // A reused route does not inherit read authority for another scope.
+      _readPending = false;
+      _readClient = null;
+      _readGeneration = null;
+      _readChat = null;
+      _renderedNewest = null;
+      _renderedRevision = null;
+      _seen = -1;
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _scroll.removeListener(_scheduleRead);
+    _scroll.dispose();
     widget.controller.removeListener(_changed);
+    _text.removeListener(_noteDraft);
     _text.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRead();
+  }
+
   void _changed() {
     if (!mounted) return;
+    if (!_currentComposer(_viewToken)) _replaceComposerScope();
     setState(() {});
-    _markRead();
+    _requestRead();
+  }
+
+  void _requestRead() {
+    _readPending = true;
+    _scheduleRead();
+  }
+
+  void _scheduleRead() {
+    if (!mounted || !_readPending || _readScheduled) return;
+    _readScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScheduled = false;
+      if (mounted) _markRead();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _newestFullyVisible() {
+    final viewport = _viewportKey.currentContext?.findRenderObject();
+    final newest = _newestKey.currentContext?.findRenderObject();
+    if (viewport is! RenderBox || newest is! RenderBox ||
+        !viewport.hasSize || !newest.hasSize || viewport.size.isEmpty || newest.size.isEmpty) {
+      return false;
+    }
+    final bounds = viewport.localToGlobal(Offset.zero) & viewport.size;
+    final row = newest.localToGlobal(Offset.zero) & newest.size;
+    return bounds.contains(row.topLeft) && bounds.contains(row.bottomRight - const Offset(0.01, 0.01));
   }
 
   void _markRead() {
+    final client = _readClient;
     final chat = widget.controller.xmppChats.chats[widget.jid];
-    if (chat == null || chat.request) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final rendered = _renderedNewest;
+    if (client == null || !identical(client, _client) || _readGeneration == null ||
+        client.readGeneration != _readGeneration || chat == null || chat.request ||
+        !identical(chat.incarnation, _readChat) || chat.messages.isEmpty) {
+      _readPending = false;
+      return;
+    }
+    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        !allContainingRoutesCurrent(context) || !TickerMode.valuesOf(context).enabled ||
+        !_scroll.hasClients || _scroll.position.extentBefore > 0 ||
+        _scroll.position.viewportDimension <= 0 || !_newestFullyVisible() ||
+        rendered == null || !identical(chat.messages.last, rendered) ||
+        !identical(rendered.revision, _renderedRevision)) {
+      return;
+    }
     final count = chat.messages.length;
-    if (chat.unread == 0 && count == _seen) return;
+    if (chat.unread == 0 && count == _seen) {
+      _readPending = false;
+      return;
+    }
+    _readPending = false;
     _seen = count;
-    _client?.markRead(widget.jid);
+    client.markRead(widget.jid);
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<void> _run(Future<void> Function() action, {bool Function()? reportError, String? safeError}) async {
+    final token = _viewToken;
+    if (_busy || !_currentComposer(token)) return;
     setState(() => _busy = true);
     try {
       await action();
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
+      if (mounted && _currentComposer(token) && (reportError?.call() ?? true)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(safeError ?? describeActionError(error))),
+        );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (_currentComposer(token)) setState(() => _busy = false);
     }
   }
 
   Future<void> _send() async {
-    final client = _client;
-    final text = _text.text.trim();
-    if (client == null || text.isEmpty) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    final jid = widget.jid;
+    final raw = _text.text;
+    final text = raw.trim();
+    final revision = _draftRevision;
     final editing = _editing;
     final reply = _replyTo;
+    if (client == null || text.isEmpty || !_currentComposer(token)) return;
+    final chat = widget.controller.xmppChats.chats[jid];
+    if (chat == null || chat.request) return;
+    bool targetCurrent(XmppChatMessage? target) {
+      if (target == null) return true;
+      final currentChat = widget.controller.xmppChats.chats[jid];
+      final current = currentChat?.messages.where((m) => m.id == target.id).firstOrNull;
+      return current != null && !current.retracted &&
+          identical(current.revision, target.revision);
+    }
+    if (!targetCurrent(editing) || !targetCurrent(reply)) return;
     await _run(() async {
+      if (!_currentComposer(token) || !targetCurrent(editing) ||
+          !targetCurrent(reply)) {
+        return;
+      }
       if (editing != null) {
-        await client.correct(widget.jid, editing.id, text);
+        await client.correct(jid, editing.id, text);
       } else {
-        await client.sendText(widget.jid, text, replyTo: reply?.id);
+        await client.sendText(jid, text, replyTo: reply?.id);
+      }
+      if (!_currentComposer(token) || _draftRevision != revision ||
+          _text.text != raw || !identical(_editing, editing) ||
+          !identical(_replyTo, reply)) {
+        return;
       }
       _text.clear();
       setState(() {
@@ -210,49 +374,90 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
   }
 
   Future<void> _attach() async {
-    final client = _client;
-    if (client == null) return;
-    final picked = await FilePicker.pickFiles();
-    final path = picked?.files.singleOrNull?.path;
-    if (path == null || !mounted) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    final jid = widget.jid;
+    final chat = widget.controller.xmppChats.chats[jid];
+    if (_attachmentTurn != null ||
+        _busy ||
+        client == null ||
+        chat == null ||
+        chat.request ||
+        !_currentComposer(token)) {
+      return;
+    }
+    final turn = Object();
+    _attachmentTurn = turn;
     final l10n = l10nOf(context);
-    await _run(() async {
-      final upload = await prepareXmppUpload(path);
-      try {
-        if (upload.needsConsent && mounted) {
-          final go = await showDialog<bool>(
-            context: context,
-            builder: (context) => AlertDialog(
-              title: Text(l10n.xmppMetadataTitle),
-              content: Text(l10n.xmppMetadataBody),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: Text(l10n.actionCancel),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  child: Text(l10n.xmppSendAnyway),
-                ),
-              ],
-            ),
-          );
-          if (go != true) return;
-        }
-        await client.sendFile(
-          widget.jid,
-          upload.file,
-          contentType: xmppContentType(upload.file.path),
-        );
-      } finally {
-        await upload.discard();
+    bool current() {
+      if (!mounted ||
+          !identical(_attachmentTurn, turn) ||
+          !_currentComposer(token)) {
+        return false;
       }
-    });
+      final now = widget.controller.xmppChats.chats[jid];
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+          allContainingRoutesCurrent(context) &&
+          TickerMode.valuesOf(context).enabled &&
+          now != null &&
+          !now.request &&
+          now.room == chat.room &&
+          now.nick == chat.nick &&
+          now.encryption == chat.encryption;
+    }
+
+    try {
+      await _run(() async {
+        if (!current()) return;
+        final picked = await FilePicker.pickFiles();
+        final path = picked?.files.singleOrNull?.path;
+        if (path == null || !mounted || !current()) return;
+        final upload = await prepareXmppUpload(path);
+        try {
+          if (!mounted || !current()) return;
+          if (upload.needsConsent) {
+            final go = await showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: Text(l10n.xmppMetadataTitle),
+                content: Text(l10n.xmppMetadataBody),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(l10n.actionCancel),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(l10n.xmppSendAnyway),
+                  ),
+                ],
+              ),
+            );
+            if (go != true || !current()) return;
+          }
+          if (!current()) return;
+          await client.sendFile(
+            jid,
+            upload.file,
+            contentType: xmppContentType(upload.file.path),
+          );
+        } finally {
+          await upload.discard();
+        }
+      }, reportError: current, safeError: l10n.uiCouldNotSendAttachmentValueEFF771(l10n.brokenPartNotice));
+    } finally {
+      if (identical(_attachmentTurn, turn)) _attachmentTurn = null;
+    }
   }
 
   Future<void> _actions(XmppChatMessage message, XmppChat chat) async {
-    final client = _client;
-    if (client == null || message.retracted) return;
+    final token = _viewToken;
+    final client = _viewClient;
+    if (client == null || !_currentComposer(token) ||
+        !identical(chat.incarnation, _viewChat) || message.retracted) {
+      return;
+    }
     final l10n = l10nOf(context);
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -298,12 +503,20 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
         ),
       ),
     );
-    if (choice == null || !mounted) return;
+    if (choice == null || !_currentComposer(token)) return;
+    final currentChat = widget.controller.xmppChats.chats[widget.jid];
+    final currentMessage = currentChat?.messages.where((m) => m.id == message.id).firstOrNull;
+    if (currentChat == null || currentChat.room != chat.room || currentChat.nick != chat.nick ||
+        currentChat.request != chat.request || currentChat.encryption != chat.encryption ||
+        currentMessage == null || currentMessage.retracted ||
+        !identical(currentMessage.revision, message.revision)) {
+      return;
+    }
     if (choice.startsWith('react:')) {
       final emoji = choice.substring(6);
       final me = chat.room ? (chat.nick ?? '') : client.jid;
       final mine = {
-        for (final MapEntry(:key, :value) in message.reactions.entries)
+        for (final MapEntry(:key, :value) in currentMessage.reactions.entries)
           if (value.contains(me)) key,
       };
       // Tapping a reaction already given takes it back.
@@ -337,6 +550,9 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
     final chat = controller.xmppChats.chats[widget.jid];
     final client = _client;
     final theme = Theme.of(context);
+    _renderedNewest = chat?.messages.lastOrNull;
+    _renderedRevision = _renderedNewest?.revision;
+    if (allContainingRoutesCurrent(context)) _scheduleRead();
     final palette = ConestPalette(brightness: Theme.of(context).brightness);
     if (chat == null) {
       return Scaffold(
@@ -437,14 +653,19 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
               ],
             ),
           Expanded(
-            child: ListView.builder(
+            child: SizedBox.expand(
+              key: _viewportKey,
+              child: ListView.builder(
+              controller: _scroll,
               reverse: true,
               padding: const EdgeInsets.all(8),
               itemCount: chat.messages.length,
               itemBuilder: (context, index) {
                 final message = chat.messages[chat.messages.length - 1 - index];
-                return _bubble(context, chat, message, palette);
+                final bubble = _bubble(context, chat, message, palette);
+                return index == 0 ? KeyedSubtree(key: _newestKey, child: bubble) : bubble;
               },
+              ),
             ),
           ),
           if (_replyTo != null || _editing != null)
@@ -490,7 +711,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
                           hintText: l10n.xmppMessageHint,
                           isDense: true,
                         ),
-                        onSubmitted: (_) => _send(),
+                        onSubmitted: _busy ? null : (_) => _send(),
                       ),
                     ),
                     IconButton(
@@ -515,6 +736,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
   ) {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
+    final token = _viewToken;
     final outgoing = message.outgoing;
     final state = switch (message.state) {
       XmppMessageState.sending => Icons.schedule,
@@ -585,9 +807,22 @@ class _XmppChatScreenState extends State<XmppChatScreen> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  onPressed: () => widget.controller.openExternalUrl(
-                    Uri.parse(message.fileUrl!),
-                  ),
+                  onPressed: () {
+                    if (!context.mounted || !_currentComposer(token)) return;
+                    final lifecycle = WidgetsBinding.instance.lifecycleState;
+                    final currentChat = widget.controller.xmppChats.chats[widget.jid];
+                    final currentMessage = currentChat?.messages.where((m) => m.id == message.id).firstOrNull;
+                    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+                        !allContainingRoutesCurrent(context) || !TickerMode.valuesOf(context).enabled ||
+                        currentChat == null || !identical(currentChat.incarnation, chat.incarnation) ||
+                        currentMessage == null || currentMessage.retracted ||
+                        currentMessage.security == XmppSecurity.unreadable ||
+                        !identical(currentMessage.revision, message.revision) ||
+                        currentMessage.fileUrl != message.fileUrl) {
+                      return;
+                    }
+                    widget.controller.openExternalUrl(Uri.parse(message.fileUrl!));
+                  },
                 )
               else
                 LinkedText(

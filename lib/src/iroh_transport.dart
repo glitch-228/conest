@@ -67,7 +67,8 @@ IrohAttachmentRangeFrame? decodeIrohAttachmentRangeFrame(Uint8List frame) {
   return IrohAttachmentRangeFrame(
     attachmentId: attachmentId,
     offset: offset,
-    sha256: Uint8List.sublistView(frame, 19, 51),
+    // Keep the worker's digest independent of the full binary range.
+    sha256: frame.sublist(19, 51),
     bytes: Uint8List.sublistView(frame, idStart + idLength),
   );
 }
@@ -210,6 +211,7 @@ abstract interface class IrohCallMediaAdapter implements TransportAdapter {
   Future<DeliveryReceipt> sendCallDatagram({
     required TransportPeer peer,
     required Uint8List bytes,
+    bool Function()? stillWanted,
   });
 }
 
@@ -342,7 +344,10 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   /// overlapping one. A group call sends one frame to every member in the
   /// same instant, so without this queue every member after the first lost
   /// every frame. At most [_maxQueuedDatagrams] wait; the rest are dropped.
-  Future<T> _serializeDatagram<T>(Future<T> Function() job) {
+  Future<T> _serializeDatagram<T>(
+    Future<T> Function() job,
+    bool Function()? stillWanted,
+  ) {
     if (_datagramsQueued >= _maxQueuedDatagrams) {
       return Future<T>.error(StateError('Iroh media sends backed up.'));
     }
@@ -350,6 +355,10 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     final queuedAt = Stopwatch()..start();
     final result = _datagramTail
         .then((_) {
+          // A mute or hangup can overtake a packet waiting its turn.
+          if (stillWanted?.call() == false) {
+            throw const TransportSendCancelled('Call frame retired.');
+          }
           // Late audio is worse than lost audio.
           if (queuedAt.elapsed > maxDatagramQueueWait) {
             throw StateError('expired frame');
@@ -371,7 +380,11 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   Future<DeliveryReceipt> sendCallDatagram({
     required TransportPeer peer,
     required Uint8List bytes,
-  }) => _serializeDatagram(() => _sendCallDatagramNow(peer, bytes));
+    bool Function()? stillWanted,
+  }) => _serializeDatagram(
+    () => _sendCallDatagramNow(peer, bytes),
+    stillWanted,
+  );
 
   Future<DeliveryReceipt> _sendCallDatagramNow(
     TransportPeer peer,
@@ -455,6 +468,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     required TransportPeer peer,
     required RouteCandidate route,
     required TransportEnvelope envelope,
+    bool Function()? mayRetry,
   }) async {
     final endpoint = peer.transportIdentity;
     if (!peer.identityPinned || endpoint == null || endpoint.isEmpty) {
@@ -464,6 +478,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     // No wait for a turn here: sealed (if it is not yet) right before the
     // send.
     final wire = await envelope.sealedBytes();
+    envelope.beforeHandoff?.call();
     try {
       final hintedAttempt = _bridge.sendEnvelope(
         remoteEndpointId: endpoint,
@@ -475,6 +490,8 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
           ? hintedAttempt
           : hintedAttempt.timeout(_irohDirectHintAttemptTimeout));
     } catch (error) {
+      if (mayRetry != null && !mayRetry()) rethrow;
+      envelope.beforeHandoff?.call();
       // A network handoff can leave signed direct hints stale, and endpoint
       // discovery itself can briefly race a relay/NAT update. Retry once
       // without hints so built-in discovery/relay fallback can select the
@@ -530,11 +547,17 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   }) {
     final operation = TransportEnvelope(
       id: '${range.attachmentId}:${range.offset}',
+      beforeHandoff: range.beforeHandoff,
       recipientDeviceId: peer.deviceId,
       bytes: _encodeIrohAttachmentRangeFrame(range),
       createdAt: DateTime.now().toUtc(),
     );
-    return sendEnvelope(peer: peer, route: route, envelope: operation);
+    return sendEnvelope(
+      peer: peer,
+      route: route,
+      envelope: operation,
+      mayRetry: range.mayRetry,
+    );
   }
 
   @override

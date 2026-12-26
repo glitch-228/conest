@@ -37,7 +37,11 @@ class GroupFileStore {
   Future<Set<int>> recover() =>
       _serialize(() => _recover(directory.path, manifest));
 
-  Future<void> writePiece(int index, Uint8List bytes) {
+  Future<void> writePiece(
+    int index,
+    Uint8List bytes, {
+    bool Function()? stillWanted,
+  }) {
     if (bytes.length != manifest.lengthOf(index)) {
       return Future.error(const FormatException('Invalid group piece length.'));
     }
@@ -47,9 +51,29 @@ class GroupFileStore {
     _queuedWrites++;
     // Own the buffer before yielding; transport buffers may be reused.
     final owned = Uint8List.fromList(bytes);
-    return _serialize(
-      () => _write(directory.path, manifest, index, owned),
-    ).whenComplete(() => _queuedWrites--);
+    return _serialize(() {
+      if (stillWanted == null) {
+        return _write(directory.path, manifest, index, owned);
+      }
+      return _writeGuarded(index, owned, stillWanted);
+    }).whenComplete(() => _queuedWrites--);
+  }
+
+  // The write queue and the worker's verification and flush can both
+  // outlive the request. Recovery sees only pieces published by rename.
+  Future<void> _writeGuarded(
+    int index,
+    Uint8List bytes,
+    bool Function() stillWanted,
+  ) async {
+    if (!stillWanted()) throw StateError('Group piece request retired.');
+    await _write(directory.path, manifest, index, bytes, stageOnly: true);
+    final staged = File('${directory.path}/$index.pending');
+    if (!stillWanted()) {
+      await staged.delete();
+      throw StateError('Group piece request retired.');
+    }
+    await staged.rename('${directory.path}/$index.piece');
   }
 
   /// Verify again before serving: cached files may have been evicted or damaged
@@ -94,15 +118,16 @@ Future<void> _write(
   String path,
   GroupFileManifest description,
   int index,
-  Uint8List bytes,
-) => Isolate.run(() async {
+  Uint8List bytes, {
+  bool stageOnly = false,
+}) => Isolate.run(() async {
   if (!description.verifyPiece(index, bytes)) {
     throw const FormatException('Group file piece failed verification.');
   }
   await Directory(path).create(recursive: true);
   final staged = File('$path/$index.pending');
   await staged.writeAsBytes(bytes, flush: true);
-  await staged.rename('$path/$index.piece');
+  if (!stageOnly) await staged.rename('$path/$index.piece');
 });
 
 Future<Uint8List?> _read(

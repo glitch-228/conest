@@ -426,6 +426,22 @@ class CarrierStatus {
   final String? lastError;
 }
 
+/// Local discovery belongs to one attachment of one account. The token
+/// carries no account data and does not keep the channel or adapter alive.
+final class _CarrierRoute extends RouteCandidate {
+  _CarrierRoute({
+    required this.generation,
+    required super.transport,
+    required super.path,
+    required super.routeId,
+    required super.label,
+    required super.trust,
+    required super.maximumPayloadBytes,
+  });
+
+  final Object generation;
+}
+
 /// Store-and-forward route over a carrier network: envelopes are sealed,
 /// split into binary frames and sent through a [CarrierChannel]; frames the
 /// channel receives come in through [receiveFrame].
@@ -487,6 +503,10 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   static const int _maxUnconfirmedFrames = 512;
   StreamSubscription<({int frameId, bool ok})>? _frameAckSubscription;
 
+  // A detach may still be cancelling its ACK listener when the same
+  // managed radio is attached again. Never retain a retired radio here.
+  final _managedAttachments = Expando<Object>();
+
   /// When each envelope stopped being worth sending (its receipt came), by
   /// [carrierSendId]: sends that started before then stop.
   final Map<String, DateTime> _cancelled = {};
@@ -499,7 +519,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   CarrierChannel? _channel;
   bool _started = false;
-  int _generation = 0;
+  Object _generation = Object();
   String? _lastError;
 
   @override
@@ -528,29 +548,59 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   Stream<CarrierStatus> get statusChanges => _status.stream;
 
+  // Frame IDs belong to one attached radio. Retire both directions of the
+  // match before cancellation can yield to another attachment.
+  Future<void>? _retireFrameAcks() {
+    final previous = _frameAckSubscription;
+    _frameAckSubscription = null;
+    _unconfirmedFrames.clear();
+    _earlyFrameAcks.clear();
+    return previous?.cancel();
+  }
+
   /// Uses [channel] from now on; a running carrier opens it.
   void attach(CarrierChannel channel) {
+    final changed = !identical(_channel, channel);
     _channel = channel;
     _lastError = null;
-    _generation++;
-    unawaited(_frameAckSubscription?.cancel());
-    _frameAckSubscription = channel is AcknowledgingCarrierChannel
-        ? channel.frameAcks.listen(_onFrameAck)
-        : null;
+    final generation = _generation = Object();
+    if (channel is ManagedCarrierChannel) {
+      _managedAttachments[channel] = generation;
+    }
+    if (changed) {
+      unawaited(_retireFrameAcks());
+      // A stream's onCancel/onListen can synchronously install another radio.
+      bool replaced() =>
+          !identical(channel, _channel) || _frameAckSubscription != null;
+      if (replaced()) return;
+      if (channel is AcknowledgingCarrierChannel) {
+        final subscription = channel.frameAcks.listen(_onFrameAck);
+        if (replaced()) {
+          unawaited(subscription.cancel());
+          return;
+        }
+        _frameAckSubscription = subscription;
+      }
+    }
+    // A same-radio reattachment still needs the listener above, but has
+    // already taken responsibility for starting the channel.
+    if (!identical(generation, _generation)) return;
     if (_started && channel is ManagedCarrierChannel) channel.start();
     _emitStatus();
   }
 
   /// Stops using the current channel; held frames are dropped.
   Future<void> detach() async {
-    _generation++;
+    _generation = Object();
     final previous = _channel;
+    final attachment = previous is ManagedCarrierChannel
+        ? _managedAttachments[previous]
+        : null;
     _channel = null;
-    await _frameAckSubscription?.cancel();
-    _frameAckSubscription = null;
-    _unconfirmedFrames.clear();
-    if (previous case final ManagedCarrierChannel managed) {
-      await managed.stop();
+    await _retireFrameAcks();
+    if (previous is ManagedCarrierChannel &&
+        identical(attachment, _managedAttachments[previous])) {
+      await previous.stop();
     }
     _held.clear();
     _emitStatus();
@@ -577,7 +627,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   @override
   Future<void> stop() async {
     _started = false;
-    _generation++;
+    _generation = Object();
     if (_channel case final ManagedCarrierChannel managed) {
       await managed.stop();
     }
@@ -605,6 +655,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
 
   @override
   Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async {
+    final generation = _generation;
     final channel = _channel;
     final address = peer.transportAddresses[kind];
     if (channel == null ||
@@ -614,7 +665,8 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
       return const <RouteCandidate>[];
     }
     return [
-      RouteCandidate(
+      _CarrierRoute(
+        generation: generation,
         transport: kind,
         path: path,
         routeId: '${kind.name}:$address',
@@ -631,12 +683,29 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     required RouteCandidate route,
     required TransportEnvelope envelope,
   }) async {
+    final generation = _generation;
+    if (route is! _CarrierRoute || !identical(route.generation, generation)) {
+      throw TransportRegistrationRetired(kind);
+    }
     final channel = _channel;
     final address = peer.transportAddresses[kind];
     if (channel == null || address == null || !_isValidAddress(address)) {
       throw StateError('${kind.label} is not available for this contact.');
     }
-    final generation = _generation;
+    bool current() =>
+        _started && generation == _generation && identical(channel, _channel);
+    void requireCurrent() {
+      if (!current()) throw TransportRegistrationRetired(kind);
+    }
+
+    // The handoff callback itself can synchronously switch the account.
+    void beforeHandoff() {
+      requireCurrent();
+      envelope.beforeHandoff?.call();
+      requireCurrent();
+    }
+
+    requireCurrent();
     final startedAt = _now();
     final sendId = carrierSendId(peer.deviceId, envelope.id);
     // For an envelope still to be sealed this is its placeholder, as big as
@@ -661,10 +730,14 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     }
 
     await frameUp(envelope.bytes);
+    requireCurrent();
     var realFrames = envelope.seal == null;
     Future<void> realize() async {
+      requireCurrent();
       if (realFrames) return;
-      await frameUp(await envelope.sealedBytes());
+      final wire = await envelope.sealedBytes();
+      requireCurrent();
+      await frameUp(wire);
       realFrames = true;
     }
 
@@ -696,6 +769,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     }
     // Stops a frame that waited for its turn after the send was cancelled.
     Future<T> Function() guarded<T>(Future<T> Function() send) => () {
+      requireCurrent();
       if (_cancelled[sendId] case final cancelledAt?
           when !cancelledAt.isBefore(startedAt)) {
         throw TransportSendCancelled('${kind.label}: no longer needed.');
@@ -707,9 +781,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
         await Future<void>.delayed(frameSpacing);
       }
       // Turned off or switched to another channel meanwhile: send no more.
-      if (!_started || generation != _generation) {
-        throw StateError('${kind.label} stopped while sending.');
-      }
+      requireCurrent();
       // Its receipt came by another route: the rest of the airtime is
       // saved.
       if (_cancelled[sendId] case final cancelledAt?
@@ -721,15 +793,16 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           guarded(() async {
             // The turn has come: seal now, not before the wait.
             await realize();
+            beforeHandoff();
             return channel.sendTrackedFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),
           started: index > 0,
           timeLeft: timeLeft(),
         );
-        if (id == 0) {
-          // No ack code (a radio that does not confirm this kind of
-          // message): not tracked, and the envelope is never "delivered".
+        if (!current() || id == 0) {
+          // Never register a late frame ID against a replacement radio.
+          // An issued frame without a usable ACK cannot confirm delivery.
           pending.unconfirmable = true;
         } else {
           pending.tracked = true;
@@ -750,6 +823,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
           timeLeft: timeLeft(),
           guarded(() async {
             await realize();
+            beforeHandoff();
             return (channel as InboxCarrierChannel).sendInboxFrame(
               address,
               frames[index],
@@ -761,15 +835,18 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
       } else {
         await _paced(
           guarded(() async {
-            if (channel is LazyFrameCarrierChannel && !realFrames) {
+            if (channel is LazyFrameCarrierChannel &&
+                (!realFrames || envelope.beforeHandoff != null)) {
               // The channel seals after its own waits (connection, login).
               final index0 = index;
               return channel.sendFrameLazy(address, () async {
                 await realize();
+                beforeHandoff();
                 return frames[index0];
               });
             }
             await realize();
+            beforeHandoff();
             return channel.sendFrame(address, frames[index]);
           }),
           cost: airBytes(frames[index]),
@@ -926,7 +1003,7 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
     );
   }
 
-  Future<void> _receive(String sender, Uint8List frame, int generation) async {
+  Future<void> _receive(String sender, Uint8List frame, Object generation) async {
     // A single-frame envelope is never buffered: it goes straight to open,
     // which keeps only what it can authenticate. Only frames that would
     // wait in the reassembly buffer need a known (or budgeted) sender, so

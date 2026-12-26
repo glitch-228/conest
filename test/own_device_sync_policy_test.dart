@@ -5,6 +5,22 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   const policy = OwnDeviceSyncPolicy();
 
+  test('effective sync limits retain their specific reason', () {
+    for (final (conditions, limit) in [
+      (const SyncConditions(cold: true, foreground: false), SyncLimit.cold),
+      (const SyncConditions(batteryPercent: 19), SyncLimit.lowBattery),
+      (const SyncConditions(batterySaver: true), SyncLimit.batterySaver),
+    ]) {
+      expect(policy.permit(conditions).limit, limit);
+      expect(policy.permit(conditions).reason, limit.description);
+      expect(policy.permitFor(SyncTraffic.live, conditions).allowed, isTrue);
+    }
+    const fast = OwnDeviceSyncPolicy(speed: SyncSpeed.fast, fastConfirmed: true);
+    const metered = SyncConditions(metered: true);
+    expect(fast.permit(metered).limit, SyncLimit.fastMetered);
+    expect(fast.permitFor(SyncTraffic.files, metered).limit, SyncLimit.filesMetered);
+  });
+
   test('steady is capped and limited to two paths', () {
     final p = policy.permit(const SyncConditions(batteryPercent: 80));
     expect(p.allowed, isTrue);

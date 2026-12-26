@@ -10,6 +10,7 @@ class _FakeApi implements MatrixNativeApi {
   final responses = <String, List<Map<String, dynamic>>>{};
   final failures = <String, List<Object>>{};
   final gates = <String, Completer<void>>{};
+  final heldRooms = <Completer<Map<String, dynamic>>>[];
   final _events = StreamController<Map<String, dynamic>>.broadcast();
 
   void respond(String op, Map<String, dynamic> value) =>
@@ -27,6 +28,9 @@ class _FakeApi implements MatrixNativeApi {
     Duration timeout = const Duration(minutes: 2),
   ]) async {
     requests.add((op, parameters));
+    if (op == 'rooms' && heldRooms.isNotEmpty) {
+      return heldRooms.removeAt(0).future;
+    }
     await gates[op]?.future;
     final failure = failures[op];
     if (failure != null && failure.isNotEmpty) throw failure.removeAt(0);
@@ -67,6 +71,260 @@ void main() {
       onToDevice: toDevice.add,
     );
     addTearDown(service.dispose);
+  });
+
+  for (final relogin in [false, true]) {
+    test('late room response after sign-out${relogin ? ' and re-login' : ''} is ignored', () async {
+      api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+      api.respond('rooms', {'rooms': [{'roomId': '!new:x', 'name': 'Current'}]});
+      await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+      final gate = Completer<Map<String, dynamic>>();
+      api.heldRooms.add(gate);
+      final old = service.refreshRooms();
+      await Future<void>.delayed(Duration.zero);
+      await service.signOut(force: true);
+      if (relogin) {
+        await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+      }
+      gate.complete({'rooms': [{'roomId': '!old:x', 'name': 'Old account'}]});
+      await old;
+      expect(service.room('!old:x'), isNull);
+      expect(service.room('!new:x') != null, relogin);
+    });
+  }
+
+  test('older room response cannot overwrite a newer refresh', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': []});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final old = Completer<Map<String, dynamic>>();
+    final current = Completer<Map<String, dynamic>>();
+    api.heldRooms.addAll([old, current]);
+    final first = service.refreshRooms();
+    final second = service.refreshRooms();
+    current.complete({'rooms': [{'roomId': '!new:x', 'name': 'New'}]});
+    await second;
+    old.complete({'rooms': [{'roomId': '!old:x', 'name': 'Old'}]});
+    await first;
+    expect(service.room('!new:x'), isNotNull);
+    expect(service.room('!old:x'), isNull);
+  });
+
+  test('ordinary token refresh keeps the current room request valid', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': []});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final gate = Completer<Map<String, dynamic>>();
+    api.heldRooms.add(gate);
+    final pending = service.refreshRooms();
+    api.emit({'type': 'session', 'session': {
+      'userId': '@a:x', 'deviceId': 'd', 'accessToken': 'new',
+    }});
+    await Future<void>.delayed(Duration.zero);
+    gate.complete({'rooms': [{'roomId': '!new:x', 'name': 'New'}]});
+    await pending;
+    expect(service.room('!new:x'), isNotNull);
+  });
+
+  test('a foreign session refresh cannot replace the current account', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': [{'roomId': '!current:x'}]});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final before = service.sessionIncarnation;
+    api.emit({'type': 'session', 'session': {
+      'userId': '@other:x', 'deviceId': 'd', 'accessToken': 'other',
+    }});
+    await Future<void>.delayed(Duration.zero);
+    expect(service.userId, '@a:x');
+    expect(service.sessionIncarnation, same(before));
+    expect(service.room('!current:x'), isNotNull);
+  });
+
+  test('a new login never displays the previous account rooms while loading', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': [{'roomId': '!old:x'}]});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    api.responses['login_password'] = [{'userId': '@b:x', 'deviceId': 'e', 'accessToken': 'u'}];
+    final gate = Completer<Map<String, dynamic>>();
+    api.heldRooms.add(gate);
+    final login = service.signInWithPassword(homeserver: 'https://x', user: 'b', password: 'p');
+    await Future<void>.delayed(Duration.zero);
+    expect(service.userId, '@b:x');
+    expect(service.room('!old:x'), isNull);
+    gate.complete({'rooms': [{'roomId': '!new:x'}]});
+    await login;
+    expect(service.room('!new:x'), isNotNull);
+  });
+
+  test('revocation retires pending room results before forget completes', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': [{'roomId': '!current:x', 'name': 'Current'}]});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final old = Completer<Map<String, dynamic>>();
+    final forget = Completer<void>();
+    api.heldRooms.add(old);
+    api.gates['forget'] = forget;
+    final pending = service.refreshRooms();
+    api.emit({'type': 'session_revoked'});
+    await Future<void>.delayed(Duration.zero);
+    expect(api.ops, contains('forget'));
+    old.complete({'rooms': [{'roomId': '!old:x', 'name': 'Old'}]});
+    await pending;
+    expect(service.room('!old:x'), isNull);
+    forget.complete();
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  for (final fails in [false, true]) {
+    test('revocation during start_sync cannot revive startup (failure: $fails)', () async {
+      api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+      final start = Completer<void>();
+      final forget = Completer<void>();
+      api.gates['start_sync'] = start;
+      api.gates['forget'] = forget;
+      if (fails) api.failures['start_sync'] = [StateError('old start failed')];
+      final login = service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+      await Future<void>.delayed(Duration.zero);
+      expect(api.ops, contains('start_sync'));
+      api.emit({'type': 'session_revoked'});
+      await Future<void>.delayed(Duration.zero);
+      expect(api.ops, contains('forget'));
+      start.complete();
+      await login;
+      expect(service.signedIn, isFalse);
+      expect(service.sessionIncarnation, isNull);
+      expect(api.ops, isNot(contains('rooms')));
+      forget.complete();
+      await Future<void>.delayed(Duration.zero);
+    });
+  }
+
+  test('late initial rooms failure cannot clobber replacement login', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    final old = Completer<Map<String, dynamic>>();
+    api.heldRooms.add(old);
+    final first = service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    await Future<void>.delayed(Duration.zero);
+    api.responses['login_password'] = [{'userId': '@b:x', 'deviceId': 'e', 'accessToken': 'u'}];
+    api.respond('rooms', {'rooms': []});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'b', password: 'p');
+    old.completeError(StateError('old rooms failure'));
+    await first;
+    expect(service.signedIn, isTrue);
+    expect(service.userId, '@b:x');
+  });
+
+  test('revocation while persisting startup prevents sync', () async {
+    final otherApi = _FakeApi();
+    final gate = Completer<void>();
+    final other = MatrixClientService(
+      api: otherApi,
+      store: () async => (path: '/store', passphrase: 'fixture'),
+      onSession: (session) async { if (session != null) await gate.future; },
+    );
+    addTearDown(other.dispose);
+    otherApi.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    final login = other.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    await Future<void>.delayed(Duration.zero);
+    otherApi.emit({'type': 'session_revoked'});
+    await Future<void>.delayed(Duration.zero);
+    gate.complete();
+    await login;
+    expect(other.signedIn, isFalse);
+    expect(otherApi.ops, isNot(contains('start_sync')));
+  });
+
+  test('old preview batches do not request rooms after replacement login', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': [for (var i = 0; i < 8; i++) {'roomId': '!old$i:x'}]});
+    final gate = Completer<void>();
+    api.gates['messages'] = gate;
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    expect(api.requests.where((r) => r.$1 == 'messages').length, 4);
+    api.responses['login_password'] = [{'userId': '@b:x', 'deviceId': 'e', 'accessToken': 'u'}];
+    api.responses['rooms'] = [{'rooms': [{'roomId': '!new:x'}]}];
+    await service.signInWithPassword(homeserver: 'https://x', user: 'b', password: 'p');
+    gate.complete();
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    final ids = api.requests.where((r) => r.$1 == 'messages').map((r) => r.$2['roomId']);
+    expect(ids.where((id) => '$id'.startsWith('!old')).length, 4);
+    expect(ids, contains('!new:x'));
+  });
+
+  test('retired revocation cannot forget a replacement login after store wait', () async {
+    final otherApi = _FakeApi();
+    final gate = Completer<void>();
+    var holdStore = false;
+    final other = MatrixClientService(
+      api: otherApi,
+      store: () async {
+        if (holdStore) await gate.future;
+        return (path: '/store', passphrase: 'fixture');
+      },
+      onSession: (_) async {},
+    );
+    addTearDown(other.dispose);
+    otherApi.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    otherApi.respond('rooms', {'rooms': []});
+    await other.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    holdStore = true;
+    otherApi.emit({'type': 'session_revoked'});
+    await Future<void>.delayed(Duration.zero);
+    expect(other.sessionIncarnation, isNull);
+    otherApi.emit({'type': 'session', 'session': {'userId': '@wrong:x'}});
+    await Future<void>.delayed(Duration.zero);
+    expect(other.userId, '@a:x');
+    holdStore = false;
+    await other.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final replacement = other.sessionIncarnation;
+    gate.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(other.sessionIncarnation, same(replacement));
+    expect(other.signedIn, isTrue);
+    expect(otherApi.ops, isNot(contains('forget')));
+  });
+
+  test('dispose retires a revocation before its held store returns', () async {
+    final otherApi = _FakeApi();
+    final gate = Completer<void>();
+    var holdStore = false;
+    final other = MatrixClientService(
+      api: otherApi,
+      store: () async {
+        if (holdStore) await gate.future;
+        return (path: '/store', passphrase: 'fixture');
+      },
+      onSession: (_) async {},
+    );
+    otherApi.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    otherApi.respond('rooms', {'rooms': []});
+    await other.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    holdStore = true;
+    otherApi.emit({'type': 'session_revoked'});
+    await Future<void>.delayed(Duration.zero);
+    expect(other.sessionIncarnation, isNull);
+    other.dispose();
+    gate.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(otherApi.ops, isNot(contains('forget')));
+  });
+
+  test('failed newest refresh cannot revive an older response', () async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': [{'roomId': '!current:x', 'name': 'Current'}]});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final old = Completer<Map<String, dynamic>>();
+    final newest = Completer<Map<String, dynamic>>();
+    api.heldRooms.addAll([old, newest]);
+    final first = service.refreshRooms();
+    final second = service.refreshRooms();
+    newest.completeError(StateError('offline'));
+    await expectLater(second, throwsStateError);
+    old.complete({'rooms': [{'roomId': '!old:x', 'name': 'Old'}]});
+    await first;
+    expect(service.room('!current:x'), isNotNull);
+    expect(service.room('!old:x'), isNull);
   });
 
   test('sign-in starts sync, persists the session and lists rooms', () async {

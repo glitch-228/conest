@@ -381,13 +381,18 @@ Future<List<XmppServerProbe>> reachableXmppServers(
   int parallel = 3,
   Duration headStart = const Duration(seconds: 4),
   bool needRegistration = false,
+  bool Function()? stillWanted,
   Map<String, XmppServerOutcome>? outcomes,
   void Function(String line)? log,
 }) async {
   if (domains.isEmpty) return const [];
   final answered = <XmppServerProbe>[];
   final done = Completer<void>();
-  var finished = false;
+  bool stopped() {
+    if (!done.isCompleted && stillWanted?.call() == false) done.complete();
+    return done.isCompleted;
+  }
+
   final openProbes = <Future<void> Function()>[];
   var pending = domains.length;
   void settle() {
@@ -400,7 +405,7 @@ Future<List<XmppServerProbe>> reachableXmppServers(
   final queue = Queue.of(domains);
   var slots = parallel;
   void launch() {
-    while (slots > 0 && queue.isNotEmpty && !done.isCompleted) {
+    while (slots > 0 && queue.isNotEmpty && !stopped()) {
       slots--;
       final domain = queue.removeFirst();
       final freed = Completer<void>();
@@ -422,7 +427,7 @@ Future<List<XmppServerProbe>> reachableXmppServers(
         endpointFuture
             .then((endpoint) async {
               if (endpoint == null) throw StateError('no endpoint');
-              if (finished) throw StateError('round over');
+              if (stopped()) throw StateError('round over');
               final features = await probeXmppEndpoint(
                 endpoint: endpoint,
                 domain: domain,
@@ -431,7 +436,7 @@ Future<List<XmppServerProbe>> reachableXmppServers(
                 onOpen: (close) {
                   // A connection that opens after the round ended is shut
                   // at once.
-                  if (finished) {
+                  if (stopped()) {
                     unawaited(close().catchError((Object _) {}));
                   } else {
                     openProbes.add(close);
@@ -441,6 +446,7 @@ Future<List<XmppServerProbe>> reachableXmppServers(
               return (endpoint, features);
             })
             .then((result) {
+              if (stopped()) return;
               final (endpoint, features) = result;
               log?.call(
                 '${endpoint.label} answered in '
@@ -465,17 +471,16 @@ Future<List<XmppServerProbe>> reachableXmppServers(
               free();
             })
             .catchError((Object error) {
+              if (stopped()) return;
               if (error is _NoRegistration) withoutSignUp = true;
               if (--outstanding == 0 && !won) {
                 log?.call('$domain did not answer: $error');
-                if (!finished) {
-                  outcomes?[domain] = XmppServerOutcome(
-                    domain,
-                    withoutSignUp
-                        ? XmppServerStatus.closed
-                        : XmppServerStatus.noAnswer,
-                  );
-                }
+                outcomes?[domain] = XmppServerOutcome(
+                  domain,
+                  withoutSignUp
+                      ? XmppServerStatus.closed
+                      : XmppServerStatus.noAnswer,
+                );
                 pending--;
                 settle();
                 free();
@@ -512,7 +517,6 @@ Future<List<XmppServerProbe>> reachableXmppServers(
       if (!done.isCompleted) done.complete();
     },
   );
-  finished = true;
   // Probes still waiting for a slow server do not run on beside the
   // sign-up that follows.
   for (final close in openProbes) {
@@ -522,7 +526,7 @@ Future<List<XmppServerProbe>> reachableXmppServers(
   for (final timer in timers) {
     timer.cancel();
   }
-  return List.unmodifiable(answered);
+  return stillWanted?.call() == false ? const [] : List.unmodifiable(answered);
 }
 
 /// Creates an account on the first of [servers] that registers one; returns
@@ -557,6 +561,18 @@ Future<XmppCarrierConfig> createXmppCarrierAccount(
 }
 
 /// One pass over [servers]; the account, or null with [outcomes] filled in.
+/// A new profile can try at most two account registrations. Recheck
+/// ownership after probes, after a CAPTCHA and immediately before sending.
+class _SetupAttempts {
+  _SetupAttempts(this.current);
+  final bool Function() current;
+  int remaining = 2;
+
+  void check() {
+    if (!current()) throw const XmppRegistrationCancelled();
+  }
+}
+
 Future<XmppCarrierConfig?> _registerOnAny(
   List<XmppServerProbe> servers, {
   required String resource,
@@ -564,9 +580,16 @@ Future<XmppCarrierConfig?> _registerOnAny(
   required XmppWebSocketConnector webSocketConnector,
   required XmppCaptchaSolver? captchaSolver,
   required Map<String, XmppServerOutcome> outcomes,
+  _SetupAttempts? automatic,
+  bool Function()? stillWanted,
   Random? random,
   void Function(String line)? log,
 }) async {
+  void check() {
+    automatic?.check();
+    if (stillWanted?.call() == false) throw const XmppRegistrationCancelled();
+  }
+
   Future<XmppCarrierConfig?> attempt(
     XmppServerProbe server,
     XmppCaptchaSolver? solver,
@@ -575,6 +598,7 @@ Future<XmppCarrierConfig?> _registerOnAny(
     final asking = solver == null
         ? null
         : (XmppCaptchaChallenge challenge) {
+            check();
             captchaTried = true;
             return solver(challenge);
           };
@@ -584,6 +608,12 @@ Future<XmppCarrierConfig?> _registerOnAny(
       String? detail,
     }) => XmppServerOutcome(server.domain, status, url: url, detail: detail);
     for (var tries = 0; tries < 3; tries++) {
+      check();
+      if (automatic != null) {
+        if (automatic.remaining == 0) return null;
+        automatic.remaining--;
+      }
+      var submitted = false;
       final config = XmppCarrierConfig.newAccount(
         server.domain,
         resource: resource,
@@ -599,6 +629,10 @@ Future<XmppCarrierConfig?> _registerOnAny(
           connector: connector,
           webSocketConnector: webSocketConnector,
           captchaSolver: asking,
+          beforeSubmit: () {
+            check();
+            submitted = true;
+          },
         );
         log?.call('XMPP: created an account on ${server.domain}');
         outcomes.remove(server.domain);
@@ -654,6 +688,9 @@ Future<XmppCarrierConfig?> _registerOnAny(
         );
         return null;
       } catch (error) {
+        // A dropped reply after the form went out is ambiguous. Do not
+        // create a second account on a different server behind the user.
+        if (automatic != null && submitted) rethrow;
         log?.call('XMPP: ${server.domain} did not register: $error');
         outcomes[server.domain] = outcome(
           XmppServerStatus.failed,
@@ -667,10 +704,22 @@ Future<XmppCarrierConfig?> _registerOnAny(
 
   for (final server in servers) {
     if (!server.register) continue;
-    final config = await attempt(server, null);
+    final config = await attempt(
+      server,
+      automatic == null ? null : captchaSolver,
+    );
     if (config != null) return config;
+    if (automatic != null) {
+      final status = outcomes[server.domain]?.status;
+      if (status == XmppServerStatus.needsMore ||
+          status == XmppServerStatus.webSignup ||
+          status == XmppServerStatus.captcha) {
+        throw XmppAccountCreationException(outcomes.values.toList());
+      }
+      if (automatic.remaining == 0) break;
+    }
   }
-  if (captchaSolver != null) {
+  if (automatic == null && captchaSolver != null) {
     for (final server in servers) {
       if (outcomes[server.domain]?.status != XmppServerStatus.captcha) continue;
       final config = await attempt(server, captchaSolver);
@@ -694,6 +743,8 @@ Future<XmppCarrierConfig> setUpXmppCarrierAccount(
   Future<String?> Function(String domain)? webSocketLookup =
       lookupXmppWebSocket,
   XmppCaptchaSolver? captchaSolver,
+  bool Function()? automaticWhile,
+  bool Function()? stillWanted,
   int roundSize = 9,
   int maxRounds = 3,
   Duration headStart = const Duration(seconds: 4),
@@ -701,6 +752,11 @@ Future<XmppCarrierConfig> setUpXmppCarrierAccount(
   Random? random,
   void Function(String line)? log,
 }) async {
+  bool wanted() =>
+      (automaticWhile?.call() ?? true) && (stillWanted?.call() ?? true);
+  final automatic = automaticWhile == null
+      ? null
+      : _SetupAttempts(automaticWhile);
   final outcomes = <String, XmppServerOutcome>{};
   // Web-only servers are not probed: their link is shown if nothing else
   // works.
@@ -723,6 +779,8 @@ Future<XmppCarrierConfig> setUpXmppCarrierAccount(
   ];
   final tried = <XmppServerProbe>[];
   for (var round = 0; round < maxRounds; round++) {
+    if (!wanted()) throw const XmppRegistrationCancelled();
+    if (automatic?.remaining == 0) break;
     final batch = [
       for (final server in inApp.skip(round * roundSize).take(roundSize))
         server.domain,
@@ -734,25 +792,29 @@ Future<XmppCarrierConfig> setUpXmppCarrierAccount(
       webSocketConnector: webSocketConnector,
       webSocketLookup: webSocketLookup,
       needRegistration: true,
+      stillWanted: wanted,
       headStart: headStart,
       timeout: probeTimeout,
       outcomes: outcomes,
       log: log,
     );
+    if (!wanted()) throw const XmppRegistrationCancelled();
     tried.addAll(probed);
     final config = await _registerOnAny(
       probed,
       resource: resource,
       connector: connector,
       webSocketConnector: webSocketConnector,
-      captchaSolver: null,
+      captchaSolver: automatic == null ? null : captchaSolver,
+      automatic: automatic,
+      stillWanted: stillWanted,
       outcomes: outcomes,
       random: random,
       log: log,
     );
     if (config != null) return config;
   }
-  if (captchaSolver != null) {
+  if (automatic == null && captchaSolver != null) {
     final config = await _registerOnAny(
       [
         for (final server in tried)
@@ -763,6 +825,7 @@ Future<XmppCarrierConfig> setUpXmppCarrierAccount(
       connector: connector,
       webSocketConnector: webSocketConnector,
       captchaSolver: captchaSolver,
+      stillWanted: stillWanted,
       outcomes: outcomes,
       random: random,
       log: log,
@@ -778,8 +841,18 @@ Future<void> checkXmppLogin(
   XmppSocketConnector connector = connectXmppSocket,
   XmppWebSocketConnector webSocketConnector = connectXmppWebSocket,
   Duration timeout = const Duration(seconds: 45),
+  Future<void>? cancelled,
 }) async {
   final connected = Completer<void>();
+  if (cancelled != null) {
+    unawaited(
+      cancelled.then((_) {
+        if (!connected.isCompleted) {
+          connected.completeError(const XmppRegistrationCancelled());
+        }
+      }),
+    );
+  }
   late final XmppSession session;
   session = XmppSession(
     jid: config.jid,

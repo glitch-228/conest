@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -173,6 +174,16 @@ class GroupHistoryJournal {
   Future<GroupHistoryEvent?> authorHead(String author) async =>
       await _request('authorHead', [author]) as GroupHistoryEvent?;
 
+  /// A bounded page in (author, sequence) order across author boundaries.
+  /// The cursor tracks raw rows, including ones hidden by membership rules.
+  Future<({List<GroupHistoryEvent> events, bool more})> readInventoryPage({
+    String? author,
+    required int afterSequence,
+    required int limit,
+  }) async =>
+      await _request('inventoryPage', [author, afterSequence, limit])
+          as ({List<GroupHistoryEvent> events, bool more});
+
   /// Returns the original author's latest edit/deletion and every actor's
   /// latest reaction per emoji. Callers still check membership/history
   /// visibility before projection.
@@ -187,6 +198,20 @@ class GroupHistoryJournal {
               ])
               as List)
           .cast<GroupHistoryEvent>();
+
+  /// The latest mutation of each author (and kind, and emoji) of [target]:
+  /// for messages of member accounts, whose devices may all change them.
+  Future<List<GroupHistoryEvent>> targetMutations(String target) async =>
+      (await _request('targetMutations', [target]) as List)
+          .cast<GroupHistoryEvent>();
+
+  /// Use the same signed source identity as [sourceMessage]. A digest is
+  /// only a fallback for legacy collisions, and still requires the author.
+  Future<List<String>> mutatedSourceIds(List<(String, String)> sources) async =>
+      (await _request('mutatedSourceIds', sources) as List).cast<String>();
+
+  Future<bool> hasMutations() async =>
+      await _request('hasMutations', const []) as bool;
 
   Future<GroupHistoryEvent?> sourceMessage(
     String author,
@@ -302,11 +327,11 @@ class _JournalWorker {
   final String groupId;
   final _cipher = Chacha20.poly1305Aead();
   final _entries = <String, _JournalEntry>{};
-  final _authors = <String, Map<int, _JournalEntry>>{};
+  final _authors = SplayTreeMap<String, SplayTreeMap<int, _JournalEntry>>();
   final _ordered = <_JournalEntry>[];
   final _authorHeads = <String, _JournalEntry>{};
   final _sourceMessages = <String, _JournalEntry>{};
-  final _messageMutations = <String, _JournalEntry>{};
+  final _messageMutations = <String, Map<String, _JournalEntry>>{};
   final _searchIndex = <String, Set<String>>{};
   RandomAccessFile? _handle;
   int _end = 0;
@@ -486,7 +511,9 @@ class _JournalWorker {
     if (_entries.containsKey(event.eventId)) return;
     final entry = _JournalEntry(event, offset, size);
     _entries[entry.id] = entry;
-    (_authors[event.authorDeviceId] ??= {})[event.sequence] = entry;
+    final author = _authors[event.authorDeviceId] ??=
+        SplayTreeMap<int, _JournalEntry>();
+    author[event.sequence] = entry;
     if ((_authorHeads[event.authorDeviceId]?.sequence ?? 0) < event.sequence) {
       _authorHeads[event.authorDeviceId] = entry;
     }
@@ -497,17 +524,18 @@ class _JournalWorker {
       _sourceMessages[jsonEncode([event.authorDeviceId, source])] = entry;
     }
     if (GroupMessageProjection.isMutation(event)) {
+      final target = event.payload['targetEventId'] as String;
+      final mutations = _messageMutations[target] ??= {};
       final key = jsonEncode([
-        event.payload['targetEventId'],
         event.authorAccountId,
         event.authorDeviceId,
         event.signingPublicKeyBase64,
         event.kind.name,
         if (event.kind == GroupEventKind.reaction) event.payload['emoji'],
       ]);
-      final previous = _messageMutations[key];
+      final previous = mutations[key];
       if (previous == null || previous.compareTo(entry) < 0) {
-        _messageMutations[key] = entry;
+        mutations[key] = entry;
       }
     }
     _indexSearchTerms(event);
@@ -613,25 +641,64 @@ class _JournalWorker {
     }
     final args = arguments as List;
     switch (operation) {
+      case 'hasMutations':
+        return _messageMutations.isNotEmpty;
+      case 'mutatedSourceIds':
+        _checkLimit(args.length, 128);
+        final matches = <String>{};
+        for (final (author, id) in args.cast<(String, String)>()) {
+          final source =
+              _sourceMessages[jsonEncode([author, id])] ?? _entries[id];
+          if (source != null &&
+              source.author == author &&
+              source.kind == GroupEventKind.message &&
+              _messageMutations.containsKey(source.id)) {
+            matches.add(source.id);
+          }
+        }
+        return matches.toList();
       case 'messageMutations':
-        final target = args[0] as String;
-        final authorAccount = args[1] as String;
-        final authorDevice = args[2] as String;
-        final signingKey = args[3] as String;
+      case 'targetMutations':
+        final candidates = _messageMutations[args[0]];
+        if (candidates == null) return <GroupHistoryEvent>[];
         final entries =
-            _messageMutations.values
+            candidates.values
                 .where(
                   (entry) =>
-                      entry.event.payload['targetEventId'] == target &&
-                      (entry.kind == GroupEventKind.reaction ||
-                          (entry.event.authorAccountId == authorAccount &&
-                              entry.event.authorDeviceId == authorDevice &&
-                              entry.event.signingPublicKeyBase64 ==
-                                  signingKey)),
+                      operation == 'targetMutations' ||
+                      entry.kind == GroupEventKind.reaction ||
+                      (entry.event.authorAccountId == args[1] &&
+                          entry.event.authorDeviceId == args[2] &&
+                          entry.event.signingPublicKeyBase64 == args[3]),
                 )
                 .toList()
               ..sort();
         return _read(entries, 128);
+      case 'inventoryPage':
+        String? author = args[0] as String? ?? _authors.firstKey();
+        var after = args[1] as int;
+        final limit = args[2] as int;
+        _checkLimit(limit, 128);
+        if (after < 0 || after > groupEventMaxCounter) {
+          throw ArgumentError('Invalid inventory cursor.');
+        }
+        // Look ahead one index entry without reading an extra frame. A
+        // byte-limited page can stop before the row count is exhausted.
+        final candidates = <_JournalEntry>[];
+        while (author != null && candidates.length <= limit) {
+          final rows = _authors[author];
+          if (rows != null) {
+            var sequence = rows.firstKeyAfter(after);
+            while (sequence != null && candidates.length <= limit) {
+              candidates.add(rows[sequence]!);
+              sequence = rows.firstKeyAfter(sequence);
+            }
+          }
+          author = _authors.firstKeyAfter(author);
+          after = 0;
+        }
+        final events = await _read(candidates, limit);
+        return (events: events, more: events.length < candidates.length);
       case 'authorHead':
       case 'sourceMessage':
         final entry = operation == 'authorHead'
@@ -713,12 +780,15 @@ class _JournalWorker {
         final after = args[0] as String?;
         final limit = args[1] as int;
         _checkLimit(limit, 128);
-        final authors =
-            _authors.keys
-                .where((author) => after == null || author.compareTo(after) > 0)
-                .toList()
-              ..sort();
-        return authors.take(limit).toList();
+        final authors = <String>[];
+        var key = after == null
+            ? _authors.firstKey()
+            : _authors.firstKeyAfter(after);
+        while (key != null && authors.length < limit) {
+          authors.add(key);
+          key = _authors.firstKeyAfter(key);
+        }
+        return authors;
       case 'ranges':
         final after = args[1] as int;
         final limit = args[2] as int;
@@ -726,13 +796,10 @@ class _JournalWorker {
         if (after < 0 || after > groupEventMaxCounter) {
           throw ArgumentError('Invalid range cursor.');
         }
-        final sequences =
-            (_authors[args[0]]?.keys ?? const <int>[])
-                .where((sequence) => sequence > after)
-                .toList()
-              ..sort();
+        final sequences = _authors[args[0]]?.keys ?? const <int>[];
         final ranges = <List<int>>[];
         for (final sequence in sequences) {
+          if (sequence <= after) continue;
           if (ranges.isNotEmpty && ranges.last[1] == sequence - 1) {
             ranges.last[1] = sequence;
           } else {
@@ -747,14 +814,20 @@ class _JournalWorker {
         if (start < 1 || end < start || end > groupEventMaxCounter) {
           throw ArgumentError('Invalid event range.');
         }
-        final entries =
-            (_authors[args[0]]?.values ?? const <_JournalEntry>[])
-                .where(
-                  (entry) => entry.sequence >= start && entry.sequence <= end,
-                )
-                .toList()
-              ..sort((a, b) => a.sequence.compareTo(b.sequence));
-        return _read(entries, args[3] as int);
+        final rows = _authors[args[0]];
+        final limit = args[3] as int;
+        _checkLimit(limit, 128);
+        final entries = <_JournalEntry>[];
+        if (rows != null) {
+          var sequence = rows.firstKeyAfter(start - 1);
+          while (sequence != null &&
+              sequence <= end &&
+              entries.length < limit) {
+            entries.add(rows[sequence]!);
+            sequence = rows.firstKeyAfter(sequence);
+          }
+        }
+        return _read(entries, limit);
       default:
         throw ArgumentError('Unknown group journal operation.');
     }
@@ -774,9 +847,8 @@ class _JournalWorker {
 }
 
 class _JournalEntry implements Comparable<_JournalEntry> {
-  _JournalEntry(GroupHistoryEvent event, this.offset, this.size)
-    : event = event,
-      id = event.eventId,
+  _JournalEntry(this.event, this.offset, this.size)
+    : id = event.eventId,
       author = event.authorDeviceId,
       sequence = event.sequence,
       previousId = event.previousEventId,

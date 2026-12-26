@@ -1,0 +1,1759 @@
+part of 'messenger_controller.dart';
+
+typedef _FileCompletion = ({String id, String hash});
+
+/// The speed controls for the existing own-device event queue.
+extension OwnDeviceSyncController on MessengerController {
+  OwnSyncCheck get ownSyncCheck => OwnSyncCheck._(this);
+
+  // The final bitmap is persisted before verification and cache promotion.
+  // A full journal has no missing block to trigger the normal finalizer.
+  bool _completeFileCheckpoint(TransferSession session) {
+    final file = session.attachment;
+    if (session.direction != TransferDirection.inbound ||
+        session.peerDeviceIds.length != 1 ||
+        session.sourceKind != TransferSourceKind.partialFile ||
+        (session.chatDeviceId != null && session.relayBlobOffer != null) ||
+        session.id != file.id ||
+        session.relativePath != p.join('partial', '${attachmentStorageKey(file.id)}.part') ||
+        file.effectiveChunkCount <= 0 ||
+        session.completedChunks.length != file.effectiveChunkCount ||
+        session.bytesTransferred != file.sizeBytes) {
+      return false;
+    }
+    // Checkpoint writers always sort the verified indexes.
+    for (var i = 0; i < session.completedChunks.length; i++) {
+      if (session.completedChunks[i] != i) return false;
+    }
+    return true;
+  }
+
+  void _resumeFileCheckpoints() {
+    for (final state in _inboundAttachments.values) {
+      if (state.recoverCheckpoint) _queueFileCheckpoint(state);
+    }
+  }
+
+  void _queueFileCheckpoint(
+    _InboundAttachmentState state, {
+    bool resumed = false,
+  }) {
+    // A real resume invalidates the running verification's journal.
+    // Keep at most one follow-up, still behind the active disk read.
+    if (_contactApprovalOwner == null || _disposed || state.paused ||
+        (state.finalizing && !resumed) ||
+        (state.fromOwnDevice
+            ? !_fileSyncPermission.allowed || !_ownSyncAllowsChat(state.chatId)
+            : !conestActive) ||
+        !_fileRecoveries.add(state)) {
+      return;
+    }
+    if (!_recoveringFile) unawaited(_drainFileCheckpoints());
+  }
+
+  // One background hash at a time; don't hold startup on large files or
+  // queue multiple verifications for each resume/network notification.
+  Future<void> _drainFileCheckpoints() async {
+    _recoveringFile = true;
+    try {
+      while (!_disposed && _fileRecoveries.isNotEmpty) {
+        final state = _fileRecoveries.first;
+        _fileRecoveries.remove(state);
+        state.finalizing = true;
+        final id = state.descriptor.id;
+        final session = _transferSessionById(id);
+        try {
+          await _recoverFileCheckpoint(state, session);
+        } catch (_) {
+          if (!_disposed && !state.paused && state.recoverCheckpoint &&
+              identical(_transferSessionById(id), session) &&
+              identical(_inboundAttachments[id], state)) {
+            _setTransferSessionState(state.descriptor.id, TransferState.failed,
+                error: TransferSession.verifyRetry);
+          }
+        } finally {
+          state.finalizing = false;
+          if (!_disposed) notifyListeners();
+        }
+      }
+    } finally {
+      _recoveringFile = false;
+    }
+  }
+
+  Future<void> _recoverFileCheckpoint(
+    _InboundAttachmentState state,
+    TransferSession? session,
+  ) async {
+    final id = state.descriptor.id;
+    final owner = _contactApprovalOwner;
+    final peer = state.fromOwnDevice
+        ? _historyOwner(state.peerDeviceId, account: identity?.accountId)
+        : null;
+    final direct = state.fromOwnDevice ? null : _contactByDeviceId(state.peerDeviceId);
+    final message = _messageById(state.chatId, state.messageId);
+    if (owner == null || session == null || message == null ||
+        message.deleted || message.attachment == null ||
+        !identical(session.attachment, state.descriptor) ||
+        jsonEncode(message.attachment!.toJson()) != jsonEncode(state.descriptor.toJson())) {
+      return;
+    }
+    bool authorized() {
+      if (state.fromOwnDevice) {
+        return peer != null &&
+            _fileSyncPermission.allowed &&
+            _ownSyncAllowsChat(state.chatId) &&
+            _historyOwner(state.peerDeviceId, account: peer.account) == peer &&
+            accountDevices?.revoked.containsKey(state.peerDeviceId) == false;
+      }
+      final sender = _contactByDeviceId(state.peerDeviceId);
+      return conestActive &&
+          direct != null &&
+          sender != null &&
+          sender.canSendOutbound &&
+          !sender.ownDevice &&
+          sender.accountId == direct.accountId &&
+          sender.publicKeyBase64 == direct.publicKeyBase64 &&
+          sender.signingPublicKeyBase64 == direct.signingPublicKeyBase64 &&
+          (session.relayBlobOffer == null ||
+              _savedBlobPeerMatches(sender, session.relayBlobOffer!)) &&
+          !message.outbound &&
+          message.senderDeviceId == sender.deviceId &&
+          message.recipientDeviceId == identity?.deviceId &&
+          message.state != DeliveryState.canceled;
+    }
+
+    bool current() => !_disposed && identical(owner, _contactApprovalOwner) &&
+        identical(_inboundAttachments[id], state) && state.recoverCheckpoint &&
+        !state.paused && state.accepted && !state.awaitingAcceptance &&
+        authorized() &&
+        identical(_messageById(state.chatId, state.messageId)?.attachment, message.attachment) &&
+        identical(_transferSessionById(id), session);
+    if (!current()) return;
+    final root = await _attachmentRoot();
+    final partial = File(p.join(root.path, session.relativePath));
+    final cache = File(p.join(root.path, 'cache',
+        attachmentStorageKey('sha256:${state.descriptor.fileHashBase64}')));
+    Future<FileSystemEntityType> type(String path) =>
+        FileSystemEntity.type(path, followLinks: false);
+    for (final dir in [root, partial.parent, cache.parent]) {
+      if (!current() || await type(dir.path) != FileSystemEntityType.directory) return;
+    }
+    final cacheType = await type(cache.path);
+    final promoted = cacheType == FileSystemEntityType.file;
+    if (!promoted && cacheType != FileSystemEntityType.notFound) return;
+    final source = promoted ? cache : partial;
+    final sourceType = await type(source.path);
+    if (!current()) return;
+    if (sourceType != FileSystemEntityType.file && sourceType != FileSystemEntityType.notFound) return;
+    final digest = sourceType == FileSystemEntityType.file &&
+        await source.length() == state.descriptor.sizeBytes && current()
+        ? await hashAttachmentFile(source.path)
+        : null;
+    if (!current()) return;
+    if (digest == null || digest.sizeBytes != state.descriptor.sizeBytes ||
+        digest.sha256Base64 != state.descriptor.fileHashBase64) {
+      // Never reuse a full bitmap after corruption, or silently download a
+      // replacement. Keep the parent message and require explicit consent.
+      state
+        ..recoverCheckpoint = false
+        ..partialPath = null
+        ..received.clear()
+        ..accepted = false
+        ..awaitingAcceptance = true;
+      _upsertTransferSession(session.copyWith(
+        state: TransferState.pending, completedChunks: const [],
+        bytesTransferred: 0, relativePath: '', updatedAt: _now().toUtc(),
+        lastError: TransferSession.verifyDownload,
+      ));
+    } else {
+      if (!promoted) {
+        if (await type(cache.path) != FileSystemEntityType.notFound || !current()) return;
+        await partial.rename(cache.path);
+        if (!current()) return;
+      }
+      _inboundAttachments.remove(id);
+      _removeTransferSession(id);
+      _locallyAvailableAttachments.add(id);
+      _recordAttachmentCacheReference(id);
+      if (state.fromOwnDevice) {
+        _noteOwnDeviceFileFetched(state);
+      } else {
+        _updateMessageState(state.chatId, state.messageId, DeliveryState.delivered);
+        _announceFileHeld(id, state.descriptor.sizeBytes);
+        final received = _messageById(state.chatId, state.messageId);
+        if (received != null) _syncReceivedMessage(state.chatId, received);
+        if (!hasActiveTransfer) _reschedulePolling();
+        await _saveFileCompletion(_contactByDeviceId(state.peerDeviceId)!, id);
+        return;
+      }
+      if (!hasActiveTransfer) _reschedulePolling();
+    }
+    await _saveSnapshotSilently(notify: false);
+  }
+
+  /// Sample only on request. The transport queue is not a delivery ledger.
+  /// Count metadata once without opening queued payloads or scanning chats.
+  OwnSyncStatus ownSyncStatus() {
+    final list = accountDevices;
+    final devices = list?.devices ?? const <DeviceCert>[];
+    final me = identity?.deviceId;
+    final queued = <String, int>{
+      for (final device in devices)
+        if (device.deviceId != me && !list!.revoked.containsKey(device.deviceId))
+          device.deviceId: 0,
+    };
+    for (final entry in _snapshot.pendingAckDeliveries) {
+      if (entry.kind != PendingAckKind.accountSync) continue;
+      final id = entry.targetDeviceId;
+      final count = queued[id];
+      if (count != null) queued[id] = count + 1;
+    }
+    // A scheduled retry can overlap an ordinary request or outlive it.
+    // Keep raw counters for existing callers, but classify each displayed
+    // history chat once, first as deferred, then active, then waiting.
+    final deferred = <String, Set<String>>{};
+    for (final (peer, chat) in _historyWaits.keys) {
+      (deferred[peer] ??= {}).add(chat);
+    }
+    final progress = <OwnSyncHistoryProgress>[];
+    final peers = <OwnSyncPeerStatus>[];
+    for (final device in devices) {
+      final id = device.deviceId;
+      final updates = queued.remove(id);
+      if (updates == null) continue;
+      final later = deferred[id] ?? const <String>{};
+      final asked = _historyAsked[id] ?? const <String>{};
+      final slots = _historyAskedAt[id];
+      final pending = _historyQueue[id] ?? const <String>[];
+      final active = {
+        for (final chat in asked)
+          if (slots?.containsKey(chat) == true && !later.contains(chat)) chat,
+      };
+      final waiting = {
+        for (final chat in pending.take(MessengerController._maxHistoryChats))
+          if (!active.contains(chat) && !later.contains(chat)) chat,
+      };
+      progress.add((
+        active: active.length,
+        waiting: waiting.length,
+        partial: pending.length > MessengerController._maxHistoryChats,
+      ));
+      peers.add((
+        name: device.name,
+        queued: updates,
+        asked: asked.length,
+        deferred: later.length,
+      ));
+    }
+    final policy = ownDeviceSyncPolicy;
+    final conditions = _syncConditions;
+    return OwnSyncStatus(
+      policy.permitFor(SyncTraffic.bulk, conditions),
+      policy.permitFor(SyncTraffic.files, conditions),
+      peers,
+      progress: progress,
+    );
+  }
+
+  // The timer itself identifies one generation of a deferred request.
+  // Several chats in the same response share it. A replacement ask cannot
+  // be retired by the cancelled callback of an older run.
+  void _cancelHistoryWait(String peer, String chat) {
+    final timer = _historyWaits.remove((peer, chat));
+    if (timer != null && !_historyWaits.containsValue(timer)) timer.cancel();
+  }
+
+  void _cancelHistoryWaits({String? deviceId, bool disallowedOnly = false}) {
+    // A settings change conservatively retires these short-lived permissions,
+    // even if the category is enabled again before any response arrives.
+    if (deviceId == null) {
+      _deferredReplies.clear();
+    } else {
+      _deferredReplies.remove(deviceId);
+    }
+    if (_historyWaits.isEmpty) return;
+    final removed = <Timer>{};
+    _historyWaits.removeWhere((key, timer) {
+      if (deviceId != null && key.$1 != deviceId) return false;
+      if (disallowedOnly && _ownSyncAllowsHistory(key.$2)) return false;
+      removed.add(timer);
+      return true;
+    });
+    removed.removeAll(_historyWaits.values);
+    for (final timer in removed) {
+      timer.cancel();
+    }
+  }
+
+  // The provider sorts newest first, breaking ties by descending ID. Its
+  // cursor may advance even on an empty page (oversized rows were skipped).
+  // Only reflect the two bounded request fields, never an arbitrary map.
+  Map<String, String>? _olderHistoryCursor(Map cursor, Object? previous) {
+    final at = cursor['at'];
+    final id = cursor['id'] ?? '';
+    if (at is! String || at.length > 64 || id is! String || id.length > 160) {
+      return null;
+    }
+    final time = DateTime.tryParse(at);
+    if (time == null) return null;
+    if (previous is Map) {
+      // Only a previously admitted local request can reach this branch.
+      final before = DateTime.parse(previous['at'] as String);
+      final beforeId = previous['id'] as String? ?? '';
+      if (time.isAfter(before) ||
+          (time.isAtSameMomentAs(before) && id.compareTo(beforeId) >= 0)) {
+        return null;
+      }
+    }
+    return {'at': at, if (id.isNotEmpty) 'id': id};
+  }
+
+  bool _sameHistoryCursor(Object? first, Object? second) {
+    if (first == null || second == null) return first == second;
+    if (first is! Map || second is! Map) return false;
+    final at = first['at'];
+    final id = first['id'];
+    return at is String && at.length <= 64 && at == second['at'] &&
+        DateTime.tryParse(at) != null &&
+        (id == null || (id is String && id.length <= 160)) &&
+        id == second['id'];
+  }
+
+  // Some waits outlast every ordinary retry. Retain at most one temporary
+  // permission per idle peer for its existing, single, first-page request.
+  // Legacy peers do not echo a request identity. Never persist or infer this
+  // permission from a matching page, an enqueued envelope, or a retry.
+  bool _deferredCurrent(String peer, _DeferredReply reply) {
+    final snapshot = _snapshot;
+    final age = _now().difference(reply.start);
+    final owner = _historyOwner(peer);
+    final allowed = _historySyncPermission.allowed;
+    return identical(snapshot, _snapshot) && allowed && !_historyInactive && conestActive &&
+        owner == reply.owner && identical(_contactApprovalOwner, reply.profile) &&
+        identical(_deferredReplies[peer], reply) &&
+        identical(_historyAsked[peer], reply.asks) && reply.asks.isEmpty &&
+        _historyQueue[peer]?.isEmpty == true &&
+        _ownSyncAllowsHistory(reply.chat) &&
+        (reply.chat == 'saved' ||
+            identical(_contactByDeviceId(reply.chat), reply.contact)) &&
+        !age.isNegative && age < reply.ttl && reply.clock.elapsed < reply.ttl;
+  }
+
+  /// A wait may outlive all three ordinary tries. Timeout alone must not
+  /// retire it. A completed page, cursor change or fresh run does.
+  void _historyWait(ContactRecord sender, Map<String, dynamic> event) {
+    final peer = sender.deviceId;
+    final chats = event['chats'];
+    final seconds = event['seconds'];
+    final asked = _historyAsked[peer];
+    final at = _historyAskedAt[peer];
+    if (chats is! List || seconds is! int || asked == null || at == null) return;
+    final requests = <String, Map<String, Object?>>{};
+    // A full deferred queue leaves the ordinary timeout and attempts intact.
+    final available = min(
+      64 - _historyWaits.length,
+      8 - _historyWaits.keys.where((key) => key.$1 == peer).length,
+    );
+    for (final item in chats.take(32)) {
+      if (requests.length >= available) break;
+      if (item is! Map) continue;
+      final chat = item['chat'];
+      if (chat is! String || chat.isEmpty || chat.length > 170 ||
+          !asked.contains(chat) || _historyWaits.containsKey((peer, chat)) ||
+          !_ownSyncAllowsHistory(chat)) {
+        continue;
+      }
+      final current = at[chat];
+      if (current == null || !_sameHistoryCursor(current.cursor, item['cursor'])) {
+        continue;
+      }
+      // Only retain the bounded fields from the actual local request.
+      final cursor = current.cursor;
+      requests[chat] = {
+        'chat': chat,
+        if (cursor is Map)
+          'cursor': {'at': cursor['at'], if (cursor['id'] != null) 'id': cursor['id']},
+      };
+    }
+    if (requests.isEmpty) return;
+    final owner = _historyOwner(peer);
+    if (owner == null || owner.encryption != sender.publicKeyBase64 ||
+        owner.signing != sender.signingPublicKeyBase64) {
+      return;
+    }
+    final profile = _contactApprovalOwner;
+    final single = requests.length == 1 && requests.values.single['cursor'] == null
+        ? requests.keys.single : null;
+    final contact = single == null || single == 'saved' || single.startsWith('group:')
+        ? null : _contactByDeviceId(single);
+    late final Timer timer;
+    timer = (historyWaitTimerForTesting ?? Timer.new)(
+      Duration(seconds: seconds.clamp(10, 3600)),
+      () {
+        final due = <Map<String, Object?>>[];
+        for (final entry in requests.entries) {
+          final key = (peer, entry.key);
+          if (!identical(_historyWaits[key], timer)) continue;
+          _historyWaits.remove(key);
+          if (_ownSyncAllowsHistory(entry.key) && _historyMessages(entry.key) != null) {
+            due.add(entry.value);
+          }
+        }
+        if (due.isEmpty || _historyOwner(peer) != owner) return;
+        _DeferredReply? reply;
+        if (single != null && profile != null && (single == 'saved' || contact != null) &&
+            asked.isEmpty && _historyQueue[peer]?.isEmpty == true &&
+            _deferredReplies.length < maxAccountDevices && !_liveSyncHeld &&
+            _historySyncPermission.allowed) {
+          final start = _now();
+          if (identical(_historyAsked[peer], asked) &&
+              identical(profile, _contactApprovalOwner) && !_historyInactive) {
+            reply = _DeferredReply(single, owner, profile, contact, asked, start);
+            _deferredReplies[peer] = reply;
+          }
+        }
+        // The existing sync queue retains requests during a pause.
+        _syncToOwnDevices({'type': 'history_req', 'chats': due}, only: peer,
+            deferred: reply);
+      },
+    );
+    for (final chat in requests.keys) {
+      _historyWaits[(peer, chat)] = timer;
+    }
+  }
+
+  // The caller already excluded every ID in [held]. A deferred inbound
+  // batch needs only one copy and mutation notice for these new rows.
+  bool _appendDirectHistoryBatch(
+    String chat,
+    IdentityRecord me,
+    List<ChatMessage> held,
+    List<ChatMessage> imported,
+  ) {
+    if (_notificationsDeferredDepth <= 0 ||
+        imported.length < 2 ||
+        held.isEmpty ||
+        chat.startsWith('group:')) {
+      return false;
+    }
+    final ids = <String>{};
+    for (final message in imported) {
+      // Preserve the per-row file handoff, arrival and replacement paths.
+      if (message.attachment != null ||
+          message.receivedAt == null ||
+          !ids.add(message.id)) {
+        return false;
+      }
+    }
+    final peer = chat == 'saved' ? me.deviceId : chat;
+    final conversations = _snapshot.conversations;
+    // Match the exact slot used by _upsertMessage, even for malformed
+    // histories where a different kind also has this peer ID.
+    final index = conversations.indexWhere((c) => c.peerDeviceId == peer);
+    if (index < 0 ||
+        conversations[index].kind != ConversationKind.direct ||
+        !identical(conversations[index].messages, held)) {
+      return false;
+    }
+    final updated = List<ConversationRecord>.of(conversations);
+    updated[index] = updated[index].copyWith(messages: [...held, ...imported]);
+    _digestCache = null;
+    _snapshot = _snapshot.copyWith(conversations: updated);
+    _markConversationMutationForBatch();
+    return true;
+  }
+
+  _HistoryLink? _captureHistoryPeer(DeviceCert cert) {
+    if (_historyInactive) return null;
+    final active = _historyPeerEpochs[cert.deviceId];
+    if (active != null && active.matches(cert)) return active;
+    if (active == null && _historyPeerEpochs.length >= maxAccountDevices) {
+      return null;
+    }
+    return _historyPeerEpochs[cert.deviceId] = _HistoryLink(cert);
+  }
+
+  bool _historyPeerCurrent(String peer, _HistoryLink? epoch) =>
+      !_historyInactive &&
+      epoch != null &&
+      identical(_historyPeerEpochs[peer], epoch);
+
+  bool _historyDispatchCurrent(
+    IdentityRecord me,
+    ContactRecord sender,
+    DeviceCert cert,
+  ) {
+    if (me.accountId != sender.accountId ||
+        cert.accountId != me.accountId ||
+        sender.publicKeyBase64 != cert.encryptionKeyBase64 ||
+        sender.signingPublicKeyBase64 != cert.signingKeyBase64) {
+      return false;
+    }
+    final current = _historyOwner(sender.deviceId, account: me.accountId);
+    return current != null &&
+        current.account == me.accountId &&
+        current.accountKey == me.accountKeyPublicBase64 &&
+        current.device == me.deviceId &&
+        current.linkedAt == cert.linkedAt.toUtc() &&
+        current.encryption == cert.encryptionKeyBase64 &&
+        current.signing == cert.signingKeyBase64;
+  }
+
+  _HistoryOwner? _historyOwner(String peer, {String? account}) {
+    if (_disposed) return null;
+    final me = identity;
+    final cert = accountDevices?.deviceFor(peer);
+    final contact = _contactByDeviceId(peer);
+    if (me == null || cert == null || contact == null || !contact.ownDevice ||
+        (account != null && (cert.accountId != account || contact.accountId != account)) ||
+        !contact.canSendOutbound || isOwnDeviceUnconfirmed(contact) ||
+        contact.publicKeyBase64 != cert.encryptionKeyBase64 ||
+        contact.signingPublicKeyBase64 != cert.signingKeyBase64) {
+      return null;
+    }
+    return (
+      account: me.accountId,
+      device: me.deviceId,
+      accountKey: me.accountKeyPublicBase64,
+      linkedAt: cert.linkedAt.toUtc(),
+      encryption: cert.encryptionKeyBase64,
+      signing: cert.signingKeyBase64,
+    );
+  }
+
+  void _cancelHistoryPages({String? deviceId}) {
+    _historyPageTimers.removeWhere((timer, owner) {
+      if (deviceId != null && owner != deviceId) return false;
+      timer.cancel();
+      return true;
+    });
+  }
+
+  bool _hasHistoryPageCapacity(String deviceId) =>
+      _historyPageTimers.length < MessengerController._maxHistoryPageTimers &&
+      _historyPageTimers.values.where((id) => id == deviceId).length <
+          MessengerController._maxHistoryPageTimersPerDevice;
+
+  // The vault alone cannot prove an intent is unsent. An interrupted
+  // post-handoff write can leave a zero-attempt record on disk.
+  void _trackPausedSaved(PendingAckDelivery entry, ChatMessage row) {
+    final profile = _contactApprovalOwner;
+    if (profile == null ||
+        identity?.connectivity.syncSpeed != SyncSpeed.paused ||
+        row.attachment != null ||
+        row.replyToMessageId != null ||
+        row.linkPreview != null ||
+        row.poll != null ||
+        row.groupFile != null ||
+        row.editedAt != null ||
+        row.deleted ||
+        !row.outbound ||
+        row.senderDeviceId != identity?.deviceId ||
+        row.recipientDeviceId != row.senderDeviceId ||
+        row.id.isEmpty ||
+        row.id.length > 160) {
+      return;
+    }
+    final target = _historyOwner(entry.targetDeviceId);
+    if (target == null ||
+        _contactByDeviceId(entry.targetDeviceId)?.accountId != target.account) {
+      return;
+    }
+    final intents = _pausedSavedIntents ??= Expando<_PausedSavedIntent>();
+    intents[entry] = (
+      profile: profile,
+      target: target,
+      row: WeakReference(row),
+    );
+  }
+
+  // The legacy reader decodes a version-2 object as a reply wrapper.
+  // Never substitute text that could acquire a different body or metadata.
+  bool _isPlainNote(Map<String, Object?> event, ChatMessage message) {
+    final text = event['payload'];
+    if (text is! String || text != message.body) return false;
+    if (!text.trimLeft().startsWith('{')) return true;
+    try {
+      final object = jsonDecode(text);
+      return object is Map && object['version'] != 2;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Replace only the matching, still-paused text in its existing slot.
+  /// The caller publishes this and the new local row in one snapshot.
+  List<PendingAckDelivery>? _editedSavedIntents(
+    ChatMessage original,
+    List<ChatMessage> updated,
+  ) {
+    final proofs = _pausedSavedIntents;
+    final me = identity;
+    if (proofs == null ||
+        _untrackedSentEncryptions != 0 ||
+        me == null ||
+        !conestActive ||
+        me.connectivity.syncSpeed != SyncSpeed.paused ||
+        !_ownSyncAllowsChat('saved') ||
+        original.senderDeviceId != me.deviceId ||
+        original.conversationId != _crypto.conversationIdFor(me.deviceId) ||
+        _snapshot.conversations.any((c) => c.peerDeviceId == 'saved') ||
+        _snapshot.conversations
+                .where((c) => c.peerDeviceId == me.deviceId)
+                .singleOrNull
+                ?.kind !=
+            ConversationKind.direct) {
+      return null;
+    }
+    final row = updated.where((m) => m.id == original.id).singleOrNull;
+    if (row == null) return null;
+    final oldEvent = _sentEvent(me.deviceId, original);
+    final newEvent = _sentEvent(me.deviceId, row);
+    if (oldEvent == null ||
+        newEvent == null ||
+        !_isPlainNote(oldEvent, original) ||
+        !_isPlainNote(newEvent, row)) {
+      return null;
+    }
+    final previous = jsonEncode({
+      'events': [oldEvent],
+    });
+    final replacement = jsonEncode({
+      'events': [newEvent],
+    });
+    final pending = _snapshot.pendingAckDeliveries;
+    final slots = <String, int>{};
+    final ambiguous = <String>{};
+    // Skip unrelated plaintext without decoding every pending message.
+    // Reject a competing event even when its old body differs.
+    final noteId = jsonEncode(original.id);
+    bool conflicts(QueuedEnvelopePayload? payload) {
+      if (payload == null) return true;
+      final text = payload.plaintext;
+      if (!text.contains(noteId)) return false;
+      try {
+        final bundle = jsonDecode(text);
+        final events = bundle is Map ? bundle['events'] : null;
+        return events is! List ||
+            events.any(
+              (event) =>
+                  event is! Map ||
+                  (event['type'] == 'sent' &&
+                      event['chat'] == 'saved' &&
+                      event['id'] == original.id),
+            );
+      } on FormatException {
+        return true;
+      }
+    }
+
+    bool sameNote(PendingAckDelivery entry) =>
+        entry.kind == PendingAckKind.accountSync && conflicts(entry.payload);
+    for (var i = 0; i < pending.length; i++) {
+      final entry = pending[i];
+      if (!sameNote(entry)) continue;
+      if (slots.containsKey(entry.targetDeviceId)) {
+        ambiguous.add(entry.targetDeviceId);
+      }
+      slots[entry.targetDeviceId] = i;
+    }
+    if (slots.isEmpty) return null;
+    for (final entry in _sendingSync) {
+      if (sameNote(entry)) ambiguous.add(entry.targetDeviceId);
+    }
+    for (final entry in _encryptingSent.entries) {
+      if (conflicts(entry.key)) ambiguous.add(entry.value);
+    }
+    List<PendingAckDelivery>? changed;
+    for (final slot in slots.entries) {
+      final device = slot.key;
+      final entry = pending[slot.value];
+      final payload = entry.payload;
+      final proof = proofs[entry];
+      if (proof == null ||
+          payload == null ||
+          ambiguous.contains(device) ||
+          !identical(proof.profile, _contactApprovalOwner) ||
+          !identical(proof.row.target, original) ||
+          proof.target != _historyOwner(device) ||
+          _contactByDeviceId(device)?.accountId != me.accountId ||
+          _activeSyncRetryEntries.contains(entry) ||
+          (_recentControls[device]?.any((item) => sameNote(item.$1)) ??
+              false) ||
+          entry.requiresPeerUpdate ||
+          entry.attempts != 0 ||
+          entry.envelopeJson != null ||
+          entry.lastAttemptedAt.microsecondsSinceEpoch != 0 ||
+          payload.kind != 'account_sync' ||
+          payload.plaintext != previous ||
+          payload.messageId != entry.acknowledgedMessageId ||
+          payload.conversationId != entry.conversationId ||
+          payload.conversationId != _crypto.conversationIdFor(device)) {
+        continue;
+      }
+      final nextProof = (
+        profile: proof.profile,
+        target: proof.target,
+        row: WeakReference(row),
+      );
+      if (previous == replacement) {
+        proofs[entry] = nextProof;
+        continue;
+      }
+      final id = _randomId('sync');
+      final fresh = PendingAckDelivery(
+        targetDeviceId: device,
+        acknowledgedMessageId: id,
+        conversationId: entry.conversationId,
+        kind: entry.kind,
+        attempts: 0,
+        lastAttemptedAt: entry.lastAttemptedAt,
+        payload: QueuedEnvelopePayload(
+          kind: payload.kind,
+          messageId: id,
+          conversationId: payload.conversationId,
+          plaintext: replacement,
+          createdAt: payload.createdAt,
+        ),
+      );
+      (changed ??= pending.toList())[slot.value] = fresh;
+      proofs[entry] = null;
+      proofs[fresh] = nextProof;
+    }
+    return changed;
+  }
+
+  // Only the author's explicit deletion of the exact current row
+  // withdraws an outstanding copy. A bare ID can belong to another chat.
+  void _withdrawDeletedCopy(
+    IdentityRecord owner,
+    String chat,
+    ChatMessage message, {
+    required bool incoming,
+  }) {
+    if (_disposed ||
+        message.outbound == incoming ||
+        message.poll != null ||
+        message.groupFile != null ||
+        message.deleted ||
+        message.senderDeviceId != (incoming ? chat : owner.deviceId) ||
+        message.recipientDeviceId != (incoming ? owner.deviceId : chat) ||
+        message.id.isEmpty ||
+        message.conversationId != _crypto.conversationIdFor(chat) ||
+        chat == 'saved') {
+      return;
+    }
+    // A real direct chat named like the reserved Saved alias is ambiguous.
+    if (chat == owner.deviceId &&
+        _snapshot.conversations.any((c) => c.peerDeviceId == 'saved')) {
+      return;
+    }
+    final targets = {
+      for (final device in ownDevices)
+        if (device.accountId == owner.accountId &&
+            device.deviceId != owner.deviceId)
+          device.deviceId: _crypto.conversationIdFor(device.deviceId),
+    };
+    if (targets.isEmpty) return;
+    final conversation = _snapshot.conversations
+        .where((c) => c.peerDeviceId == chat)
+        .singleOrNull;
+    if (conversation == null ||
+        conversation.kind != ConversationKind.direct ||
+        conversation.id != message.conversationId ||
+        !identical(
+          conversation.messages.where((m) => m.id == message.id).singleOrNull,
+          message,
+        )) {
+      return;
+    }
+    String? encoded() {
+      final event = incoming
+          ? _receivedEvent(chat, message)
+          : _sentEvent(chat, message);
+      return event == null
+          ? null
+          : jsonEncode({
+              'events': [event],
+            });
+    }
+
+    late final expected = encoded();
+    final type = incoming ? 'rx' : 'sent';
+    bool matches(String target, QueuedEnvelopePayload payload) =>
+        payload.kind == 'account_sync' &&
+        targets[target] == payload.conversationId &&
+        payload.plaintext.startsWith('{"events":[{"type":"$type",') &&
+        payload.plaintext == expected;
+    bool withdraw(PendingAckDelivery entry) {
+      final payload = entry.payload;
+      if (entry.kind != PendingAckKind.accountSync ||
+          payload == null ||
+          payload.messageId != entry.acknowledgedMessageId ||
+          payload.conversationId != entry.conversationId ||
+          !matches(entry.targetDeviceId, payload)) {
+        return false;
+      }
+      _invalidateSyncEntry(entry);
+      return true;
+    }
+
+    if (!incoming) {
+      _encryptingSent.removeWhere(
+        (payload, target) => matches(target, payload),
+      );
+    }
+    for (final target in targets.keys) {
+      _recentControls[target]?.removeWhere((item) => withdraw(item.$1));
+    }
+    final pending = _snapshot.pendingAckDeliveries;
+    final kept = [
+      for (final entry in pending)
+        if (!withdraw(entry)) entry,
+    ];
+    if (kept.length != pending.length) {
+      _snapshot = _snapshot.copyWith(pendingAckDeliveries: kept);
+    }
+  }
+
+  // A metadata envelope is indivisible. Hold it only when every recognized
+  // category is off. Group and legacy requests keep their existing behavior.
+  // This is a refusal check only: ID shape never grants access.
+  static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
+  static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
+
+  bool Function()? _historyMetadataGuard(Map<String, dynamic> event) {
+    final type = event['type'];
+    if (type != 'digest' && type != 'history_req') return null;
+    final owner = identity?.deviceId;
+    if (owner == null || event.length != 2) return null;
+    final chats = event['chats'];
+    var hasSaved = false;
+    var hasDirect = false;
+    bool admit(Object? id) {
+      if (id is! String || id.length > 170) return false;
+      final saved = id == 'saved' || id == owner;
+      if (!saved && (id.length != 24 || !_directHistoryId.hasMatch(id))) {
+        return false;
+      }
+      if (saved) {
+        hasSaved = true;
+      } else {
+        hasDirect = true;
+      }
+      return true;
+    }
+
+    if (type == 'digest') {
+      if (chats is! Map ||
+          chats.isEmpty ||
+          chats.length > MessengerController._maxHistoryChats) {
+        return null;
+      }
+      for (final entry in chats.entries) {
+        final digest = ChatDigest.fromJson(entry.value);
+        if (digest == null ||
+            digest.count < 1 ||
+            digest.count > 200 ||
+            !_digestHash.hasMatch(digest.hash) ||
+            !admit(entry.key)) {
+          return null;
+        }
+      }
+    } else {
+      // Up to eight waits resume together. An ordinary ask has one chat.
+      if (chats is! List || chats.isEmpty || chats.length > 8) return null;
+      final seen = <String>{};
+      for (final request in chats) {
+        if (request is! Map || !admit(request['chat'])) return null;
+        if (!seen.add(request['chat'] as String)) return null;
+        if (request.length == 1) continue;
+        final cursor = request['cursor'];
+        if (request.length != 2 || cursor is! Map) return null;
+        final at = cursor['at'];
+        final id = cursor['id'];
+        if (at is! String ||
+            at.length > 64 ||
+            DateTime.tryParse(at) == null ||
+            cursor.length != (id == null ? 1 : 2) ||
+            (id != null && (id is! String || id.length > 160))) {
+          return null;
+        }
+      }
+    }
+    final profile = _contactApprovalOwner;
+    return () {
+      final current = identity;
+      if (_disposed ||
+          profile == null ||
+          !identical(profile, _contactApprovalOwner) ||
+          current == null ||
+          current.deviceId != owner) {
+        return false;
+      }
+      final prefs = current.connectivity.ownDeviceSync;
+      return (hasDirect && prefs.allows(SyncCategory.messages)) ||
+          (hasSaved && prefs.allows(SyncCategory.saved));
+    };
+  }
+
+  // The queued cursor is an output cursor. It cannot safely be used to
+  // regenerate the page. Hold a stale page for normal expiry instead.
+  bool Function()? _queuedHistoryGuard(
+    Map<String, dynamic>? event,
+    _HistoryRetryIndex index,
+  ) {
+    if (event?['type'] != 'history_page') return null;
+    final chat = event!['chat'];
+    if (chat is String && chat.startsWith('group:')) return null;
+    final rows = event['messages'];
+    if (rows == null || (rows is List && rows.isEmpty)) return null;
+    if (chat is! String || chat.isEmpty) return _denyHistory;
+    final held = _historyMessages(chat);
+    final queued = _HistoryRetryIndex.decode(rows);
+    if (held == null || queued == null) return _denyHistory;
+    final positions = index.positions(chat, held, queued.keys);
+    if (positions == null) return _denyHistory;
+    final checks = <_HistoryRowCheck>[];
+    DateTime? oldest;
+    for (final entry in queued.entries) {
+      final offset = positions[entry.key];
+      if (offset == null || offset < 0 || offset >= held.length) {
+        return _denyHistory;
+      }
+      final message = held[offset];
+      if (!_HistoryRowCheck.matches(message, entry.value)) return _denyHistory;
+      checks.add(_HistoryRowCheck(offset, message));
+      if (oldest == null || message.createdAt.isBefore(oldest)) {
+        oldest = message.createdAt;
+      }
+    }
+
+    final source = WeakReference(held);
+    final length = held.length;
+    final first = oldest;
+    final owner = identity?.deviceId;
+    var contacts = WeakReference(_snapshot.contacts);
+    var conversations = WeakReference(_snapshot.conversations);
+    return () {
+      final current = source.target;
+      var window = _historyServingWindow(chat);
+      final sampled = first != null && window != null ? _now() : null;
+      if (sampled != null) window = _historyServingWindow(chat);
+      if (current == null ||
+          current.length != length ||
+          identity?.deviceId != owner ||
+          (first != null && window != null && sampled != null && sampled.difference(first) >= window)) {
+        return false;
+      }
+      // The vault replaces these lists on mutation. Avoid another contact
+      // and conversation search for every frame on a slow carrier.
+      if (!identical(contacts.target, _snapshot.contacts) ||
+          !identical(conversations.target, _snapshot.conversations)) {
+        if (!identical(_historyMessages(chat), current)) return false;
+        contacts = WeakReference(_snapshot.contacts);
+        conversations = WeakReference(_snapshot.conversations);
+      }
+      for (final check in checks) {
+        if (!check.current(current)) return false;
+      }
+      return true;
+    };
+  }
+
+  static bool _denyHistory() => false;
+
+  /// Rebuild a delayed page from its input cursor. Only the next page and
+  /// one lookahead row are needed, even for a long Saved conversation.
+  ({Map<String, Object?> event, _PageReservation reservation})?
+  _currentHistoryPage(
+    Map<String, Object?> request,
+    List<ChatMessage> held,
+    DateTime now, {
+    _PageReservation? reserved,
+  }) {
+    final chat = request['chat'] as String;
+    final cursor = request['cursor'];
+    final before = cursor is Map ? DateTime.parse(cursor['at'] as String) : null;
+    final beforeId = cursor is Map ? cursor['id'] as String? ?? '' : '';
+    final window = _historyServingWindow(chat);
+    final oldest = window == null ? null : now.subtract(window);
+    final limit = MessengerController.historyPageMessages;
+    final candidates = SplayTreeSet<ChatMessage>(MessengerController._historyOrder);
+    for (final message in held) {
+      if (message.groupFile != null ||
+          message.poll != null ||
+          message.deleted ||
+          (oldest != null && !message.createdAt.isAfter(oldest)) ||
+          (before != null &&
+              (message.createdAt.isAfter(before) ||
+                  (message.createdAt.isAtSameMomentAs(before) &&
+                      message.id.compareTo(beforeId) >= 0)))) {
+        continue;
+      }
+      candidates.add(message);
+      if (candidates.length > limit + 1) candidates.remove(candidates.last);
+    }
+
+    final page = <String>[];
+    final skipped = <(DateTime, String)>{};
+    var chars = 0;
+    var payloadBytes = 0;
+    var considered = 0;
+    ChatMessage? last;
+    Map<String, Object?> eventFor(ChatMessage? tail, bool more) => {
+      'type': 'history_page',
+      'chat': chat,
+      'messages': const <String>[],
+      'more': more,
+      if (tail != null)
+        'cursor': {
+          'at': tail.createdAt.toUtc().toIso8601String(),
+          'id': tail.id,
+        },
+    };
+
+    for (final message in candidates.take(limit)) {
+      final json = jsonEncode(message.toJson(forSync: true));
+      // Preserve the legacy oversized-row exception, but never skip a
+      // previously sendable row that grew while it was waiting.
+      final tooLarge = json.length > MessengerController._historyPageChars;
+      final key = (message.createdAt, message.id);
+      if (tooLarge) {
+        if (reserved != null && !reserved.skipped.contains(key)) break;
+        skipped.add(key);
+      } else if (chars + json.length > MessengerController._historyPageChars) {
+        break;
+      }
+      // Count escaped strings and separators exactly once. The empty
+      // array in the header already accounts for the two brackets.
+      final added = tooLarge
+          ? 0
+          : utf8.encode(jsonEncode(json)).length + (page.isEmpty ? 0 : 1);
+      if (reserved != null) {
+        final header = eventFor(message, considered + 1 < candidates.length);
+        if (utf8.encode(jsonEncode(header)).length + payloadBytes + added >
+            reserved.bytes) {
+          break;
+        }
+      }
+      if (!tooLarge) {
+        page.add(json);
+        chars += json.length;
+        payloadBytes += added;
+      }
+      last = message;
+      considered++;
+    }
+    if (reserved != null && last == null && candidates.isNotEmpty) return null;
+    final event = eventFor(last, considered < candidates.length);
+    final bytes = utf8.encode(jsonEncode(event)).length + payloadBytes;
+    if (reserved != null && bytes > reserved.bytes) return null;
+    event['messages'] = page;
+    return (event: event, reservation: (bytes: bytes, skipped: skipped));
+  }
+
+  void _sendHistoryPageLater(
+    ContactRecord sender,
+    String chat,
+    Map<String, Object?> request,
+    _PageReservation reservation,
+    Duration wait,
+  ) {
+    final me = identity!;
+    final cert = accountDevices?.deviceFor(sender.deviceId);
+    final accountId = me.accountId;
+    final deviceId = me.deviceId;
+    final accountKey = me.accountKeyPublicBase64;
+    late final Timer timer;
+    timer = (historyPageTimerForTesting ?? Timer.new)(wait, () {
+      _historyPageTimers.remove(timer);
+      final current = identity;
+      final contact = _contactByDeviceId(sender.deviceId);
+      final devices = accountDevices;
+      final currentCert = devices?.deviceFor(sender.deviceId);
+      if (_disposed || current == null || current.accountId != accountId ||
+          current.deviceId != deviceId || current.accountKeyPublicBase64 != accountKey ||
+          contact == null || !contact.ownDevice || !contact.canSendOutbound ||
+          !MessengerController._sameKeys(contact, sender) || isOwnDeviceUnconfirmed(contact) ||
+          cert == null || currentCert == null ||
+          devices!.revoked.containsKey(sender.deviceId) ||
+          !currentCert.linkedAt.isAtSameMomentAs(cert.linkedAt) ||
+          currentCert.encryptionKeyBase64 != cert.encryptionKeyBase64 ||
+          currentCert.signingKeyBase64 != cert.signingKeyBase64 ||
+          !_ownSyncAllowsHistory(chat)) {
+        return;
+      }
+      final held = _historyMessages(chat);
+      if (held == null) return;
+      // The slot and pacer turn were charged at admission. Queue without
+      // awaiting, re-reserving or advancing the cursor on refusal.
+      final page = _historySyncPermission.allowed
+          ? _currentHistoryPage(request, held, _now().toUtc(), reserved: reservation)
+          : null;
+      _syncToOwnDevices(
+        page?.event ?? {
+          'type': 'history_wait',
+          'chats': [request],
+          'seconds': 300,
+        },
+        only: sender.deviceId,
+      );
+    });
+    _historyPageTimers[timer] = sender.deviceId;
+  }
+
+  /// Keep the signed device list as the authorization snapshot. If it
+  /// changes during a read or a send, the next request must qualify again.
+  bool _mayContinueOwnFile(
+    ContactRecord requester,
+    Map<String, Object?>? authorizedList,
+  ) =>
+      !_disposed &&
+      authorizedList != null &&
+      identical(identity?.accountDeviceList, authorizedList) &&
+      !isOwnDeviceUnconfirmed(requester) &&
+      ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions).allowed;
+
+  // The pending list holds only the fields needed to retry one request.
+  // Never occupy the inbound handler while waiting for the device's turn.
+  void _deferOwnBlock(
+    String key,
+    ContactRecord requester,
+    Map<String, dynamic> payload,
+    _OwnServeTurn turn,
+    Duration wait,
+  ) {
+    final deviceId = requester.deviceId;
+    if (_ownServeTimers.length >= 64 ||
+        _ownServeTimers.containsKey(key) ||
+        _ownServeTimers.values.where((e) => e.deviceId == deviceId).length >=
+            8) {
+      return;
+    }
+    final request = <String, dynamic>{
+      'attachmentId': payload['attachmentId'],
+      'index': payload['index'],
+      if (payload['senderIrohBinaryVersion'] case final int version)
+        'senderIrohBinaryVersion': version,
+      if (payload['maxIrohBytes'] case final int limit) 'maxIrohBytes': limit,
+    };
+    turn.deferred = true;
+    final timer = Timer(wait, () {
+      _ownServeTimers.remove(key);
+      turn.deferred = false;
+      final current = _contactByDeviceId(deviceId);
+      if (_disposed ||
+          current == null ||
+          !current.ownDevice ||
+          !MessengerController._sameKeys(current, requester)) {
+        turn.finish();
+        return;
+      }
+      unawaited(
+        _handleAttachmentChunkRequest(
+          current,
+          request,
+          reserved: turn,
+        ).catchError((Object error) {
+          appendDebugLog('Deferred own-device block failed: $error');
+        }),
+      );
+    });
+    _ownServeTimers[key] = (timer: timer, deviceId: deviceId);
+  }
+
+  /// Invalidate cached handles and pending turns at the same time.
+  void _clearOwnServing({String? deviceId}) {
+    _ownServeTimers.removeWhere((_, entry) {
+      if (deviceId != null && entry.deviceId != deviceId) return false;
+      entry.timer.cancel();
+      return true;
+    });
+    _ownServing.removeWhere((key, state) {
+      if (deviceId != null && state.peerDeviceId != deviceId) return false;
+      _ownServingCheckedAt.remove(key);
+      unawaited(state.closeFile());
+      return true;
+    });
+    if (deviceId == null) {
+      _ownServeGate.clear();
+    } else {
+      _ownServeGate.forget(deviceId);
+    }
+  }
+
+  @visibleForTesting
+  int get ownServeTimerCountForTesting => _ownServeTimers.length;
+
+  @visibleForTesting
+  DateTime? ownServeBusyUntilForTesting(String deviceId) =>
+      _ownServeGate.busyUntil(deviceId);
+
+  @visibleForTesting
+  Future<void> serveOwnBlockForTesting(
+    String requesterDeviceId,
+    Map<String, dynamic> payload,
+  ) async {
+    final requester = _contactByDeviceId(requesterDeviceId);
+    if (requester != null) {
+      await _handleAttachmentChunkRequest(requester, payload);
+    }
+  }
+
+  /// Whether live sync events are held, not sent (sync is paused).
+  bool get _liveSyncHeld =>
+      ownDeviceSyncPolicy.permitFor(SyncTraffic.live, _syncConditions).hold;
+
+  _FileCompletion? _fileCompletion(ChatMessage message) {
+    final file = message.attachment;
+    return file == null ? null : (id: file.id, hash: file.fileHashBase64);
+  }
+
+  /// Only the device which received attachment_complete from the contact
+  /// tells its siblings. A later read carries the same evidence in case it
+  /// replaces a queued delivery or arrives before the sent copy.
+  void _syncConfirmedFile(String chat, String id, AttachmentDescriptor file) {
+    final message = _messageById(chat, id);
+    if (message == null ||
+        !message.outbound ||
+        message.deleted ||
+        message.senderDeviceId != identity?.deviceId ||
+        message.recipientDeviceId != chat ||
+        _fileCompletion(message) != (id: file.id, hash: file.fileHashBase64) ||
+        _outboundAttachments.containsKey(file.id) ||
+        (message.state != DeliveryState.delivered &&
+            message.state != DeliveryState.read)) {
+      return;
+    }
+    _syncToOwnDevices({
+      'type': 'state',
+      'chat': chat,
+      'id': id,
+      'state': message.state.name,
+      'attachmentComplete': {'id': file.id, 'sha256': file.fileHashBase64},
+    });
+  }
+
+  bool _applyLinkedReceipt(
+    ContactRecord sender,
+    String chat,
+    ChatMessage message,
+    DeliveryState receipt,
+    _FileCompletion? proof,
+  ) {
+    if (!message.outbound ||
+        message.deleted ||
+        proof != _fileCompletion(message)) {
+      return false;
+    }
+    if (proof != null) {
+      // Only a copy of the sending sibling's row. A local transfer is
+      // settled exclusively by the intended recipient's attachment_complete.
+      if (message.senderDeviceId != sender.deviceId ||
+          message.senderDeviceId == identity?.deviceId ||
+          message.recipientDeviceId != chat ||
+          !_ownSyncAllowsChat(chat) ||
+          _outboundAttachments.containsKey(proof.id) ||
+          message.state == DeliveryState.canceled ||
+          message.state == DeliveryState.failed) {
+        return false;
+      }
+    }
+    if (message.state.awaitsRecipientAck &&
+        (proof != null || receipt == DeliveryState.delivered)) {
+      _updateMessageState(chat, message.id, DeliveryState.delivered);
+    } else if (receipt != DeliveryState.read) {
+      return false;
+    }
+    if (receipt == DeliveryState.read) {
+      _markMessagesReadThroughMessage(chat, message.id);
+    }
+    return true;
+  }
+
+  /// The queue stores one event per envelope. Direct and Saved content
+  /// includes captions and attachment details. Controls retain their own rules.
+  bool _syncContentAllowed(Map<String, Object?>? event) {
+    final chat = event?['chat'];
+    if (chat is! String) return true;
+    return switch (event?['type']) {
+      'sent' || 'rx' => _ownSyncAllowsChat(chat),
+      'state' when event?['attachmentComplete'] != null => _ownSyncAllowsChat(
+        chat,
+      ),
+      'history_page' => _ownSyncAllowsHistory(chat),
+      _ => true,
+    };
+  }
+
+  /// Recheck a queued history transfer at retry time. Live updates remain
+  /// eligible when only background or battery limits hold bulk work.
+  bool _syncRetryAllowed(Map<String, Object?>? event) =>
+      !_liveSyncHeld &&
+      _syncTrafficAllowed(event?['type']) &&
+      _syncContentAllowed(event);
+
+  bool _syncTrafficAllowed(Object? type) {
+    if (type == null || type == 'history_page' || type == 'history_req' ||
+        type == 'digest') {
+      return _historySyncPermission.allowed;
+    }
+    if (type == 'have' || type == 'have_q') {
+      return _fileSyncPermission.allowed;
+    }
+    return true;
+  }
+
+  SyncSpeedSelection get syncSpeedSelection => SyncSpeedSelection._(this);
+
+  /// Whether the fast sync the user confirmed still counts.
+  bool get _fastSyncConfirmedNow {
+    final until = _fastSyncUntil;
+    if (until == null) return false;
+    final now = _now();
+    if (!identical(until, _fastSyncUntil)) return false;
+    // Not past its end, and not further off than it was given (a clock that
+    // was set back must not stretch it).
+    if (!now.isBefore(until) ||
+        until.difference(now) > OwnDeviceSyncPolicy.fastConfirmationLasts) {
+      _fastSyncUntil = null;
+      return false;
+    }
+    return true;
+  }
+
+  /// What is not kept while sync is paused: pages and answers that are
+  /// pointless later (the digests after resuming ask again for what matters).
+  static const Set<String> _droppedWhilePaused = {
+    'history_page',
+    'have',
+    'have_q',
+  };
+
+  /// What was held while paused goes now: its lifetime counts from here (it
+  /// would otherwise run out in the first pass after a long pause), and
+  /// each other device is told what this one holds, so what a full queue
+  /// dropped is asked for again.
+  void _resumeOwnDeviceSync() {
+    _pausedSavedIntents = null;
+    final now = _now().toUtc();
+    final refreshed = <PendingAckDelivery>[];
+    var changed = false;
+    for (final entry in _snapshot.pendingAckDeliveries) {
+      final payload = entry.payload;
+      // A wait is relative to the original request. Sending it again
+      // after a pause would start that delay all over on the peer.
+      // Fresh requests still go through the normal quota and power checks.
+      if (entry.kind == PendingAckKind.accountSync &&
+          (payload?.plaintext.contains('"history_wait"') ?? false) &&
+          MessengerController._queuedSyncEvent(entry)?['type'] ==
+              'history_wait') {
+        _invalidateSyncEntry(entry);
+        changed = true;
+        continue;
+      }
+      if (entry.kind == PendingAckKind.accountSync &&
+          payload != null &&
+          payload.createdAt.isBefore(now.subtract(const Duration(hours: 1)))) {
+        _invalidateSyncEntry(entry);
+        refreshed.add(
+          entry.copyWith(
+            payload: QueuedEnvelopePayload(
+              kind: payload.kind,
+              messageId: payload.messageId,
+              conversationId: payload.conversationId,
+              plaintext: payload.plaintext,
+              createdAt: now,
+              acknowledgedMessageId: payload.acknowledgedMessageId,
+            ),
+          ),
+        );
+        changed = true;
+      } else {
+        refreshed.add(entry);
+      }
+    }
+    if (changed) {
+      _snapshot = _snapshot.copyWith(pendingAckDeliveries: refreshed);
+    }
+    unawaited(_retryPendingAckDeliveries().catchError((Object _) {}));
+    for (final device in ownDevices) {
+      _sendSyncStatusTo(device.deviceId);
+    }
+  }
+}
+
+/// One reservation follows the same block through deferral and fallback.
+/// Only work cancelled before the first transport attempt is refundable.
+class _OwnServeTurn {
+  _OwnServeTurn(this.gate, this.deviceId);
+
+  final OwnDeviceServeGate gate;
+  final String deviceId;
+  SyncPermission? _permission;
+  int _bytes = 0;
+  DateTime? _reservedUntil;
+  bool deferred = false;
+  bool handedOff = false;
+
+  bool get reserved => _permission != null;
+
+  Duration? admit(int bytes, SyncPermission permission) {
+    final delay = gate.admit(deviceId, bytes, permission);
+    if (delay != null) {
+      _bytes = bytes;
+      _reservedUntil = gate.busyUntil(deviceId);
+      _permission = permission;
+    }
+    return delay;
+  }
+
+  void finish() {
+    final permission = _permission;
+    if (permission == null || deferred) return;
+    _permission = null;
+    if (!handedOff) {
+      gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
+    }
+  }
+}
+
+/// Captures a rendered choice. An existing grant can outlive a same-owner
+/// reload, but a pending prompt cannot authorize a different snapshot.
+final class SyncSpeedSelection {
+  SyncSpeedSelection._(this._controller)
+    : _profile = _controller._contactApprovalOwner,
+      _owner = _controller._directInboxOwner,
+      _network = _controller._fastNetworkTurn,
+      _prefs = _controller.identity?.connectivity,
+      _devices = _controller.identity?.accountDeviceList;
+
+  final MessengerController _controller;
+  final Object? _profile;
+  final Object _owner;
+  final Object _network;
+  final GlobalConnectivityPreferences? _prefs;
+  final Object? _devices;
+
+  bool get sameOwner =>
+      !_controller._disposed &&
+      _profile != null &&
+      identical(_profile, _controller._contactApprovalOwner) &&
+      identical(_owner, _controller._directInboxOwner);
+
+  bool get sameChoice =>
+      sameOwner &&
+      _prefs != null &&
+      identical(_prefs, _controller.identity?.connectivity) &&
+      identical(_devices, _controller.identity?.accountDeviceList);
+
+  bool get current =>
+      sameChoice && identical(_network, _controller._fastNetworkTurn);
+}
+
+/// The snapshot may be refreshed only for its original profile and device list.
+final class OwnSyncCheck {
+  OwnSyncCheck._(this._controller)
+    : _profile = _controller._contactApprovalOwner,
+      _owner = _controller._directInboxOwner,
+      _devices = _controller.identity?.accountDeviceList;
+
+  final MessengerController _controller;
+  final Object? _profile;
+  final Object _owner;
+  final Object? _devices;
+  late final Listenable changes = _controller._profileChanges;
+
+  bool get current =>
+      !_controller._disposed &&
+      _profile != null &&
+      _devices != null &&
+      identical(_profile, _controller._contactApprovalOwner) &&
+      identical(_owner, _controller._directInboxOwner) &&
+      identical(_devices, _controller.identity?.accountDeviceList);
+
+  OwnSyncStatus? sample() {
+    if (!current) return null;
+    final result = _controller.ownSyncStatus();
+    return current ? result : null;
+  }
+}
+
+typedef OwnSyncPeerStatus = ({String name, int queued, int asked, int deferred});
+typedef OwnSyncHistoryProgress = ({int active, int waiting, bool partial});
+
+/// Local counters at the time the Devices screen requested them.
+class OwnSyncStatus {
+  const OwnSyncStatus(
+    this.history,
+    this.files,
+    this.peers, {
+    List<OwnSyncHistoryProgress>? progress,
+  }) : _progress = progress;
+
+  final SyncPermission history;
+  final SyncPermission files;
+  final List<OwnSyncPeerStatus> peers;
+  final List<OwnSyncHistoryProgress>? _progress;
+
+  OwnSyncHistoryProgress historyFor(int index) =>
+      _progress?[index] ??
+      (active: peers[index].asked, waiting: 0, partial: false);
+}
+
+typedef _PausedSavedIntent = ({
+  Object profile,
+  _HistoryOwner target,
+  WeakReference<ChatMessage> row,
+});
+
+typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
+
+// Consumed synchronously during one history page parse. Saved needs no
+// contact lookup and ordinary inbound messages need no sibling lookup.
+class _DirectHistoryParticipants {
+  _DirectHistoryParticipants(this.owner, this.chat);
+
+  final MessengerController owner;
+  final String chat;
+  late final contact = owner._contactByDeviceId(chat);
+  late final _own = _ids((device) => device.ownDevice);
+  late final _linked = _ids((device) => device.accountAnchorDeviceId == chat);
+
+  Set<String>? _ids(bool Function(ContactRecord) matches) {
+    final ids = <String>{};
+    for (final device in owner._snapshot.contacts) {
+      if (!matches(device)) continue;
+      ids.add(device.deviceId);
+      // Preserve older overfull profiles without inferring an answer
+      // from only the first matching records.
+      if (ids.length > maxAccountDevices) return null;
+    }
+    return ids;
+  }
+
+  bool owns(String id) =>
+      owner.identity!.deviceId == id ||
+      (_own?.contains(id) ??
+          owner._snapshot.contacts.any((d) => d.ownDevice && d.deviceId == id));
+
+  bool linked(String id) =>
+      _linked?.contains(id) ??
+      owner._snapshot.contacts.any(
+        (d) => d.accountAnchorDeviceId == chat && d.deviceId == id,
+      );
+}
+
+class _DeferredReply {
+  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks, this.start);
+  final String chat;
+  final _HistoryOwner owner;
+  final Object profile;
+  final ContactRecord? contact;
+  final Set<String> asks;
+  final DateTime start;
+  final Duration ttl = MessengerController.historyAskTimeout;
+  final Stopwatch clock = Stopwatch()..start();
+  bool accepted = false;
+}
+
+// A distinct lifetime even when a restored certificate has the same keys.
+class _HistoryLink {
+  _HistoryLink(this.cert);
+  final DeviceCert cert;
+
+  bool matches(DeviceCert? current) =>
+      current != null &&
+      current.accountId == cert.accountId &&
+      current.deviceId == cert.deviceId &&
+      current.linkedAt.isAtSameMomentAs(cert.linkedAt) &&
+      current.encryptionKeyBase64 == cert.encryptionKeyBase64 &&
+      current.signingKeyBase64 == cert.signingKeyBase64;
+}
+
+typedef _HistoryOwner = ({
+  String account,
+  String device,
+  String? accountKey,
+  DateTime linkedAt,
+  String encryption,
+  String signing,
+});
+
+/// One pass over a chat, retaining only offsets requested by queued pages.
+/// A replaced list defers further attempts for that chat to the next pass.
+class _HistoryRetryIndex {
+  _HistoryRetryIndex([this.pending = const []]);
+  final List<PendingAckDelivery> pending;
+  final _sources = <String, WeakReference<List<ChatMessage>>>{};
+  late final _requested = _collect();
+
+  static Map<String, Map<String, dynamic>>? decode(Object? rows) {
+    if (rows is! List || rows.length > MessengerController.historyPageMessages) {
+      return null;
+    }
+    final result = <String, Map<String, dynamic>>{};
+    var remaining = MessengerController._historyPageChars;
+    for (final row in rows) {
+      if (row is! String || row.length > remaining) return null;
+      remaining -= row.length;
+      try {
+        final data = jsonDecode(row);
+        if (data is! Map<String, dynamic>) return null;
+        final id = data['id'];
+        if (id is! String || id.isEmpty || result.containsKey(id)) return null;
+        result[id] = data;
+      } on FormatException {
+        return null;
+      }
+    }
+    return result;
+  }
+
+  Map<String, Map<String, int>> _collect() {
+    final requested = <String, Map<String, int>>{};
+    for (final entry in pending) {
+      if (entry.kind != PendingAckKind.accountSync ||
+          !(entry.payload?.plaintext.contains('"history_page"') ?? false)) {
+        continue;
+      }
+      final event = MessengerController._queuedSyncEvent(entry);
+      final chat = event?['chat'];
+      if (event?['type'] != 'history_page' ||
+          chat is! String ||
+          chat.startsWith('group:')) {
+        continue;
+      }
+      final rows = decode(event!['messages']);
+      if (rows == null || rows.isEmpty) continue;
+      final offsets = requested[chat] ??= {};
+      for (final id in rows.keys) {
+        offsets[id] = -1;
+      }
+    }
+    return requested;
+  }
+
+  Map<String, int>? positions(
+    String chat,
+    List<ChatMessage> held,
+    Iterable<String> ids,
+  ) {
+    final positions = _requested[chat] ??= {};
+    for (final id in ids) {
+      positions.putIfAbsent(id, () => -1);
+    }
+    final previous = _sources[chat];
+    if (previous != null) {
+      return identical(previous.target, held) ? positions : null;
+    }
+    _sources[chat] = WeakReference(held);
+    for (var i = 0; i < held.length; i++) {
+      final id = held[i].id;
+      final position = positions[id];
+      if (position != null) positions[id] = position == -1 ? i : -2;
+    }
+    return positions;
+  }
+}
+
+/// Compare authored fields once per attempt. Delivery state, read marks
+/// and route changes do not create a new authored revision.
+class _HistoryRowCheck {
+  _HistoryRowCheck(this.offset, this.message)
+    : thumbnail = message.linkPreview?.image?.sublist(0),
+      hashes = message.attachment?.chunkHashes.toList(growable: false),
+      waveform = message.attachment?.voiceMetadata?.waveform
+          .take(256)
+          .toList(growable: false);
+  final int offset;
+  final ChatMessage message;
+  final List<int>? thumbnail;
+  final List<ChunkHash>? hashes;
+  final List<int>? waveform;
+
+  bool current(List<ChatMessage> held) =>
+      identical(message, held[offset]) &&
+      listEquals(thumbnail, message.linkPreview?.image) &&
+      listEquals(hashes, message.attachment?.chunkHashes) &&
+      listEquals(waveform, message.attachment?.voiceMetadata?.waveform);
+
+  // Walk only the known descriptor shape. The queued page bounds the
+  // number of chunks. Do not encode an arbitrarily large replacement
+  // thumbnail or filename just to reject a stale descriptor.
+  static bool _sameDescriptor(Object? current, Object? queued) {
+    if (current is Map) {
+      if (queued is! Map || current.length != queued.length) return false;
+      for (final entry in current.entries) {
+        if (!queued.containsKey(entry.key) ||
+            !_sameDescriptor(entry.value, queued[entry.key])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (current is List) {
+      if (queued is! List || current.length != queued.length) return false;
+      for (var i = 0; i < current.length; i++) {
+        if (!_sameDescriptor(current[i], queued[i])) return false;
+      }
+      return true;
+    }
+    return current == queued;
+  }
+
+  static bool matches(ChatMessage m, Map<String, dynamic> row) {
+    if (m.deleted ||
+        m.poll != null ||
+        m.groupFile != null ||
+        row['deleted'] == true ||
+        row['poll'] != null ||
+        row['groupFile'] != null) {
+      return false;
+    }
+    bool sameTime(DateTime? current, Object? value) => current == null
+        ? value == null
+        : value is String &&
+              DateTime.tryParse(value)?.isAtSameMomentAs(current) == true;
+    // Bound encoding and the thumbnail snapshot by the actual queued
+    // image. In total the whole page is capped at _historyPageChars.
+    final image = m.linkPreview?.image;
+    if (image != null) {
+      final preview = row['linkPreview'];
+      final encoded = preview is Map ? preview['image'] : null;
+      if (encoded is! String || encoded.length != (image.length + 2) ~/ 3 * 4) {
+        return false;
+      }
+    }
+    final attachment = m.attachment;
+    if (attachment != null) {
+      final queued = row['attachment'];
+      if (queued is! Map ||
+          queued['chunkHashes'] is! List ||
+          attachment.chunkHashes.length !=
+              (queued['chunkHashes'] as List).length ||
+          (attachment.voiceMetadata?.waveform.length ?? 0) > 256) {
+        return false;
+      }
+    }
+    return m.id == row['id'] &&
+        m.body == row['body'] &&
+        m.senderDeviceId == row['senderDeviceId'] &&
+        m.recipientDeviceId == row['recipientDeviceId'] &&
+        m.conversationId == row['conversationId'] &&
+        m.outbound == row['outbound'] &&
+        m.senderDisplayName == row['senderDisplayName'] &&
+        m.untrusted == (row['untrusted'] ?? false) &&
+        m.albumId == row['albumId'] &&
+        m.replyToMessageId == row['replyToMessageId'] &&
+        m.replySnippet == row['replySnippet'] &&
+        m.replySenderDeviceId == row['replySenderDeviceId'] &&
+        m.replySenderDisplayName == row['replySenderDisplayName'] &&
+        sameTime(m.createdAt, row['createdAt']) &&
+        sameTime(m.editedAt, row['editedAt']) &&
+        _sameDescriptor(m.linkPreview?.toJson(), row['linkPreview']) &&
+        _sameDescriptor(attachment?.toJson(), row['attachment']);
+  }
+}

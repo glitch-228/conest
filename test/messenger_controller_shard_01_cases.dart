@@ -1,11 +1,13 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard01() {
+  _registerBeamNoteControls();
   deltaContentControllerTests();
   _localizationControllerTests();
   _xmppControllerTests();
   _telegramControllerTests();
   _discordControllerTests();
+  _groupAccountsControllerTests();
   test(
     'Android bootstrap requires balanced power to observe a running Iroh adapter',
     () async {
@@ -325,6 +327,37 @@ void registerMessengerControllerShard01() {
     );
     expect(alice.unreadCountFor(bobId), 1);
 
+    final missingDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationMarkRead,
+      text: null,
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > missingDone);
+    expect(alice.unreadCountFor(bobId), 1);
+    for (final boundary in ['', 'not-a-message']) {
+      final before = recorder.actionsDone;
+      recorder.actions.add((
+        conversationId: shown.conversationId,
+        action: PlatformBridge.notificationMarkRead,
+        text: null,
+        throughMessageId: boundary,
+      ));
+      await _waitForIroh(() => recorder.actionsDone > before);
+      expect(alice.unreadCountFor(bobId), 1);
+    }
+    final replyDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationReply,
+      text: 'no boundary reply',
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > replyDone);
+    expect(alice.messagesFor(bobId).any((m) => m.outbound && m.body == 'no boundary reply'), isTrue);
+    expect(alice.unreadCountFor(bobId), 1);
+
     final doneBefore = recorder.actionsDone;
     recorder.actions.add((
       conversationId: shown.conversationId,
@@ -340,7 +373,7 @@ void registerMessengerControllerShard01() {
     }
     expect(
       alice.messagesFor(bobId).where((m) => m.outbound).map((m) => m.body),
-      ['yes'],
+      ['no boundary reply', 'yes'],
     );
     for (var i = 0; i < 50 && alice.unreadCountFor(bobId) > 0; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -367,7 +400,7 @@ void registerMessengerControllerShard01() {
       throughMessageId: shown.throughMessageId,
     ));
     await Future<void>.delayed(const Duration(milliseconds: 100));
-    expect(alice.messagesFor(bobId).where((m) => m.outbound), hasLength(1));
+    expect(alice.messagesFor(bobId).where((m) => m.outbound), hasLength(2));
     // A reply that cannot be sent comes back, with its text.
     recorder.actions.add((
       conversationId: 'a-chat-since-removed',
@@ -578,6 +611,15 @@ void registerMessengerControllerShard01() {
     }
     expect(alice.unreadGroupCountFor(group.groupId), 3);
     recorder.dismissed.clear();
+    final missingDone = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: shown.conversationId,
+      action: PlatformBridge.notificationMarkRead,
+      text: null,
+      throughMessageId: null,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > missingDone);
+    expect(alice.unreadGroupCountFor(group.groupId), 3);
     recorder.actions.add((
       conversationId: shown.conversationId,
       action: PlatformBridge.notificationMarkRead,
@@ -1414,6 +1456,68 @@ void registerMessengerControllerShard01() {
       controller.dispose();
       await closing.timeout(const Duration(seconds: 1));
       expect((await vault.load()).conversations.single.draft, 'closing draft');
+    },
+  );
+
+  test(
+    'profile lock drains the closing draft before a fresh store can load',
+    () async {
+      final root = _tempDirRemovedAfterTest('conest_draft_lock_');
+      final writing = Completer<void>();
+      final resume = Completer<void>();
+      var hold = false;
+      VaultStore open() => VaultStore(
+        vaultFileProvider: () async {
+          if (hold) {
+            hold = false;
+            writing.complete();
+            await resume.future;
+          }
+          return File(p.join(root.path, 'vault'));
+        },
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File(p.join(root.path, 'key')),
+        ),
+      );
+      final vault = open();
+      final lock = AppInstanceLock(directory: root, vaultStore: vault);
+      expect(await lock.acquire(), isTrue);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      await controller.flushPendingChanges();
+      hold = true;
+      final closing = controller.setConversationDraft(
+        ConversationKind.direct,
+        'peer',
+        'final edit',
+      );
+      controller.dispose();
+      final releasing = lock.release();
+      try {
+        await writing.future.timeout(const Duration(seconds: 5));
+        expect(lock.release(), same(releasing));
+        await expectLater(vault.save(VaultSnapshot.empty()), throwsStateError);
+        await expectLater(vault.load(), throwsStateError);
+        await expectLater(vault.clear(), throwsStateError);
+        expect(await File(p.join(root.path, 'conest.lock')).exists(), isTrue);
+      } finally {
+        resume.complete();
+        await releasing;
+        await closing;
+      }
+      expect(await File(p.join(root.path, 'conest.lock')).exists(), isFalse);
+      final fresh = open();
+      final next = AppInstanceLock(directory: root, vaultStore: fresh);
+      expect(await next.acquire(), isTrue);
+      try {
+        await expectLater(vault.save(VaultSnapshot.empty()), throwsStateError);
+        expect((await fresh.load()).conversations.single.draft, 'final edit');
+      } finally {
+        await next.release();
+      }
     },
   );
 

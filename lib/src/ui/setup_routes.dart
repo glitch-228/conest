@@ -1,0 +1,543 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../l10n/app_localizations.dart';
+import '../app_locales.dart';
+import '../connection_setup.dart';
+import '../messenger_controller.dart';
+import '../models.dart' show defaultRelayPort;
+import '../transport_models.dart';
+import '../xmpp/xmpp_registration.dart';
+import 'bitchat_carrier_panel.dart';
+import 'discord_carrier_panel.dart';
+import 'email_carrier_panel.dart';
+import 'matrix_account_panel.dart';
+import 'meshcore_carrier_panel.dart';
+import 'meshtastic_carrier_panel.dart';
+import 'nostr_carrier_panel.dart';
+import 'reticulum_carrier_panel.dart';
+import 'telegram_carrier_panel.dart';
+import 'tor_carrier_panel.dart';
+import 'xmpp_carrier_panel.dart';
+
+XmppCaptchaSolver setupSolver(BuildContext context, ConnectionSetup setup) {
+  // The root overlay survives the transition from setup into chats.
+  final navigator = Navigator.of(context, rootNavigator: true);
+  return (challenge) async {
+    if (!setup.current() || !navigator.mounted) return null;
+    final overlay = navigator.overlay;
+    if (overlay == null || !overlay.mounted) return null;
+    return showXmppCaptcha(overlay.context, challenge, setup.current);
+  };
+}
+
+String _hint(AppLocalizations l, TransportKind route) => switch (route) {
+  TransportKind.lan => l.setupNearby,
+  TransportKind.iroh => l.setupDirect,
+  TransportKind.conestRelay => l.setupRelay,
+  TransportKind.nostr => l.setupNostr,
+  TransportKind.tor => l.setupTor,
+  TransportKind.bitchat => l.setupBattery,
+  TransportKind.deltaChat || TransportKind.xmpp => l.setupSignup,
+  TransportKind.reticulum ||
+  TransportKind.meshtastic ||
+  TransportKind.meshCore => l.setupRadio,
+  TransportKind.optical => l.setupOptical,
+  _ => l.setupService,
+};
+
+bool _supported(MessengerController c, TransportKind route) => switch (route) {
+  TransportKind.tor => c.torAvailable,
+  TransportKind.bitchat => c.bitchatAvailable,
+  TransportKind.matrix => c.matrixCarrierAvailable,
+  _ => route.userVisible,
+};
+
+bool _hasPanel(TransportKind route) =>
+    route.isCarrier || route == TransportKind.conestRelay;
+
+bool _configured(MessengerController c, TransportKind route) {
+  if (c.identity?.connectivity.policyFor(route) == TransportPolicy.disabled) {
+    return false;
+  }
+  return switch (route) {
+    TransportKind.deltaChat => c.emailCarrierConfig != null,
+    TransportKind.nostr => c.nostrCarrierConfig != null,
+    TransportKind.bitchat => c.bitchatCarrierConfig != null,
+    TransportKind.tor => c.torCarrierConfig != null,
+    TransportKind.xmpp => c.xmppCarrierConfig != null,
+    TransportKind.reticulum => c.reticulumCarrierConfig != null,
+    TransportKind.meshtastic => c.meshtasticCarrierConfig != null,
+    TransportKind.meshCore => c.meshCoreCarrierConfig != null,
+    TransportKind.telegram => c.telegramBotConfig != null,
+    TransportKind.discord => c.discordBotConfig != null,
+    TransportKind.matrix => c.matrixClient?.signedIn == true,
+    TransportKind.conestRelay => c.configuredRelays.isNotEmpty,
+    _ => true,
+  };
+}
+
+Widget? _panel(MessengerController c, TransportKind route) => switch (route) {
+  TransportKind.bitchat => BitchatCarrierPanel(controller: c),
+  TransportKind.deltaChat => EmailCarrierPanel(controller: c),
+  TransportKind.nostr => NostrCarrierPanel(controller: c),
+  TransportKind.tor => TorCarrierPanel(controller: c),
+  TransportKind.xmpp => XmppCarrierPanel(controller: c),
+  TransportKind.matrix => MatrixAccountPanel(controller: c),
+  TransportKind.telegram => TelegramCarrierPanel(controller: c),
+  TransportKind.discord => DiscordCarrierPanel(controller: c),
+  TransportKind.meshtastic => MeshtasticCarrierPanel(controller: c),
+  TransportKind.meshCore => MeshCoreCarrierPanel(controller: c),
+  TransportKind.reticulum => ReticulumCarrierPanel(controller: c),
+  TransportKind.conestRelay => _RelaySetup(controller: c),
+  _ => null,
+};
+
+class _RelaySetup extends StatefulWidget {
+  const _RelaySetup({required this.controller});
+  final MessengerController controller;
+  @override
+  State<_RelaySetup> createState() => _RelaySetupState();
+}
+
+class _RelaySetupState extends State<_RelaySetup> {
+  final host = TextEditingController();
+  final port = TextEditingController(text: '$defaultRelayPort');
+  bool busy = false;
+  bool error = false;
+
+  @override
+  void dispose() {
+    host.dispose();
+    port.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = l10nOf(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextField(
+          controller: host,
+          decoration: InputDecoration(labelText: l.onbRelayHost),
+        ),
+        TextField(
+          controller: port,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: l.onbRelayPort),
+        ),
+        if (error) Text(l.setupFailed),
+        FilledButton(
+          onPressed: busy
+              ? null
+              : () async {
+                  setState(() => busy = true);
+                  try {
+                    final n = int.parse(port.text.trim());
+                    if (host.text.trim().isEmpty || n < 1 || n > 65535) {
+                      throw const FormatException();
+                    }
+                    await widget.controller.addRelay(
+                      host: host.text.trim(),
+                      port: n,
+                    );
+                    if (context.mounted) Navigator.pop(context);
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() {
+                        busy = false;
+                        error = true;
+                      });
+                    }
+                  }
+                },
+          child: Text(l.transportsBannerAction),
+        ),
+      ],
+    );
+  }
+}
+
+Future<void> _configure(
+  BuildContext context,
+  MessengerController c,
+  TransportKind kind,
+) async {
+  final panel = _panel(c, kind);
+  if (panel == null || !_supported(c, kind)) return;
+  final owner = c.nostrSettingsOwner;
+  await showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(kind.label),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: ListenableBuilder(
+            listenable: c,
+            builder: (context, _) => identical(owner, c.nostrSettingsOwner)
+                ? panel
+                : const SizedBox.shrink(),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10nOf(context).uiDoneE9B450),
+        ),
+      ],
+    ),
+  );
+}
+
+class SetupReport extends StatelessWidget {
+  const SetupReport({super.key, required this.controller, required this.setup});
+  final MessengerController controller;
+  final ConnectionSetup setup;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = l10nOf(context);
+    return ListenableBuilder(
+      listenable: setup,
+      builder: (context, _) {
+        if (!setup.current()) return const SizedBox.shrink();
+        final states = setup.states;
+        final completed = states.values
+            .where(
+              (state) =>
+                  state != SetupResult.pending && state != SetupResult.working,
+            )
+            .length;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              setup.busy ? l.setupRunning : l.setupResults,
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            if (setup.busy && states.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: LinearProgressIndicator(
+                  value: completed / states.length,
+                ),
+              ),
+            // Keep each retry target in place while other checks finish.
+            for (final entry in states.entries)
+              _result(context, entry.key, entry.value),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _result(BuildContext context, TransportKind kind, SetupResult status) {
+    final l = l10nOf(context);
+    final colors = Theme.of(context).colorScheme;
+    final supported = _supported(controller, kind);
+    final retry =
+        supported &&
+        (status == SetupResult.failed || status == SetupResult.needsInput);
+    final (label, icon, color) = switch (status) {
+      SetupResult.configured => (
+        l.setupConfigured,
+        Icons.check_circle,
+        colors.primary,
+      ),
+      SetupResult.needsInput => (
+        l.setupInput,
+        Icons.person_outline,
+        colors.onSurfaceVariant,
+      ),
+      SetupResult.failed => (l.setupFailed, Icons.error_outline, colors.error),
+      SetupResult.working => (l.setupRunning, Icons.schedule, colors.primary),
+      SetupResult.pending => (
+        l.uiQueued6A5998,
+        Icons.hourglass_empty,
+        colors.onSurfaceVariant,
+      ),
+    };
+    return ListTile(
+      key: ValueKey('setup-result-${kind.name}'),
+      contentPadding: EdgeInsets.zero,
+      leading: Icon(
+        supported ? icon : Icons.block,
+        color: supported ? color : colors.onSurfaceVariant,
+      ),
+      title: Text(kind.label),
+      subtitle: Text(supported ? label : l.setupUnavailable),
+      trailing: retry
+          ? IconButton(
+              tooltip: '${l.uiRetry9F5CD8} · ${kind.label}',
+              icon: const Icon(Icons.refresh),
+              onPressed: () => setup.start(
+                [kind],
+                background: false,
+                solve: setupSolver(context, setup),
+              ),
+            )
+          : null,
+      onTap: retry && _hasPanel(kind)
+          ? () async {
+              await _configure(context, controller, kind);
+              setup.refreshConfigured(controller, kind);
+            }
+          : null,
+    );
+  }
+}
+
+class SetupBanner extends StatelessWidget {
+  const SetupBanner({
+    super.key,
+    required this.controller,
+    this.inSettings = false,
+  });
+  final bool inSettings;
+  final MessengerController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final setup = ConnectionSetup.existing(controller);
+    if (setup == null) return const SizedBox.shrink();
+    final l = l10nOf(context);
+    return ListenableBuilder(
+      listenable: setup,
+      builder: (context, _) {
+        if (!setup.current() ||
+            (!inSettings && setup.dismissed) ||
+            setup.states.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return Material(
+          color: inSettings
+              ? Colors.transparent
+              : Theme.of(context).colorScheme.surfaceContainerLow,
+          child: ListTile(
+            key: ValueKey(
+              inSettings ? 'settings-setup-results' : 'setup-banner',
+            ),
+            contentPadding: inSettings ? EdgeInsets.zero : null,
+            dense: !inSettings,
+            leading: Icon(
+              inSettings ? Icons.checklist_rounded : Icons.hub_outlined,
+            ),
+            title: Text(setup.busy ? l.setupRunning : l.setupResults),
+            trailing: inSettings
+                ? const Icon(Icons.chevron_right)
+                : IconButton(
+                    tooltip: l.actionClose,
+                    icon: const Icon(Icons.close),
+                    onPressed: setup.dismiss,
+                  ),
+            onTap: () => showDialog<void>(
+              context: context,
+              builder: (context) => AlertDialog(
+                content: SizedBox(
+                  width: 440,
+                  child: SingleChildScrollView(
+                    child: SetupReport(controller: controller, setup: setup),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: Text(l.actionClose),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class RouteChoices extends StatefulWidget {
+  const RouteChoices({
+    super.key,
+    required this.controller,
+    required this.guided,
+    required this.onDone,
+    required this.onBack,
+  });
+  final MessengerController controller;
+  final bool guided;
+  final VoidCallback onDone;
+  final VoidCallback onBack;
+  @override
+  State<RouteChoices> createState() => _RouteChoicesState();
+}
+
+class _RouteChoicesState extends State<RouteChoices> {
+  int index = 0;
+  bool busy = false;
+  bool failed = false;
+  late final Object owner = widget.controller.nostrSettingsOwner;
+  late final routes = [
+    for (final route in {...automaticRoutes, ...TransportKind.values})
+      if (_supported(widget.controller, route)) route,
+  ];
+
+  Future<void> _choose(TransportKind route, bool enabled) async {
+    if (busy) return;
+    final c = widget.controller;
+    bool current() => mounted && identical(owner, c.nostrSettingsOwner);
+    if (!current()) return;
+    setState(() {
+      busy = true;
+      failed = false;
+    });
+    try {
+      final prefs = c.identity!.connectivity;
+      final policy = !enabled
+          ? TransportPolicy.disabled
+          : route == TransportKind.optical
+          ? TransportPolicy.askBeforeUse
+          : TransportPolicy.automatic;
+      if (prefs.policyFor(route) != policy) {
+        await c.updateGlobalConnectivity(
+          prefs.copyWith(
+            lanEnabled: route == TransportKind.lan ? enabled : null,
+            transportPolicies: {...prefs.transportPolicies, route: policy},
+          ),
+        );
+      }
+      if (!mounted || !current()) return;
+      if (enabled &&
+          widget.guided &&
+          automaticRoutes.contains(route) &&
+          (route != TransportKind.conestRelay ||
+              c.configuredRelays.isNotEmpty)) {
+        final setup = ConnectionSetup.forProfile(c);
+        setup.start(
+          [route],
+          background: false,
+          solve: setupSolver(context, setup),
+        );
+      } else if (enabled && _hasPanel(route)) {
+        await _configure(context, c, route);
+      }
+      if (!current() || !widget.guided) return;
+      if (index + 1 == routes.length) {
+        widget.onDone();
+      } else {
+        setState(() => index++);
+      }
+    } catch (_) {
+      if (current()) setState(() => failed = true);
+    } finally {
+      if (current()) setState(() => busy = false);
+    }
+  }
+
+  void _back() {
+    if (busy) return;
+    if (widget.guided && index > 0) {
+      setState(() {
+        index--;
+        failed = false;
+      });
+    } else {
+      widget.onBack();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: false,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop) _back();
+    },
+    child: _choices(context),
+  );
+
+  Widget _choices(BuildContext context) {
+    final l = l10nOf(context);
+    final theme = Theme.of(context);
+    final c = widget.controller;
+    final kind = routes[index];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            BackButton(onPressed: _back),
+            Expanded(
+              child: Text(
+                widget.guided ? l.setupGuided : l.setupManual,
+                style: theme.textTheme.headlineSmall,
+              ),
+            ),
+            if (widget.guided) Text('${index + 1} / ${routes.length}'),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (widget.guided) ...[
+          LinearProgressIndicator(value: (index + 1) / routes.length),
+          const SizedBox(height: 12),
+          Semantics(
+            liveRegion: true,
+            header: true,
+            child: Text(kind.label, style: theme.textTheme.titleLarge),
+          ),
+          if (automaticRoutes.contains(kind))
+            Text(
+              l.setupRecommended,
+              style: TextStyle(color: theme.colorScheme.primary),
+            ),
+          const SizedBox(height: 12),
+          Text(_hint(l, kind)),
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  key: const ValueKey('setup-no'),
+                  onPressed: busy ? null : () => _choose(kind, false),
+                  child: Text(l.setupNo),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton(
+                  key: const ValueKey('setup-yes'),
+                  onPressed: busy ? null : () => _choose(kind, true),
+                  child: Text(l.setupYes),
+                ),
+              ),
+            ],
+          ),
+        ] else ...[
+          for (final route in routes)
+            ListTile(
+              key: ValueKey('setup-manual-${route.name}'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(route.label),
+              subtitle: Text(_hint(l, route)),
+              trailing: Switch(
+                value: _configured(c, route),
+                onChanged: busy ? null : (value) => _choose(route, value),
+              ),
+              onTap: busy || !_hasPanel(route)
+                  ? null
+                  : () => _choose(route, true),
+            ),
+          FilledButton(
+            onPressed: busy ? null : widget.onDone,
+            child: Text(l.setupChats),
+          ),
+        ],
+        if (failed)
+          Text(l.setupFailed, style: TextStyle(color: theme.colorScheme.error)),
+      ],
+    );
+  }
+}

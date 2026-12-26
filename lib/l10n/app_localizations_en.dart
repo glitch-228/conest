@@ -9,6 +9,202 @@ class AppLocalizationsEn extends AppLocalizations {
   AppLocalizationsEn([String locale = 'en']) : super(locale);
 
   @override
+  String get autoMediaLimitHelp => 'Maximum size per file';
+
+  @override
+  String get autoMediaTitle => 'Automatic downloads';
+
+  @override
+  String get autoMediaHelp =>
+      'Set limits for unmetered connections on this device. You can always start a download manually.';
+
+  @override
+  String get autoMediaLegacy =>
+      'This profile still uses its previous download behavior. Choose defaults to configure limits.';
+
+  @override
+  String get autoMediaUseDefaults => 'Use defaults';
+
+  @override
+  String get autoMediaEnabled => 'Automatic downloads';
+
+  @override
+  String get autoMediaDirect => 'Private chats';
+
+  @override
+  String get autoMediaGroups => 'Groups';
+
+  @override
+  String get autoMediaPhotos => 'Photos';
+
+  @override
+  String get autoMediaVideos => 'Videos';
+
+  @override
+  String get autoMediaVoice => 'Voice messages';
+
+  @override
+  String get autoMediaMusic => 'Music';
+
+  @override
+  String get autoMediaFiles => 'Files';
+
+  @override
+  String get autoMediaOff => 'Off';
+
+  @override
+  String get autoMediaReset => 'Reset to defaults';
+
+  @override
+  String get autoMediaPaidPreset => 'Paid-data preset';
+
+  @override
+  String get autoMediaManual => 'Manual';
+
+  @override
+  String bulkExportProgress(int saved, int total, int failed) {
+    return 'Saved $saved/$total · Failed $failed';
+  }
+
+  @override
+  String bulkMonitorSummary(int ready, int waiting, int unavailable) {
+    return 'Ready: $ready · Waiting: $waiting · Unavailable: $unavailable';
+  }
+
+  @override
+  String bulkMonitorPaused(int count) {
+    return 'Paused: $count. Retry the selection to resume.';
+  }
+
+  @override
+  String bulkAlreadySaved(int count) {
+    return 'Already saved: $count. Skipped this time.';
+  }
+
+  @override
+  String get bulkMonitorStop => 'Stop monitoring';
+
+  @override
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Already downloaded: $completed; requested: $requested; waiting: $waiting; unavailable: $unavailable; failed: $failed.';
+  }
+
+  @override
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Resumed $resumed; waiting $waiting; unavailable $unavailable; failed $failed. Select again to retry or save completed files.';
+  }
+
+  @override
+  String get courierSelectChat => 'Select a chat';
+
+  @override
+  String get beamNoteMenu => 'Conest Beam · USB & QR';
+
+  @override
+  String get beamNoteAction =>
+      'Save or open an encrypted note. You can copy it by USB cable.';
+
+  @override
+  String get beamNoteNoContacts =>
+      'Add and verify a contact before exchanging notes.';
+
+  @override
+  String get beamNoteTitle => 'Encrypted note file';
+
+  @override
+  String get beamNoteIntro =>
+      'Save a new .beam file. Unlock Android and select USB File Transfer. Copy the file with Windows File Explorer. On the other device, open Beam, choose the sender and open the copy.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Choose local storage. A synced folder can upload the file. The text is encrypted, but identifiers, time and size remain visible.';
+
+  @override
+  String get beamNoteText => 'Note (up to 4,096 UTF-8 bytes)';
+
+  @override
+  String get beamNoteChoose => 'Choose where to save';
+
+  @override
+  String get beamNoteOpen => 'Open a note from this contact';
+
+  @override
+  String get beamNoteConfirm =>
+      'Save the encrypted note to the selected location?';
+
+  @override
+  String get beamNoteSaved => 'File saved. Copy it to the other device.';
+
+  @override
+  String get beamNoteError =>
+      'Could not finish. Check the file, the contact and the note size.';
+
+  @override
+  String get beamNoteRetired =>
+      'This contact or profile changed. Open the exchange again.';
+
+  @override
+  String get beamNoteUncertain =>
+      'The file may already be saved. Check the destination before trying again.';
+
+  @override
+  String get beamNoteEmpty =>
+      'A cancelled or interrupted save can leave an empty or partial file. Check the destination before trying again.';
+
+  @override
+  String groupAccountsHeading(int count) {
+    return 'Member accounts ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Devices ($count) · Owner: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Account $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Devices in group: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Account key differs from your contact’s key';
+
+  @override
+  String get groupAccountFork => 'Conflicting device lists';
+
+  @override
+  String get groupAwaitingDevices => 'Some devices are awaiting approval.';
+
+  @override
+  String get groupUnverifiedDevices => 'Some devices could not be verified.';
+
+  @override
+  String get groupAccountUnknown => 'Account status unavailable';
+
+  @override
+  String get jumpToCarrierSettings => 'Jump to carrier settings';
+
+  @override
+  String get savedCarrierSettings => 'Settings saved';
+
+  @override
   String get modeChooseTitle => 'How should Conest look?';
 
   @override
@@ -244,6 +440,100 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get actionSearch => 'Search';
+
+  @override
+  String get settingsProfileHint => 'Name, language and appearance';
+
+  @override
+  String get settingsVoiceHint => 'Microphone and sound';
+
+  @override
+  String get settingsDevicesHint => 'Link or remove a device';
+
+  @override
+  String get settingsConnectivityHint => 'Networks, accounts and file limits';
+
+  @override
+  String get settingsRelayHint => 'Add or check a Conest relay';
+
+  @override
+  String get settingsStorageHint => 'Automatic downloads and free space';
+
+  @override
+  String get settingsUpdatesHint => 'App version and updates';
+
+  @override
+  String get settingsResetHint => 'Reset Conest on this device';
+
+  @override
+  String get settingsLocalNetwork => 'Local network (LAN)';
+
+  @override
+  String get settingsLocalHint =>
+      'Find nearby devices and chat on the same network without internet.';
+
+  @override
+  String get settingsOnlineHint => 'Send messages and files over the internet.';
+
+  @override
+  String get settingsRelayFallback => 'Use a relay if needed';
+
+  @override
+  String get settingsRelayFallbackHint =>
+      'If a direct connection fails, use an Iroh relay. Both devices must be online.';
+
+  @override
+  String get settingsFileLimitHint =>
+      'Turn this off for larger online transfers, which can take longer. Local transfers have a higher limit.';
+
+  @override
+  String get settingsRouteHint =>
+      'Each chat can use only the connections you allow here.';
+
+  @override
+  String get settingsActionFailed =>
+      'Couldn’t apply this change. Please try again.';
+
+  @override
+  String get settingsPortRange => 'Enter a port from 1 to 65535.';
+
+  @override
+  String get inviteInputHint =>
+      'Scan a QR code, paste an invite or enter the current codephrase.';
+
+  @override
+  String get inviteInvalid => 'Can’t verify this invite. Ask for a new one.';
+
+  @override
+  String get inviteNoMatch =>
+      'Ask your contact to keep their invite open and check the current codephrase.';
+
+  @override
+  String get inviteOwnDevice =>
+      'This is your own invite. Ask your contact for theirs.';
+
+  @override
+  String get inviteAlreadyAdded => 'This person is already in your contacts.';
+
+  @override
+  String get inviteAddFailed =>
+      'Couldn’t add the contact. Check the invite and try again.';
+
+  @override
+  String get inviteTextLabel => 'Invite text or QR code';
+
+  @override
+  String get inviteTrustLabel => 'Trust invite';
+
+  @override
+  String get autoMediaUnmetered => 'Unmetered data';
+
+  @override
+  String get autoMediaLocalGroups =>
+      'Group files on the local network use these limits too. Elsewhere, group files of 15 MiB or more need your approval.';
+
+  @override
+  String get autoMediaMetered => 'Metered data and roaming';
 
   @override
   String get settingsPersonal => 'Personal';
@@ -1179,7 +1469,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get uiOneHTTPSURLPerLineDA8E70 =>
-      'One HTTPS URL per line; blank uses the standard N0 relay set.';
+      'One HTTPS address per line. Leave blank for the default relays.';
 
   @override
   String get uiSaveIrohRelaysC144AD => 'Save Iroh relays';
@@ -5114,6 +5404,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String get transferTapRetry => 'tap to retry';
 
   @override
+  String get transferVerifyRetry =>
+      'Could not verify the completed file. Tap Retry.';
+
+  @override
+  String get transferVerifyDownload =>
+      'The saved file could not be verified. Tap Download to restart.';
+
+  @override
   String get transferRerouting => 'Rerouting';
 
   @override
@@ -5251,6 +5549,16 @@ class AppLocalizationsEn extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get chatDayToday => 'Today';
+
+  @override
+  String get chatDayYesterday => 'Yesterday';
+
+  @override
+  String get forwardRetryRemaining =>
+      'Could not forward the remaining messages. Try again.';
 
   @override
   String forwardedSummary(int count) {
@@ -5488,7 +5796,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get contentRoutingHelp =>
-      'Your local network always carries everything. Your contacts learn this choice: what is left out waits for a transport that may carry it.';
+      'Presets leave local transfers unrestricted. Your contacts receive these choices. Messages and files wait for an allowed connection.';
 
   @override
   String get contentRoutingEverything => 'Everything';
@@ -5517,13 +5825,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get contentClassHistory => 'History';
 
   @override
-  String get contentClassFileSmall => 'Files to 1 MB';
+  String get contentClassFileSmall => 'Files · Up to 1 MiB';
 
   @override
-  String get contentClassFileMedium => 'Files to 30 MB';
+  String get contentClassFileMedium => 'Files · Over 1 to 30 MiB';
 
   @override
-  String get contentClassFileLarge => 'Larger files';
+  String get contentClassFileLarge => 'Files · Over 30 MiB';
 
   @override
   String get contentClassCallSignal => 'Calls';
@@ -6080,6 +6388,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramConnecting => 'Connecting…';
 
   @override
+  String get telegramFilterBlocked => 'A message filter blocked this draft.';
+
+  @override
+  String get telegramStaleTarget =>
+      'The original message changed or was removed. Select it again.';
+
+  @override
   String get telegramMods => 'Mod settings';
 
   @override
@@ -6107,6 +6422,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramSendSilently => 'Send silently';
 
   @override
+  String get telegramChooseFutureTime => 'Choose a valid time in the future.';
+
+  @override
   String get telegramSchedule => 'Send later…';
 
   @override
@@ -6120,6 +6438,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get telegramDeleteForMe => 'Delete for me';
+
+  @override
+  String get telegramStopDownload => 'Stop this download in all chats';
 
   @override
   String get telegramDownload => 'Download';
@@ -6173,6 +6494,26 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'Downloads';
+
+  @override
+  String get telegramLatestMessages => 'Go to latest messages';
+
+  @override
+  String get telegramEarlierMessages => 'Earlier messages';
+
+  @override
+  String get telegramNoEarlier => 'No earlier messages to show.';
+
+  @override
+  String telegramHistoryLimit(int limit) {
+    return 'This chat has reached its limit of $limit loaded messages.';
+  }
+
+  @override
+  String get telegramRetryOpen => 'Retry loading messages';
+
+  @override
+  String get telegramRetryList => 'Retry loading chats';
 
   @override
   String get telegramLoadOlder => 'Load older messages';
@@ -6232,6 +6573,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get discordDirectMessages => 'Direct messages';
+
+  @override
+  String get discordListSearch => 'Search DMs, servers and loaded channels';
 
   @override
   String get discordNoChats => 'No Discord chats yet';
@@ -6385,6 +6729,68 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get linkLeaveAndContinue => 'Leave that account and continue';
+
+  @override
+  String get devicesCheckSync => 'Check sync status';
+
+  @override
+  String devicesSyncWaiting(int count) {
+    return 'Chats waiting for history $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'The history queue is too long to count here.';
+
+  @override
+  String get devicesSyncRefresh => 'Refresh';
+
+  @override
+  String get devicesSyncRetired =>
+      'Open Devices again to check the current status.';
+
+  @override
+  String get devicesSyncSnapshot => 'Sync status at last check';
+
+  @override
+  String devicesSyncDeferred(int count) {
+    return 'Chats with a history retry scheduled: $count';
+  }
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'Queued updates $queued · Active history requests $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint =>
+      'An empty queue does not confirm delivery.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'History sync · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'Sync is paused on this device.';
+
+  @override
+  String get devicesSyncCold =>
+      'Open the app to resume history and files in cold mode.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'History and files are waiting for more battery power.';
+
+  @override
+  String get devicesSyncSaver => 'Battery saver has paused history and files.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Files and fast sync need an unmetered network.';
+
+  @override
+  String get devicesSyncConfirmAgain => 'Fast sync needs confirmation again.';
 
   @override
   String get devicesSyncSpeed => 'Syncing with my devices';
@@ -6698,4 +7104,200 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get reportProblemSaveTitle => 'Save the report';
+
+  @override
+  String get cableLinksTitle => 'Cable and USB';
+
+  @override
+  String get cableLinksSwitchTitle => 'Use cable and USB links';
+
+  @override
+  String get cableLinksSwitchHint =>
+      'Find your contacts on a cable or USB tethering, with no router and no internet.';
+
+  @override
+  String get cableLinksNone => 'No cable or USB link found.';
+
+  @override
+  String get cableLinksKindUsb => 'USB tethering';
+
+  @override
+  String get cableLinksKindCable => 'Ethernet cable';
+
+  @override
+  String get cableLinksKindWifi => 'Wi-Fi';
+
+  @override
+  String get cableLinksKindOther => 'Network link';
+
+  @override
+  String cableLinksContacts(String names) {
+    return 'Reachable: $names';
+  }
+
+  @override
+  String get cableLinksLooking => 'Looking for contacts';
+
+  @override
+  String get cableLinksOpenTethering => 'Open tethering settings';
+
+  @override
+  String get cableLinksHelpPlug =>
+      'Plug in a cable or turn on USB tethering. Conest finds your contacts on it by itself, with no router and no internet.';
+
+  @override
+  String get cableLinksHelpLinux =>
+      'On Linux with no router, set \"Link-local only\" in the network settings of both ends.';
+
+  @override
+  String get cableLinksHelpWindows =>
+      'Windows may ask to allow Conest on this network: choose yes.';
+
+  @override
+  String get cableLinksOff => 'Off';
+
+  @override
+  String get profileImportTelegramName => 'Import name from Telegram';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'Policy after saving: $policy';
+  }
+
+  @override
+  String get linkedHistory => 'Chat history';
+
+  @override
+  String get linkedHistoryScope =>
+      'Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.';
+
+  @override
+  String get linkedHistorySaved => 'No date limit for Saved';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Allow linked devices to exchange older messages with this device?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Could not save history limits. Check your settings.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Request Saved history from my other device';
+
+  @override
+  String get savedHistoryStarted =>
+      'Started a request for Saved history on this device.';
+
+  @override
+  String get savedHistoryBusy =>
+      'Could not start the request. Check sync status and try again later.';
+
+  @override
+  String get setupName => 'Choose a display name';
+
+  @override
+  String get setupNameHint =>
+      'Your contacts see this name. No phone number needed.';
+
+  @override
+  String get setupOptions => 'More options';
+
+  @override
+  String get setupConnect => 'How would you like to connect?';
+
+  @override
+  String get setupAutoHelp =>
+      'Use nearby devices and internet routes. Conest can create separate Chatmail and XMPP accounts for you. Bluetooth and Tor may use more battery.';
+
+  @override
+  String get setupGuided => 'Guided';
+
+  @override
+  String get setupGuidedHint =>
+      'Choose one connection at a time, with recommendations.';
+
+  @override
+  String get setupManual => 'Manual';
+
+  @override
+  String get setupManualHint => 'Set switches, accounts and devices yourself.';
+
+  @override
+  String get setupSkip => 'Skip and run Automatic in the background';
+
+  @override
+  String get setupChats => 'Open chats';
+
+  @override
+  String get setupResults => 'Connection setup';
+
+  @override
+  String get setupRunning => 'Setting up connections…';
+
+  @override
+  String get setupConfigured => 'Set up';
+
+  @override
+  String get setupInput => 'Needs your input';
+
+  @override
+  String get setupFailed => 'Couldn’t set up';
+
+  @override
+  String get setupYes => 'Yes';
+
+  @override
+  String get setupNo => 'No';
+
+  @override
+  String get setupRecommended => 'Recommended';
+
+  @override
+  String get setupNearby => 'Chat on the same local network without internet.';
+
+  @override
+  String get setupDirect => 'Connect directly over the internet when possible.';
+
+  @override
+  String get setupRelay =>
+      'Use configured servers when a direct connection fails.';
+
+  @override
+  String get setupTor =>
+      'Send messages over the Tor network. Keeping it connected uses more battery.';
+
+  @override
+  String get setupBattery =>
+      'Find nearby devices over Bluetooth. Scanning uses more battery and may need permission.';
+
+  @override
+  String get setupSignup =>
+      'Conest can create a separate account. You may see a CAPTCHA.';
+
+  @override
+  String get setupService =>
+      'Sign in or configure your account to use this option.';
+
+  @override
+  String get setupRadio => 'Requires a compatible device or local service.';
+
+  @override
+  String get setupOptical =>
+      'Exchange data in person using the camera and screen.';
+
+  @override
+  String get setupNostr =>
+      'Send through independent relays without signing in.';
+
+  @override
+  String get setupUnavailable => 'Unavailable on this device';
+
+  @override
+  String get fileCopyUploaded =>
+      'Encrypted copy uploaded · Waiting for delivery';
+
+  @override
+  String get fileWaitingDelivery => 'Waiting for file delivery';
 }

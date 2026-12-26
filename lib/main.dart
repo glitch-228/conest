@@ -1,8 +1,15 @@
+import 'src/ui/message_quick_actions.dart';
+import 'src/ui/automatic_download_settings.dart';
+import 'src/ui/bulk_selection_monitor.dart';
+import 'src/group_file_download.dart' show GroupFileDownloadState;
+import 'src/ui/bulk_attachment_state.dart';
 import 'src/ui/bubble_selection_area.dart';
 import 'src/ui/circumvention_settings.dart';
 import 'src/ui/energy_budget_setting_tile.dart';
 import 'src/ui/horizontal_chip_row.dart';
 import 'src/ui/relay_access_dialog.dart';
+import 'src/ui/profile_name_import.dart';
+import 'src/ui/transport_tier_editor.dart';
 import 'src/ui/localized_labels.dart';
 import 'src/ui/localized_ui_text.dart';
 import 'dart:async';
@@ -10,7 +17,6 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -18,7 +24,6 @@ import 'package:cross_file/cross_file.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/scheduler.dart';
@@ -37,7 +42,12 @@ import 'src/adaptive_chat_dialog.dart';
 import 'src/group_file_tile.dart';
 import 'src/attachment_safety.dart';
 import 'src/build_info.dart';
+import 'src/beam_note_android.dart';
+import 'src/beam_note_windows.dart';
+import 'src/ui/beam_note_screen.dart';
+import 'src/ui/route_visibility.dart';
 import 'src/chat_message_search.dart';
+import 'src/chat_message_rows.dart';
 import 'src/chat_day_separator.dart';
 import 'src/conest_theme.dart';
 import 'src/conversation_sidebar_divider.dart';
@@ -47,6 +57,8 @@ import 'src/iroh_ffi_bridge.dart';
 import 'src/iroh_transport.dart';
 import 'src/media_picker_sheet.dart';
 import 'src/ui/file_metadata_consent.dart';
+import 'src/ui/voice_call_output.dart';
+import 'src/ui/voice_call_status.dart';
 import 'src/ui/voice_settings_panel.dart';
 import 'src/ui/quiet_hours_settings.dart';
 import 'src/voice_settings.dart';
@@ -58,6 +70,7 @@ import 'src/network_errors.dart';
 import 'src/matrix_service.dart';
 import 'src/messenger_controller.dart';
 import 'src/models.dart';
+import 'src/network_monitor.dart';
 import 'src/platform_bridge.dart';
 import 'src/qr_scan_screen.dart';
 import 'src/ui/app_mode_selector.dart';
@@ -74,7 +87,9 @@ import 'src/activity_counters.dart';
 import 'src/crash_catcher.dart';
 import 'src/native_crash_reports.dart';
 import 'src/ui/matrix_account_panel.dart';
+import 'src/net/link_events.dart';
 import 'src/ui/bitchat_carrier_panel.dart';
+import 'src/ui/cable_links_panel.dart';
 import 'src/ui/email_carrier_panel.dart';
 import 'src/ui/meshcore_carrier_panel.dart';
 import 'src/ui/meshtastic_carrier_panel.dart';
@@ -88,12 +103,15 @@ import 'src/ui/message_times.dart';
 import 'l10n/app_localizations.dart';
 import 'src/app_locales.dart';
 import 'src/ui/calls_list.dart';
+import 'src/ui/carrier_settings_links.dart';
 import 'src/ui/devices_panel.dart';
+import 'src/ui/group_accounts_summary.dart';
 import 'src/ui/connections_screen.dart';
 import 'src/ui/error_history_screen.dart';
 import 'src/debug_auto_run.dart';
 import 'src/ui/route_test_panel.dart';
 import 'src/ui/user_mode_screen.dart';
+import 'src/ui/setup_routes.dart';
 import 'src/ui/user_guide.dart';
 import 'src/ui/clipboard_image.dart';
 import 'src/ui/chat_paste_scope.dart';
@@ -374,20 +392,36 @@ Future<void> _runConestWithProfile(
     vaultFileProvider: () async => profile.vaultFile,
     keyProvider: _vaultKeyProviderFor(profile, passphrase: passphrase),
   );
-  if (await profile.vaultFile.exists()) {
-    await vaultStore.load();
-  }
   final themeController = ConestThemeController(
     store: ThemePreferenceStore.forRoot(profile.dataRoot),
   );
   await themeController.initialize();
-  final instanceLock = AppInstanceLock(directory: profile.dataRoot);
+  final instanceLock = AppInstanceLock(
+    directory: profile.dataRoot,
+    vaultStore: vaultStore,
+  );
   if (!await instanceLock.acquire()) {
     // The running one may be hidden in the tray: it comes forward.
     await instanceLock.requestShow();
     runApp(ConestAlreadyRunningApp(themeController: themeController));
     return;
   }
+  // Vault recovery can write the primary file. Only its lock owner may load
+  // it, and an unsuccessful unlock must leave the profile open for retry.
+  try {
+    await _openLockedProfile(profile, vaultStore, themeController, instanceLock);
+  } catch (_) {
+    await instanceLock.release();
+    rethrow;
+  }
+}
+
+Future<void> _openLockedProfile(
+  AppStorageProfile profile,
+  VaultStore vaultStore,
+  ConestThemeController themeController,
+  AppInstanceLock instanceLock,
+) async {
   // Use the bundled media-kit implementation on Windows. Linux delegates to
   // the system player because a libmpv native crash cannot be caught in Dart.
   if (Platform.isLinux) {
@@ -410,6 +444,12 @@ Future<void> _runConestWithProfile(
   final platformBridge = PlatformBridge();
   final controller = MessengerController(
     vaultStore: vaultStore,
+    allowBeamNotes: buildInfo.canaryFeatures &&
+        _debugRequest == null &&
+        (Platform.isAndroid || Platform.isWindows) &&
+        switch (profile.mode) {
+          AppStorageMode.device || AppStorageMode.portable => true,
+        },
     // Attachments, voice recordings and Telegram's data follow the profile:
     // a portable copy beside the app (the lab's, say) must not share them
     // with this machine's other Conest.
@@ -462,7 +502,21 @@ Future<void> _runConestWithProfile(
     },
     onHandOverFailed: CrashCatcher.instance.markRunning,
   );
-  await controller.initialize();
+  final androidNetwork = Platform.isAndroid
+      ? NetworkMonitor.android(platformBridge, controller.primeNetworkCost)
+      : null;
+  if (androidNetwork != null) {
+    controller.attachNetworkEvents(androidNetwork.dispose);
+  }
+  try {
+    await controller.initialize(
+      requireUnlock: true,
+      deferNetwork: _debugRequest == null,
+    );
+  } catch (_) {
+    controller.dispose();
+    rethrow;
+  }
   final crashes = CrashCatcher.instance;
   crashes.connect(
     (kind, text) => controller.recordError('crash', '$kind: $text'),
@@ -475,27 +529,34 @@ Future<void> _runConestWithProfile(
       _startDebugRunIfAsked(controller, dataRoot: profile.dataRoot.path),
     );
   }
-  // nightly.9: forward platform connectivity changes (Wi-Fi ↔ VPN ↔
-  // cellular) so the controller can re-probe in-flight transfers
-  // immediately instead of waiting out the 60 s stall timer against a
-  // stale interface. Best-effort: on platforms where connectivity_plus
-  // refuses to bind we just skip the listener and the existing retry
-  // path still recovers, just more slowly.
-  try {
-    Connectivity().onConnectivityChanged.listen((results) {
-      final label = results.map((r) => r.name).join(',');
-      controller.onConnectivityChanged(interfaceLabel: label);
-    });
-    // The network in use at start, for its history (no change handling).
-    unawaited(
-      Connectivity().checkConnectivity().then(
-        (results) =>
-            controller.noteNetwork(results.map((r) => r.name).join(',')),
-        onError: (Object _) {},
-      ),
+  if (androidNetwork != null) {
+    androidNetwork.activate(
+      initial: controller.noteInitialNetwork,
+      changed: (label) => controller.onConnectivityChanged(interfaceLabel: label),
     );
-  } catch (error) {
-    controller.appendDebugLog('connectivity_plus listener unavailable: $error');
+  } else {
+    try {
+      final subscription = Connectivity().onConnectivityChanged.listen((results) {
+        final label = results.map((r) => r.name).join(',');
+        controller.onConnectivityChanged(interfaceLabel: label);
+      });
+      controller.attachNetworkEvents(subscription.cancel);
+      unawaited(
+        Connectivity().checkConnectivity().then(
+          (results) =>
+              controller.noteInitialNetwork(results.map((r) => r.name).join(',')),
+          onError: (Object _) {},
+        ),
+      );
+    } catch (error) {
+      controller.appendDebugLog('connectivity_plus listener unavailable: $error');
+    }
+  }
+  // Cable and USB links: the platform says when one appears or goes.
+  if (controller.cableLinks != null) {
+    controller.attachLinkEvents(
+      LinkEventSources.start(controller.noteLinkEvent).dispose,
+    );
   }
   // Links are cleaned once the bundled lists are read.
   unawaited(LinkFilters.load());
@@ -1207,6 +1268,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
     _controllerLocale = widget.controller.localeCode;
     widget.controller.addListener(_handleControllerChanged);
     _pushToTalkKeys = PushToTalkKeyHandler(widget.controller)..attach();
+    if (Platform.isWindows) unawaited(_tray.attachWindow());
     _startedHidden = widget.startHidden && _desktopTraySupported;
     widget.controller.setAppForegroundState(!_startedHidden);
     widget.updateService.addListener(_handleUpdateServiceChanged);
@@ -1310,7 +1372,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
                 widget.controller.platformBridge.notificationClicked,
           )
           .then((inTray) {
-            if (!inTray) _showIfStartedHidden();
+            if (mounted && !inTray) _showIfStartedHidden();
           }),
     );
   }
@@ -1425,6 +1487,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
     widget.updateService.removeListener(_handleUpdateServiceChanged);
     unawaited(_showRequests?.cancel());
     unawaited(_notificationOpens?.cancel());
+    if (Platform.isWindows) _tray.detachWindow();
     unawaited(_tray.stop());
     _exitListener.dispose();
     CrashCatcher.instance
@@ -1548,9 +1611,16 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
               },
               home: _controllerReady
                   ? _controllerMatrixOnly
-                        ? clientOnlyHome(widget.controller, palette)!
+                        ? clientOnlyHome(
+                            widget.controller,
+                            palette,
+                            canaryFeatures: widget.buildInfo.canaryFeatures,
+                          )!
                         : _controllerHasIdentity && _controllerNeedsMode
-                        ? UserModeScreen(controller: widget.controller)
+                        ? UserModeScreen(
+                            key: ObjectKey(widget.controller.nostrSettingsOwner),
+                            controller: widget.controller,
+                          )
                         : _controllerHasIdentity
                         ? HomeScreen(
                             controller: widget.controller,
@@ -1741,6 +1811,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   final _localRelayPortController = TextEditingController(
     text: '$defaultRelayPort',
   );
+  bool _nameRequired = false;
   bool _submitting = false;
 
   @override
@@ -1762,7 +1833,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       _internetRelayPortController.text.trim(),
     );
     final localRelayPort = int.tryParse(_localRelayPortController.text.trim());
-    if (displayName.isEmpty || localRelayPort == null) {
+    if (displayName.isEmpty) {
+      setState(() => _nameRequired = true);
+      return;
+    }
+    if (localRelayPort == null) {
       widget.controller.setStatus(l10nOf(context).onbNameRequired);
       return;
     }
@@ -1800,206 +1875,83 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         : !kIsWeb && Platform.isAndroid
         ? l10nOf(context).onbRelayAndroid
         : l10nOf(context).onbRelayOther;
+    final l = l10nOf(context);
+    final theme = Theme.of(context);
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(gradient: palette.appGradient),
-        child: SafeArea(
-          child: LayoutBuilder(
-            builder: (context, constraints) => SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: constraints.maxHeight),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 980),
-                    child: Wrap(
-                      spacing: 24,
-                      runSpacing: 24,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        SizedBox(
-                          width: 380,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                l10nOf(context).uiConest26885B,
-                                style: Theme.of(context).textTheme.displaySmall
-                                    ?.copyWith(
-                                      color: palette.textPrimary,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                l10nOf(
-                                  context,
-                                ).uiSERVERLESSSECUREMESSENGER1E1891,
-                                style: TextStyle(
-                                  fontFamily: ConestPalette.monoFont,
-                                  fontSize: 11,
-                                  letterSpacing: 2,
-                                  color: palette.primary,
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                l10nOf(context).onbTagline,
-                                style: Theme.of(context).textTheme.titleMedium
-                                    ?.copyWith(
-                                      color: palette.inkSoft,
-                                      height: 1.4,
-                                    ),
-                              ),
-                              const SizedBox(height: 24),
-                              _FeatureStrip(
-                                palette: palette,
-                                items: [
-                                  l10nOf(context).onbFeatureForwardSecret,
-                                  l10nOf(context).onbFeatureDirect,
-                                  l10nOf(context).onbFeatureFallbacks,
-                                  l10nOf(context).onbFeatureMatrix,
-                                ],
-                              ),
-                              const SizedBox(height: 18),
-                              Text(
-                                relayModeNote,
-                                style: Theme.of(context).textTheme.bodyLarge
-                                    ?.copyWith(
-                                      color: palette.inkSoft,
-                                      height: 1.4,
-                                    ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 440),
-                          child: Card(
-                            elevation: 0,
-                            color: palette.paperStrong,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(28),
-                              side: BorderSide(color: palette.stroke),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Text(
-                                    l10nOf(context).onbCreateTitle,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .headlineSmall
-                                        ?.copyWith(fontWeight: FontWeight.w700),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    l10nOf(context).onbCreateHelp,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(color: palette.inkSoft),
-                                  ),
-                                  const SizedBox(height: 18),
-                                  TextField(
-                                    controller: _displayNameController,
-                                    decoration: InputDecoration(
-                                      labelText: l10nOf(context).onbDisplayName,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  TextField(
-                                    controller: _localRelayPortController,
-                                    keyboardType: TextInputType.number,
-                                    decoration: InputDecoration(
-                                      labelText: l10nOf(context).onbLocalPort,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  TextField(
-                                    controller: _internetRelayHostController,
-                                    decoration: InputDecoration(
-                                      labelText: l10nOf(context).onbRelayHost,
-                                      hintText: l10nOf(
-                                        context,
-                                      ).uiHostAutoDetectsTCPUDP663D30,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  TextField(
-                                    controller: _internetRelayPortController,
-                                    keyboardType: TextInputType.number,
-                                    decoration: InputDecoration(
-                                      labelText: l10nOf(context).onbRelayPort,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 18),
-                                  FilledButton.icon(
-                                    onPressed: _submitting ? null : _submit,
-                                    icon: _submitting
-                                        ? const SizedBox.square(
-                                            dimension: 16,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          )
-                                        : const Icon(
-                                            Icons.shield_moon_outlined,
-                                          ),
-                                    label: Text(
-                                      l10nOf(context).onbCreateButton,
-                                    ),
-                                  ),
-                                  if (widget.controller.matrixAvailable) ...[
-                                    const SizedBox(height: 8),
-                                    OutlinedButton.icon(
-                                      onPressed: _submitting
-                                          ? null
-                                          : () => widget.controller.setAppMode(
-                                              AppMode.matrixOnly,
-                                            ),
-                                      icon: const Icon(Icons.alternate_email),
-                                      label: Text(
-                                        l10nOf(context).onbMatrixInstead,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      l10nOf(context).onbMatrixHelp,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(color: palette.inkSoft),
-                                    ),
-                                  ],
-                                  ClientOnlyChoices(
-                                    controller: widget.controller,
-                                  ),
-                                  if (widget.controller.statusMessage !=
-                                      null) ...[
-                                    const SizedBox(height: 14),
-                                    Text(
-                                      localizedUiText(
-                                        context,
-                                        widget.controller.statusMessage!,
-                                      ),
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(color: palette.inkSoft),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 430),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.forum_rounded, color: theme.colorScheme.primary, size: 54),
+                  const SizedBox(height: 12),
+                  Text('Conest', textAlign: TextAlign.center, style: theme.textTheme.titleLarge),
+                  const SizedBox(height: 28),
+                  Text(l.setupName, style: theme.textTheme.headlineSmall),
+                  const SizedBox(height: 8),
+                  Text(l.setupNameHint, style: theme.textTheme.bodyMedium?.copyWith(color: palette.inkSoft)),
+                  const SizedBox(height: 20),
+                  TextField(
+                    key: const ValueKey('setup-name'),
+                    controller: _displayNameController,
+                    textCapitalization: TextCapitalization.words,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _submit(),
+                    onChanged: (value) {
+                      if (_nameRequired && value.trim().isNotEmpty) {
+                        setState(() => _nameRequired = false);
+                      }
+                    },
+                    decoration: InputDecoration(
+                      labelText: l.onbDisplayName,
+                      errorText: _nameRequired ? l.setupName : null,
+                      errorMaxLines: 3,
                     ),
                   ),
-                ),
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    key: const ValueKey('setup-name-continue'),
+                    onPressed: _submitting ? null : _submit,
+                    child: _submitting
+                        ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Text(l.actionContinue),
+                  ),
+                  if (widget.controller.statusMessage case final status?)
+                    Padding(padding: const EdgeInsets.only(top: 8),
+                      child: Text(localizedUiText(context, status),
+                        style: theme.textTheme.bodySmall?.copyWith(color: palette.inkSoft))),
+                  ExpansionTile(
+                    key: const ValueKey('setup-name-options'),
+                    tilePadding: EdgeInsets.zero,
+                    title: Text(l.setupOptions),
+                    children: [
+                      Text(relayModeNote),
+                      const SizedBox(height: 12),
+                      TextField(controller: _localRelayPortController, keyboardType: TextInputType.number,
+                        decoration: InputDecoration(labelText: l.onbLocalPort)),
+                      const SizedBox(height: 12),
+                      TextField(controller: _internetRelayHostController,
+                        decoration: InputDecoration(labelText: l.onbRelayHost, hintText: l.uiHostAutoDetectsTCPUDP663D30)),
+                      const SizedBox(height: 12),
+                      TextField(controller: _internetRelayPortController, keyboardType: TextInputType.number,
+                        decoration: InputDecoration(labelText: l.onbRelayPort)),
+                      if (widget.controller.matrixAvailable) ...[
+                        OutlinedButton.icon(
+                          onPressed: _submitting ? null : () => widget.controller.setAppMode(AppMode.matrixOnly),
+                          icon: const Icon(Icons.alternate_email),
+                          label: Text(l.onbMatrixInstead),
+                        ),
+                        Text(l.onbMatrixHelp),
+                      ],
+                      ClientOnlyChoices(controller: widget.controller),
+                    ],
+                  ),
+                ],
               ),
             ),
           ),
@@ -2145,6 +2097,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final _courierKey = GlobalKey<_CourierHomeState>();
   final _composers = <(ConversationKind, String), TextEditingController>{};
   final _emptyComposer = TextEditingController();
+  final _latestSend = Expando<Object>();
 
   TextEditingController get _composerController {
     final (ConversationKind, String) key;
@@ -2162,6 +2115,7 @@ class _HomeScreenState extends State<HomeScreen> {
         text: widget.controller.conversationDraft(key.$1, key.$2),
       );
       composer.addListener(() {
+        if (composer.text.isNotEmpty) _latestSend[composer] = null;
         unawaited(
           widget.controller
               .setConversationDraft(key.$1, key.$2, composer.text)
@@ -2175,6 +2129,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   ChatMessage? _replyTarget;
+  final _selectionBarKey = GlobalKey();
 
   @override
   void initState() {
@@ -2390,49 +2345,6 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Future<void> _chooseCallOutput() async {
-    final service = widget.controller.voiceCallService;
-    if (service == null) return;
-    try {
-      final devices = await service.availableOutputDevices();
-      if (!mounted) return;
-      if (devices.isEmpty) {
-        widget.controller.setStatus('No audio output devices were found.');
-        return;
-      }
-      final selected = await showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10nOf(context).uiCallAudioOutput0C276F),
-          content: SizedBox(
-            width: 440,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final device in devices)
-                  ListTile(
-                    title: Text(device),
-                    onTap: () => Navigator.of(context).pop(device),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: Text(l10nOf(context).actionCancel),
-            ),
-          ],
-        ),
-      );
-      if (selected == null || !mounted) return;
-      await service.selectOutputDevice(selected);
-      widget.controller.setStatus('Call audio routed to $selected.');
-    } catch (error) {
-      widget.controller.setStatus('Could not change call audio output: $error');
-    }
-  }
-
   @override
   void dispose() {
     unawaited(_userNoticeSubscription?.cancel());
@@ -2480,20 +2392,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return null;
   }
 
-  bool _replyTargetMatchesContact(ContactRecord contact) {
-    final target = _replyTarget;
-    if (target == null) {
-      return false;
-    }
-    return target.senderDeviceId == contact.deviceId ||
-        target.recipientDeviceId == contact.deviceId;
-  }
-
-  bool _replyTargetMatchesGroup(GroupRecord group) {
-    final target = _replyTarget;
-    return target != null && target.conversationId == group.groupId;
-  }
-
   // Shared home-column selection handlers — used by the Signature sidebar and
   // the Garrison/Courier shells so all three drive the same chat panels.
   /// The tab shown on phones in Standard mode (0 chats, 1 calls).
@@ -2501,25 +2399,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _selectHomeContact(ContactRecord contact) {
     setState(() {
+      if (_selectedContactId != contact.deviceId) _replyTarget = null;
       _lanLobbySelected = false;
       _selectedGroupId = null;
       _selectedContactId = contact.deviceId;
       _detailsPaneOpen = false;
-      if (!_replyTargetMatchesContact(contact)) {
-        _replyTarget = null;
-      }
     });
   }
 
   void _selectHomeGroup(GroupRecord group) {
     setState(() {
+      if (_selectedGroupId != group.groupId) _replyTarget = null;
       _lanLobbySelected = false;
       _selectedContactId = null;
       _selectedGroupId = group.groupId;
       _detailsPaneOpen = false;
-      if (!_replyTargetMatchesGroup(group)) {
-        _replyTarget = null;
-      }
     });
   }
 
@@ -2615,6 +2509,7 @@ class _HomeScreenState extends State<HomeScreen> {
         MediaQuery.sizeOf(context).width > 920;
     if (desktopCourier) {
       setState(() {
+        if (_selectedGroupId != group.groupId) _replyTarget = null;
         _selectedGroupId = group.groupId;
         _selectedContactId = null;
         _lanLobbySelected = false;
@@ -2625,6 +2520,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await showDialog<void>(
       context: context,
       builder: (context) => GroupDetailsDialog(
+        canaryFeatures: widget.buildInfo.canaryFeatures,
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
         palette: widget.palette,
@@ -2666,6 +2562,7 @@ class _HomeScreenState extends State<HomeScreen> {
           (contact) => contact.deviceId == selected,
         )) {
       setState(() {
+        _replyTarget = null;
         _selectedContactId = widget.controller.contacts.isEmpty
             ? null
             : widget.controller.contacts.first.deviceId;
@@ -2710,6 +2607,7 @@ class _HomeScreenState extends State<HomeScreen> {
         MediaQuery.sizeOf(context).width > 920;
     if (desktopCourier) {
       setState(() {
+        if (_selectedContactId != contact.deviceId) _replyTarget = null;
         _selectedContactId = contact.deviceId;
         _selectedGroupId = null;
         _lanLobbySelected = false;
@@ -2742,35 +2640,50 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  /// Empties the composer as soon as a message is handed over, so the next
-  /// one can be typed while this one is still being delivered.
-  void _takeComposer() {
-    _composerController.clear();
-    setState(() => _replyTarget = null);
-  }
-
-  /// Puts an unsent message back, unless something new has been typed.
-  void _restoreComposer(String body, ChatMessage? replyTarget) {
-    if (!mounted || _composerController.text.trim().isNotEmpty) return;
-    _composerController.text = body;
-    setState(() => _replyTarget = replyTarget);
+  /// Keep an unsent draft with its original conversation, even if a slow
+  /// write fails after the user has switched chats or submitted another draft.
+  void Function(String) _takeComposer(String body) {
+    final owner = widget.controller;
+    final profile = owner.nostrSettingsOwner;
+    final composer = _composerController;
+    final reply = _replyTarget;
+    final attempt = Object();
+    _latestSend[composer] = attempt;
+    composer.clear();
+    if (reply != null) setState(() => _replyTarget = null);
+    return (error) {
+      if (!mounted ||
+          !identical(widget.controller, owner) ||
+          !identical(profile, owner.nostrSettingsOwner)) {
+        return;
+      }
+      owner.setStatus(error);
+      if (!identical(_latestSend[composer], attempt) ||
+          composer.text.isNotEmpty) {
+        return;
+      }
+      final active = identical(_composerController, composer);
+      if (active && _replyTarget != null) return;
+      composer.text = body;
+      if (active && reply != null) setState(() => _replyTarget = reply);
+    };
   }
 
   Future<void> _sendCurrentMessage() async {
-    // Before the links are cleaned and the box emptied: it is for what
-    // was written there.
-    final linkPreview = composerLinkPreview(_composerController);
-    finishComposerLinks(_composerController);
     final contact = _selectedContact;
     if (contact == null) return;
-    final body = _composerController.text.trim();
-    // nightly.10: when files are staged, Send commits the bundle (with
-    // the typed text as caption on the first item). When no files are
-    // staged, fall through to the text-only send path.
     final staged = widget.controller.stagedAttachmentsFor(contact.deviceId);
+    // A refused file returns to the tray with its caption. The bundle can
+    // use the draft only if at least one item still needs a caption.
+    final useDraft =
+        staged.isEmpty || staged.any((item) => item.caption.isEmpty);
+    final linkPreview =
+        staged.isEmpty ? composerLinkPreview(_composerController) : null;
+    if (useDraft) finishComposerLinks(_composerController);
+    final body = useDraft ? _composerController.text.trim() : '';
     if (staged.isNotEmpty) {
-      final replyTarget = _replyTarget;
-      _takeComposer();
+      final failed =
+          useDraft ? _takeComposer(body) : widget.controller.setStatus;
       try {
         await widget.controller.sendStagedBundle(
           contact: contact,
@@ -2778,14 +2691,13 @@ class _HomeScreenState extends State<HomeScreen> {
           confirmOriginalSourceFallback: _confirmOriginalSourceFallback,
         );
       } catch (error) {
-        widget.controller.setStatus('Could not send attachment: $error');
-        _restoreComposer(body, replyTarget);
+        failed('Could not send attachment: $error');
       }
       return;
     }
     if (body.isEmpty) return;
     final replyTarget = _replyTarget;
-    _takeComposer();
+    final failed = _takeComposer(body);
     try {
       await widget.controller.sendMessage(
         contact: contact,
@@ -2794,8 +2706,7 @@ class _HomeScreenState extends State<HomeScreen> {
         linkPreview: linkPreview,
       );
     } catch (error) {
-      widget.controller.setStatus('Could not send message: $error');
-      _restoreComposer(body, replyTarget);
+      failed('Could not send message: $error');
     }
   }
 
@@ -2855,7 +2766,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     final replyTarget = _replyTarget;
-    _takeComposer();
+    final failed = _takeComposer(body);
     try {
       await widget.controller.sendGroupMessage(
         groupId: group.groupId,
@@ -2864,8 +2775,7 @@ class _HomeScreenState extends State<HomeScreen> {
         linkPreview: linkPreview,
       );
     } catch (error) {
-      widget.controller.setStatus('Could not send group message: $error');
-      _restoreComposer(body, replyTarget);
+      failed('Could not send group message: $error');
     }
   }
 
@@ -2875,12 +2785,11 @@ class _HomeScreenState extends State<HomeScreen> {
     if (body.isEmpty) {
       return;
     }
-    _composerController.clear();
+    final failed = _takeComposer(body);
     try {
       await widget.controller.sendLanLobbyMessage(body);
     } catch (error) {
-      widget.controller.setStatus('Could not send LAN lobby message: $error');
-      _restoreComposer(body, null);
+      failed('Could not send LAN lobby message: $error');
     }
   }
 
@@ -3070,6 +2979,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final path = p.join(temp.path, fileName);
     try {
       await File(path).writeAsBytes(bytes, flush: true);
+      if (!mounted) return;
       await publishGroupFileAsking(
         context,
         widget.controller,
@@ -3182,6 +3092,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
     ];
     for (final item in items) {
+      if (!mounted) return;
       try {
         if (item.filePath case final path?) {
           try {
@@ -3196,6 +3107,7 @@ class _HomeScreenState extends State<HomeScreen> {
             );
           } on StateError catch (error) {
             // Some members cannot show captions: share it without one.
+            if (!mounted) return;
             if (item.caption.isEmpty) rethrow;
             widget.controller.setStatus('${error.message} Sent without it.');
             await publishGroupFileAsking(
@@ -3216,6 +3128,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
         }
       } catch (error) {
+        if (!mounted) return;
         widget.controller.setStatus('Could not share ${item.fileName}: $error');
       }
     }
@@ -3539,6 +3452,7 @@ class _HomeScreenState extends State<HomeScreen> {
         : widget.controller.contacts
               .where((contact) => contact.deviceId == visibleCall.peerDeviceId)
               .firstOrNull;
+    late final transferCount = widget.controller.transferBadgeCount;
     final shell = CallbackShortcuts(
       bindings: widget.themeController.shell != ConestShell.courier
           ? const {}
@@ -3557,9 +3471,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 LogicalKeyboardKey.keyK,
                 control: true,
               ): () =>
-                  _courierKey.currentState?._searchFocus.requestFocus(),
+                  _courierKey.currentState?._openSearch(),
               const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
-                  _courierKey.currentState?._searchFocus.requestFocus(),
+                  _courierKey.currentState?._openSearch(),
               const SingleActivator(
                 LogicalKeyboardKey.keyN,
                 control: true,
@@ -3577,14 +3491,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 tooltip: l10nOf(context).uiTransfers812412,
                 onPressed: _showTransfers,
                 child: Badge(
-                  isLabelVisible: widget.controller.transferSnapshots.any(
-                    (entry) =>
-                        entry.phase.isActive ||
-                        entry.phase == TransferPhase.paused,
-                  ),
-                  label: Text(
-                    "${(widget.controller.transferSnapshots.where((entry) => entry.phase.isActive || entry.phase == TransferPhase.paused).length)}",
-                  ),
+                  isLabelVisible: transferCount > 0,
+                  label: Text('$transferCount'),
                   child: const Icon(Icons.downloading_outlined),
                 ),
               ),
@@ -3595,6 +3503,10 @@ class _HomeScreenState extends State<HomeScreen> {
               // Signature ambient overlay — sits behind all panels, hugs the
               // screen corners with reticles + readout. Intensity is the
               // user-controlled Decoration setting.
+              if (widget.themeController.shell != ConestShell.courier ||
+                  palette.mode != ConestThemeMode.system ||
+                  widget.themeController.decorationIntensity !=
+                      ThemePreferences.defaultDecorationIntensity)
               Positioned.fill(
                 child: SignatureDecoration(
                   palette: palette,
@@ -3610,6 +3522,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   if (didPop) return;
                   if (visibleCall != null) {
                     _minimizeOrDismissCall(visibleCall);
+                    return;
+                  }
+                  final selection = _selectionBarKey.currentWidget;
+                  if (selection is _MessageSelectionBar) {
+                    selection.onCancel();
+                    return;
+                  }
+                  if (_replyTarget != null) {
+                    setState(() => _replyTarget = null);
                     return;
                   }
                   if (_selectedContactId != null ||
@@ -3636,15 +3557,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           _detailsPaneOpen &&
                           constraints.maxWidth >= 1120;
                       final detailsPaneWidth = showDetailsPane ? 320.0 : 0.0;
+                      final folderRailWidth = widget.controller.userMode == UserMode.minimal ||
+                          widget.controller.chatFolders.isEmpty ? 0.0 : 72.0;
                       final sidebarMaximum = math.min(
                         560.0,
-                        constraints.maxWidth - 488 - detailsPaneWidth,
+                        constraints.maxWidth - 488 - detailsPaneWidth - folderRailWidth,
                       );
                       final sidebarWidth = _sidebarWidth
                           .clamp(300.0, math.max(300.0, sidebarMaximum))
                           .toDouble();
                       if (!isWide && selectedContact != null) {
                         return _ChatPanel(
+                          canaryFeatures: widget.buildInfo.canaryFeatures,
                           telegramLayout:
                               widget.themeController.shell ==
                               ConestShell.courier,
@@ -3715,7 +3639,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         children: [
                           SizedBox(
                             width: isWide
-                                ? (resizableSidebar ? sidebarWidth : 380.0)
+                                ? (resizableSidebar ? sidebarWidth + folderRailWidth : 380.0)
                                 : constraints.maxWidth,
                             // Shell selector — Garrison (Discord rail) and
                             // Courier (Telegram list) are alternate home
@@ -3725,6 +3649,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                 key: _courierKey,
                                 controller: widget.controller,
                                 palette: palette,
+                                canaryFeatures: widget.buildInfo.canaryFeatures,
+                                wide: isWide,
                                 selectedContactId: _selectedContactId,
                                 selectedGroupId: _selectedGroupId,
                                 lanLobbySelected: lanLobbySelected,
@@ -3847,8 +3773,20 @@ class _HomeScreenState extends State<HomeScreen> {
                                       ),
                                     )
                                   : selectedContact == null
-                                  ? _EmptyChatState(palette: palette)
+                                  ? (widget.themeController.shell == ConestShell.courier
+                                      ? Center(child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: palette.panel2,
+                                            borderRadius: BorderRadius.circular(20),
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
+                                            child: Text(l10nOf(context).courierSelectChat, style: TextStyle(color: palette.inkSoft)),
+                                          ),
+                                        ))
+                                      : _EmptyChatState(palette: palette))
                                   : _ChatPanel(
+                                      canaryFeatures: widget.buildInfo.canaryFeatures,
                                       telegramLayout:
                                           widget.themeController.shell ==
                                           ConestShell.courier,
@@ -3907,6 +3845,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       // above the chats, in every shell.
                       final reachable = Column(
                         children: [
+                          SetupBanner(controller: widget.controller),
                           InternetReachBanner(
                             controller: widget.controller,
                             onSetUp: () => unawaited(_showSettings()),
@@ -3958,7 +3897,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     call: visibleCall,
                     contact: callContact,
                     onMinimize: () => _minimizeOrDismissCall(visibleCall),
-                    onChooseOutput: _chooseCallOutput,
                   ),
                 )
               else if (visibleCall != null)
@@ -4005,7 +3943,6 @@ class _VoiceCallOverlay extends StatefulWidget {
     required this.call,
     required this.contact,
     required this.onMinimize,
-    required this.onChooseOutput,
   });
 
   final MessengerController controller;
@@ -4013,48 +3950,12 @@ class _VoiceCallOverlay extends StatefulWidget {
   final VoiceCallSession call;
   final ContactRecord? contact;
   final VoidCallback onMinimize;
-  final VoidCallback onChooseOutput;
 
   @override
   State<_VoiceCallOverlay> createState() => _VoiceCallOverlayState();
 }
 
 class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
-  Timer? _clock;
-
-  @override
-  void initState() {
-    super.initState();
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _clock?.cancel();
-    super.dispose();
-  }
-
-  String get _stateLabel => switch (widget.call.state) {
-    VoiceCallState.idle => l10nOf(context).uiPreparingCallE86D6C,
-    VoiceCallState.ringing =>
-      widget.call.outgoing
-          ? l10nOf(context).uiCallingACD4A6
-          : l10nOf(context).uiIncomingVoiceCallF68FD3,
-    VoiceCallState.connecting => l10nOf(context).uiConnectingFD3E79,
-    VoiceCallState.connected => _connectedTime(),
-    VoiceCallState.reconnecting => l10nOf(context).uiReconnecting8A8B95,
-    VoiceCallState.ended =>
-      widget.call.failureReason ?? l10nOf(context).uiCallEnded9933A4,
-  };
-
-  String _connectedTime() {
-    final elapsed = DateTime.now().difference(widget.call.startedAt);
-    final seconds = elapsed.inSeconds.clamp(0, 24 * 60 * 60);
-    return l10nOf(context).voiceConnected('${(seconds ~/ 60).toString().padLeft(2, '0')}:${(seconds % 60).toString().padLeft(2, '0')}');
-  }
-
   void _run(Future<void> Function() operation) {
     unawaited(operation().catchError((Object error) {
       widget.controller.setStatus('Voice call: $error');
@@ -4107,9 +4008,8 @@ class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 10),
-                    Text(
-                      _stateLabel,
-                      textAlign: TextAlign.center,
+                    VoiceCallStatus(
+                      call: call,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: widget.palette.inkSoft,
                       ),
@@ -4188,10 +4088,11 @@ class _VoiceCallOverlayState extends State<_VoiceCallOverlay> {
                           ),
                         if (connected &&
                             (Platform.isLinux || Platform.isWindows))
-                          OutlinedButton.icon(
-                            onPressed: widget.onChooseOutput,
-                            icon: const Icon(Icons.speaker_outlined),
-                            label: Text(l10nOf(context).uiAudioOutput2B89CC),
+                          VoiceCallOutputButton(
+                            call: call,
+                            service: widget.controller.voiceCallService,
+                            currentService: () => widget.controller.voiceCallService,
+                            report: widget.controller.setStatus,
                           ),
                         if (connected)
                           OutlinedButton.icon(
@@ -4586,6 +4487,8 @@ class _CourierHome extends StatefulWidget {
     super.key,
     required this.controller,
     required this.palette,
+    required this.canaryFeatures,
+    required this.wide,
     required this.selectedContactId,
     required this.selectedGroupId,
     required this.lanLobbySelected,
@@ -4603,6 +4506,8 @@ class _CourierHome extends StatefulWidget {
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
+  final bool wide;
   final String? selectedContactId;
   final String? selectedGroupId;
   final bool lanLobbySelected;
@@ -4622,45 +4527,108 @@ class _CourierHome extends StatefulWidget {
 }
 
 class _CourierHomeState extends State<_CourierHome> {
+  final _discordView = ValueNotifier(Object());
   bool _showArchived = false;
+  bool _searchOpen = false;
+  void _openSearch() {
+    if (!_searchOpen) setState(() => _searchOpen = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocus.requestFocus();
+    });
+  }
   String _activeFolderId = 'all';
+  final Map<String, GlobalKey> _folderTabKeys = {};
+
+  void _swipeFolder(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0;
+    if (velocity.abs() < 200) return;
+    final ids = ['all', ...widget.controller.chatFolders.map((f) => f.id)];
+    final current = ids.indexOf(_activeFolderId);
+    if (current < 0) return;
+    final forward =
+        (velocity < 0) == (Directionality.of(context) == TextDirection.ltr);
+    final next = (current + (forward ? 1 : -1)).clamp(0, ids.length - 1);
+    if (next == current) return;
+    setState(() {
+      _activeFolderId = ids[next];
+      _source = 'all';
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final tabContext = _folderTabKeys[ids[next]]?.currentContext;
+      if (mounted && tabContext != null) {
+        Scrollable.ensureVisible(
+          tabContext,
+          duration: const Duration(milliseconds: 200),
+        );
+      }
+    });
+  }
+
 
   /// In Both mode: which chats the list shows.
   /// "all", "conest" or a network's id.
   String _source = 'all';
-  List<({String id, bool selected, VoidCallback open})> _navigation = const [];
+  late List<({bool selected, VoidCallback open})> Function() _navigation;
 
   void navigateChat(int direction) {
-    if (_navigation.isEmpty) return;
-    final current = _navigation.indexWhere((entry) => entry.selected);
+    final entries = _navigation();
+    if (entries.isEmpty) return;
+    final current = entries.indexWhere((entry) => entry.selected);
     final next = current < 0
-        ? (direction > 0 ? 0 : _navigation.length - 1)
-        : (current + direction).clamp(0, _navigation.length - 1);
-    _navigation[next].open();
+        ? (direction > 0 ? 0 : entries.length - 1)
+        : (current + direction).clamp(0, entries.length - 1);
+    entries[next].open();
   }
 
-  void _refreshLocalConversations() {
-    if (mounted) setState(() {});
+  void _closeSearch() {
+    _searchFocus.unfocus();
+    setState(() {
+      _search.clear();
+      _searchOpen = false;
+    });
+  }
+
+  // Keep edits since the list snapshot for rows first mounted after typing.
+  // Only mounted previews subscribe, and only the edited row rebuilds.
+  final _drafts = <(ConversationKind, String), String>{};
+  late StreamSubscription<(ConversationKind, String, String)> _draftSubscription;
+
+  void _observeDrafts() {
+    _draftSubscription = widget.controller.draftChanges.listen((change) {
+      final (kind, id, text) = change;
+      _drafts[(kind, id)] = text;
+    });
+  }
+
+  Widget _draftRow(
+    ConversationKind kind,
+    String id,
+    String initial,
+    Widget Function(String) buildRow,
+  ) {
+    final key = (kind, id);
+    return StreamBuilder<(ConversationKind, String, String)>(
+      key: ValueKey((widget.controller.nostrSettingsOwner, key)),
+      stream: widget.controller.draftChanges.where(
+        (change) => change.$1 == kind && change.$2 == id,
+      ),
+      builder: (_, _) => buildRow(_drafts[key] ?? initial),
+    );
   }
 
   @override
   void initState() {
     super.initState();
-    widget.controller.localConversationRevision.addListener(
-      _refreshLocalConversations,
-    );
+    _observeDrafts();
   }
 
   @override
   void didUpdateWidget(covariant _CourierHome oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.localConversationRevision.removeListener(
-        _refreshLocalConversations,
-      );
-      widget.controller.localConversationRevision.addListener(
-        _refreshLocalConversations,
-      );
+      _discordView.value = Object();
+      unawaited(_draftSubscription.cancel());
+      _observeDrafts();
     }
   }
 
@@ -4685,6 +4653,67 @@ class _CourierHomeState extends State<_CourierHome> {
       ),
     ),
   );
+
+  Widget _folderTab(String label, bool selected, VoidCallback onTap,
+      {Key? key, VoidCallback? onLongPress}) {
+    return Semantics(
+      selected: selected, button: true,
+      child: InkWell(
+        key: key, onTap: onTap, onLongPress: onLongPress,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          decoration: BoxDecoration(border: Border(bottom: BorderSide(
+            color: selected ? widget.palette.primary : Colors.transparent, width: 3))),
+          alignment: Alignment.center,
+          child: Text(label, style: TextStyle(fontWeight: FontWeight.w600,
+            color: selected ? widget.palette.primary : widget.palette.inkSoft)),
+        ),
+      ),
+    );
+  }
+
+  Widget _folderSidebar() {
+    Widget item(String id, String label, IconData icon, {VoidCallback? onLongPress}) {
+      final selected = _activeFolderId == id && (id != 'all' || _source == 'all');
+      return Tooltip(
+        message: label,
+        child: InkWell(
+          key: ValueKey('courier-folder-$id'),
+          onTap: () => setState(() { _activeFolderId = id; _source = 'all'; _showArchived = false; }),
+          onLongPress: onLongPress,
+          child: Container(
+            height: 68,
+            decoration: BoxDecoration(
+              color: selected ? widget.palette.primary.withValues(alpha: .12) : null,
+              border: BorderDirectional(start: BorderSide(
+                color: selected ? widget.palette.primary : Colors.transparent, width: 3)),
+            ),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(icon, color: selected ? widget.palette.primary : null),
+              const SizedBox(height: 4),
+              Padding(padding: const EdgeInsets.symmetric(horizontal: 3), child: Text(
+                label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: selected ? widget.palette.primary : null),
+              )),
+            ]),
+          ),
+        ),
+      );
+    }
+    return Container(
+      key: const ValueKey('courier-folder-sidebar'),
+      width: 72,
+      color: widget.palette.panel2,
+      child: ListView(children: [
+        item('all', l10nOf(context).uiAllChats398E5B, Icons.forum_outlined),
+        for (final folder in widget.controller.chatFolders)
+          item(folder.id, folder.name, Icons.folder_outlined,
+            onLongPress: () => _editFolder(folder)),
+        IconButton(tooltip: l10nOf(context).uiNewFolderA71199,
+          onPressed: _createFolder, icon: const Icon(Icons.create_new_folder_outlined)),
+      ]),
+    );
+  }
 
   Future<void> _createFolder() async {
     final name = TextEditingController();
@@ -4719,10 +4748,11 @@ class _CourierHomeState extends State<_CourierHome> {
       final folder = await widget.controller.createChatFolder(value);
       if (mounted) setState(() => _activeFolderId = folder.id);
     } catch (error) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
+      }
     }
   }
 
@@ -4964,8 +4994,9 @@ class _CourierHomeState extends State<_CourierHome> {
       if (chosen == null) return;
       for (final folder in folders) {
         final ids = [...folder.conversationIds];
-        if (chosen.contains(folder.id) && !ids.contains(currentId))
+        if (chosen.contains(folder.id) && !ids.contains(currentId)) {
           ids.add(currentId);
+        }
         if (!chosen.contains(folder.id)) ids.remove(currentId);
         await widget.controller.updateChatFolder(
           folder.id,
@@ -5096,7 +5127,9 @@ class _CourierHomeState extends State<_CourierHome> {
             ),
             action(
               Icons.center_focus_strong,
-              'Conest Beam',
+              widget.controller.allowBeamNotes
+                  ? l10nOf(context).beamNoteMenu
+                  : l10nOf(context).uiConestBeamE98B77,
               () => unawaited(widget.onShowBeam()),
             ),
             action(
@@ -5118,9 +5151,9 @@ class _CourierHomeState extends State<_CourierHome> {
 
   @override
   void dispose() {
-    widget.controller.localConversationRevision.removeListener(
-      _refreshLocalConversations,
-    );
+    _discordView.value = Object();
+    _discordView.dispose();
+    unawaited(_draftSubscription.cancel());
     _searchFocus.dispose();
     _search.dispose();
     super.dispose();
@@ -5129,18 +5162,22 @@ class _CourierHomeState extends State<_CourierHome> {
   @override
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatList');
+    _drafts.clear();
     final query = _search.text.trim().toLowerCase();
-    ChatMessage? matchingMessage(List<ChatMessage> messages) {
-      for (final message in messages.reversed) {
-        if (message.bodyPreview.toLowerCase().contains(query)) return message;
-      }
-      return null;
-    }
-
     // Unified, recency-sorted conversation entries.
     final folderIds = widget.controller
         .conversationIdsForFolder(_activeFolderId)
         .toSet();
+    DeliveryState? pendingState(ChatMessage? last) {
+      if (query.isNotEmpty || last == null ||
+          !last.outbound || last.attachment != null || last.groupFile != null) {
+        return null;
+      }
+      return last.state.awaitsRecipientAck || last.state == DeliveryState.failed
+          ? last.state
+          : null;
+    }
+
     final entries =
         <
           ({
@@ -5148,10 +5185,11 @@ class _CourierHomeState extends State<_CourierHome> {
             String title,
             String preview,
             DateTime? at,
+            DeliveryState? pending,
             int unread,
             bool selected,
             bool isGroup,
-            String? network,
+            ({String label, NetworkChat chat})? network,
             bool pinned,
             bool archived,
             bool muted,
@@ -5161,10 +5199,15 @@ class _CourierHomeState extends State<_CourierHome> {
             VoidCallback onTap,
           })
         >[];
+    final networkOwner = widget.controller;
     final networks = [
       for (final source in networkChatSources(
-        widget.controller,
+        networkOwner,
         widget.palette,
+        discordView: _discordView,
+        discordOwnerCurrent: () =>
+            mounted && identical(widget.controller, networkOwner),
+        canaryFeatures: widget.canaryFeatures,
       ))
         if (source.active && widget.controller.showsChatNetwork(source.id))
           source,
@@ -5177,18 +5220,15 @@ class _CourierHomeState extends State<_CourierHome> {
       _source = 'all';
     }
     final showConest = _source == 'all' || _source == 'conest';
+    late final chats = ChatListIndex(widget.controller);
     for (final contact
         in showConest ? widget.controller.contacts : const <ContactRecord>[]) {
-      if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId))
+      if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId)) {
         continue;
-      final last = widget.controller.lastMessageFor(contact.deviceId);
-      final prefs = widget.controller.conversationPreferences(
-        ConversationKind.direct,
-        contact.deviceId,
-      );
-      final match = query.isEmpty
-          ? null
-          : matchingMessage(widget.controller.messagesFor(contact.deviceId));
+      }
+      final prefs = chats.summary(contact.deviceId, query: query);
+      final last = prefs.last;
+      final match = prefs.match;
       if (query.isNotEmpty &&
           !contact.alias.toLowerCase().contains(query) &&
           match == null) {
@@ -5201,14 +5241,15 @@ class _CourierHomeState extends State<_CourierHome> {
         muted: prefs.muted,
         draft: prefs.draft,
         title: contact.alias,
-        preview: match?.bodyPreview ?? last?.bodyPreview ?? 'No messages yet',
+        preview: match?.bodyPreview ?? last?.bodyPreview ?? l10nOf(context).uiNoMessagesYetC04921,
         at: last?.createdAt,
-        unread: widget.controller.unreadCountFor(contact.deviceId),
+        pending: pendingState(last),
+        unread: prefs.unread,
         selected: widget.selectedContactId == contact.deviceId,
         isGroup: false,
         network: null,
         memberCount: 0,
-        reachability: widget.controller.reachabilityStateFor(contact.deviceId),
+        reachability: chats.reachability(contact.deviceId),
         onTap: () => widget.onContactSelected(contact),
       ));
     }
@@ -5216,16 +5257,12 @@ class _CourierHomeState extends State<_CourierHome> {
         in showConest
             ? widget.controller.visibleGroups
             : const <GroupRecord>[]) {
-      if (_activeFolderId != 'all' && !folderIds.contains(group.groupId))
+      if (_activeFolderId != 'all' && !folderIds.contains(group.groupId)) {
         continue;
-      final last = widget.controller.lastGroupMessageFor(group.groupId);
-      final prefs = widget.controller.conversationPreferences(
-        ConversationKind.group,
-        group.groupId,
-      );
-      final match = query.isEmpty
-          ? null
-          : matchingMessage(widget.controller.messagesForGroup(group.groupId));
+      }
+      final prefs = chats.summary(group.groupId, group: true, query: query);
+      final last = prefs.last;
+      final match = prefs.match;
       if (query.isNotEmpty &&
           !group.title.toLowerCase().contains(query) &&
           match == null) {
@@ -5241,9 +5278,10 @@ class _CourierHomeState extends State<_CourierHome> {
         preview:
             match?.bodyPreview ??
             last?.bodyPreview ??
-            '${group.activeMemberDeviceIds.length} member(s)',
+            l10nOf(context).uiValueMembersCEF563(group.activeMemberDeviceIds.length),
         at: last?.createdAt,
-        unread: widget.controller.unreadGroupCountFor(group.groupId),
+        pending: pendingState(last),
+        unread: prefs.unread,
         selected: widget.selectedGroupId == group.groupId,
         isGroup: true,
         network: null,
@@ -5265,12 +5303,14 @@ class _CourierHomeState extends State<_CourierHome> {
             muted: false,
             draft: '',
             title: chat.title,
-            preview: chat.preview,
+            // Filter external previews only when their row is built.
+            preview: '',
             at: chat.at,
+            pending: null,
             unread: chat.unread,
             selected: false,
             isGroup: chat.isGroup,
-            network: source.label,
+            network: (label: source.label, chat: chat),
             memberCount: chat.memberCount,
             reachability: null,
             onTap: () => chat.open(context),
@@ -5290,25 +5330,103 @@ class _CourierHomeState extends State<_CourierHome> {
       return bt.compareTo(at);
     });
 
-    final saved = widget.controller.savedMessagesContact;
-    _navigation = [
-      if (!_showArchived &&
-          showConest &&
-          saved != null &&
-          'saved messages'.contains(query))
+    final l10n = l10nOf(context);
+    final saved = !_showArchived && showConest
+        ? widget.controller.savedMessagesContact
+        : null;
+    final savedChat = saved == null
+        ? null
+        : chats.summary(saved.deviceId, query: query);
+    final showSaved = saved != null &&
+        (l10n.uiSavedMessagesC0FA7E.toLowerCase().contains(query) ||
+            'saved messages'.contains(query) ||
+            savedChat?.match != null);
+    final showLobby = !_showArchived && showConest &&
+        (l10n.uiLANLobbyC16DC8.toLowerCase().contains(query) ||
+            'lan lobby'.contains(query));
+    _navigation = () => [
+      if (showSaved)
         (
-          id: 'saved',
           selected: widget.selectedContactId == saved.deviceId,
           open: () => widget.onContactSelected(saved),
         ),
-      if (!_showArchived && showConest && 'lan lobby'.contains(query))
-        (
-          id: 'lobby',
-          selected: widget.lanLobbySelected,
-          open: widget.onLanLobbySelected,
-        ),
+      if (showLobby)
+        (selected: widget.lanLobbySelected, open: widget.onLanLobbySelected),
       for (final entry in entries)
-        (id: entry.seed, selected: entry.selected, open: entry.onTap),
+        (selected: entry.selected, open: entry.onTap),
+    ];
+
+    Widget savedRow(String draft) => _savedMessagesRow(
+      widget.controller,
+      widget.palette,
+      context: context,
+      preview: draft.isNotEmpty
+          ? l10n.chatDraftPreview(draft)
+          : savedChat?.match?.bodyPreview ??
+                savedChat?.last?.bodyPreview ??
+                l10n.savedMessagesPreview,
+      selectedContactId: widget.selectedContactId,
+      onSelected: widget.onContactSelected,
+    );
+
+    final headers = <Widget>[
+      if (!_showArchived &&
+          query.isEmpty &&
+          widget.controller.pendingContactRequests.isNotEmpty)
+        ListTile(
+          leading: Icon(
+            Icons.person_add_alt_1_outlined,
+            color: widget.palette.primary,
+          ),
+          title: Text(l10nOf(context).uiContactRequests082691),
+          subtitle: Text(
+            l10nOf(context).uiReviewPeopleWhoWantTo24A8CB,
+          ),
+          trailing: Badge(
+            label: Text(
+              "${(widget.controller.pendingContactRequests.length)}",
+            ),
+          ),
+          onTap: _showRequests,
+        ),
+      if (!_showArchived && query.isEmpty && archivedCount > 0)
+        ListTile(
+          leading: const Icon(Icons.archive_outlined),
+          title: Text(l10nOf(context).archivedChats),
+          trailing: Text("${(archivedCount)}"),
+          onTap: () => setState(() => _showArchived = true),
+        ),
+      if (showSaved && savedChat != null)
+        query.isEmpty
+            ? _draftRow(
+                ConversationKind.direct,
+                saved.deviceId,
+                savedChat.draft,
+                savedRow,
+              )
+            : savedRow(''),
+      if (showLobby)
+        _CourierRow(
+          palette: widget.palette,
+          icon: Icons.forum_outlined,
+          title: l10nOf(context).uiLANLobbyC16DC8,
+          preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
+          unread: chats.unreadLanLobbyCount,
+          selected: widget.lanLobbySelected,
+          onTap: widget.onLanLobbySelected,
+        ),
+      if (entries.isEmpty &&
+          (query.isEmpty || (!showSaved && !showLobby)))
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: query.isNotEmpty
+              ? Text(l10nOf(context).uiNoChatsFoundC6BD82)
+              : _showArchived
+              ? Text(l10nOf(context).uiNoArchivedChatsEAE7F0)
+              : !showConest
+              ? Text(l10nOf(context).uiNoMatrixChatsYet23B023)
+              : _EmptyContactsState(palette: widget.palette),
+        ),
     ];
 
     return Scaffold(
@@ -5316,20 +5434,35 @@ class _CourierHomeState extends State<_CourierHome> {
       backgroundColor: widget.palette.panel,
       drawer: _drawer(),
       floatingActionButton: FloatingActionButton(
-        heroTag: 'courier-new-chat',
         tooltip: l10nOf(context).uiNewMessage1ED2E7,
         onPressed: _newChat,
         backgroundColor: widget.palette.primary,
         foregroundColor: widget.palette.onPrimary,
+        shape: const CircleBorder(side: BorderSide.none),
+        elevation: 0,
+        focusElevation: 0,
+        hoverElevation: 0,
+        highlightElevation: 0,
+        heroTag: 'courier-new-chat',
         child: const Icon(Icons.edit_outlined),
       ),
-      body: Column(
+      body: Row(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+          if (widget.wide && widget.controller.userMode != UserMode.minimal &&
+              widget.controller.chatFolders.isNotEmpty)
+            _folderSidebar(),
+          Expanded(child: Column(
+        children: [
+          Container(
+            color: widget.wide ? null : _courierBarColor(widget.palette),
+            child: IconTheme.merge(
+            data: IconThemeData(color: widget.wide ? null : Colors.white),
+            child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 12, 4),
             child: Row(
               children: [
                 IconButton(
+                  color: widget.wide ? null : Colors.white,
                   tooltip: _showArchived
                       ? l10nOf(context).uiBackToChats8DE6F6
                       : l10nOf(context).uiNavigationMenu6609F1,
@@ -5343,7 +5476,7 @@ class _CourierHomeState extends State<_CourierHome> {
                   icon: Icon(_showArchived ? Icons.arrow_back : Icons.menu),
                 ),
                 const SizedBox(width: 8),
-                Flexible(
+                Expanded(
                   child: Text(
                     _showArchived
                         ? l10nOf(context).archivedChats
@@ -5351,80 +5484,65 @@ class _CourierHomeState extends State<_CourierHome> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
+                      color: widget.wide ? null : Colors.white,
                     ),
                   ),
                 ),
-                const Spacer(),
-                IconButton(
+                if (widget.wide && widget.controller.userMode != UserMode.minimal &&
+                    widget.controller.chatFolders.isEmpty)
+                  IconButton(
+                    key: const ValueKey('courier-create-first-folder'),
+                    tooltip: l10nOf(context).uiNewFolderA71199,
+                    onPressed: _createFolder,
+                    icon: const Icon(Icons.create_new_folder_outlined),
+                  ),
+                if (!widget.wide) IconButton(
+                  key: const ValueKey('courier-open-search'),
+                  color: Colors.white,
                   tooltip: l10nOf(context).actionSearch,
-                  onPressed: _searchFocus.requestFocus,
-                  icon: const Icon(Icons.search),
+                  onPressed: _searchOpen ? _closeSearch : _openSearch,
+                  icon: Icon(_searchOpen ? Icons.close : Icons.search),
                 ),
               ],
             ),
-          ),
+          ))),
           // Simple mode: one list of chats, no filters or folders.
           if (!_showArchived &&
               query.isEmpty &&
-              widget.controller.userMode != UserMode.minimal)
+              widget.controller.userMode != UserMode.minimal &&
+              (!widget.wide || networks.isNotEmpty))
             SizedBox(
+              key: const ValueKey('courier-source-tabs'),
               height: 42,
               child: HorizontalChipRow(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 children: [
                   if (networks.isNotEmpty)
                     for (final (source, label) in [
-                      ('all', 'All chats'),
+                      ('all', l10nOf(context).uiAllChats398E5B),
                       ('conest', 'Conest'),
                       for (final network in networks)
                         (network.id, network.label),
                     ]) ...[
                       if (source != 'all') const SizedBox(width: 8),
-                      ChoiceChip(
-                        label: Text(label),
-                        selected: _activeFolderId == 'all' && _source == source,
-                        onSelected: (_) => setState(() {
-                          _activeFolderId = 'all';
-                          _source = source;
-                        }),
-                      ),
+                      _folderTab(label, _activeFolderId == 'all' && _source == source,
+                        () => setState(() { _activeFolderId = 'all'; _source = source; }),
+                        key: source == 'all' ? _folderTabKeys.putIfAbsent('all', GlobalKey.new) : null),
                     ]
-                  else
-                    ChoiceChip(
-                      label: Text(l10nOf(context).uiAllChats398E5B),
-                      selected: _activeFolderId == 'all',
-                      onSelected: (_) => setState(() {
-                        _activeFolderId = 'all';
-                        _source = 'all';
-                      }),
-                    ),
-                  for (final folder in widget.controller.chatFolders) ...[
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onLongPress: () => _editFolder(folder),
-                      child: InputChip(
-                        label: Text(folder.name),
-                        selected: _activeFolderId == folder.id,
-                        // Folders hold Conest chats.
-                        onSelected: (_) => setState(() {
-                          _activeFolderId = folder.id;
-                          _source = 'all';
-                        }),
-                        onDeleted: () async {
-                          await widget.controller.deleteChatFolder(folder.id);
-                          if (mounted && _activeFolderId == folder.id) {
-                            setState(() => _activeFolderId = 'all');
-                          }
-                        },
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 8),
-                  ActionChip(
-                    avatar: const Icon(Icons.add, size: 18),
-                    label: Text(l10nOf(context).uiNewFolderA71199),
-                    onPressed: _createFolder,
+                  else if (!widget.wide)
+                    _folderTab(l10nOf(context).uiAllChats398E5B, _activeFolderId == 'all',
+                      () => setState(() { _activeFolderId = 'all'; _source = 'all'; }),
+                      key: _folderTabKeys.putIfAbsent('all', GlobalKey.new)),
+                  if (!widget.wide) for (final folder in widget.controller.chatFolders)
+                    _folderTab(folder.name, _activeFolderId == folder.id,
+                      () => setState(() { _activeFolderId = folder.id; _source = 'all'; }),
+                      key: _folderTabKeys.putIfAbsent(folder.id, GlobalKey.new),
+                      onLongPress: () => _editFolder(folder)),
+                  if (!widget.wide) const SizedBox(width: 8),
+                  if (!widget.wide) IconButton(
+                    tooltip: l10nOf(context).uiNewFolderA71199,
+                    icon: const Icon(Icons.add), onPressed: _createFolder,
                   ),
                 ],
               ),
@@ -5438,108 +5556,75 @@ class _CourierHomeState extends State<_CourierHome> {
                 label: Text(l10nOf(context).uiSearchAllChatsC825C8),
               ),
             ),
-          Padding(
+          if (widget.wide || _searchOpen) Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: TextField(
-              key: const ValueKey('courier-search'),
-              controller: _search,
-              focusNode: _searchFocus,
-              onChanged: (_) => setState(() {}),
-              decoration: InputDecoration(
-                hintText: l10nOf(context).searchChatsAndMessages,
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: query.isEmpty
-                    ? null
-                    : IconButton(
-                        tooltip: l10nOf(context).uiClearSearch67300D,
-                        icon: const Icon(Icons.close),
-                        onPressed: () => setState(_search.clear),
-                      ),
-                filled: true,
-                fillColor: widget.palette.panel2,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(24),
-                  borderSide: BorderSide.none,
+            child: CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.escape): _closeSearch,
+              },
+              child: TextField(
+                key: const ValueKey('courier-search'),
+                controller: _search,
+                focusNode: _searchFocus,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (value) {
+                  final search = value.trim().toLowerCase();
+                  if (search.isEmpty || search != query) return;
+                  if (showSaved) {
+                    widget.onContactSelected(saved);
+                  } else if (showLobby) {
+                    widget.onLanLobbySelected();
+                  } else if (entries.isNotEmpty) {
+                    entries.first.onTap();
+                  }
+                },
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  hintText: l10nOf(context).searchChatsAndMessages,
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: l10nOf(context).uiClearSearch67300D,
+                          icon: const Icon(Icons.close),
+                          onPressed: () => setState(_search.clear),
+                        ),
+                  filled: true,
+                  fillColor: widget.palette.panel2,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: BorderSide.none,
+                  ),
+                  isDense: true,
                 ),
-                isDense: true,
               ),
             ),
           ),
           Expanded(
-            child: ListView(
-              padding: const EdgeInsets.only(bottom: 88),
-              children: [
-                if (!_showArchived &&
-                    query.isEmpty &&
-                    widget.controller.pendingContactRequests.isNotEmpty)
-                  ListTile(
-                    leading: Icon(
-                      Icons.person_add_alt_1_outlined,
-                      color: widget.palette.primary,
-                    ),
-                    title: Text(l10nOf(context).uiContactRequests082691),
-                    subtitle: Text(
-                      l10nOf(context).uiReviewPeopleWhoWantTo24A8CB,
-                    ),
-                    trailing: Badge(
-                      label: Text(
-                        "${(widget.controller.pendingContactRequests.length)}",
-                      ),
-                    ),
-                    onTap: _showRequests,
-                  ),
-                if (!_showArchived && query.isEmpty && archivedCount > 0)
-                  ListTile(
-                    leading: const Icon(Icons.archive_outlined),
-                    title: Text(l10nOf(context).archivedChats),
-                    trailing: Text("${(archivedCount)}"),
-                    onTap: () => setState(() => _showArchived = true),
-                  ),
-                if (!_showArchived &&
-                    showConest &&
-                    'saved messages'.contains(query))
-                  _savedMessagesRow(
-                    widget.controller,
-                    widget.palette,
-                    context: context,
-                    selectedContactId: widget.selectedContactId,
-                    onSelected: widget.onContactSelected,
-                  ),
-                if (!_showArchived && showConest && 'lan lobby'.contains(query))
-                  _CourierRow(
-                    palette: widget.palette,
-                    icon: Icons.forum_outlined,
-                    title: l10nOf(context).uiLANLobbyC16DC8,
-                    preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
-                    unread: widget.controller.unreadLanLobbyCount,
-                    selected: widget.lanLobbySelected,
-                    onTap: widget.onLanLobbySelected,
-                  ),
-                if (entries.isEmpty &&
-                    (query.isEmpty || !'lan lobby'.contains(query)))
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: query.isNotEmpty
-                        ? Text(l10nOf(context).uiNoChatsFoundC6BD82)
-                        : _showArchived
-                        ? Text(l10nOf(context).uiNoArchivedChatsEAE7F0)
-                        : !showConest
-                        ? Text(l10nOf(context).uiNoMatrixChatsYet23B023)
-                        : _EmptyContactsState(palette: widget.palette),
-                  ),
-                for (final entry in entries)
-                  _CourierRow(
+            child: GestureDetector(
+              onHorizontalDragEnd: !_showArchived && query.isEmpty &&
+                      widget.controller.userMode != UserMode.minimal
+                  ? _swipeFolder : null,
+              child: ListView.builder(
+                key: const ValueKey('courier-chat-list'),
+                padding: const EdgeInsets.only(bottom: 88),
+                itemCount: headers.length + entries.length,
+                itemBuilder: (context, index) {
+                  if (index < headers.length) return headers[index];
+                  final entry = entries[index - headers.length];
+                  Widget row(String draft) => _CourierRow(
                     key: ValueKey('courier-chat-${entry.seed}'),
                     avatar: deltaListAvatar(widget.controller, entry.seed),
                     palette: widget.palette,
                     seed: entry.seed,
                     title: entry.title,
-                    preview: query.isEmpty && entry.draft.isNotEmpty
-                        ? l10nOf(context).chatDraftPreview(entry.draft)
+                    preview: draft.isNotEmpty
+                        ? l10nOf(context).chatDraftPreview(draft)
                         : entry.preview,
                     pinned: entry.pinned,
                     muted: entry.muted,
-                    badge: entry.network,
+                    badge: entry.network?.label,
+                    networkChat: entry.network?.chat,
                     onLongPress: entry.network != null
                         ? null
                         : () => unawaited(
@@ -5562,16 +5647,30 @@ class _CourierHomeState extends State<_CourierHome> {
                       ),
                     ),
                     at: entry.at,
+                    pending: draft.isEmpty ? entry.pending : null,
                     unread: entry.unread,
                     selected: entry.selected,
                     isGroup: entry.isGroup,
                     memberCount: entry.memberCount,
-                    reachability: entry.reachability,
+                    reachability: entry.reachability == ContactReachabilityState.unknown
+                        ? null : entry.reachability,
                     onTap: entry.onTap,
-                  ),
-              ],
+                  );
+                  if (query.isNotEmpty || entry.network != null) return row('');
+                  return _draftRow(
+                    entry.isGroup
+                        ? ConversationKind.group
+                        : ConversationKind.direct,
+                    entry.seed,
+                    entry.draft,
+                    row,
+                  );
+                },
+              ),
             ),
           ),
+        ],
+      )),
         ],
       ),
     );
@@ -5717,23 +5816,55 @@ Widget _savedMessagesRow(
   MessengerController controller,
   ConestPalette palette, {
   required BuildContext context,
+  String? preview,
   required String? selectedContactId,
   required ValueChanged<ContactRecord> onSelected,
 }) {
   final saved = controller.savedMessagesContact;
   if (saved == null) return const SizedBox.shrink();
-  final last = controller.messagesFor(saved.deviceId).lastOrNull;
   return _CourierRow(
     key: const ValueKey('saved-messages-row'),
     palette: palette,
     icon: Icons.bookmark_outline,
     title: l10nOf(context).uiSavedMessagesC0FA7E,
-    preview: last?.bodyPreview ?? l10nOf(context).savedMessagesPreview,
+    preview: preview ??
+        controller.messagesFor(saved.deviceId).lastOrNull?.bodyPreview ??
+        l10nOf(context).savedMessagesPreview,
     unread: 0,
     pinned: true,
     selected: selectedContactId == saved.deviceId,
     onTap: () => onSelected(saved),
   );
+}
+
+/// A short name remains easy to scan when a contact has no profile photo.
+/// Identity seals stay on the contact and verification screens.
+class _ChatInitials extends StatelessWidget {
+  const _ChatInitials({required this.seed, required this.name});
+  final String seed;
+  final String name;
+
+  static const _colors = [
+    Color(0xff3378ad), Color(0xffa74d59), Color(0xff6952a6),
+    Color(0xff227a73), Color(0xff9b6224), Color(0xff4660ac),
+  ];
+  static final _space = RegExp(r'\s+');
+
+  @override
+  Widget build(BuildContext context) {
+    final words = name.trim().split(_space);
+    final initials = words.first.isEmpty ? '?' : [
+      words.first.characters.first,
+      if (words.length > 1) words.last.characters.first,
+    ].join().toUpperCase();
+    return ExcludeSemantics(child: ColoredBox(
+      color: _colors[seed.hashCode % _colors.length],
+      child: Center(child: FittedBox(fit: BoxFit.scaleDown, child: Text(
+        initials,
+        style: const TextStyle(fontSize: 19, color: Colors.white, fontWeight: FontWeight.w500),
+      ))),
+    ));
+  }
 }
 
 class _CourierRow extends StatelessWidget {
@@ -5749,6 +5880,7 @@ class _CourierRow extends StatelessWidget {
     this.avatar,
     this.icon,
     this.at,
+    this.pending,
     this.isGroup = false,
     this.memberCount = 0,
     this.reachability,
@@ -5757,10 +5889,12 @@ class _CourierRow extends StatelessWidget {
     this.onLongPress,
     this.onSecondaryTapDown,
     this.badge,
+    this.networkChat,
   });
 
   /// A short source marker after the title, for example "Matrix".
   final String? badge;
+  final NetworkChat? networkChat;
   final bool pinned;
   final bool muted;
   final VoidCallback? onLongPress;
@@ -5775,6 +5909,7 @@ class _CourierRow extends StatelessWidget {
   final Widget? avatar;
   final IconData? icon;
   final DateTime? at;
+  final DeliveryState? pending;
   final bool isGroup;
   final int memberCount;
   final ContactReachabilityState? reachability;
@@ -5787,25 +5922,23 @@ class _CourierRow extends StatelessWidget {
       onSecondaryTapDown: onSecondaryTapDown,
       child: Container(
         color: selected ? palette.selection : Colors.transparent,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         child: Row(
           children: [
             if (seed != null)
               SizedBox(
-                width: 44,
-                height: 44,
+                width: 52,
+                height: 52,
                 child: Stack(
                   children: [
-                    avatar ??
-                        SealAvatar(
-                          seed: seed!,
-                          palette: palette,
-                          size: 44,
-                          label: title,
-                        ),
+                    Positioned.fill(
+                      child: ClipOval(child: avatar ??
+                          _ChatInitials(seed: seed!, name: title)),
+                    ),
                     if (isGroup && memberCount > 0)
-                      Positioned(
-                        right: 0,
+                      Positioned.directional(
+                        textDirection: Directionality.of(context),
+                        end: 0,
                         bottom: 0,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
@@ -5833,16 +5966,15 @@ class _CourierRow extends StatelessWidget {
               )
             else
               Container(
-                width: 44,
-                height: 44,
+                width: 52,
+                height: 52,
                 decoration: BoxDecoration(
-                  color: palette.panel2,
+                  color: pinned ? const Color(0xff327fb9) : const Color(0xff45847b),
                   shape: BoxShape.circle,
-                  border: Border.all(color: palette.border),
                 ),
-                child: Icon(icon, color: palette.primary, size: 22),
+                child: Icon(icon, color: Colors.white, size: 26),
               ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -5855,7 +5987,7 @@ class _CourierRow extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                              ?.copyWith(fontWeight: FontWeight.w600, fontSize: 16, letterSpacing: 0),
                         ),
                       ),
                       if (badge != null)
@@ -5896,30 +6028,47 @@ class _CourierRow extends StatelessWidget {
                             color: palette.inkSoft,
                           ),
                         ),
+                      if (pending case final state?)
+                        Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 4),
+                          child: Tooltip(
+                            message: deliveryStateLabel(context, state),
+                            child: Icon(
+                              state == DeliveryState.failed
+                                  ? Icons.error_outline
+                                  : Icons.schedule,
+                              size: 14,
+                              color: state == DeliveryState.failed
+                                  ? palette.danger
+                                  : palette.inkSoft,
+                            ),
+                          ),
+                        ),
                       if (at != null)
                         Text(
-                          formatTimestamp(at!),
+                          chatMessageTime(context, at!),
                           style: TextStyle(
-                            fontFamily: ConestPalette.monoFont,
-                            fontSize: 10,
+                            fontSize: 12,
                             color: palette.inkSoft,
                           ),
                         ),
                     ],
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Row(
                     children: [
                       Expanded(
                         child: Text(
-                          preview,
+                          networkChat?.preview ?? preview,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodySmall
                               ?.copyWith(
                                 color: palette.inkSoft,
+                                fontSize: 14,
+                                letterSpacing: 0,
                                 fontWeight: unread > 0
-                                    ? FontWeight.w700
+                                    ? FontWeight.w500
                                     : FontWeight.w400,
                               ),
                         ),
@@ -6112,6 +6261,7 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatList');
     final groups = controller.visibleGroups;
+    final chats = ChatListIndex(controller);
     final cellGroup = _activeCellGroup(groups);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6144,7 +6294,7 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
                   _railCell(
                     selected: _cellGroupId == group.groupId,
                     tooltip: group.title,
-                    unread: controller.unreadGroupCountFor(group.groupId),
+                    unread: chats.unreadGroupCount(group.groupId),
                     onTap: () => setState(() => _cellGroupId = group.groupId),
                     child: SealAvatar(
                       seed: group.groupId,
@@ -6166,27 +6316,77 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
         VerticalDivider(width: 1, color: palette.border),
         Expanded(
           child: cellGroup == null
-              ? _homeContent(context)
+              ? _homeContent(context, chats)
               : _groupContent(context, cellGroup),
         ),
       ],
     );
   }
 
-  Widget _homeContent(BuildContext context) {
+  Widget _directRow(ContactRecord contact, ChatListIndex chats) {
+    final summary = chats.summary(contact.deviceId);
+    return _CourierRow(
+      palette: palette,
+      seed: contact.deviceId,
+      title: contact.alias,
+      preview: summary.last?.bodyPreview ?? 'No messages yet',
+      at: summary.last?.createdAt,
+      unread: summary.unread,
+      selected: widget.selectedContactId == contact.deviceId,
+      onTap: () => widget.onContactSelected(contact),
+    );
+  }
+
+  Widget _homeContent(BuildContext context, ChatListIndex chats) {
+    final contacts = controller.contacts;
+    // Contact previews and unread counts need the chat history. Resolve
+    // them only for rows in or near the viewport.
+    final leading = <Widget>[
+      _savedMessagesRow(
+        controller,
+        palette,
+        context: context,
+        selectedContactId: widget.selectedContactId,
+        onSelected: widget.onContactSelected,
+      ),
+      _CourierRow(
+        palette: palette,
+        icon: Icons.forum_outlined,
+        title: l10nOf(context).uiLANLobbyC16DC8,
+        preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
+        unread: controller.unreadLanLobbyCount,
+        selected: widget.lanLobbySelected,
+        onTap: widget.onLanLobbySelected,
+      ),
+      for (final request in controller.pendingContactRequests)
+        _PendingContactRequestCard(
+          controller: controller,
+          palette: palette,
+          request: request,
+          compact: true,
+        ),
+      if (contacts.isEmpty)
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: _EmptyContactsState(palette: palette),
+        ),
+    ];
     return Column(
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
           child: Row(
             children: [
-              Text(
-                l10nOf(context).uiDirectMessagesE7596A,
-                style: Theme.of(
-                  context,
-                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              Expanded(
+                child: Text(
+                  l10nOf(context).uiDirectMessagesE7596A,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
-              const Spacer(),
               IconButton(
                 tooltip: l10nOf(context).uiConestBeamE98B77,
                 onPressed: () => unawaited(widget.onShowBeam()),
@@ -6206,53 +6406,12 @@ class _GarrisonHomeState extends State<_GarrisonHome> {
           ),
         ),
         Expanded(
-          child: ListView(
+          child: ListView.builder(
             padding: const EdgeInsets.only(bottom: 12),
-            children: [
-              _savedMessagesRow(
-                controller,
-                palette,
-                context: context,
-                selectedContactId: widget.selectedContactId,
-                onSelected: widget.onContactSelected,
-              ),
-              _CourierRow(
-                palette: palette,
-                icon: Icons.forum_outlined,
-                title: l10nOf(context).uiLANLobbyC16DC8,
-                preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
-                unread: controller.unreadLanLobbyCount,
-                selected: widget.lanLobbySelected,
-                onTap: widget.onLanLobbySelected,
-              ),
-              for (final request in controller.pendingContactRequests)
-                _PendingContactRequestCard(
-                  controller: controller,
-                  palette: palette,
-                  request: request,
-                  compact: true,
-                ),
-              if (controller.contacts.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: _EmptyContactsState(palette: palette),
-                ),
-              for (final contact in controller.contacts)
-                _CourierRow(
-                  palette: palette,
-                  seed: contact.deviceId,
-                  title: contact.alias,
-                  preview:
-                      controller
-                          .lastMessageFor(contact.deviceId)
-                          ?.bodyPreview ??
-                      'No messages yet',
-                  at: controller.lastMessageFor(contact.deviceId)?.createdAt,
-                  unread: controller.unreadCountFor(contact.deviceId),
-                  selected: widget.selectedContactId == contact.deviceId,
-                  onTap: () => widget.onContactSelected(contact),
-                ),
-            ],
+            itemCount: leading.length + contacts.length,
+            itemBuilder: (_, index) => index < leading.length
+                ? leading[index]
+                : _directRow(contacts[index - leading.length], chats),
           ),
         ),
       ],
@@ -6390,11 +6549,16 @@ class _Sidebar extends StatelessWidget {
 
   /// Classic layout — a compact one-line list row per contact (seal · name ·
   /// last message · time · unread badge).
-  List<Widget> _buildClassicRows(BuildContext context) {
+  List<Widget> _buildClassicRows(
+    BuildContext context,
+    List<ContactRecord> contacts,
+    ChatListIndex chats,
+  ) {
     final rows = <Widget>[];
-    for (final contact in controller.contacts) {
-      final preview = controller.lastMessageFor(contact.deviceId);
-      final unread = controller.unreadCountFor(contact.deviceId);
+    for (final contact in contacts) {
+      final summary = chats.summary(contact.deviceId);
+      final preview = summary.last;
+      final unread = summary.unread;
       final selected = selectedContactId == contact.deviceId;
       rows.add(
         InkWell(
@@ -6486,10 +6650,14 @@ class _Sidebar extends StatelessWidget {
   /// Station Feed — an operator packet-log: the latest activity per peer,
   /// newest first, each a typed event row (time gutter · seal · peer · a
   /// SENT/RECV mono tag · snippet).
-  List<Widget> _buildStationFeed(BuildContext context) {
+  List<Widget> _buildStationFeed(
+    BuildContext context,
+    List<ContactRecord> contacts,
+    ChatListIndex chats,
+  ) {
     final entries = <({ContactRecord contact, ChatMessage message})>[];
-    for (final contact in controller.contacts) {
-      final message = controller.lastMessageFor(contact.deviceId);
+    for (final contact in contacts) {
+      final message = chats.lastDirectMessage(contact.deviceId);
       if (message != null) {
         entries.add((contact: contact, message: message));
       }
@@ -6611,6 +6779,9 @@ class _Sidebar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final contacts = controller.contacts;
+    final groups = controller.visibleGroups;
+    late final chats = ChatListIndex(controller);
     final identity = controller.identity!;
     final lanLobbyUnreadCount = controller.unreadLanLobbyCount;
     final localRelayLabel = controller.localRelayRunning
@@ -6855,12 +7026,12 @@ class _Sidebar extends StatelessWidget {
               ),
               const Spacer(),
               IconButton(
-                onPressed: controller.contacts.isEmpty ? null : onCreateGroup,
+                onPressed: contacts.isEmpty ? null : onCreateGroup,
                 icon: const Icon(Icons.group_add_outlined),
                 tooltip: l10nOf(context).groupCreate,
               ),
               Text(
-                "${(controller.visibleGroups.length)}",
+                "${(groups.length)}",
                 style: Theme.of(
                   context,
                 ).textTheme.labelLarge?.copyWith(color: palette.inkSoft),
@@ -6868,11 +7039,11 @@ class _Sidebar extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          if (controller.visibleGroups.isEmpty)
+          if (groups.isEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(
-                controller.contacts.isEmpty
+                contacts.isEmpty
                     ? l10nOf(context).uiAddTrustedContactsBeforeCreating1084CC
                     : l10nOf(context).uiNoGroupsYet5009C6,
                 style: Theme.of(
@@ -6881,22 +7052,17 @@ class _Sidebar extends StatelessWidget {
               ),
             )
           else
-            for (
-              var index = 0;
-              index < controller.visibleGroups.length;
-              index++
-            ) ...[
+            for (var index = 0; index < groups.length; index++) ...[
               if (index > 0) const SizedBox(height: 8),
               Builder(
                 // Stable identity so a reorder/insert can't transiently hand
                 // this slot another group's element.
-                key: ValueKey(controller.visibleGroups[index].groupId),
+                key: ValueKey(groups[index].groupId),
                 builder: (context) {
-                  final group = controller.visibleGroups[index];
-                  final preview = controller.lastGroupMessageFor(group.groupId);
-                  final unreadCount = controller.unreadGroupCountFor(
-                    group.groupId,
-                  );
+                  final group = groups[index];
+                  final summary = chats.summary(group.groupId, group: true);
+                  final preview = summary.last;
+                  final unreadCount = summary.unread;
                   final selected = selectedGroupId == group.groupId;
                   final myDeviceId = controller.identity?.deviceId ?? '';
                   final hasLeft =
@@ -6988,7 +7154,7 @@ class _Sidebar extends StatelessWidget {
           ],
           // The "Contacts · 0" header above an empty-state card is redundant —
           // show the header only when there is something to count.
-          if (controller.contacts.isEmpty)
+          if (contacts.isEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: _EmptyContactsState(palette: palette),
@@ -7005,7 +7171,7 @@ class _Sidebar extends StatelessWidget {
                 ),
                 const Spacer(),
                 Text(
-                  "${(controller.contacts.length)}",
+                  "${(contacts.length)}",
                   style: Theme.of(
                     context,
                   ).textTheme.labelLarge?.copyWith(color: palette.inkSoft),
@@ -7014,27 +7180,20 @@ class _Sidebar extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             if (homeLayout == ConestHomeLayout.classic)
-              ..._buildClassicRows(context)
+              ..._buildClassicRows(context, contacts, chats)
             else if (homeLayout == ConestHomeLayout.stationFeed)
-              ..._buildStationFeed(context)
+              ..._buildStationFeed(context, contacts, chats)
             else
-              for (
-                var index = 0;
-                index < controller.contacts.length;
-                index++
-              ) ...[
+              for (var index = 0; index < contacts.length; index++) ...[
                 if (index > 0) const SizedBox(height: 8),
                 Builder(
-                  key: ValueKey(controller.contacts[index].deviceId),
+                  key: ValueKey(contacts[index].deviceId),
                   builder: (context) {
-                    final contact = controller.contacts[index];
-                    final preview = controller.lastMessageFor(contact.deviceId);
-                    final unreadCount = controller.unreadCountFor(
-                      contact.deviceId,
-                    );
-                    final reachabilityState = controller.reachabilityStateFor(
-                      contact.deviceId,
-                    );
+                    final contact = contacts[index];
+                    final summary = chats.summary(contact.deviceId);
+                    final preview = summary.last;
+                    final unreadCount = summary.unread;
+                    final reachabilityState = chats.reachability(contact.deviceId);
                     final selected = selectedContactId == contact.deviceId;
                     return InkWell(
                       borderRadius: BorderRadius.circular(18),
@@ -7341,12 +7500,14 @@ class GroupDetailsDialog extends StatefulWidget {
   const GroupDetailsDialog({
     super.key,
     this.fullscreenOnMobile = false,
+    this.canaryFeatures = false,
     required this.controller,
     required this.palette,
     required this.group,
   });
 
   final bool fullscreenOnMobile;
+  final bool canaryFeatures;
   final MessengerController controller;
   final ConestPalette palette;
   final GroupRecord group;
@@ -7358,6 +7519,44 @@ class GroupDetailsDialog extends StatefulWidget {
 enum _DeleteGroupChoice { cancel, transfer, delete }
 
 class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
+  Object? _lastResolution;
+
+  @override
+  void initState() {
+    super.initState();
+    _watchAccounts();
+  }
+
+  void _watchAccounts() {
+    if (!widget.canaryFeatures) return;
+    _lastResolution = widget.controller.groupAccountStatus(widget.group.groupId);
+    widget.controller.addListener(_accountsChanged);
+  }
+
+  @override
+  void didUpdateWidget(GroupDetailsDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.canaryFeatures) {
+      oldWidget.controller.removeListener(_accountsChanged);
+    }
+    _watchAccounts();
+  }
+
+  void _accountsChanged() {
+    final status = widget.controller.groupAccountStatus(widget.group.groupId);
+    if (!identical(_lastResolution, status)) {
+      setState(() => _lastResolution = status);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (widget.canaryFeatures) {
+      widget.controller.removeListener(_accountsChanged);
+    }
+    super.dispose();
+  }
+
   bool _savingHistoryVisibility = false;
   Future<void> _editHistoryVisibility() async {
     setState(() => _savingHistoryVisibility = true);
@@ -7752,7 +7951,11 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final activeIds = group.activeMemberDeviceIds;
+    final currentGroup = group;
+    final activeIds = currentGroup.activeMemberDeviceIds;
+    final showAccounts = widget.canaryFeatures &&
+        !currentGroup.isDissolved &&
+        currentGroup.memberAccounts.isNotEmpty;
     final addable = widget.controller.contacts
         .where((contact) => !activeIds.contains(contact.deviceId))
         .toList(growable: false);
@@ -7788,13 +7991,22 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
         child: ListView(
           shrinkWrap: true,
           children: [
-            Text(
-              l10nOf(context).uiValueMemberSOwnerValueE42E13(
-                (activeIds.length),
-                (widget.controller.groupMemberLabel(
-                  group.ownerDeviceId,
-                )).toString(),
+            if (showAccounts)
+              GroupAccountsSummary(
+                group: currentGroup,
+                status: widget.controller.groupAccountStatus(currentGroup.groupId),
+                activeIds: activeIds,
               ),
+            Text(
+              showAccounts
+                  ? l10nOf(context).groupDevicesHeading(
+                      activeIds.length,
+                      widget.controller.groupMemberLabel(currentGroup.ownerDeviceId),
+                    )
+                  : l10nOf(context).uiValueMemberSOwnerValueE42E13(
+                      activeIds.length,
+                      widget.controller.groupMemberLabel(currentGroup.ownerDeviceId),
+                    ),
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: widget.palette.inkSoft),
@@ -7936,6 +8148,7 @@ Future<void> _forwardPlainText(
   ConestPalette palette,
   String text,
 ) async {
+  final profile = controller.nostrSettingsOwner;
   final destination = await _pickForwardDestination(
     context,
     controller,
@@ -7943,7 +8156,11 @@ Future<void> _forwardPlainText(
     title: l10nOf(context).uiForwardMessage482959,
     preview: text,
   );
-  if (destination == null) return;
+  if (destination == null ||
+      !context.mounted ||
+      !identical(profile, controller.nostrSettingsOwner)) {
+    return;
+  }
   try {
     await _sendTextTo(controller, destination, text);
     if (context.mounted) {
@@ -7967,29 +8184,35 @@ Future<void> _forwardPlainText(
 /// Forwards the selected messages, in chat order, to one chat: texts as
 /// texts, files (photos, voice, album items, group files) as files. Files
 /// not downloaded yet are left out, and said so.
-Future<void> _forwardMessages(
+Future<void> forwardSelectedMessages(
   BuildContext context,
   MessengerController controller,
   ConestPalette palette,
-  List<ChatMessage> selected,
-) async {
+  List<ChatMessage> selected, {
+  void Function(Set<String> sentIds)? onComplete,
+  bool Function()? stillCurrent,
+}) async {
   if (selected.isEmpty) return;
+  final profile = controller.nostrSettingsOwner;
+  bool current() => context.mounted &&
+      identical(profile, controller.nostrSettingsOwner) &&
+      (stillCurrent?.call() ?? true);
   final strings = l10nOf(context);
-  final ordered = [...selected]
-    ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
-  final first = ordered.first;
+  // The timeline already orders group history and same-time album entries.
+  final first = selected.first;
   final destination = await _pickForwardDestination(
     context,
     controller,
     palette,
-    title: strings.forwardSelectedTitle(ordered.length),
+    title: strings.forwardSelectedTitle(selected.length),
     preview: first.body.trim().isNotEmpty
         ? first.body
         : first.attachment?.fileName ?? first.groupFile?.fileName ?? '',
   );
-  if (destination == null || !context.mounted) return;
+  if (destination == null || !current()) return;
   var sent = 0;
   var skipped = 0;
+  final sentIds = <String>{};
   // Album items forwarded together stay one album at the destination.
   final albums = <String, String>{};
   String? albumFor(ChatMessage message) {
@@ -8002,20 +8225,22 @@ Future<void> _forwardMessages(
   }
 
   try {
-    for (final message in ordered) {
-      if (!context.mounted) return;
+    for (final message in selected) {
+      if (!context.mounted || !current()) return;
       final attachment = message.attachment;
       final groupFile = message.groupFile;
       if (attachment != null) {
         final path = await controller.attachmentCachePathFor(attachment.id);
-        if (path == null || !context.mounted) {
+        if (!context.mounted || !current()) return;
+        if (path == null) {
           skipped++;
           continue;
         }
-        await _sendFileTo(
+        final accepted = await _sendFileTo(
           context,
           controller,
           destination,
+          stillCurrent: current,
           path: path,
           fileName: attachment.fileName,
           mimeType: attachment.mimeType,
@@ -8024,17 +8249,20 @@ Future<void> _forwardMessages(
           voice: attachment.voiceMetadata,
           albumId: albumFor(message),
         );
+        if (!accepted) return;
         sent++;
+        sentIds.add(message.id);
       } else if (groupFile != null) {
         final path = controller.groupFilePathFor(message.id);
         if (path == null) {
           skipped++;
           continue;
         }
-        await _sendFileTo(
+        final accepted = await _sendFileTo(
           context,
           controller,
           destination,
+          stillCurrent: current,
           path: path,
           fileName: groupFile.fileName,
           mimeType: groupFile.mimeType,
@@ -8046,13 +8274,16 @@ Future<void> _forwardMessages(
               : AttachmentPresentation.file,
           voice: groupFile.voiceMetadata,
         );
+        if (!accepted) return;
         sent++;
+        sentIds.add(message.id);
       } else if (message.body.trim().isNotEmpty) {
         await _sendTextTo(controller, destination, message.body);
         sent++;
+        sentIds.add(message.id);
       }
     }
-    if (context.mounted) {
+    if (context.mounted && current()) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -8064,12 +8295,21 @@ Future<void> _forwardMessages(
         ),
       );
     }
-  } catch (error) {
-    if (context.mounted) {
+  } catch (_) {
+    if (context.mounted && current()) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(strings.uiCouldNotForwardValue80193D('$error'))),
+        SnackBar(
+          content: Text(
+            [
+              if (sent > 0) strings.forwardedSummary(sent),
+              strings.forwardRetryRemaining,
+            ].join(' '),
+          ),
+        ),
       );
     }
+  } finally {
+    onComplete?.call(sentIds);
   }
 }
 
@@ -8079,8 +8319,9 @@ Future<void> _forwardAttachment(
   ConestPalette palette,
   AttachmentDescriptor descriptor,
 ) async {
+  final profile = controller.nostrSettingsOwner;
   final path = await controller.attachmentCachePathFor(descriptor.id);
-  if (!context.mounted) return;
+  if (!context.mounted || !identical(profile, controller.nostrSettingsOwner)) return;
   if (path == null) {
     controller.setStatus('This attachment is not available locally yet.');
     return;
@@ -8147,6 +8388,12 @@ Future<Object?> _pickForwardDestination(
   ),
 );
 
+@visibleForTesting
+Future<Object?> pickForwardDestinationForTesting(
+  BuildContext context, MessengerController controller, ConestPalette palette,
+) => _pickForwardDestination(context, controller, palette,
+    title: 'Forward', preview: 'Preview');
+
 class _ForwardPickerDialog extends StatefulWidget {
   const _ForwardPickerDialog({
     required this.controller,
@@ -8181,12 +8428,17 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
       (contact) =>
           contact.canSendOutbound &&
           contact.alias.toLowerCase().contains(query),
-    );
+    ).toList(growable: false);
     final groups = widget.controller.visibleGroups.where(
       (group) =>
           widget.controller.isActiveInGroup(group) &&
           group.title.toLowerCase().contains(query),
-    );
+    ).toList(growable: false);
+    final saved = l10nOf(context).uiSavedMessagesC0FA7E.toLowerCase().contains(query) ||
+            'saved messages'.contains(query)
+        ? widget.controller.savedMessagesContact
+        : null;
+    final empty = saved == null && contacts.isEmpty && groups.isEmpty;
     return AlertDialog(
       title: Text(widget.title),
       content: SizedBox(
@@ -8207,22 +8459,28 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
             ),
             const SizedBox(height: 8),
             Expanded(
-              child: ListView(
-                children: [
-                  if (widget.controller.savedMessagesContact case final saved?
-                      when 'saved messages'.contains(query))
-                    ListTile(
-                      key: const ValueKey('forward-to-saved'),
-                      leading: const Icon(Icons.bookmark_outline),
-                      title: Text(l10nOf(context).uiSavedMessagesC0FA7E),
-                      onTap: () => Navigator.pop(context, saved),
-                    ),
-                  if (contacts.isEmpty && groups.isEmpty)
-                    ListTile(
+              child: ListView.builder(
+                itemCount: (saved == null ? 0 : 1) + (empty ? 1 : 0) + contacts.length + groups.length,
+                itemBuilder: (context, index) {
+                  if (saved != null) {
+                    if (index == 0) {
+                      return ListTile(
+                        key: const ValueKey('forward-to-saved'),
+                        leading: const Icon(Icons.bookmark_outline),
+                        title: Text(l10nOf(context).uiSavedMessagesC0FA7E),
+                        onTap: () => Navigator.pop(context, saved),
+                      );
+                    }
+                    index--;
+                  }
+                  if (empty) {
+                    return ListTile(
                       title: Text(l10nOf(context).uiNoAvailableChats1FAA40),
-                    ),
-                  for (final contact in contacts)
-                    ListTile(
+                    );
+                  }
+                  if (index < contacts.length) {
+                    final contact = contacts[index];
+                    return ListTile(
                       leading: SealAvatar(
                         seed: contact.deviceId,
                         label: contact.alias,
@@ -8231,14 +8489,15 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
                       ),
                       title: Text(contact.alias),
                       onTap: () => Navigator.pop(context, contact),
-                    ),
-                  for (final group in groups)
-                    ListTile(
+                    );
+                  }
+                  final group = groups[index - contacts.length];
+                  return ListTile(
                       leading: const Icon(Icons.group_outlined),
                       title: Text(group.title),
                       onTap: () => Navigator.pop(context, group),
-                    ),
-                ],
+                    );
+                },
               ),
             ),
           ],
@@ -8256,7 +8515,7 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
 
 /// Sends a file (forwarded) to [destination]. A voice note ([voice]) goes
 /// as a voice note, and files sharing an [albumId] arrive as one album.
-Future<void> _sendFileTo(
+Future<bool> _sendFileTo(
   BuildContext context,
   MessengerController controller,
   Object destination, {
@@ -8267,6 +8526,7 @@ Future<void> _sendFileTo(
   required AttachmentPresentation presentation,
   VoiceMessageMetadata? voice,
   String? albumId,
+  bool Function()? stillCurrent,
 }) async {
   // Voice notes are always Ogg/Opus (their metadata says so), but the
   // stored type loses its "; codecs=opus" and reads as a generic file.
@@ -8308,9 +8568,10 @@ Future<void> _sendFileTo(
           keepMetadata: true,
         );
       } else {
-        await publishGroupFileAsking(
+        return publishGroupFileAsking(
           context,
           controller,
+          stillCurrent: stillCurrent,
           groupId: group.groupId,
           path: path,
           fileName: fileName,
@@ -8318,6 +8579,7 @@ Future<void> _sendFileTo(
         );
       }
   }
+  return true;
 }
 
 Future<void> _sendTextTo(
@@ -8344,6 +8606,8 @@ Future<void> _forwardFile(
   required AttachmentPresentation presentation,
   VoiceMessageMetadata? voice,
 }) async {
+  final profile = controller.nostrSettingsOwner;
+  bool current() => context.mounted && identical(profile, controller.nostrSettingsOwner);
   final destination = await _pickForwardDestination(
     context,
     controller,
@@ -8351,12 +8615,13 @@ Future<void> _forwardFile(
     title: l10nOf(context).menuForwardAttachment,
     preview: fileName,
   );
-  if (destination == null || !context.mounted) return;
+  if (destination == null || !current() || !context.mounted) return;
   try {
-    await _sendFileTo(
+    final accepted = await _sendFileTo(
       context,
       controller,
       destination,
+      stillCurrent: current,
       path: path,
       fileName: fileName,
       mimeType: mimeType,
@@ -8364,7 +8629,7 @@ Future<void> _forwardFile(
       presentation: presentation,
       voice: voice,
     );
-    if (context.mounted) {
+    if (accepted && current() && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(l10nOf(context).uiForwardedAttachmentQueued57C88B),
@@ -8386,6 +8651,33 @@ Future<void> _forwardFile(
   }
 }
 
+InputDecoration _chatComposerDecoration({
+  required bool courier,
+  required ConestPalette palette,
+  required String hintText,
+  int? hintMaxLines,
+}) {
+  if (!courier) return InputDecoration(hintText: hintText);
+  return InputDecoration(
+    hintText: hintText,
+    hintMaxLines: hintMaxLines,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
+    filled: true,
+    fillColor: WidgetStateColor.resolveWith(
+      (states) => states.contains(WidgetState.focused)
+          ? palette.primary.withValues(alpha: .08)
+          : Colors.transparent,
+    ),
+    border: InputBorder.none,
+    enabledBorder: InputBorder.none,
+    disabledBorder: InputBorder.none,
+    focusedBorder: InputBorder.none,
+  );
+}
+
+Color _courierBarColor(ConestPalette palette) =>
+    palette.isDark ? const Color(0xff213849) : const Color(0xff3273a7);
+
 class _TelegramChatHeader extends StatelessWidget {
   const _TelegramChatHeader({
     required this.palette,
@@ -8394,9 +8686,13 @@ class _TelegramChatHeader extends StatelessWidget {
     required this.seed,
     required this.onDetails,
     required this.onSearch,
+    this.avatar,
     this.onBack,
     this.onConnectionDetails,
+    this.onRouting,
     this.onCall,
+    this.onSchedule,
+    this.onLoadOlder,
   });
   final ConestPalette palette;
   final String title;
@@ -8404,35 +8700,41 @@ class _TelegramChatHeader extends StatelessWidget {
   final String seed;
   final VoidCallback onDetails;
   final VoidCallback onSearch;
+  final Widget? avatar;
   final VoidCallback? onBack;
   final VoidCallback? onConnectionDetails;
+  final VoidCallback? onRouting;
   final VoidCallback? onCall;
+  final VoidCallback? onLoadOlder;
+  final VoidCallback? onSchedule;
 
   @override
   Widget build(BuildContext context) => Material(
-    color: palette.panel,
-    child: SizedBox(
-      height: 64,
-      child: Row(
+    color: onBack == null ? palette.panel : _courierBarColor(palette),
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 60),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(
         children: [
           if (onBack != null)
             IconButton(
               tooltip: l10nOf(context).actionBack,
               onPressed: onBack,
+              color: Colors.white,
               icon: const Icon(Icons.arrow_back),
             ),
-          const SizedBox(width: 12),
+          SizedBox(width: onBack == null ? 16 : 4),
           Expanded(
             child: InkWell(
               onTap: onDetails,
               child: Row(
                 children: [
-                  ClipOval(
-                    child: SealAvatar(
-                      seed: seed,
-                      label: title,
-                      palette: palette,
-                      size: 42,
+                  SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: ClipOval(
+                      child: avatar ?? _ChatInitials(seed: seed, name: title),
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -8446,15 +8748,19 @@ class _TelegramChatHeader extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w600),
+                              ?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: onBack == null ? palette.ink : Colors.white,
+                              ),
                         ),
-                        Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: palette.inkSoft),
-                        ),
+                        if (subtitle.isNotEmpty)
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: onBack == null ? palette.inkSoft : Colors.white),
+                          ),
                       ],
                     ),
                   ),
@@ -8465,24 +8771,49 @@ class _TelegramChatHeader extends StatelessWidget {
           IconButton(
             tooltip: l10nOf(context).uiSearchMessagesABEA65,
             onPressed: onSearch,
+            color: onBack == null ? null : Colors.white,
             icon: const Icon(Icons.search),
           ),
           if (onCall != null)
             IconButton(
               tooltip: l10nOf(context).uiStartVoiceCallExperimental6DE320,
               onPressed: onCall,
+              color: onBack == null ? null : Colors.white,
               icon: const Icon(Icons.call_outlined),
             ),
           PopupMenuButton<String>(
             tooltip: l10nOf(context).uiChatOptionsA40D0F,
+            iconColor: onBack == null ? null : Colors.white,
             icon: const Icon(Icons.more_vert),
-            onSelected: (action) =>
-                action == 'details' ? onDetails() : onConnectionDetails?.call(),
+            onSelected: (action) {
+              switch (action) {
+                case 'details': onDetails();
+                case 'connection': onConnectionDetails?.call();
+                case 'routing': onRouting?.call();
+                case 'schedule': onSchedule?.call();
+                case 'older': onLoadOlder?.call();
+              }
+            },
             itemBuilder: (_) => [
               PopupMenuItem(
                 value: 'details',
                 child: Text(l10nOf(context).uiChatDetails15DAEC),
               ),
+              if (onSchedule != null)
+                PopupMenuItem(
+                  value: 'schedule',
+                  child: Text(l10nOf(context).composerSchedule),
+                ),
+              if (onLoadOlder != null)
+                PopupMenuItem(
+                  value: 'older',
+                  child: Text(l10nOf(context).uiLoadOlderMessages07471F),
+                ),
+              if (onRouting != null)
+                PopupMenuItem(
+                  value: 'routing',
+                  child: Text(l10nOf(context).uiTransportPolicy088D79),
+                ),
               if (onConnectionDetails != null)
                 PopupMenuItem(
                   value: 'connection',
@@ -8491,6 +8822,7 @@ class _TelegramChatHeader extends StatelessWidget {
             ],
           ),
         ],
+        ),
       ),
     ),
   );
@@ -8941,28 +9273,128 @@ class _VoiceComposerPanel extends StatelessWidget {
   );
 }
 
-class _GroupChatPanelState extends State<_GroupChatPanel> {
+/// Keep the same selection semantics for direct messages and group history.
+/// Each edit invalidates pending work, including a deselect/reselect of the
+/// same IDs. A revision check costs constant time at every file handoff.
+mixin _ChatSelection<T extends StatefulWidget> on State<T> {
+  MessengerController get controller;
+  ConestPalette get palette;
+  final _selectedMessageIds = <String>{};
+  final _selectionKeyboardFocus = FocusNode(skipTraversal: true);
+  final _bulkExports = BulkExportTracker();
+  bool _monitorBulk = false;
+  List<ChatMessage> _monitorMessages = const [];
+  int _selectionRevision = 0;
+  bool _forwarding = false;
+  bool get _selectionMode => _selectedMessageIds.isNotEmpty;
+
+  void _resetSelection() {
+    _selectionRevision++;
+    _monitorBulk = false;
+    _monitorMessages = const [];
+    _selectedMessageIds.clear();
+    _bulkExports.clear();
+  }
+
+  void _editSelection(VoidCallback edit) {
+    final wasSelecting = _selectionMode;
+    setState(() {
+      edit();
+      _selectionRevision++;
+      _monitorBulk = false;
+      _monitorMessages = const [];
+      if (!_selectionMode) _bulkExports.clear();
+    });
+    if (_desktopPointer && !wasSelecting && _selectionMode) {
+      _selectionKeyboardFocus.requestFocus();
+    }
+  }
+
+  void _toggleMessageSelection(ChatMessage message) => _editSelection(() {
+    if (!_selectedMessageIds.remove(message.id)) {
+      _selectedMessageIds.add(message.id);
+    }
+  });
+
+  bool _handleSelectionTap(List<ChatMessage> timeline, int index) {
+    final keyboard = HardwareKeyboard.instance;
+    if (!_selectionMode &&
+        !(_desktopPointer && (keyboard.isControlPressed || keyboard.isMetaPressed))) {
+      return false;
+    }
+    if (_desktopPointer && keyboard.isShiftPressed && _selectionMode) {
+      final anchor = _selectedMessageIds.last;
+      final start = timeline.indexWhere((message) => message.id == anchor);
+      if (start >= 0) {
+        final step = start < index ? 1 : -1;
+        _editSelection(() {
+          for (var i = start; i != index; i += step) {
+            _selectedMessageIds.add(timeline[i].id);
+          }
+          _selectedMessageIds.add(timeline[index].id);
+        });
+        return true;
+      }
+    }
+    _toggleMessageSelection(timeline[index]);
+    return true;
+  }
+
+  void _toggleAlbumSelection(List<ChatMessage> album) => _editSelection(() {
+    final ids = album.map((message) => message.id);
+    if (_selectedMessageIds.containsAll(ids)) {
+      _selectedMessageIds.removeAll(ids);
+    } else {
+      _selectedMessageIds.addAll(ids);
+    }
+  });
+
+  void _clearMessageSelection() {
+    if (_selectionMode) setState(_resetSelection);
+  }
+
+  List<ChatMessage> _selectedMessagesInOrder(List<ChatMessage> all) =>
+      all.where((m) => _selectedMessageIds.contains(m.id)).toList();
+
+  Future<void> _forwardSelection(List<ChatMessage> messages) async {
+    if (_forwarding || !_selectionMode) return;
+    final owner = controller;
+    final profile = owner.nostrSettingsOwner;
+    final revision = _selectionRevision;
+    bool current() => mounted &&
+        identical(controller, owner) &&
+        identical(owner.nostrSettingsOwner, profile) &&
+        revision == _selectionRevision;
+    setState(() => _forwarding = true);
+    try {
+      await forwardSelectedMessages(
+        context,
+        owner,
+        palette,
+        _selectedMessagesInOrder(messages),
+        stillCurrent: current,
+        onComplete: (sent) {
+          if (current() && sent.isNotEmpty) {
+            _editSelection(() => _selectedMessageIds.removeAll(sent));
+          }
+        },
+      );
+    } finally {
+      if (mounted) setState(() => _forwarding = false);
+    }
+  }
+}
+
+class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_GroupChatPanel> {
   String? _historyCursor;
   bool _loadingHistory = false;
   bool _historyExhausted = false;
 
-  ({String id, double top})? _captureScrollAnchor(List<ChatMessage> messages) {
-    final viewportContext = _messageListKey.currentContext;
-    final viewportBox = viewportContext?.findRenderObject() as RenderBox?;
-    if (viewportBox == null || !viewportBox.attached) return null;
-    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
-    final viewportBottom = viewportTop + viewportBox.size.height;
+  ({String id, double top})? _captureScrollAnchor() {
     ({String id, double top})? anchor;
-    for (final message in messages) {
-      final box =
-          _messageKeyFor(message.id).currentContext?.findRenderObject()
-              as RenderBox?;
-      if (box == null || !box.attached) continue;
-      final top = box.localToGlobal(Offset.zero).dy;
-      final bottom = top + box.size.height;
-      if (bottom <= viewportTop || top >= viewportBottom) continue;
-      if (anchor == null || top < anchor.top) {
-        anchor = (id: message.id, top: top);
+    for (final row in _rows.visible(_messageListKey)) {
+      if (anchor == null || row.top < anchor.top) {
+        anchor = (id: row.message.id, top: row.top);
       }
     }
     return anchor;
@@ -8973,7 +9405,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       final box =
-          _messageKeyFor(anchor.id).currentContext?.findRenderObject()
+          _rows.keys[anchor.id]?.currentContext?.findRenderObject()
               as RenderBox?;
       if (box == null || !box.attached) return;
       final currentTop = box.localToGlobal(Offset.zero).dy;
@@ -8991,9 +9423,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
   Future<void> _loadOlderHistory() async {
     if (_loadingHistory || _historyExhausted) return;
     final requestedGroup = group.groupId;
-    final anchor = _captureScrollAnchor(
-      controller.messagesForGroup(requestedGroup),
-    );
+    final anchor = _captureScrollAnchor();
     setState(() => _loadingHistory = true);
     try {
       final next = await controller.loadOlderGroupHistory(
@@ -9019,26 +9449,33 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
 
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _messageListKey = GlobalKey();
-  final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
-  final Map<String, GlobalKey<PopupMenuButtonState<String>>> _messageActionKeys = {};
+  final _rows = ChatMessageRows();
   bool _didInitialPosition = false;
   bool _initialPositionScheduled = false;
   bool _droppingFiles = false;
   final ReadSweepTimer _readSweep = ReadSweepTimer();
   String? _anchoredFirstUnreadId;
-  final LinkedHashSet<String> _selectedMessageIds = LinkedHashSet<String>();
+  final _composerFocus = FocusNode();
+
+  void _beginReply(ChatMessage message) {
+    if (!mounted || _selectionMode) return;
+    widget.onReplyToMessage(message);
+    if (widget.telegramLayout) _composerFocus.requestFocus();
+  }
+
   String? _flashingMessageId;
   Timer? _flashTimer;
 
   static const Duration _replyFlashDuration = Duration(milliseconds: 320);
 
-  bool get _selectionMode => _selectedMessageIds.isNotEmpty;
 
   /// Text selected in a message, for "Copy selected text".
   String? _selectedTextMessageId;
   String _selectedText = '';
 
+  @override
   MessengerController get controller => widget.controller;
+  @override
   ConestPalette get palette => widget.palette;
   GroupRecord get group => widget.group;
 
@@ -9323,20 +9760,18 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
       ),
     );
     if (selected == null || !mounted || group.groupId != conversationId) return;
+    if (_searchGeneration != generation) return;
+    await _revealMessage(selected.id);
+  }
+
+  Future<void> _revealMessage(String messageId) async {
+    final generation = ++_searchGeneration;
+    final conversationId = group.groupId;
     final messages = controller.messagesForGroup(group.groupId);
-    // Album continuations are represented by their first bubble in the list.
-    var target = selected.id;
-    final index = messages.indexWhere((message) => message.id == target);
-    if (index >= 0 && _isAlbumContinuation(messages, index)) {
-      var anchor = index;
-      while (anchor > 0 && _isAlbumContinuation(messages, anchor)) {
-        anchor--;
-      }
-      target = messages[anchor].id;
-    }
+    final target = chatBubbleId(messages, messageId) ?? messageId;
     final found = await revealChatMessage(
       scroll: _scrollController,
-      keys: _messageKeys,
+      keys: _rows.keys,
       messages: messages,
       messageId: target,
       isCurrent: () =>
@@ -9365,33 +9800,9 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     });
   }
 
-  void _toggleMessageSelection(ChatMessage message) {
-    setState(() {
-      if (_selectedMessageIds.contains(message.id)) {
-        _selectedMessageIds.remove(message.id);
-      } else {
-        _selectedMessageIds.add(message.id);
-      }
-    });
-  }
-
-  void _clearMessageSelection() {
-    if (_selectedMessageIds.isEmpty) return;
-    setState(_selectedMessageIds.clear);
-  }
-
-  List<ChatMessage> _selectedMessagesInOrder(List<ChatMessage> all) {
-    return all.where((m) => _selectedMessageIds.contains(m.id)).toList();
-  }
-
-  bool _canSaveSelected(List<ChatMessage> all) {
-    final selected = _selectedMessagesInOrder(all);
-    return selected.any((m) {
-      final att = m.attachment;
-      if (att == null) return false;
-      return controller.attachmentAvailableLocally(att.id);
-    });
-  }
+  bool _canSaveSelected(List<ChatMessage> all) => _selectedMessagesInOrder(all)
+      .any((message) => message.groupFile != null ||
+          (message.attachment != null && controller.attachmentAvailableLocally(message.attachment!.id)));
 
   bool _canDeleteSelected(List<ChatMessage> all) {
     final selected = _selectedMessagesInOrder(all);
@@ -9466,24 +9877,95 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     _clearMessageSelection();
   }
 
+  bool _bulkAttachmentBusy = false;
+
   Future<void> _bulkSaveSelected(List<ChatMessage> all) async {
-    final selected = _selectedMessagesInOrder(
-      all,
-    ).where((m) => m.attachment != null).toList();
-    final ready = selected
-        .where((m) => controller.attachmentAvailableLocally(m.attachment!.id))
-        .toList();
-    if (ready.isEmpty) {
-      controller.setStatus(
-        'No selected attachment is ready yet — still transferring.',
-      );
-      return;
+    if (_bulkAttachmentBusy) return;
+    if (mounted) {
+      final selected = _selectedMessagesInOrder(all);
+      setState(() { _monitorMessages = selected; _monitorBulk = true; });
     }
-    _clearMessageSelection();
-    await bulkSaveAttachments(
-      controller,
-      ready.map((message) => message.attachment!).toList(growable: false),
-    );
+    _bulkAttachmentBusy = true;
+    try {
+      final owner = controller;
+      final groupId = group.groupId;
+      final profile = owner.nostrSettingsOwner;
+      final selection = _selectionRevision;
+      bool current() => mounted && identical(controller, owner) &&
+          identical(profile, owner.nostrSettingsOwner) && group.groupId == groupId &&
+          selection == _selectionRevision;
+      final messages = _selectedMessagesInOrder(all);
+      final attachments = <String, AttachmentDescriptor>{};
+      final groupFiles = <String, ChatMessage>{};
+      for (final message in messages) {
+        final attachment = message.attachment;
+        if (attachment != null) attachments[attachment.id] = attachment;
+        if (message.groupFile != null) groupFiles[message.id] = message;
+      }
+      final keys = [
+        for (final id in attachments.keys) BulkExportTracker.direct(id),
+        for (final id in groupFiles.keys) BulkExportTracker.group(id),
+      ];
+      _bulkExports.bind(profile);
+      _bulkExports.begin(keys);
+      final previouslySaved = keys.where(_bulkExports.contains).length;
+      attachments.removeWhere((id, attachment) =>
+          _bulkExports.contains(BulkExportTracker.direct(id)) ||
+          !owner.attachmentAvailableLocally(id));
+      final peerIds = owner.contacts.map((contact) => contact.deviceId).toSet();
+      final eligible = owner.isActiveInGroup(group) && group.activeMemberDeviceIds.any(peerIds.contains);
+      final cachedFiles = <ChatMessage>[];
+      var completed = 0, requested = 0, waiting = 0, unavailable = 0, failed = 0;
+      for (final message in groupFiles.values) {
+        if (!current()) return;
+        if (_bulkExports.contains(BulkExportTracker.group(message.id))) continue;
+        final session = owner.groupFileSession(message.id);
+        switch (classifyGroupFile(
+          cached: owner.groupFilePathFor(message.id) != null,
+          eligible: eligible,
+          hasSession: session != null && (session.preferences.accepted ||
+              session.preferences.paused ||
+              session.download.state == GroupFileDownloadState.downloading),
+          failed: session?.download.state == GroupFileDownloadState.failed,
+          paused: session?.preferences.paused ?? false,
+        )) {
+          case BulkGroupAction.completed:
+            completed++;
+            cachedFiles.add(message);
+          case BulkGroupAction.waiting: waiting++;
+          case BulkGroupAction.unavailable: unavailable++;
+          case BulkGroupAction.resume:
+            try {
+              await session!.setPaused(false);
+              if (!current()) return;
+              await owner.downloadGroupFile(groupId, message.id);
+              requested++;
+            } catch (_) { failed++; }
+          case BulkGroupAction.request:
+            try {
+              await owner.downloadGroupFile(groupId, message.id);
+              requested++;
+            } catch (_) { failed++; }
+        }
+      }
+      if (!mounted || !current()) return;
+      final saveSummary = attachments.isEmpty && cachedFiles.isEmpty ? null :
+          await bulkSaveAttachments(owner, attachments.values.toList(),
+              groupFiles: cachedFiles, stillSelected: current,
+              strings: l10nOf(context),
+              onFailed: _bulkExports.recordFailure,
+              onSaved: (id, group) => _bulkExports.record(group
+                  ? BulkExportTracker.group(id) : BulkExportTracker.direct(id)));
+      if (!mounted || !current()) return;
+      if (groupFiles.isNotEmpty || previouslySaved > 0) {
+        final summary = groupFiles.isEmpty ? null : l10nOf(context).bulkGroupSummary(completed, requested, waiting, unavailable, failed);
+        owner.setStatus([?saveSummary, ?summary,
+          if (previouslySaved > 0) l10nOf(context).bulkAlreadySaved(previouslySaved),
+        ].join('\n'));
+      }
+    } finally {
+      _bulkAttachmentBusy = false;
+    }
   }
 
   @override
@@ -9496,19 +9978,22 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
   @override
   void didUpdateWidget(covariant _GroupChatPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.group.groupId != widget.group.groupId) {
+    if (oldWidget.group.groupId != widget.group.groupId ||
+        !identical(oldWidget.controller, widget.controller)) {
+      _resetSelection();
+      _selectedText = '';
+      _selectedTextMessageId = null;
       _historyCursor = null;
       _loadingHistory = false;
       _historyExhausted = false;
       controller.requestGroupHistoryCatchUp(group.groupId);
-      _messageKeys.clear();
+      _rows.clear();
+      _searchGeneration++;
       _didInitialPosition = false;
       _initialPositionScheduled = false;
       _anchoredFirstUnreadId = null;
       _readSweep.cancel();
     }
-    _scheduleInitialPosition();
-    _scheduleReadSweep();
   }
 
   @override
@@ -9520,35 +10005,24 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     }
     _readSweep.cancel();
     _flashTimer?.cancel();
+    _bulkExports.dispose();
+    _selectionKeyboardFocus.dispose();
+    _composerFocus.dispose();
     _scrollController.removeListener(_handleScroll);
     _scrollController.dispose();
     super.dispose();
   }
 
-  GlobalKey _messageKeyFor(String messageId) {
-    return _messageKeys.putIfAbsent(
-      messageId,
-      () => GlobalKey(debugLabel: 'group-message-$messageId'),
-    );
-  }
-
   GlobalKey<PopupMenuButtonState<String>> _messageActionKey(String messageId) =>
-      _messageActionKeys.putIfAbsent(
-        messageId,
-        () => GlobalKey<PopupMenuButtonState<String>>(),
-      );
+      _rows.action(messageId);
 
-  void _pruneMessageKeys(List<ChatMessage> messages) {
-    final activeIds = messages.map((message) => message.id).toSet();
-    _messageKeys.removeWhere((messageId, _) => !activeIds.contains(messageId));
-    _messageActionKeys.removeWhere((messageId, _) => !activeIds.contains(messageId));
-  }
-
-  void _scheduleInitialPosition() {
+  void _scheduleInitialPosition(ChatTimeline timeline) {
     if (_didInitialPosition || _initialPositionScheduled) {
       return;
     }
     _initialPositionScheduled = true;
+    _anchoredFirstUnreadId =
+        timeline.messages.where(timeline.isUnread).firstOrNull?.id;
     // reverse:true ListView opens at offset 0 = latest message. The flag
     // still gates the read-sweep so we keep it; the post-frame callback is
     // a single shot with no scroll work.
@@ -9556,19 +10030,6 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
       _initialPositionScheduled = false;
       if (!mounted || _didInitialPosition) {
         return;
-      }
-      // Anchor the 'N new messages' divider on the first unread message
-      // visible at chat-open. Stays put as new messages arrive; clears
-      // when the chat is closed and re-opened.
-      if (_anchoredFirstUnreadId == null) {
-        final groupMessages = controller.messagesForGroup(group.groupId);
-        for (final m in groupMessages) {
-          if (!m.outbound &&
-              controller.isUnreadGroupMessage(group.groupId, m)) {
-            _anchoredFirstUnreadId = m.id;
-            break;
-          }
-        }
       }
       _didInitialPosition = true;
       _scheduleReadSweep();
@@ -9594,33 +10055,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     );
   }
 
-  ChatMessage? _latestVisibleUnreadMessage() {
-    final viewportContext = _messageListKey.currentContext;
-    final viewportBox = viewportContext?.findRenderObject() as RenderBox?;
-    if (viewportBox == null || !viewportBox.attached) {
-      return null;
-    }
-    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
-    final viewportBottom = viewportTop + viewportBox.size.height;
-    ChatMessage? latestVisibleUnread;
-    for (final message in controller.messagesForGroup(group.groupId)) {
-      if (message.outbound ||
-          !controller.isUnreadGroupMessage(group.groupId, message)) {
-        continue;
-      }
-      final messageContext = _messageKeyFor(message.id).currentContext;
-      final messageBox = messageContext?.findRenderObject() as RenderBox?;
-      if (messageBox == null || !messageBox.attached) {
-        continue;
-      }
-      final messageTop = messageBox.localToGlobal(Offset.zero).dy;
-      final messageBottom = messageTop + messageBox.size.height;
-      if (messageBottom > viewportTop + 4 && messageTop < viewportBottom - 4) {
-        latestVisibleUnread = message;
-      }
-    }
-    return latestVisibleUnread;
-  }
+  ChatMessage? _latestVisibleUnreadMessage() => _rows.latestUnread(
+    _messageListKey,
+    (message) => controller.isUnreadGroupMessage(group.groupId, message),
+  );
 
   Future<void> _copyMessage(ChatMessage message) async {
     await Clipboard.setData(ClipboardData(text: message.body));
@@ -9686,7 +10124,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
 
   String _messageSenderLabel(ChatMessage message) {
     if (message.outbound) {
-      return 'You';
+      return l10nOf(context).uiYou905CB3;
     }
     return controller.groupMemberLabel(message.senderDeviceId);
   }
@@ -9694,7 +10132,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
   String _replyReferenceLabel(ChatMessage message) {
     final me = controller.identity;
     if (me != null && message.replySenderDeviceId == me.deviceId) {
-      return 'You';
+      return l10nOf(context).uiYou905CB3;
     }
     final senderId = message.replySenderDeviceId;
     if (senderId == null || senderId.isEmpty) {
@@ -9711,46 +10149,52 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     );
     // Keyed by the newest member, so the read sweep sees the album.
     return _AlbumBubble(
-      key: _messageKeyFor(members.last.id),
+      key: _rows.register(members.last),
       members: members,
       controller: controller,
       palette: palette,
       outbound: members.first.outbound,
       selectionMode: _selectionMode,
       selected: allSelected,
+      flashing: _flashingMessageId == members.last.id,
       onForwardAttachment: (descriptor) =>
           _forwardAttachment(context, controller, palette, descriptor),
-      onForwardAlbum: (album) =>
-          _forwardMessages(context, controller, palette, album),
+      onForwardAlbum: (album) {
+        final owner = controller;
+        final chatId = group.groupId;
+        return forwardSelectedMessages(context, owner, palette, album,
+          stillCurrent: () => mounted && identical(controller, owner) &&
+              group.groupId == chatId,
+        );
+      },
       selectedIds: _selectedMessageIds,
       onToggleMember: _toggleMessageSelection,
-      onToggleSelection: (album) {
-        setState(() {
-          final alreadyAll = album.every(
-            (m) => _selectedMessageIds.contains(m.id),
-          );
-          if (alreadyAll) {
-            for (final m in album) {
-              _selectedMessageIds.remove(m.id);
-            }
-          } else {
-            for (final m in album) {
-              _selectedMessageIds.add(m.id);
-            }
-          }
-        });
-      },
+      onToggleSelection: _toggleAlbumSelection,
     );
   }
 
-  Widget _buildMessageBubble(BuildContext context, ChatMessage message) {
+  Widget _buildMessageBubble(
+    BuildContext context,
+    List<ChatMessage> timeline,
+    int index,
+    bool unread,
+  ) {
+    final message = timeline[index];
     final outbound = message.outbound;
-    final unread = controller.isUnreadGroupMessage(group.groupId, message);
+
+    final fileProgress = outbound &&
+            message.groupFile != null &&
+            message.state.awaitsRecipientAck
+        ? MessageTimes.groupProgress(message, group: group)
+        : null;
+    late final delivery = fileProgress == null
+        ? deliveryStateLabel(context, message.state)
+        : l10nOf(context).messageDeliveredToCount(
+            fileProgress.delivered, fileProgress.total,
+          );
     final selected = _selectedMessageIds.contains(message.id);
     final flashing = _flashingMessageId == message.id;
-    final baseColor = selected
-        ? palette.primary.withValues(alpha: 0.18)
-        : (outbound ? palette.outboundBubble : palette.inboundBubble);
+    final baseColor = outbound ? palette.outboundBubble : palette.inboundBubble;
     final attachmentDescriptor = message.attachment;
     final attachmentRow = attachmentDescriptor == null
         ? null
@@ -9774,14 +10218,13 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     final attachmentAvailable = attachmentDescriptor != null &&
         controller.attachmentAvailableLocally(attachmentDescriptor.id);
     return GestureDetector(
-      key: _messageKeyFor(message.id),
+      key: _rows.register(message),
       // nightly.10: opaque so long-press registers on the empty row space
       // next to the bubble too, not just on the bubble itself.
       behavior: HitTestBehavior.opaque,
       onTap: () {
-        if (_selectionMode) {
-          _toggleMessageSelection(message);
-        } else if (!_desktopPointer) {
+        if (_handleSelectionTap(timeline, index)) return;
+        if (!_desktopPointer) {
           // On desktops a click is for the text and its links; the menu
           // opens on a right click.
           _messageActionKey(message.id).currentState?.showButtonMenu();
@@ -9793,21 +10236,26 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
       onDoubleTap: _selectionMode
           ? null
           : () {
+              if (_selectedText.trim().isNotEmpty) return;
               _flashMessage(message.id);
-              widget.onReplyToMessage(message);
+              _beginReply(message);
             },
       child: _BubbleAlign(
         selecting: _selectionMode,
+        selected: selected,
         alignment: outbound
             ? AlignmentDirectional.centerEnd
             : AlignmentDirectional.centerStart,
         child: AnimatedContainer(
           duration: _replyFlashDuration,
           curve: Curves.easeOut,
-          constraints: const BoxConstraints(maxWidth: 560),
+          constraints: widget.telegramLayout &&
+                  !message.hasAttachment && message.groupFile == null && message.poll == null
+              ? BoxConstraints(maxWidth: math.min(560.0, MediaQuery.sizeOf(context).width * .80))
+              : const BoxConstraints(maxWidth: 560),
           margin: EdgeInsets.only(bottom: widget.telegramLayout ? 6 : 12),
           padding: widget.telegramLayout
-              ? const EdgeInsets.fromLTRB(12, 8, 8, 4)
+              ? const EdgeInsetsDirectional.fromSTEB(12, 8, 10, 5)
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: (outbound && !selected && !flashing)
@@ -9821,7 +10269,14 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
             gradient: (outbound && !selected && !flashing)
                 ? palette.outboundBubbleGradient
                 : null,
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: widget.telegramLayout
+                ? BorderRadiusDirectional.only(
+                    topStart: const Radius.circular(16),
+                    topEnd: const Radius.circular(16),
+                    bottomStart: Radius.circular(outbound ? 16 : 5),
+                    bottomEnd: Radius.circular(outbound ? 5 : 16),
+                  ).resolve(Directionality.of(context))
+                : BorderRadius.circular(18),
             boxShadow: (outbound && !selected && !flashing) && palette.glow
                 ? [
                     BoxShadow(
@@ -9841,16 +10296,20 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                         )),
           ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: widget.telegramLayout && outbound
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
             children: [
-              Text(
-                _messageSenderLabel(message),
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: outbound ? palette.outboundMeta : palette.inboundMeta,
-                  fontWeight: FontWeight.w700,
+              if (!widget.telegramLayout || !outbound) ...[
+                Text(
+                  _messageSenderLabel(message),
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: outbound ? palette.outboundMeta : palette.inboundMeta,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 6),
+                const SizedBox(height: 6),
+              ],
               BubbleSelectionArea(
                 outbound: outbound,
                 palette: palette,
@@ -10049,24 +10508,19 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                   ],
                 ),
               ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              SizedBox(height: widget.telegramLayout ? 2 : 8),
+              Wrap(
+                alignment: widget.telegramLayout && outbound
+                    ? WrapAlignment.end
+                    : WrapAlignment.start,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  MessageTimeLabel(
-                    message: message,
-                    format: widget.telegramLayout
-                        ? (time) => chatMessageTime(context, time)
-                        : formatTimestamp,
-                    senderClockOffset: outbound
-                        ? null
-                        : controller.clockOffsetFor(message.senderDeviceId),
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      fontFamily: ConestPalette.monoFont,
-                      color: outbound
-                          ? palette.outboundMeta
-                          : palette.inboundMeta,
-                    ),
+                  _chatTime(
+                    context,
+                    controller,
+                    palette,
+                    message,
+                    courier: widget.telegramLayout,
                   ),
                   if (!outbound && unread) ...[
                     const SizedBox(width: 6),
@@ -10090,20 +10544,27 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                       ),
                     ),
                   ],
-                  if (message.effectiveRoute != null &&
+                  if (!widget.telegramLayout &&
+                      message.effectiveRoute != null &&
                       controller.userMode.showsNetworkDetail) ...[
                     const SizedBox(width: 8),
-                    _MessageRouteChip(
-                      message: message,
-                      compact: widget.telegramLayout,
-                    ),
+                    _MessageRouteChip(message: message),
                   ],
                   if (outbound) ...[
-                    const SizedBox(width: 8),
+                    SizedBox(width: widget.telegramLayout ? 4 : 8),
                     Tooltip(
-                      message: controller.groupDeliverySummary(message),
+                      excludeFromSemantics: widget.telegramLayout,
+                      message: fileProgress == null
+                          ? controller.groupDeliverySummary(message)
+                          : delivery,
                       child: Icon(
-                        message.state.icon,
+                        fileProgress != null ||
+                                (widget.telegramLayout && message.state.awaitsRecipientAck)
+                            ? Icons.schedule
+                            : message.state.icon,
+                        semanticLabel: widget.telegramLayout
+                            ? '${_messageSenderLabel(message)}, $delivery'
+                            : null,
                         size: 16,
                         color: palette.outboundMeta,
                       ),
@@ -10119,6 +10580,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                         await MessageInfoDialog.show(
                           context,
                           message: message,
+                          group: group,
                           memberLabel: controller.groupMemberLabel,
                           timestamp: formatTimestamp,
                           showRoutes: controller.userMode.showsNetworkDetail,
@@ -10150,7 +10612,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                           message,
                         );
                       } else if (value == 'reply') {
-                        widget.onReplyToMessage(message);
+                        _beginReply(message);
                       } else if (value == 'react') {
                         await controller
                             .toggleGroupReaction(
@@ -10353,13 +10815,14 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
   @override
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatView');
-    final messages = controller.messagesForGroup(group.groupId);
+    final timeline = ChatTimeline(controller, group.groupId, group: true);
+    final messages = timeline.messages;
     final callTimeline = groupCallChatTimeline(
       messages,
       controller.groupCallSummariesFor(group.groupId),
     );
-    _pruneMessageKeys(messages);
-    _scheduleInitialPosition();
+    _rows.prune();
+    _scheduleInitialPosition(timeline);
     _scheduleReadSweep();
     final me = controller.identity;
     final canSend = me != null && controller.isActiveInGroup(group);
@@ -10368,6 +10831,105 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
             widget.replyTarget!.conversationId == group.groupId
         ? widget.replyTarget
         : null;
+    void createPoll() => unawaited(
+      _createPoll().catchError((Object error) => controller.setStatus('$error')),
+    );
+
+    final voiceButton = StreamBuilder<VoiceRecordingState>(
+      stream: controller.voiceMessageService.states,
+      initialData: controller.voiceMessageService.state,
+      builder: (context, snapshot) {
+        final state =
+            snapshot.data ?? VoiceRecordingState.idle;
+        final recording =
+            state == VoiceRecordingState.recording;
+        final ownsPreview =
+            controller
+                .voiceMessageService
+                .previewDestinationKey ==
+            'group:${group.groupId}';
+        final preview =
+            state == VoiceRecordingState.preview &&
+            ownsPreview;
+        final foreignRecording = recording && !ownsPreview;
+        final foreignPreview =
+            state == VoiceRecordingState.preview &&
+            !ownsPreview;
+        return GestureDetector(
+          onLongPressStart:
+              preview ||
+                  foreignPreview ||
+                  foreignRecording ||
+                  _voiceRecordingStarting
+              ? null
+              : (_) => _beginGroupVoiceRecording(),
+          onLongPressMoveUpdate:
+              preview || foreignPreview || foreignRecording
+              ? null
+              : _moveGroupVoiceRecording,
+          onLongPressEnd:
+              preview || foreignPreview || foreignRecording
+              ? null
+              : (_) =>
+                    unawaited(_releaseGroupVoiceRecording()),
+          child: IconButton(
+            onPressed:
+                canSend &&
+                    !foreignPreview &&
+                    !foreignRecording
+                ? (_voiceRecordingStarting
+                      ? _cancelGroupVoiceRecording
+                      : recording || preview
+                      ? _finishGroupVoiceRecording
+                      : _beginGroupVoiceRecording)
+                : null,
+            tooltip: foreignRecording
+                ? l10nOf(
+                    context,
+                  ).uiRecordingBelongsToAnotherConversation87E802
+                : foreignPreview
+                ? l10nOf(
+                    context,
+                  ).uiFinishTheVoicePreviewIn142571
+                : preview
+                ? l10nOf(
+                    context,
+                  ).uiReviewUnsentVoiceMessage24931C
+                : _voiceRecordingStarting
+                ? l10nOf(
+                    context,
+                  ).uiCancelMicrophoneStartup9E9F8A
+                : _voiceRecordingCancelGesture
+                ? l10nOf(
+                    context,
+                  ).uiReleaseToDiscardRecording4C5C71
+                : _voiceRecordingLocked
+                ? l10nOf(
+                    context,
+                  ).uiRecordingLockedTapToFinish40CD88
+                : recording
+                ? l10nOf(
+                    context,
+                  ).uiReleaseToStopSlideLeft4686F1
+                : l10nOf(context).uiHoldToRecordAGroupC11B32,
+            icon: Icon(
+              _voiceRecordingCancelGesture
+                  ? Icons.delete_outline
+                  : _voiceRecordingLocked
+                  ? Icons.lock_clock_outlined
+                  : recording
+                  ? Icons.stop_circle_outlined
+                  : preview
+                  ? Icons.play_circle_outline
+                  : Icons.mic_none_outlined,
+              color: _voiceRecordingCancelGesture || recording
+                  ? palette.danger
+                  : null,
+            ),
+          ),
+        );
+      },
+    );
     final body = Padding(
       padding: widget.telegramLayout
           ? EdgeInsets.zero
@@ -10375,7 +10937,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
       child: Card(
         margin: widget.telegramLayout ? EdgeInsets.zero : null,
         elevation: 0,
-        color: palette.paperStrong,
+        color: widget.telegramLayout ? palette.appBackground : palette.paperStrong,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(widget.telegramLayout ? 0 : 28),
           side: widget.telegramLayout
@@ -10384,7 +10946,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
         ),
         child: Column(
           children: [
-            if (widget.telegramLayout)
+            if (widget.telegramLayout && !_selectionMode)
               _TelegramChatHeader(
                 onSearch: _searchMessages,
                 palette: palette,
@@ -10393,6 +10955,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                   context,
                 ).uiValueMembersCEF563((group.activeMemberDeviceIds.length)),
                 seed: group.groupId,
+                onSchedule: canSend ? _scheduleText : null,
+                onLoadOlder: _historyExhausted || _loadingHistory
+                    ? null
+                    : _loadOlderHistory,
                 onBack: widget.onBack,
                 onDetails: widget.onShowDetails,
                 onCall: controller.groupVoiceCallsAvailable
@@ -10403,7 +10969,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                       )
                     : null,
               )
-            else
+            else if (!widget.telegramLayout)
               Padding(
                 padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
                 child: Row(
@@ -10461,20 +11027,12 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
             GroupCallBanner(controller: controller, groupId: group.groupId),
             if (_selectionMode)
               _MessageSelectionBar(
+                key: context.findAncestorStateOfType<_HomeScreenState>()?._selectionBarKey,
                 palette: palette,
                 count: _selectedMessageIds.length,
                 onCancel: _clearMessageSelection,
                 onCopy: () => _copySelectedMessagesText(messages),
-                onForward: () {
-                  final selected = [
-                    for (final message in messages)
-                      if (_selectedMessageIds.contains(message.id)) message,
-                  ];
-                  _clearMessageSelection();
-                  unawaited(
-                    _forwardMessages(context, controller, palette, selected),
-                  );
-                },
+                onForward: _forwarding ? null : () => _forwardSelection(messages),
                 onSave: _canSaveSelected(messages)
                     ? () => _bulkSaveSelected(messages)
                     : null,
@@ -10482,27 +11040,32 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                     ? () => _deleteSelected(messages)
                     : null,
               ),
+            if (_selectionMode && _monitorBulk)
+              _BulkSelectionProgress(
+                controller: controller,
+                messages: _monitorMessages,
+                exports: _bulkExports,
+                onStop: () => setState(() => _monitorBulk = false),
+              ),
             // Cold mode: when this device last looked, and a refresh.
             ColdModeBanner(controller: controller, compact: true),
             Expanded(
               child: Builder(
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
-                  final unreadCount = anchor == null
-                      ? 0
-                      : messages.where((m) {
-                          return !m.outbound &&
-                              controller.isUnreadGroupMessage(group.groupId, m);
-                        }).length;
+                  late final unreadCount = messages.where(timeline.isUnread).length;
                   return StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
                       reverse: true,
                       controller: _scrollController,
-                      padding: const EdgeInsets.all(18),
+                      padding: widget.telegramLayout
+                          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+                          : const EdgeInsets.all(18),
                       itemCount:
-                          callTimeline.length + (_historyExhausted ? 0 : 1),
+                          callTimeline.length +
+                          (_historyExhausted || (widget.telegramLayout && !_loadingHistory) ? 0 : 1),
                       itemBuilder: (context, index) {
                         if (index == callTimeline.length) {
                           return Center(
@@ -10538,16 +11101,36 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                                 context,
                                 _collectAlbumFrom(messages, chronoIndex),
                               )
-                            : _buildMessageBubble(context, message);
-                        final replyBubble = widget.telegramLayout
+                            : _buildMessageBubble(
+                                context, messages, chronoIndex, timeline.isUnread(message),
+                              );
+                        final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
                                 key: ValueKey('reply-swipe-${message.id}'),
                                 enabled: !_selectionMode,
+                                canReply: () => !_selectionMode && _selectedText.trim().isEmpty,
                                 color: palette.primary,
-                                onReply: () => widget.onReplyToMessage(message),
+                                onReply: () => _beginReply(message),
                                 child: messageBubble,
                               )
                             : messageBubble;
+                        final replyBubble = _desktopPointer && !_selectionMode
+                            ? MessageQuickActions(
+                                atStart: message.outbound,
+                                anchor: () => _messageBubbleBounds(_messageActionKey(message.id)),
+                                background: palette.panel,
+                                foreground: palette.inkSoft,
+                                replyLabel: l10nOf(context).menuReply,
+                                menuLabel: l10nOf(context).uiMessageActions949184,
+                                onReply: () {
+                                  if (mounted && !_selectionMode && _selectedText.trim().isEmpty) {
+                                    _beginReply(message);
+                                  }
+                                },
+                                onMenu: () => _messageActionKey(message.id).currentState?.showButtonMenu(),
+                                child: swipeBubble,
+                              )
+                            : swipeBubble;
                         final startsDay =
                             chronoIndex == 0 ||
                             !sameChatDay(
@@ -10589,8 +11172,11 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
               ),
             ),
             Container(
-              padding: const EdgeInsets.all(16),
+              padding: widget.telegramLayout
+                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
+                  : const EdgeInsets.all(16),
               decoration: BoxDecoration(
+                color: widget.telegramLayout ? palette.panel : null,
                 border: Border(top: BorderSide(color: palette.stroke)),
               ),
               child: Column(
@@ -10602,8 +11188,11 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                       senderLabel: _messageSenderLabel(activeReplyTarget),
                       snippet: activeReplyTarget.bodyPreview,
                       onCancel: widget.onCancelReply,
+                      onReveal: widget.telegramLayout
+                          ? () => _revealMessage(activeReplyTarget.id)
+                          : null,
                     ),
-                    const SizedBox(height: 12),
+                    SizedBox(height: widget.telegramLayout ? 4 : 12),
                   ],
                   LinkCleanedNote(controller: widget.composerController),
                   LinkPreviewComposer(
@@ -10631,7 +11220,9 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                           ).uiShareOrScheduleAGroup2989F0,
                           icon: const Icon(Icons.attach_file_outlined),
                           onSelected: (action) {
-                            if (action == 'schedule') {
+                            if (action == 'poll') {
+                              createPoll();
+                            } else if (action == 'schedule') {
                               widget.onScheduleAttachment?.call();
                             } else {
                               widget.onAttach?.call();
@@ -10646,117 +11237,22 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                               value: 'schedule',
                               child: Text(l10nOf(context).uiScheduleFile690A92),
                             ),
+                            if (widget.telegramLayout)
+                              PopupMenuItem(
+                                value: 'poll',
+                                child: Text(l10nOf(context).uiCreatePoll8F5663),
+                              ),
                           ],
                         ),
                         const SizedBox(width: 4),
                       ],
-                      StreamBuilder<VoiceRecordingState>(
-                        stream: controller.voiceMessageService.states,
-                        initialData: controller.voiceMessageService.state,
-                        builder: (context, snapshot) {
-                          final state =
-                              snapshot.data ?? VoiceRecordingState.idle;
-                          final recording =
-                              state == VoiceRecordingState.recording;
-                          final ownsPreview =
-                              controller
-                                  .voiceMessageService
-                                  .previewDestinationKey ==
-                              'group:${group.groupId}';
-                          final preview =
-                              state == VoiceRecordingState.preview &&
-                              ownsPreview;
-                          final foreignRecording = recording && !ownsPreview;
-                          final foreignPreview =
-                              state == VoiceRecordingState.preview &&
-                              !ownsPreview;
-                          return GestureDetector(
-                            onLongPressStart:
-                                preview ||
-                                    foreignPreview ||
-                                    foreignRecording ||
-                                    _voiceRecordingStarting
-                                ? null
-                                : (_) => _beginGroupVoiceRecording(),
-                            onLongPressMoveUpdate:
-                                preview || foreignPreview || foreignRecording
-                                ? null
-                                : _moveGroupVoiceRecording,
-                            onLongPressEnd:
-                                preview || foreignPreview || foreignRecording
-                                ? null
-                                : (_) =>
-                                      unawaited(_releaseGroupVoiceRecording()),
-                            child: IconButton(
-                              onPressed:
-                                  canSend &&
-                                      !foreignPreview &&
-                                      !foreignRecording
-                                  ? (_voiceRecordingStarting
-                                        ? _cancelGroupVoiceRecording
-                                        : recording || preview
-                                        ? _finishGroupVoiceRecording
-                                        : _beginGroupVoiceRecording)
-                                  : null,
-                              tooltip: foreignRecording
-                                  ? l10nOf(
-                                      context,
-                                    ).uiRecordingBelongsToAnotherConversation87E802
-                                  : foreignPreview
-                                  ? l10nOf(
-                                      context,
-                                    ).uiFinishTheVoicePreviewIn142571
-                                  : preview
-                                  ? l10nOf(
-                                      context,
-                                    ).uiReviewUnsentVoiceMessage24931C
-                                  : _voiceRecordingStarting
-                                  ? l10nOf(
-                                      context,
-                                    ).uiCancelMicrophoneStartup9E9F8A
-                                  : _voiceRecordingCancelGesture
-                                  ? l10nOf(
-                                      context,
-                                    ).uiReleaseToDiscardRecording4C5C71
-                                  : _voiceRecordingLocked
-                                  ? l10nOf(
-                                      context,
-                                    ).uiRecordingLockedTapToFinish40CD88
-                                  : recording
-                                  ? l10nOf(
-                                      context,
-                                    ).uiReleaseToStopSlideLeft4686F1
-                                  : l10nOf(context).uiHoldToRecordAGroupC11B32,
-                              icon: Icon(
-                                _voiceRecordingCancelGesture
-                                    ? Icons.delete_outline
-                                    : _voiceRecordingLocked
-                                    ? Icons.lock_clock_outlined
-                                    : recording
-                                    ? Icons.stop_circle_outlined
-                                    : preview
-                                    ? Icons.play_circle_outline
-                                    : Icons.mic_none_outlined,
-                                color: _voiceRecordingCancelGesture || recording
-                                    ? palette.danger
-                                    : null,
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      IconButton(
-                        onPressed: canSend
-                            ? () => unawaited(
-                                _createPoll().catchError(
-                                  (Object error) =>
-                                      controller.setStatus('$error'),
-                                ),
-                              )
-                            : null,
-                        icon: const Icon(Icons.poll_outlined),
-                        tooltip: l10nOf(context).uiCreatePoll8F5663,
-                      ),
+                      if (!widget.telegramLayout) voiceButton,
+                      if (!widget.telegramLayout || widget.onAttach == null)
+                        IconButton(
+                          onPressed: canSend ? createPoll : null,
+                          icon: const Icon(Icons.poll_outlined),
+                          tooltip: l10nOf(context).uiCreatePoll8F5663,
+                        ),
                       Expanded(
                         child: Shortcuts(
                           shortcuts: <ShortcutActivator, Intent>{
@@ -10786,6 +11282,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                             },
                             child: TextField(
                               controller: widget.composerController,
+                              focusNode: _composerFocus,
                               contentInsertionConfiguration:
                                   widget.onContentInserted == null
                                   ? null
@@ -10796,7 +11293,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                               minLines: 1,
                               maxLines: 5,
                               enabled: canSend,
-                              decoration: InputDecoration(
+                              decoration: _chatComposerDecoration(
+                                courier: widget.telegramLayout,
+                                palette: palette,
+                                hintMaxLines: widget.telegramLayout && canSend ? 1 : null,
                                 hintText: canSend
                                     ? activeReplyTarget == null
                                           ? l10nOf(context).uiWriteToGroup5878DB
@@ -10832,15 +11332,21 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      IconButton(
+                      if (widget.telegramLayout)
+                        voiceButton
+                      else
+                        const SizedBox(width: 12),
+                      if (!widget.telegramLayout) IconButton(
                         tooltip: l10nOf(context).composerSchedule,
                         onPressed: canSend ? _scheduleText : null,
                         icon: const Icon(Icons.schedule_send_outlined),
                       ),
-                      if (MediaQuery.sizeOf(context).width < 500)
+                      if (widget.telegramLayout || MediaQuery.sizeOf(context).width < 500)
                         IconButton.filled(
                           onPressed: canSend ? widget.onSend : null,
+                          style: widget.telegramLayout
+                              ? IconButton.styleFrom(foregroundColor: palette.onPrimary)
+                              : null,
                           icon: const Icon(Icons.send),
                           tooltip: l10nOf(context).composerSend,
                         )
@@ -10861,12 +11367,20 @@ class _GroupChatPanelState extends State<_GroupChatPanel> {
     );
     Widget searchable(Widget child) => CallbackShortcuts(
       bindings: {
+        if (_selectionMode || activeReplyTarget != null)
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (_selectionMode) {
+              _clearMessageSelection();
+            } else {
+              widget.onCancelReply();
+            }
+          },
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
             _searchMessages,
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
             _searchMessages,
       },
-      child: child,
+      child: Focus(focusNode: _selectionKeyboardFocus, child: child),
     );
     if (!_isDesktopPlatform) {
       return searchable(body);
@@ -11063,7 +11577,7 @@ class _GroupPollCard extends StatelessWidget {
             if (canParticipate &&
                 !closed &&
                 projection
-                        ?.votes[controller.identity?.deviceId]
+                        .votes[controller.identity?.deviceId]
                         ?.optionIndexes
                         .isNotEmpty ==
                     true)
@@ -11136,6 +11650,7 @@ class _ChatPanel extends StatefulWidget {
   const _ChatPanel({
     super.key,
     this.telegramLayout = false,
+    required this.canaryFeatures,
     required this.controller,
     required this.palette,
     required this.contact,
@@ -11153,6 +11668,7 @@ class _ChatPanel extends StatefulWidget {
   });
 
   final bool telegramLayout;
+  final bool canaryFeatures;
   final MessengerController controller;
   final ConestPalette palette;
   final ContactRecord contact;
@@ -11174,17 +11690,23 @@ class _ChatPanel extends StatefulWidget {
   State<_ChatPanel> createState() => _ChatPanelState();
 }
 
-class _ChatPanelState extends State<_ChatPanel> {
+class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> {
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _messageListKey = GlobalKey();
   bool _droppingFiles = false;
-  final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
-  final Map<String, GlobalKey<PopupMenuButtonState<String>>> _messageActionKeys = {};
+  final _rows = ChatMessageRows();
   bool _didInitialPosition = false;
   bool _initialPositionScheduled = false;
   final ReadSweepTimer _readSweep = ReadSweepTimer();
   String? _anchoredFirstUnreadId;
-  final LinkedHashSet<String> _selectedMessageIds = LinkedHashSet<String>();
+  final _composerFocus = FocusNode();
+
+  void _beginReply(ChatMessage message) {
+    if (!mounted || _selectionMode) return;
+    widget.onReplyToMessage(message);
+    if (widget.telegramLayout) _composerFocus.requestFocus();
+  }
+
   String? _flashingMessageId;
   Timer? _flashTimer;
   bool _routeInspectorOpen = false;
@@ -11204,13 +11726,14 @@ class _ChatPanelState extends State<_ChatPanel> {
 
   static const Duration _replyFlashDuration = Duration(milliseconds: 320);
 
-  bool get _selectionMode => _selectedMessageIds.isNotEmpty;
 
   /// Text selected in a message, for "Copy selected text".
   String? _selectedTextMessageId;
   String _selectedText = '';
 
+  @override
   MessengerController get controller => widget.controller;
+  @override
   ConestPalette get palette => widget.palette;
   ContactRecord get contact => widget.contact;
 
@@ -11442,20 +11965,18 @@ class _ChatPanelState extends State<_ChatPanel> {
     if (selected == null || !mounted || contact.deviceId != conversationId) {
       return;
     }
+    if (_searchGeneration != generation) return;
+    await _revealMessage(selected.id);
+  }
+
+  Future<void> _revealMessage(String messageId) async {
+    final generation = ++_searchGeneration;
+    final conversationId = contact.deviceId;
     final messages = controller.messagesFor(contact.deviceId);
-    // Album continuations are represented by their first bubble in the list.
-    var target = selected.id;
-    final index = messages.indexWhere((message) => message.id == target);
-    if (index >= 0 && _isAlbumContinuation(messages, index)) {
-      var anchor = index;
-      while (anchor > 0 && _isAlbumContinuation(messages, anchor)) {
-        anchor--;
-      }
-      target = messages[anchor].id;
-    }
+    final target = chatBubbleId(messages, messageId) ?? messageId;
     final found = await revealChatMessage(
       scroll: _scrollController,
-      keys: _messageKeys,
+      keys: _rows.keys,
       messages: messages,
       messageId: target,
       isCurrent: () =>
@@ -11484,39 +12005,14 @@ class _ChatPanelState extends State<_ChatPanel> {
     });
   }
 
-  void _toggleMessageSelection(ChatMessage message) {
-    setState(() {
-      if (_selectedMessageIds.contains(message.id)) {
-        _selectedMessageIds.remove(message.id);
-      } else {
-        _selectedMessageIds.add(message.id);
-      }
-    });
-  }
-
-  void _clearMessageSelection() {
-    if (_selectedMessageIds.isEmpty) return;
-    setState(_selectedMessageIds.clear);
-  }
-
-  List<ChatMessage> _selectedMessagesInOrder(List<ChatMessage> all) {
-    return all.where((m) => _selectedMessageIds.contains(m.id)).toList();
-  }
-
   bool _canDeleteSelected(List<ChatMessage> all) {
     final selected = _selectedMessagesInOrder(all);
     if (selected.isEmpty) return false;
     return selected.every((m) => m.outbound);
   }
 
-  bool _canSaveSelected(List<ChatMessage> all) {
-    final selected = _selectedMessagesInOrder(all);
-    return selected.any((m) {
-      final att = m.attachment;
-      if (att == null) return false;
-      return controller.attachmentAvailableLocally(att.id);
-    });
-  }
+  bool _canSaveSelected(List<ChatMessage> all) =>
+      _selectedMessagesInOrder(all).any((m) => m.attachment != null);
 
   Future<void> _copySelectedMessagesText(List<ChatMessage> all) async {
     final selected = _selectedMessagesInOrder(all);
@@ -11556,38 +12052,100 @@ class _ChatPanelState extends State<_ChatPanel> {
     _clearMessageSelection();
   }
 
+  bool _bulkAttachmentBusy = false;
+
   Future<void> _bulkSaveSelected(List<ChatMessage> all) async {
-    final selected = _selectedMessagesInOrder(
-      all,
-    ).where((m) => m.attachment != null).toList();
-    final ready = selected
-        .where((m) => controller.attachmentAvailableLocally(m.attachment!.id))
-        .toList();
-    if (ready.isEmpty) {
-      controller.setStatus(
-        'No selected attachment is ready yet — still transferring.',
-      );
-      return;
+    if (_bulkAttachmentBusy) return;
+    if (mounted) {
+      final selected = _selectedMessagesInOrder(all);
+      setState(() { _monitorMessages = selected; _monitorBulk = true; });
     }
-    _clearMessageSelection();
-    await bulkSaveAttachments(
-      controller,
-      ready.map((message) => message.attachment!).toList(growable: false),
-    );
+    _bulkAttachmentBusy = true;
+    try {
+      await _runBulkSaveSelected(all);
+    } finally {
+      _bulkAttachmentBusy = false;
+    }
+  }
+
+  Future<void> _runBulkSaveSelected(List<ChatMessage> all) async {
+    final owner = controller;
+    final peerId = contact.deviceId;
+    final profile = owner.nostrSettingsOwner;
+    final selection = _selectionRevision;
+    bool current() => mounted && identical(controller, owner) &&
+        identical(profile, owner.nostrSettingsOwner) && contact.deviceId == peerId &&
+        selection == _selectionRevision;
+    final unique = <String, AttachmentDescriptor>{};
+    for (final message in _selectedMessagesInOrder(all)) {
+      final attachment = message.attachment;
+      if (attachment != null) unique[attachment.id] = attachment;
+    }
+    final keys = [for (final id in unique.keys) BulkExportTracker.direct(id)];
+    _bulkExports.bind(profile);
+    _bulkExports.begin(keys);
+    final previouslySaved = keys.where(_bulkExports.contains).length;
+    final ready = <AttachmentDescriptor>[];
+    var resumed = 0;
+    var waiting = 0;
+    var unavailable = 0;
+    var failed = 0;
+    for (final attachment in unique.values) {
+      if (!current()) return;
+      if (_bulkExports.contains(BulkExportTracker.direct(attachment.id))) continue;
+      final pause = owner.pauseStateFor(attachment.id);
+      switch (classifyDirectAttachment(
+        cached: owner.attachmentAvailableLocally(attachment.id),
+        hasSession: pause != null,
+        pausedByMe: pause?.pausedByMe ?? false,
+        pausedByPeer: pause?.pausedByPeer ?? false,
+      )) {
+        case BulkAttachmentAction.save:
+          ready.add(attachment);
+        case BulkAttachmentAction.resume:
+          try {
+            await owner.resumeAttachment(attachment.id);
+            resumed++;
+          } catch (_) {
+            failed++;
+          }
+        case BulkAttachmentAction.waiting:
+          waiting++;
+        case BulkAttachmentAction.unavailable:
+          unavailable++;
+      }
+    }
+    if (!mounted || !current()) return;
+    final saveSummary = ready.isEmpty ? null : await bulkSaveAttachments(owner, ready,
+      stillSelected: current,
+      strings: l10nOf(context),
+      onFailed: _bulkExports.recordFailure,
+      onSaved: (id, _) => _bulkExports.record(BulkExportTracker.direct(id)));
+    if (!mounted || !current()) return;
+    if (resumed + waiting + unavailable + failed > 0 || previouslySaved > 0) {
+      final transferSummary = resumed + waiting + unavailable + failed == 0 ? null :
+          l10nOf(context).bulkTransferSummary(resumed, waiting, unavailable, failed);
+      owner.setStatus([?saveSummary, ?transferSummary,
+        if (previouslySaved > 0) l10nOf(context).bulkAlreadySaved(previouslySaved),
+      ].join('\n'));
+    }
   }
 
   @override
   void didUpdateWidget(covariant _ChatPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.contact.deviceId != widget.contact.deviceId) {
-      _messageKeys.clear();
+    if (oldWidget.contact.deviceId != widget.contact.deviceId ||
+        !identical(oldWidget.controller, widget.controller)) {
+      _resetSelection();
+      _selectedText = '';
+      _selectedTextMessageId = null;
+      _rows.clear();
+      _searchGeneration++;
       _didInitialPosition = false;
       _initialPositionScheduled = false;
       _anchoredFirstUnreadId = null;
       _readSweep.cancel();
     }
-    _scheduleInitialPosition();
-    _scheduleReadSweep();
   }
 
   @override
@@ -11599,35 +12157,24 @@ class _ChatPanelState extends State<_ChatPanel> {
     }
     _readSweep.cancel();
     _flashTimer?.cancel();
+    _bulkExports.dispose();
+    _selectionKeyboardFocus.dispose();
+    _composerFocus.dispose();
     _scrollController.removeListener(_handleScroll);
     _scrollController.dispose();
     super.dispose();
   }
 
-  GlobalKey _messageKeyFor(String messageId) {
-    return _messageKeys.putIfAbsent(
-      messageId,
-      () => GlobalKey(debugLabel: 'chat-message-$messageId'),
-    );
-  }
-
   GlobalKey<PopupMenuButtonState<String>> _messageActionKey(String messageId) =>
-      _messageActionKeys.putIfAbsent(
-        messageId,
-        () => GlobalKey<PopupMenuButtonState<String>>(),
-      );
+      _rows.action(messageId);
 
-  void _pruneMessageKeys(List<ChatMessage> messages) {
-    final activeIds = messages.map((message) => message.id).toSet();
-    _messageKeys.removeWhere((messageId, _) => !activeIds.contains(messageId));
-    _messageActionKeys.removeWhere((messageId, _) => !activeIds.contains(messageId));
-  }
-
-  void _scheduleInitialPosition() {
+  void _scheduleInitialPosition(ChatTimeline timeline) {
     if (_didInitialPosition || _initialPositionScheduled) {
       return;
     }
     _initialPositionScheduled = true;
+    _anchoredFirstUnreadId =
+        timeline.messages.where(timeline.isUnread).firstOrNull?.id;
     // With the reverse:true ListView, the default scroll position is offset
     // 0 = latest message — no jumpTo needed. The only post-frame work is to
     // surface the oldest unread message (if any) so the user can scroll up
@@ -11637,18 +12184,9 @@ class _ChatPanelState extends State<_ChatPanel> {
       if (!mounted || _didInitialPosition) {
         return;
       }
-      final messages = controller.messagesFor(contact.deviceId);
-      ChatMessage? firstUnread;
-      for (final message in messages) {
-        if (!message.outbound &&
-            controller.isUnreadMessage(contact.deviceId, message)) {
-          firstUnread = message;
-          break;
-        }
-      }
-      if (firstUnread != null) {
-        _anchoredFirstUnreadId ??= firstUnread.id;
-        final unreadContext = _messageKeyFor(firstUnread.id).currentContext;
+      final anchor = _anchoredFirstUnreadId;
+      if (anchor != null) {
+        final unreadContext = _rows.keys[anchor]?.currentContext;
         if (unreadContext != null) {
           Scrollable.ensureVisible(
             unreadContext,
@@ -11682,36 +12220,10 @@ class _ChatPanelState extends State<_ChatPanel> {
     );
   }
 
-  ChatMessage? _latestVisibleUnreadMessage() {
-    final viewportContext = _messageListKey.currentContext;
-    final viewportBox = viewportContext?.findRenderObject() as RenderBox?;
-    if (viewportBox == null || !viewportBox.attached) {
-      return null;
-    }
-    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
-    final viewportBottom = viewportTop + viewportBox.size.height;
-    ChatMessage? latestVisibleUnread;
-    for (final message in controller.messagesFor(contact.deviceId)) {
-      if (message.outbound ||
-          !controller.isUnreadMessage(contact.deviceId, message)) {
-        continue;
-      }
-      final messageContext = _messageKeyFor(message.id).currentContext;
-      final messageBox = messageContext?.findRenderObject() as RenderBox?;
-      if (messageBox == null || !messageBox.attached) {
-        continue;
-      }
-      final messageTop = messageBox.localToGlobal(Offset.zero).dy;
-      final messageBottom = messageTop + messageBox.size.height;
-      final visible =
-          messageBottom > viewportTop + 4 && messageTop < viewportBottom - 4;
-      if (!visible) {
-        continue;
-      }
-      latestVisibleUnread = message;
-    }
-    return latestVisibleUnread;
-  }
+  ChatMessage? _latestVisibleUnreadMessage() => _rows.latestUnread(
+    _messageListKey,
+    (message) => controller.isUnreadMessage(contact.deviceId, message),
+  );
 
   Future<void> _editMessage(BuildContext context, ChatMessage message) async {
     final updated = await showDialog<String>(
@@ -11764,7 +12276,7 @@ class _ChatPanelState extends State<_ChatPanel> {
   String _messageSenderLabel(ChatMessage message) {
     final me = controller.identity;
     if (me != null && message.senderDeviceId == me.deviceId) {
-      return 'You';
+      return l10nOf(context).uiYou905CB3;
     }
     return contact.alias;
   }
@@ -11772,7 +12284,7 @@ class _ChatPanelState extends State<_ChatPanel> {
   String _replyReferenceLabel(ChatMessage message) {
     final me = controller.identity;
     if (me != null && message.replySenderDeviceId == me.deviceId) {
-      return 'You';
+      return l10nOf(context).uiYou905CB3;
     }
     if (message.replySenderDeviceId == contact.deviceId) {
       return contact.alias;
@@ -11787,52 +12299,58 @@ class _ChatPanelState extends State<_ChatPanel> {
     );
     // Keyed by the newest member, so the read sweep sees the album.
     return _AlbumBubble(
-      key: _messageKeyFor(members.last.id),
+      key: _rows.register(members.last),
       members: members,
       controller: controller,
       palette: palette,
       outbound: members.first.outbound,
       selectionMode: _selectionMode,
       selected: allSelected,
+      flashing: _flashingMessageId == members.last.id,
       onForwardAttachment: (descriptor) =>
           _forwardAttachment(context, controller, palette, descriptor),
-      onForwardAlbum: (album) =>
-          _forwardMessages(context, controller, palette, album),
+      onForwardAlbum: (album) {
+        final owner = controller;
+        final chatId = contact.deviceId;
+        return forwardSelectedMessages(context, owner, palette, album,
+          stillCurrent: () => mounted && identical(controller, owner) &&
+              contact.deviceId == chatId,
+        );
+      },
       selectedIds: _selectedMessageIds,
       onToggleMember: _toggleMessageSelection,
       onDeleteAttachment: (message) => _deleteMessage(context, message),
-      onToggleSelection: (album) {
-        setState(() {
-          final alreadyAll = album.every(
-            (m) => _selectedMessageIds.contains(m.id),
-          );
-          if (alreadyAll) {
-            for (final m in album) {
-              _selectedMessageIds.remove(m.id);
-            }
-          } else {
-            for (final m in album) {
-              _selectedMessageIds.add(m.id);
-            }
-          }
-        });
-      },
+      onToggleSelection: _toggleAlbumSelection,
     );
   }
 
-  Widget _buildMessageBubble(BuildContext context, ChatMessage message) {
+  Widget _buildMessageBubble(
+    BuildContext context,
+    List<ChatMessage> timeline,
+    int index,
+    bool unread,
+  ) {
+    final message = timeline[index];
     final outbound = message.outbound;
-    final unread = controller.isUnreadMessage(contact.deviceId, message);
+
     final selected = _selectedMessageIds.contains(message.id);
     final flashing = _flashingMessageId == message.id;
-    final baseColor = selected
-        ? palette.primary.withValues(alpha: 0.18)
-        : (outbound ? palette.outboundBubble : palette.inboundBubble);
+    final baseColor = outbound ? palette.outboundBubble : palette.inboundBubble;
     // Signature: the outbound (self) bubble is the mint→teal gradient with a
     // faint bloom when the theme wants glow; inbound stays a flat panel with a
     // hairline border. Selection/flash states fall back to a flat fill.
     final useSelfGradient = outbound && !selected && !flashing;
     final attachmentDescriptor = message.attachment;
+    final waitingForFile = outbound &&
+        attachmentDescriptor != null &&
+        message.state.awaitsRecipientAck;
+    final relayCopyAnnounced = waitingForFile &&
+        controller.relayCopyAnnounced(attachmentDescriptor.id);
+    late final delivery = messageDeliveryLabel(
+      context,
+      message,
+      relayCopyAnnounced: relayCopyAnnounced,
+    );
     final attachmentRow = attachmentDescriptor == null
         ? null
         : _AttachmentRow(
@@ -11856,14 +12374,13 @@ class _ChatPanelState extends State<_ChatPanel> {
     final attachmentAvailable = attachmentDescriptor != null &&
         controller.attachmentAvailableLocally(attachmentDescriptor.id);
     return GestureDetector(
-      key: _messageKeyFor(message.id),
+      key: _rows.register(message),
       // nightly.10: opaque so long-press registers in the empty row space
       // next to the bubble, not just on the bubble itself.
       behavior: HitTestBehavior.opaque,
       onTap: () {
-        if (_selectionMode) {
-          _toggleMessageSelection(message);
-        } else if (!_desktopPointer) {
+        if (_handleSelectionTap(timeline, index)) return;
+        if (!_desktopPointer) {
           // On desktops a click is for the text and its links; the menu
           // opens on a right click.
           _messageActionKey(message.id).currentState?.showButtonMenu();
@@ -11875,25 +12392,30 @@ class _ChatPanelState extends State<_ChatPanel> {
       onDoubleTap: _selectionMode
           ? null
           : () async {
+              if (_selectedText.trim().isNotEmpty) return;
               _flashMessage(message.id);
               if (outbound) {
                 await _editMessage(context, message);
               } else {
-                widget.onReplyToMessage(message);
+                _beginReply(message);
               }
             },
       child: _BubbleAlign(
         selecting: _selectionMode,
+        selected: selected,
         alignment: outbound
             ? AlignmentDirectional.centerEnd
             : AlignmentDirectional.centerStart,
         child: AnimatedContainer(
           duration: _replyFlashDuration,
           curve: Curves.easeOut,
-          constraints: const BoxConstraints(maxWidth: 520),
+          constraints: widget.telegramLayout &&
+                  !message.hasAttachment && message.groupFile == null && message.poll == null
+              ? BoxConstraints(maxWidth: math.min(520.0, MediaQuery.sizeOf(context).width * .80))
+              : const BoxConstraints(maxWidth: 520),
           margin: EdgeInsets.only(bottom: widget.telegramLayout ? 6 : 12),
           padding: widget.telegramLayout
-              ? const EdgeInsets.fromLTRB(12, 8, 8, 4)
+              ? const EdgeInsetsDirectional.fromSTEB(12, 8, 10, 5)
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: useSelfGradient
@@ -11905,7 +12427,14 @@ class _ChatPanelState extends State<_ChatPanel> {
                         )
                       : baseColor),
             gradient: useSelfGradient ? palette.outboundBubbleGradient : null,
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: widget.telegramLayout
+                ? BorderRadiusDirectional.only(
+                    topStart: const Radius.circular(16),
+                    topEnd: const Radius.circular(16),
+                    bottomStart: Radius.circular(outbound ? 16 : 5),
+                    bottomEnd: Radius.circular(outbound ? 5 : 16),
+                  ).resolve(Directionality.of(context))
+                : BorderRadius.circular(18),
             boxShadow: useSelfGradient && palette.glow
                 ? [
                     BoxShadow(
@@ -11925,7 +12454,9 @@ class _ChatPanelState extends State<_ChatPanel> {
                         )),
           ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: widget.telegramLayout && outbound
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
             children: [
               BubbleSelectionArea(
                 outbound: outbound,
@@ -12016,24 +12547,19 @@ class _ChatPanelState extends State<_ChatPanel> {
                   ],
                 ),
               ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              SizedBox(height: widget.telegramLayout ? 2 : 8),
+              Wrap(
+                alignment: widget.telegramLayout && outbound
+                    ? WrapAlignment.end
+                    : WrapAlignment.start,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  MessageTimeLabel(
-                    message: message,
-                    format: widget.telegramLayout
-                        ? (time) => chatMessageTime(context, time)
-                        : formatTimestamp,
-                    senderClockOffset: outbound
-                        ? null
-                        : controller.clockOffsetFor(message.senderDeviceId),
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      fontFamily: ConestPalette.monoFont,
-                      color: outbound
-                          ? palette.outboundMeta
-                          : palette.inboundMeta,
-                    ),
+                  _chatTime(
+                    context,
+                    controller,
+                    palette,
+                    message,
+                    courier: widget.telegramLayout,
                   ),
                   if (!outbound && unread) ...[
                     const SizedBox(width: 6),
@@ -12057,13 +12583,11 @@ class _ChatPanelState extends State<_ChatPanel> {
                       ),
                     ),
                   ],
-                  if (message.effectiveRoute != null &&
+                  if (!widget.telegramLayout &&
+                      message.effectiveRoute != null &&
                       controller.userMode.showsNetworkDetail) ...[
                     const SizedBox(width: 8),
-                    _MessageRouteChip(
-                      message: message,
-                      compact: widget.telegramLayout,
-                    ),
+                    _MessageRouteChip(message: message),
                   ],
                   if (controller.canSendViaPlainMatrix(
                     contact.deviceId,
@@ -12082,13 +12606,22 @@ class _ChatPanelState extends State<_ChatPanel> {
                       icon: const Icon(Icons.alternate_email),
                     ),
                   if (outbound) ...[
-                    const SizedBox(width: 8),
+                    SizedBox(width: widget.telegramLayout ? 4 : 8),
                     Tooltip(
+                      excludeFromSemantics: widget.telegramLayout,
                       message: message.route == MessageRoute.plainMatrix
                           ? l10nOf(context).uiSentAsAPlainMatrixAAE694
-                          : deliveryStateLabel(context, message.state),
+                          : delivery,
                       child: Icon(
-                        message.state.icon,
+                        relayCopyAnnounced
+                            ? Icons.cloud_done_outlined
+                            : waitingForFile ||
+                                  (widget.telegramLayout && message.state.awaitsRecipientAck)
+                            ? Icons.schedule
+                            : message.state.icon,
+                        semanticLabel: widget.telegramLayout
+                            ? '${_messageSenderLabel(message)}, $delivery'
+                            : null,
                         size: 16,
                         color: palette.outboundMeta,
                       ),
@@ -12116,6 +12649,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                         } else if (value == 'details') {
                           await MessageInfoDialog.show(
                             context,
+                            relayCopyAnnounced: relayCopyAnnounced,
                             message: message,
                             timestamp: formatTimestamp,
                             showRoutes: controller.userMode.showsNetworkDetail,
@@ -12135,7 +12669,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                             message,
                           );
                         } else if (value == 'reply') {
-                          widget.onReplyToMessage(message);
+                          _beginReply(message);
                         } else if (value == 'react') {
                           await controller
                               .toggleMessageReaction(
@@ -12344,8 +12878,9 @@ class _ChatPanelState extends State<_ChatPanel> {
   @override
   Widget build(BuildContext context) {
     ActivityCounters.instance.noteRebuild('chatView');
-    final messages = controller.messagesFor(contact.deviceId);
-    _pruneMessageKeys(messages);
+    final timeline = ChatTimeline(controller, contact.deviceId);
+    final messages = timeline.messages;
+    _rows.prune();
     if (controller.isAppForeground) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(
@@ -12353,7 +12888,7 @@ class _ChatPanelState extends State<_ChatPanel> {
         );
       });
     }
-    _scheduleInitialPosition();
+    _scheduleInitialPosition(timeline);
     _scheduleReadSweep();
     // Saved messages: no routes, calls or profile.
     final saved = controller.isSavedMessages(contact.deviceId);
@@ -12364,6 +12899,9 @@ class _ChatPanelState extends State<_ChatPanel> {
                 widget.replyTarget!.recipientDeviceId == contact.deviceId)
         ? widget.replyTarget
         : null;
+    final routingContact = contact;
+    final routingController = controller;
+    final routingIdentity = controller.identity;
     final body = Padding(
       padding: widget.telegramLayout
           ? EdgeInsets.zero
@@ -12371,7 +12909,7 @@ class _ChatPanelState extends State<_ChatPanel> {
       child: Card(
         margin: widget.telegramLayout ? EdgeInsets.zero : null,
         elevation: 0,
-        color: palette.paperStrong,
+        color: widget.telegramLayout ? palette.appBackground : palette.paperStrong,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(widget.telegramLayout ? 0 : 28),
           side: widget.telegramLayout
@@ -12380,17 +12918,40 @@ class _ChatPanelState extends State<_ChatPanel> {
         ),
         child: Column(
           children: [
-            if (widget.telegramLayout)
+            if (widget.telegramLayout && !_selectionMode)
               _TelegramChatHeader(
                 onSearch: _searchMessages,
                 palette: palette,
                 title: contact.alias,
                 subtitle: saved
                     ? l10nOf(context).uiOnlyOnThisDevice7D64C4
+                    : reachabilityState == ContactReachabilityState.unknown
+                    ? ''
                     : reachabilityLabel(context, reachabilityState),
                 seed: contact.deviceId,
+                onSchedule: contact.canSendOutbound ? _scheduleText : null,
+                avatar: saved ? const ColoredBox(
+                  color: Color(0xff327fb9),
+                  child: Icon(Icons.bookmark_outline, color: Colors.white),
+                ) : null,
                 onBack: widget.onBack,
                 onDetails: saved ? () {} : widget.onShowProfile,
+                onRouting: !saved && widget.canaryFeatures && controller.userMode.showsNetworkDetail
+                    ? () {
+                        bool current() => mounted && widget.canaryFeatures &&
+                            identical(widget.controller, routingController) &&
+                            ModalRoute.of(context)?.isActive == true &&
+                            controller.userMode.showsNetworkDetail &&
+                            identical(controller.identity, routingIdentity) &&
+                            identical(widget.contact, routingContact) &&
+                            identical(controller.contacts.where((c) => c.deviceId == routingContact.deviceId).firstOrNull, routingContact);
+                        if (!current() || ModalRoute.of(context)?.isCurrent != true) return;
+                        unawaited(_ConnectivityChip(
+                          canaryFeatures: true, contact: routingContact,
+                          controller: controller, palette: palette,
+                        )._open(context, strictSnapshot: true, stillCurrent: current));
+                      }
+                    : null,
                 onConnectionDetails: saved
                     ? null
                     : () => setState(
@@ -12427,7 +12988,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                   );
                 },
               )
-            else
+            else if (!widget.telegramLayout)
               Padding(
                 padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
                 child: LayoutBuilder(
@@ -12477,6 +13038,8 @@ class _ChatPanelState extends State<_ChatPanel> {
                         palette: palette,
                       ),
                       _ConnectivityChip(
+                        key: const ValueKey('contact-routing-chip'),
+                        canaryFeatures: widget.canaryFeatures,
                         contact: contact,
                         controller: controller,
                         palette: palette,
@@ -12562,20 +13125,12 @@ class _ChatPanelState extends State<_ChatPanel> {
               ),
             if (_selectionMode)
               _MessageSelectionBar(
+                key: context.findAncestorStateOfType<_HomeScreenState>()?._selectionBarKey,
                 palette: palette,
                 count: _selectedMessageIds.length,
                 onCancel: _clearMessageSelection,
                 onCopy: () => _copySelectedMessagesText(messages),
-                onForward: () {
-                  final selected = [
-                    for (final message in messages)
-                      if (_selectedMessageIds.contains(message.id)) message,
-                  ];
-                  _clearMessageSelection();
-                  unawaited(
-                    _forwardMessages(context, controller, palette, selected),
-                  );
-                },
+                onForward: _forwarding ? null : () => _forwardSelection(messages),
                 onSave: _canSaveSelected(messages)
                     ? () => _bulkSaveSelected(messages)
                     : null,
@@ -12583,25 +13138,29 @@ class _ChatPanelState extends State<_ChatPanel> {
                     ? () => _deleteSelected(messages)
                     : null,
               ),
+            if (_selectionMode && _monitorBulk)
+              _BulkSelectionProgress(
+                controller: controller,
+                messages: _monitorMessages,
+                exports: _bulkExports,
+                onStop: () => setState(() => _monitorBulk = false),
+              ),
             // Cold mode: when this device last looked, and a refresh.
             ColdModeBanner(controller: controller, compact: true),
             Expanded(
               child: Builder(
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
-                  final unreadCount = anchor == null
-                      ? 0
-                      : messages.where((m) {
-                          return !m.outbound &&
-                              controller.isUnreadMessage(contact.deviceId, m);
-                        }).length;
+                  late final unreadCount = messages.where(timeline.isUnread).length;
                   return StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
                       reverse: true,
                       controller: _scrollController,
-                      padding: const EdgeInsets.all(18),
+                      padding: widget.telegramLayout
+                          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+                          : const EdgeInsets.all(18),
                       itemCount: messages.length,
                       itemBuilder: (context, index) {
                         final chronoIndex = messages.length - 1 - index;
@@ -12615,16 +13174,36 @@ class _ChatPanelState extends State<_ChatPanel> {
                                 context,
                                 _collectAlbumFrom(messages, chronoIndex),
                               )
-                            : _buildMessageBubble(context, message);
-                        final replyBubble = widget.telegramLayout
+                            : _buildMessageBubble(
+                                context, messages, chronoIndex, timeline.isUnread(message),
+                              );
+                        final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
                                 key: ValueKey('reply-swipe-${message.id}'),
                                 enabled: !_selectionMode,
+                                canReply: () => !_selectionMode && _selectedText.trim().isEmpty,
                                 color: palette.primary,
-                                onReply: () => widget.onReplyToMessage(message),
+                                onReply: () => _beginReply(message),
                                 child: messageBubble,
                               )
                             : messageBubble;
+                        final replyBubble = _desktopPointer && !_selectionMode
+                            ? MessageQuickActions(
+                                atStart: message.outbound,
+                                anchor: () => _messageBubbleBounds(_messageActionKey(message.id)),
+                                background: palette.panel,
+                                foreground: palette.inkSoft,
+                                replyLabel: l10nOf(context).menuReply,
+                                menuLabel: l10nOf(context).uiMessageActions949184,
+                                onReply: () {
+                                  if (mounted && !_selectionMode && _selectedText.trim().isEmpty) {
+                                    _beginReply(message);
+                                  }
+                                },
+                                onMenu: () => _messageActionKey(message.id).currentState?.showButtonMenu(),
+                                child: swipeBubble,
+                              )
+                            : swipeBubble;
                         final startsDay =
                             chronoIndex == 0 ||
                             !sameChatDay(
@@ -12672,8 +13251,11 @@ class _ChatPanelState extends State<_ChatPanel> {
                 contact: contact,
               ),
             Container(
-              padding: const EdgeInsets.all(16),
+              padding: widget.telegramLayout
+                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
+                  : const EdgeInsets.all(16),
               decoration: BoxDecoration(
+                color: widget.telegramLayout ? palette.panel : null,
                 border: Border(top: BorderSide(color: palette.stroke)),
               ),
               child: Column(
@@ -12685,8 +13267,11 @@ class _ChatPanelState extends State<_ChatPanel> {
                       senderLabel: _messageSenderLabel(activeReplyTarget),
                       snippet: activeReplyTarget.bodyPreview,
                       onCancel: widget.onCancelReply,
+                      onReveal: widget.telegramLayout
+                          ? () => _revealMessage(activeReplyTarget.id)
+                          : null,
                     ),
-                    const SizedBox(height: 12),
+                    SizedBox(height: widget.telegramLayout ? 4 : 12),
                   ],
                   // nightly.10: staged-attachment tray (preview tiles +
                   // X-to-cancel). Hidden when no items are staged.
@@ -12749,6 +13334,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                             },
                             child: TextField(
                               controller: widget.composerController,
+                              focusNode: _composerFocus,
                               contentInsertionConfiguration:
                                   widget.onContentInserted == null
                                   ? null
@@ -12759,7 +13345,10 @@ class _ChatPanelState extends State<_ChatPanel> {
                               minLines: 1,
                               maxLines: 5,
                               enabled: contact.canComposeOutbound,
-                              decoration: InputDecoration(
+                              decoration: _chatComposerDecoration(
+                                courier: widget.telegramLayout,
+                                palette: palette,
+                                hintMaxLines: widget.telegramLayout && contact.canSendOutbound ? 1 : null,
                                 hintText: !contact.canComposeOutbound
                                     ? l10nOf(context).uiThisContactRequestIsBlocked944F7D
                                     : !contact.canSendOutbound
@@ -12876,7 +13465,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                           );
                         },
                       ),
-                      IconButton(
+                      if (!widget.telegramLayout) IconButton(
                         tooltip: l10nOf(context).composerSchedule,
                         onPressed: contact.canSendOutbound
                             ? _scheduleText
@@ -12886,6 +13475,7 @@ class _ChatPanelState extends State<_ChatPanel> {
                       if (widget.telegramLayout)
                         IconButton.filled(
                           tooltip: l10nOf(context).composerSend,
+                          style: IconButton.styleFrom(foregroundColor: palette.onPrimary),
                           onPressed: contact.canComposeOutbound
                               ? widget.onSend
                               : null,
@@ -12910,12 +13500,20 @@ class _ChatPanelState extends State<_ChatPanel> {
     );
     Widget searchable(Widget child) => CallbackShortcuts(
       bindings: {
+        if (_selectionMode || activeReplyTarget != null)
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (_selectionMode) {
+              _clearMessageSelection();
+            } else {
+              widget.onCancelReply();
+            }
+          },
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
             _searchMessages,
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
             _searchMessages,
       },
-      child: child,
+      child: Focus(focusNode: _selectionKeyboardFocus, child: child),
     );
     if (!_isDesktopPlatform) {
       return searchable(body);
@@ -13653,7 +14251,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
   bool get _hasCodephrase => _codephraseController.text.trim().isNotEmpty;
   String get _submitLabel {
     if (_hasPayload) {
-      return l10nOf(context).contactTrustPayload;
+      return l10nOf(context).inviteTrustLabel;
     }
     if (_hasCodephrase) {
       return l10nOf(context).contactFindCodephrase;
@@ -13683,6 +14281,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
       return;
     }
     setState(() {
+      _error = null;
       _payloadController.text = payload.trim();
       final preview = _previewInvite;
       if (preview != null && _aliasController.text.trim().isEmpty) {
@@ -13743,9 +14342,19 @@ class _AddContactDialogState extends State<AddContactDialog> {
         Navigator.of(context).pop(keepContact ? result.contact : null);
       }
     } catch (error) {
-      setState(() {
-        _error = error.toString();
-      });
+      if (!mounted) return;
+      final l = l10nOf(context);
+      final reason = error is ArgumentError ? error.message : null;
+      final message = switch (reason) {
+        'This invite belongs to the current device.' => l.inviteOwnDevice,
+        'This contact is already trusted.' => l.inviteAlreadyAdded,
+        String text when text.startsWith('Codephrase mismatch.') ||
+            text.startsWith('No contact advertising that codephrase') =>
+          l.inviteNoMatch,
+        _ when error is FormatException => l.inviteInvalid,
+        _ => l.inviteAddFailed,
+      };
+      setState(() => _error = message);
     } finally {
       if (mounted) {
         setState(() {
@@ -13786,10 +14395,10 @@ class _AddContactDialogState extends State<AddContactDialog> {
                 minLines: 4,
                 maxLines: 7,
                 decoration: InputDecoration(
-                  labelText: l10nOf(context).contactInvitePayload,
+                  labelText: l10nOf(context).inviteTextLabel,
                   alignLabelWithHint: true,
                 ),
-                onChanged: (_) => setState(() {}),
+                onChanged: (_) => setState(() => _error = null),
               ),
               if (widget.controller.supportsScanner) ...[
                 const SizedBox(height: 12),
@@ -13808,18 +14417,23 @@ class _AddContactDialogState extends State<AddContactDialog> {
                 decoration: InputDecoration(
                   labelText: l10nOf(context).contactCodephrase,
                 ),
-                onChanged: (_) => setState(() {}),
+                onChanged: (_) => setState(() => _error = null),
               ),
               const SizedBox(height: 12),
               Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: Text(
-                  l10nOf(context).uiEitherInputIsEnoughOn020B90,
+                  l10nOf(context).inviteInputHint,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: widget.palette.inkSoft,
                   ),
                 ),
               ),
+              if (_error != null)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(_error!, style: TextStyle(color: widget.palette.danger)),
+                ),
               if (preview != null) ...[
                 const SizedBox(height: 16),
                 Align(
@@ -13842,18 +14456,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
                   ),
                 ),
               ],
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Text(
-                    _error!,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ),
-              ],
+
             ],
           ),
         ),
@@ -13864,7 +14467,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
           child: Text(l10nOf(context).actionCancel),
         ),
         FilledButton(
-          onPressed: _submitting ? null : _submit,
+          onPressed: _submitting || (!_hasPayload && !_hasCodephrase) ? null : _submit,
           child: _submitting
               ? const SizedBox.square(
                   dimension: 16,
@@ -14400,6 +15003,47 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
     );
   }
 
+  Future<void> _exchangeNote() async {
+    final controller = widget.controller;
+    bool sameView() => mounted && identical(controller, widget.controller);
+    bool current() => sameView() &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        allContainingRoutesCurrent(context);
+    if (_busy || !current()) return;
+    final choices = BeamNoteChoices.capture(controller);
+    if (choices == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final peer = await showDialog<BeamNotePeer>(
+        context: context,
+        builder: (_) => BeamNoteDialog(
+          choices: choices,
+          sameView: sameView,
+        ),
+      );
+      if (peer == null || !mounted || !current()) return;
+      if (!choices.current || !peer.current) {
+        _error = l10nOf(context).beamNoteRetired;
+        return;
+      }
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => BeamNoteScreen(
+            peer: peer,
+            picker: Platform.isAndroid
+                ? const AndroidBeamNotePicker()
+                : const WindowsBeamNotePicker(),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<ContactRecord?> _chooseContact() => showDialog<ContactRecord>(
     context: context,
     builder: (context) => SimpleDialog(
@@ -14530,6 +15174,16 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
+            if (widget.controller.allowBeamNotes) ...[
+              _BeamActionCard(
+                palette: palette,
+                icon: Icons.usb,
+                title: l10nOf(context).beamNoteTitle,
+                detail: l10nOf(context).beamNoteAction,
+                onTap: _busy ? null : _exchangeNote,
+              ),
+              const SizedBox(height: 20),
+            ],
             Text(
               l10nOf(context).uiCloseUpTransferE6BA46,
               style: Theme.of(
@@ -15266,6 +15920,7 @@ class SettingsDialog extends StatefulWidget {
 }
 
 class _SettingsDialogState extends State<SettingsDialog> {
+  final _carrierLinks = CarrierSettingsLinks();
   String _settingsCategory = 'Personal / Preferences';
 
   /// Phones: a category's page is open (otherwise the list of pages).
@@ -15295,6 +15950,24 @@ class _SettingsDialogState extends State<SettingsDialog> {
         _ => category,
       };
 
+  bool get _classic => widget.themeController.shell == ConestShell.courier &&
+      widget.themeController.mode == ConestThemeMode.system;
+
+  String _categoryHint(BuildContext context, String category) {
+    final l = l10nOf(context);
+    return switch (category) {
+      'Personal / Preferences' => l.settingsProfileHint,
+      'Voice' => l.settingsVoiceHint,
+      'Devices' => l.settingsDevicesHint,
+      'Connectivity' => l.settingsConnectivityHint,
+      'Network / Relay' => l.settingsRelayHint,
+      'Storage' => l.settingsStorageHint,
+      'Updates' => l.settingsUpdatesHint,
+      'Danger' => l.settingsResetHint,
+      _ => '',
+    };
+  }
+
   static IconData _settingsCategoryIcon(String category) => switch (category) {
     'Personal / Preferences' => Icons.person_outline,
     'Voice' => Icons.mic_none_outlined,
@@ -15320,9 +15993,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
       key: ValueKey('settings-category-$category'),
       dense: wide,
       selected: selected,
-      leading: Icon(_settingsCategoryIcon(category)),
+      contentPadding: _classic && !wide ? EdgeInsets.zero : null,
+      selectedTileColor: _classic ? widget.palette.selection : null,
+      leading: Icon(
+        _classic && category == 'Danger'
+            ? Icons.restart_alt
+            : _settingsCategoryIcon(category),
+        color: !_classic ? null : category == 'Danger'
+            ? widget.palette.danger
+            : widget.palette.primary,
+      ),
       title: Text(_settingsCategoryLabel(context, category)),
-      trailing: wide ? null : const Icon(Icons.chevron_right),
+      subtitle: _classic && !wide
+          ? Text(
+              _categoryHint(context, category),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: widget.palette.inkSoft,
+              ),
+            )
+          : null,
+      trailing: wide || _classic ? null : const Icon(Icons.chevron_right),
       onTap: () => setState(() {
         _settingsCategory = category;
         _settingsPageOpen = true;
@@ -15362,8 +16052,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            for (final category in _settingsCategories)
+            for (final category in _settingsCategories) ...[
+              if (_classic && (category == 'Connectivity' || category == 'Updates'))
+                Divider(height: 12, color: widget.palette.stroke),
               tile(category, selected: false),
+            ],
           ],
         ),
       );
@@ -15380,13 +16073,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              key: const ValueKey('settings-back'),
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.arrow_back),
-              title: Text(_settingsCategoryLabel(context, _settingsCategory)),
-              onTap: () => setState(() => _settingsPageOpen = false),
-            ),
+            if (!widget.fullscreenOnMobile)
+              ListTile(
+                key: const ValueKey('settings-back'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.arrow_back),
+                title: Text(_settingsCategoryLabel(context, _settingsCategory)),
+                onTap: () => setState(() => _settingsPageOpen = false),
+              ),
             page,
           ],
         ),
@@ -15406,6 +16100,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _localRelayPortController;
   late final TextEditingController _irohRelayUrlsController;
   bool _busy = false;
+  bool _invalidLocalPort = false;
+  bool _invalidRelayPort = false;
   String? _error;
 
   @override
@@ -15435,6 +16131,92 @@ class _SettingsDialogState extends State<SettingsDialog> {
     super.dispose();
   }
 
+  bool _telegramNameAvailable() {
+    final identity = widget.controller.identity;
+    final service = widget.controller.telegram;
+    final client = service.client;
+    return identity != null &&
+        service.enabled &&
+        client?.ownNameRevision != null &&
+        _displayNameController.text == identity.displayName &&
+        canImportProfileName(client!.selfName, identity.displayName);
+  }
+
+  Future<void> _importTelegramName() async {
+    final controller = widget.controller;
+    final identity = controller.identity;
+    final service = controller.telegram;
+    final client = service.client;
+    final revision = client?.ownNameRevision;
+    if (identity == null ||
+        !service.enabled ||
+        client == null ||
+        revision == null) {
+      return;
+    }
+    final actor = client.selfUserId;
+    final name = client.selfName;
+    final draft = _displayNameController.text;
+    if (draft != identity.displayName) return;
+    final proposal = ProfileNamePreview(
+      sourceLabel: 'Telegram',
+      targetLabel: 'Conest',
+      currentName: identity.displayName,
+      proposedName: name,
+    );
+    final preview = ValueNotifier<ProfileNamePreview?>(proposal);
+    bool current() =>
+        mounted &&
+        identical(widget.controller, controller) &&
+        service.enabled &&
+        identical(service.client, client) &&
+        identical(client.ownNameRevision, revision) &&
+        client.selfUserId == actor &&
+        client.selfName == name &&
+        identical(controller.identity, identity) &&
+        _displayNameController.text == draft;
+    void invalidate() {
+      if (!current()) preview.value = null;
+    }
+
+    controller.addListener(invalidate);
+    service.addListener(invalidate);
+    client.addListener(invalidate);
+    _displayNameController.addListener(invalidate);
+    IdentityRecord? committed;
+    try {
+      final applied = await confirmProfileNameImport(
+        context,
+        preview: preview,
+        title: l10nOf(context).onbDisplayName,
+        applyLabel: l10nOf(context).actionSave,
+        updateDisplayName: (value) async {
+          if (!current()) throw StateError('Profile changed');
+          final saving = controller.updateDisplayName(value);
+          committed = controller.identity;
+          await saving;
+        },
+      );
+      if (applied &&
+          mounted &&
+          identical(widget.controller, controller) &&
+          committed != null &&
+          identical(controller.identity, committed) &&
+          committed!.displayName == name.trim() &&
+          _displayNameController.text == draft) {
+        _displayNameController.text = name.trim();
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = l10nOf(context).settingsActionFailed);
+    } finally {
+      controller.removeListener(invalidate);
+      service.removeListener(invalidate);
+      client.removeListener(invalidate);
+      _displayNameController.removeListener(invalidate);
+      preview.dispose();
+    }
+  }
+
   Future<void> _run(Future<void> Function() action) async {
     setState(() {
       _busy = true;
@@ -15443,16 +16225,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
     try {
       await action();
     } catch (error) {
+      if (!mounted) return;
       setState(() {
-        _error = error.toString();
+        _error = error is ArgumentError && error.message == 'Display name is required.'
+            ? l10nOf(context).setupName
+            : l10nOf(context).settingsActionFailed;
       });
     } finally {
       if (mounted) {
         final identity = widget.controller.identity;
-        if (identity != null) {
+        if (_error == null && identity != null) {
           _displayNameController.text = identity.displayName;
           _bioController.text = identity.bio;
-          _localRelayPortController.text = '${identity.localRelayPort}';
+          if (!_invalidLocalPort) {
+            _localRelayPortController.text = '${identity.localRelayPort}';
+          }
           _irohRelayUrlsController.text = identity.connectivity.irohRelayUrls
               .join('\n');
         }
@@ -15503,24 +16290,133 @@ class _SettingsDialogState extends State<SettingsDialog> {
       () =>
           widget.controller.resetIdentity(onPostReset: widget.onResetIdentity),
     );
-    if (mounted) {
+    if (mounted && _error == null) {
       Navigator.of(context).pop();
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final settingsController = widget.controller;
+    final settingsOwner = settingsController.nostrSettingsOwner;
     final identity = widget.controller.identity;
-    final report = widget.controller.relayCapabilityReport;
-    final configuredRelays = widget.controller.configuredRelays;
-    final contactRelays = widget.controller.discoveredContactRelayRoutes;
+    late final report = widget.controller.relayCapabilityReport;
+    late final configuredRelays = widget.controller.configuredRelays;
+    late final contactRelays = widget.controller.discoveredContactRelayRoutes;
     final simple =
         widget.controller.userMode == UserMode.minimal && !_showAllSettings;
     // Every category is a page: a sidebar on wide windows, a list of
     // pages on phones. The simplest mode keeps one short page.
     final categorized = !simple;
+    final links = widget.updateService.buildInfo.canaryFeatures &&
+            widget.controller.userMode.showsNetworkDetail
+        ? _carrierLinks
+        : null;
     final wide = MediaQuery.sizeOf(context).width >= 700;
+    final fullscreen = widget.fullscreenOnMobile && !wide;
+    final inCategory = categorized && _settingsPageOpen && identity != null;
+    final classic = _classic;
+    final strings = l10nOf(context);
+    Widget mediaLimits() => ListTile(
+      key: const ValueKey('auto-media-settings'),
+      contentPadding: EdgeInsets.zero,
+      leading: classic ? const Icon(Icons.download_outlined) : null,
+      title: Text(strings.autoMediaTitle),
+      subtitle: classic ? Text(strings.autoMediaUnmetered) : null,
+      trailing: const Icon(Icons.chevron_right),
+      onTap: _busy ? null : () => AutomaticDownloadSettings.show(
+        context, widget.controller,
+        toolbarColor: classic ? _courierBarColor(widget.palette) : null,
+      ),
+    );
+
+    Widget paidPreset(IdentityRecord profile) {
+      final owner = settingsController.nostrSettingsOwner;
+      final selected = profile.connectivity.autoDownloadPreset;
+      final label = classic ? strings.autoMediaMetered : strings.autoMediaPaidPreset;
+      final stacked = MediaQuery.textScalerOf(context).scale(16) > 20;
+      final dropdown = DropdownButton<AutoDownloadPreset>(
+        key: const ValueKey('auto-media-metered'),
+        value: selected,
+        isExpanded: stacked,
+        onChanged: _busy ? null : (value) {
+          if (!mounted || value == null || value == selected ||
+              !identical(settingsController, widget.controller) ||
+              !identical(owner, settingsController.nostrSettingsOwner)) {
+            return;
+          }
+          final prefs = settingsController.identity?.connectivity;
+          if (prefs == null || prefs.autoDownloadPreset != selected) return;
+          unawaited(_run(() => settingsController.updateGlobalConnectivity(
+            prefs.copyWith(
+              autoDownloadPreset: value,
+              automaticDownloads: prefs.automaticDownloads,
+            ),
+          )));
+        },
+        items: [
+          DropdownMenuItem(value: AutoDownloadPreset.low, child: Text(strings.uiLowA12494)),
+          DropdownMenuItem(value: AutoDownloadPreset.medium, child: Text(strings.uiMediumD40496)),
+          DropdownMenuItem(value: AutoDownloadPreset.high, child: Text(strings.uiHighB1A595)),
+          DropdownMenuItem(value: AutoDownloadPreset.custom, child: Text(strings.autoMediaManual)),
+        ],
+      );
+      return ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(label),
+        subtitle: stacked ? dropdown : null,
+        trailing: stacked ? null : dropdown,
+      );
+    }
+
+    Widget section({required String title, required Widget child}) {
+      if (!classic) {
+        return _SettingsSection(title: title, palette: widget.palette, child: child);
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!fullscreen || !inCategory)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: widget.palette.primary,
+                  ),
+                ),
+              ),
+            ),
+          child,
+        ],
+      );
+    }
     return AdaptiveChatDialog(
+      backgroundColor: classic ? widget.palette.panel : null,
+      fullscreenAppBar: fullscreen
+          ? AppBar(
+              backgroundColor: _courierBarColor(widget.palette),
+              foregroundColor: Colors.white,
+              surfaceTintColor: Colors.transparent,
+              title: Text(
+                inCategory
+                    ? _settingsCategoryLabel(context, _settingsCategory)
+                    : l10nOf(context).tabSettings,
+                style: const TextStyle(color: Colors.white),
+              ),
+              leading: BackButton(
+                color: Colors.white,
+                key: inCategory ? const ValueKey('settings-back') : null,
+                onPressed: inCategory
+                    ? () => setState(() => _settingsPageOpen = false)
+                    : () => Navigator.of(context).pop(),
+              ),
+            )
+          : null,
       fullscreenOnMobile: widget.fullscreenOnMobile,
       scrollable: true,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
@@ -15539,13 +16435,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   children: [
                     if (!categorized ||
                         _settingsCategory == 'Personal / Preferences')
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsPersonal,
-                        palette: widget.palette,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             UserModeSelector(controller: widget.controller),
+                            if (simple) mediaLimits(),
                             const SizedBox(height: 12),
                             LanguageSelector(
                               controller: widget.controller,
@@ -15631,6 +16527,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 SizedBox(
                                   width: 280,
                                   child: TextField(
+                                    key: const ValueKey('settings-profile-name'),
                                     controller: _displayNameController,
                                     decoration: InputDecoration(
                                       labelText: l10nOf(context).onbDisplayName,
@@ -15648,6 +16545,33 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                         ),
                                   child: Text(l10nOf(context).uiSaveNameE73831),
                                 ),
+                                if (widget
+                                    .updateService
+                                    .buildInfo
+                                    .canaryFeatures)
+                                  ListenableBuilder(
+                                    listenable: Listenable.merge([
+                                      widget.controller,
+                                      widget.controller.telegram,
+                                      _displayNameController,
+                                    ]),
+                                    builder: (context, _) =>
+                                        !widget.controller.telegram.enabled
+                                        ? const SizedBox.shrink()
+                                        : OutlinedButton(
+                                            key: const ValueKey(
+                                              'import-telegram-name',
+                                            ),
+                                            onPressed:
+                                                _busy ||
+                                                    !_telegramNameAvailable()
+                                                ? null
+                                                : _importTelegramName,
+                                            child: Text(
+                                              l10nOf(context).profileImportTelegramName,
+                                            ),
+                                          ),
+                                  ),
                               ],
                             ),
                             const SizedBox(height: 12),
@@ -16014,11 +16938,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           ],
                         ),
                       ),
-                    const SizedBox(height: 16),
+                    if (!classic || !categorized) const SizedBox(height: 16),
                     if (categorized && _settingsCategory == 'Voice') ...[
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).voiceSettingsTitle,
-                        palette: widget.palette,
                         child: VoiceSettingsPanel(
                           controller: widget.controller,
                         ),
@@ -16026,11 +16949,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                       const SizedBox(height: 16),
                     ],
                     if (!categorized || _settingsCategory == 'Devices') ...[
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).uiDevicesDF485C,
-                        palette: widget.palette,
                         child: DevicesPanel(
                           controller: widget.controller,
+                          canaryFeatures: widget.updateService.buildInfo.canaryFeatures,
                           onScan: widget.controller.supportsScanner
                               ? () => Navigator.of(context).push<String>(
                                   MaterialPageRoute(
@@ -16044,33 +16967,41 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     ],
                     if (!simple &&
                         (!categorized || _settingsCategory == 'Storage'))
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsStorage,
-                        palette: widget.palette,
-                        child: SwitchListTile.adaptive(
-                          value: identity.connectivity.storageReserveEnabled,
-                          contentPadding: EdgeInsets.zero,
-                          onChanged: _busy
-                              ? null
-                              : (value) => _run(
-                                  () => widget.controller
-                                      .updateStorageReserveEnabled(value),
-                                ),
-                          title:  Text(l10nOf(context).uiKeepOfStorageFreeF00434),
-                          subtitle:  Text(
-                            l10nOf(context).uiReserveFreeSpaceForOther1AC9CF,
-                          ),
+                        child: Column(
+                          children: [
+                            if (classic) ...[
+                              mediaLimits(),
+                              paidPreset(identity),
+                              const Divider(),
+                            ],
+                            SwitchListTile.adaptive(
+                              value: identity.connectivity.storageReserveEnabled,
+                              contentPadding: EdgeInsets.zero,
+                              onChanged: _busy
+                                  ? null
+                                  : (value) => _run(
+                                      () => widget.controller
+                                          .updateStorageReserveEnabled(value),
+                                    ),
+                              title:  Text(l10nOf(context).uiKeepOfStorageFreeF00434),
+                              subtitle:  Text(
+                                l10nOf(context).uiReserveFreeSpaceForOther1AC9CF,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    const SizedBox(height: 16),
+                    if (!classic || !categorized) const SizedBox(height: 16),
                     if (!simple &&
                         (!categorized || _settingsCategory == 'Connectivity'))
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsConnectivity,
-                        palette: widget.palette,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            SetupBanner(controller: widget.controller, inSettings: true),
                             if (widget.controller.userMode.showsNetworkDetail)
                               ListTile(
                                 key: const ValueKey('open-connections'),
@@ -16085,6 +17016,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   widget.controller,
                                 ),
                               ),
+                            if (links != null)
+                              TextButton.icon(
+                                key: const ValueKey('carrier-settings-links'),
+                                icon: const Icon(Icons.shortcut),
+                                label: Text(l10nOf(context).jumpToCarrierSettings),
+                                onPressed: () => links.open(context, widget.controller),
+                              ),
                             SwitchListTile.adaptive(
                               value: identity.connectivity.lanEnabled,
                               contentPadding: EdgeInsets.zero,
@@ -16098,11 +17036,31 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                             ),
                                           ),
                                     ),
-                              title:  Text(l10nOf(context).uiLAN2ECD17),
+                              title:  Text(classic ? strings.settingsLocalNetwork : strings.uiLAN2ECD17),
                               subtitle:  Text(
-                                l10nOf(context).uiSameNetworkListenerPairingBeacons5CF0A2,
+                                classic ? strings.settingsLocalHint : strings.uiSameNetworkListenerPairingBeacons5CF0A2,
                               ),
                             ),
+                            if (links != null &&
+                                settingsController.configurableTransports.contains(TransportKind.lan))
+                              _TransportPolicySelector(
+                                key: const ValueKey('lan-policy-near-switch'),
+                                kind: TransportKind.lan,
+                                value: identity.connectivity.transportPolicies[TransportKind.lan] ??
+                                    TransportPolicy.disabled,
+                                enabled: !_busy && identity.connectivity.lanEnabled,
+                                onChanged: (value) {
+                                  if (!mounted ||
+                                      !identical(widget.controller, settingsController) ||
+                                      !identical(settingsController.identity, identity) ||
+                                      !settingsController.userMode.showsNetworkDetail ||
+                                      !widget.updateService.buildInfo.canaryFeatures ||
+                                      !identity.connectivity.lanEnabled || _busy) {
+                                    return;
+                                  }
+                                  _setGlobalTransportPolicy(TransportKind.lan, value);
+                                },
+                              ),
                             SwitchListTile.adaptive(
                               value: identity.connectivity.onlineEnabled,
                               contentPadding: EdgeInsets.zero,
@@ -16118,7 +17076,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                     ),
                               title:  Text(l10nOf(context).uiOnlineC3E839),
                               subtitle:  Text(
-                                l10nOf(context).uiIrohMessagingAndFileTransfersC4D635,
+                                classic ? strings.settingsOnlineHint : strings.uiIrohMessagingAndFileTransfersC4D635,
                               ),
                             ),
                             SwitchListTile.adaptive(
@@ -16135,9 +17093,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                             ),
                                           ),
                                     ),
-                              title:  Text(l10nOf(context).uiIrohRelayFallbackE954F7),
+                              title:  Text(classic ? strings.settingsRelayFallback : strings.uiIrohRelayFallbackE954F7),
                               subtitle:  Text(
-                                l10nOf(context).uiUseIrohSBuiltIn631E03,
+                                classic ? strings.settingsRelayFallbackHint : strings.uiUseIrohSBuiltIn631E03,
                               ),
                             ),
                             SwitchListTile.adaptive(
@@ -16157,7 +17115,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 l10nOf(context).uiLimitIrohFilesToMiBB58353,
                               ),
                               subtitle:  Text(
-                                l10nOf(context).uiAppliesToDirectOnlineAnd28F6F1,
+                                classic ? strings.settingsFileLimitHint : strings.uiAppliesToDirectOnlineAnd28F6F1,
                               ),
                             ),
                             SwitchListTile.adaptive(
@@ -16195,51 +17153,30 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 controller: widget.controller,
                                 busy: _busy,
                               ),
-                            ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title:  Text(l10nOf(context).uiAutomaticDownloads5E777B),
-                              subtitle:  Text(
-                                l10nOf(context).uiVerifiedContactsOnlyLimitsAdapt8A1876,
-                              ),
-                              trailing: DropdownButton<AutoDownloadPreset>(
-                                value:
-                                    identity.connectivity.autoDownloadPreset ==
-                                        AutoDownloadPreset.custom
-                                    ? AutoDownloadPreset.medium
-                                    : identity.connectivity.autoDownloadPreset,
-                                onChanged: _busy
-                                    ? null
-                                    : (value) {
-                                        if (value == null) return;
-                                        unawaited(
-                                          _run(
-                                            () => widget.controller
-                                                .updateGlobalConnectivity(
-                                                  identity.connectivity
-                                                      .copyWith(
-                                                        autoDownloadPreset:
-                                                            value,
-                                                      ),
-                                                ),
-                                          ),
-                                        );
-                                      },
-                                items: [
-                                  DropdownMenuItem(
-                                    value: AutoDownloadPreset.low,
-                                    child: Text(l10nOf(context).uiLowA12494),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: AutoDownloadPreset.medium,
-                                    child: Text(l10nOf(context).uiMediumD40496),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: AutoDownloadPreset.high,
-                                    child: Text(l10nOf(context).uiHighB1A595),
-                                  ),
-                                ],
-                              ),
+                            mediaLimits(),
+                            paidPreset(identity),
+                            ContentRoutingSettings(
+                              compact: classic,
+                              refusals: identity.connectivity.contentRefusals,
+                              showTable:
+                                  widget.controller.userMode.showsNetworkDetail,
+                              onChanged: (refusals) {
+                                if (!mounted || _busy ||
+                                    !identical(settingsController, widget.controller) ||
+                                    !identical(settingsOwner, settingsController.nostrSettingsOwner)) {
+                                  return;
+                                }
+                                final current = settingsController.identity?.connectivity;
+                                if (current == null || current.contentRefusals != identity.connectivity.contentRefusals) {
+                                  setState(() {});
+                                  return;
+                                }
+                                unawaited(_run(() => settingsController.updateGlobalConnectivity(
+                                  current.copyWith(contentRefusals: refusals),
+                                )));
+                              },
                             ),
+                            const SizedBox(height: 12),
                             Wrap(
                               spacing: 12,
                               runSpacing: 8,
@@ -16256,6 +17193,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                     maxLines: 4,
                                     decoration:  InputDecoration(
                                       labelText: l10nOf(context).uiCustomIrohRelayURLsDBF979,
+                                      helperMaxLines: 5,
                                       helperText:
                                           l10nOf(context).uiOneHTTPSURLPerLineDA8E70,
                                     ),
@@ -16293,18 +17231,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 ),
                               ],
                             ),
-                            ContentRoutingSettings(
-                              refusals: identity.connectivity.contentRefusals,
-                              showTable:
-                                  widget.controller.userMode.showsNetworkDetail,
-                              onChanged: (refusals) => _run(
-                                () =>
-                                    widget.controller.updateGlobalConnectivity(
-                                      widget.controller.identity!.connectivity
-                                          .copyWith(contentRefusals: refusals),
-                                    ),
-                              ),
-                            ),
                             if (widget.controller.matrixAvailable) ...[
                               const SizedBox(height: 16),
                               AppModeSelector(controller: widget.controller),
@@ -16320,33 +17246,60 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             if (widget.controller.matrixCarrierAvailable)
                               MatrixAccountPanel(controller: widget.controller),
                             const SizedBox(height: 12),
-                            NostrCarrierPanel(controller: widget.controller),
+                            CableLinksPanel(controller: widget.controller),
+                            NostrCarrierPanel(
+                              key: links?.anchor(TransportKind.nostr),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
                             NostrDirectPanel(controller: widget.controller),
                             const SizedBox(height: 12),
-                            EmailCarrierPanel(controller: widget.controller),
+                            EmailCarrierPanel(
+                              key: links?.anchor(TransportKind.deltaChat),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
                             DeltaChatPanel(controller: widget.controller),
                             const SizedBox(height: 12),
                             ReticulumCarrierPanel(
+                              key: links?.anchor(TransportKind.reticulum),
                               controller: widget.controller,
                             ),
                             const SizedBox(height: 12),
                             MeshtasticCarrierPanel(
+                              key: links?.anchor(TransportKind.meshtastic),
                               controller: widget.controller,
                             ),
                             const SizedBox(height: 12),
-                            MeshCoreCarrierPanel(controller: widget.controller),
+                            MeshCoreCarrierPanel(
+                              key: links?.anchor(TransportKind.meshCore),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            BitchatCarrierPanel(controller: widget.controller),
+                            BitchatCarrierPanel(
+                              key: links?.anchor(TransportKind.bitchat),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            TorCarrierPanel(controller: widget.controller),
+                            TorCarrierPanel(
+                              key: links?.anchor(TransportKind.tor),
+                              controller: widget.controller,
+                            ),
                             const SizedBox(height: 12),
-                            XmppCarrierPanel(controller: widget.controller),
+                            XmppCarrierPanel(
+                              key: links?.anchor(TransportKind.xmpp),
+                              controller: widget.controller,
+                            ),
                             XmppChatsPanel(controller: widget.controller),
-                            TelegramCarrierPanel(controller: widget.controller),
+                            TelegramCarrierPanel(
+                              key: links?.anchor(TransportKind.telegram),
+                              controller: widget.controller,
+                            ),
                             TelegramClientPanel(controller: widget.controller),
-                            DiscordCarrierPanel(controller: widget.controller),
+                            DiscordCarrierPanel(
+                              key: links?.anchor(TransportKind.discord),
+                              controller: widget.controller,
+                            ),
                             DiscordClientPanel(controller: widget.controller),
                             if (widget
                                 .controller
@@ -16361,6 +17314,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               const SizedBox(height: 6),
                               for (final kind
                                   in widget.controller.configurableTransports)
+                                if (links == null || kind != TransportKind.lan)
                                 _TransportPolicySelector(
                                   kind: kind,
                                   value: identity.connectivity.policyFor(kind),
@@ -16372,7 +17326,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             const SizedBox(height: 8),
                             Text(
                               identity.connectivity.anyEnabled
-                                  ? l10nOf(context).uiPerContactRoutingIsIntersected88E292
+                                  ? (classic ? strings.settingsRouteHint : strings.uiPerContactRoutingIsIntersected88E292)
                                   : l10nOf(context).uiConnectivityIsFullyOffTheB12483,
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(
@@ -16384,13 +17338,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           ],
                         ),
                       ),
-                    const SizedBox(height: 16),
+                    if (!classic || !categorized) const SizedBox(height: 16),
                     if (!simple &&
                         (!categorized ||
                             _settingsCategory == 'Network / Relay'))
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsRelays,
-                        palette: widget.palette,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -16477,7 +17430,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   child: TextField(
                                     controller: _localRelayPortController,
                                     keyboardType: TextInputType.number,
-                                    decoration:  InputDecoration(
+                                    onChanged: (_) {
+                                      if (_invalidLocalPort) setState(() => _invalidLocalPort = false);
+                                    },
+                                    decoration: InputDecoration(
+                                      errorMaxLines: 3,
+                                      errorText: _invalidLocalPort ? strings.settingsPortRange : null,
                                       labelText: l10nOf(context).uiLocalRelayPort28A73C,
                                     ),
                                   ),
@@ -16490,10 +17448,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                             _localRelayPortController.text
                                                 .trim(),
                                           );
-                                          if (port == null) {
-                                            throw ArgumentError(
-                                              'Enter a valid local relay port.',
-                                            );
+                                          if (port == null || port < 1 || port > 65535) {
+                                            setState(() => _invalidLocalPort = true);
+                                            return;
                                           }
                                           await widget.controller
                                               .updateLocalRelayPort(port);
@@ -16578,7 +17535,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   child: TextField(
                                     controller: _relayPortController,
                                     keyboardType: TextInputType.number,
-                                    decoration:  InputDecoration(
+                                    onChanged: (_) {
+                                      if (_invalidRelayPort) setState(() => _invalidRelayPort = false);
+                                    },
+                                    decoration: InputDecoration(
+                                      errorMaxLines: 3,
+                                      errorText: _invalidRelayPort ? strings.settingsPortRange : null,
                                       labelText: l10nOf(context).uiRelayPortEA05DA,
                                     ),
                                   ),
@@ -16603,10 +17565,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                           final port = int.tryParse(
                                             _relayPortController.text.trim(),
                                           );
-                                          if (port == null) {
-                                            throw ArgumentError(
-                                              'Enter a valid relay port.',
-                                            );
+                                          if (port == null || port < 1 || port > 65535) {
+                                            setState(() => _invalidRelayPort = true);
+                                            return;
                                           }
                                           await widget.controller.addRelay(
                                             host: _relayHostController.text
@@ -16624,12 +17585,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           ],
                         ),
                       ),
-                    const SizedBox(height: 16),
+                    if (!classic || !categorized) const SizedBox(height: 16),
                     if (!simple &&
                         (!categorized || _settingsCategory == 'Updates'))
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsUpdates,
-                        palette: widget.palette,
                         child: ListenableBuilder(
                           listenable: widget.updateService,
                           builder: (context, _) {
@@ -16771,12 +17731,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           },
                         ),
                       ),
-                    const SizedBox(height: 16),
+                    if (!classic || !categorized) const SizedBox(height: 16),
                     if (!simple &&
                         (!categorized || _settingsCategory == 'Danger'))
-                      _SettingsSection(
+                      section(
                         title: l10nOf(context).settingsAccount,
-                        palette: widget.palette,
                         child: OutlinedButton.icon(
                           onPressed: _busy ? null : _confirmReset,
                           icon: const Icon(Icons.restart_alt),
@@ -16797,7 +17756,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
               ),
       ),
       actions: [
-        TextButton(
+        if (!fullscreen || !classic) TextButton(
           onPressed: _busy ? null : () => Navigator.of(context).pop(),
           child: Text(l10nOf(context).actionClose),
         ),
@@ -19142,33 +20101,6 @@ class _EmptyChatState extends StatelessWidget {
   }
 }
 
-class _FeatureStrip extends StatelessWidget {
-  const _FeatureStrip({required this.palette, required this.items});
-
-  final ConestPalette palette;
-  final List<String> items;
-
-  @override
-  Widget build(BuildContext context) {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        for (final item in items)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: palette.paperStrong,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: palette.stroke),
-            ),
-            child: Text(item),
-          ),
-      ],
-    );
-  }
-}
-
 class _StatusChip extends StatelessWidget {
   const _StatusChip({
     required this.label,
@@ -19267,11 +20199,14 @@ class _ConnectivityOfflineBanner extends StatelessWidget {
 
 class _ConnectivityChip extends StatelessWidget {
   const _ConnectivityChip({
+    super.key,
+    required this.canaryFeatures,
     required this.contact,
     required this.controller,
     required this.palette,
   });
 
+  final bool canaryFeatures;
   final ContactRecord contact;
   final MessengerController controller;
   final ConestPalette palette;
@@ -19314,7 +20249,11 @@ class _ConnectivityChip extends StatelessWidget {
     }
   }
 
-  Future<void> _open(BuildContext context) async {
+  Future<void> _open(BuildContext context, {
+    bool strictSnapshot = false,
+    bool Function()? stillCurrent,
+  }) async {
+    final title = l10nOf(context).uiRoutingValueFC4557(contact.alias);
     final global =
         controller.identity?.connectivity ??
         const GlobalConnectivityPreferences();
@@ -19329,7 +20268,14 @@ class _ConnectivityChip extends StatelessWidget {
     await showDialog<void>(
       context: context,
       builder: (_) => _ConnectivityDialog(
-        title: l10nOf(context).uiRoutingValueFC4557((contact.alias).toString()),
+        title: title,
+        canaryFeatures: canaryFeatures,
+        strictSnapshot: strictSnapshot,
+        stillCurrent: stillCurrent,
+        controller: controller,
+        contactId: contact.deviceId,
+        sourceIdentity: controller.identity,
+        sourceContact: contact,
         initial: contact.routing,
         global: global,
         kinds: controller.configurableTransports,
@@ -19376,6 +20322,13 @@ class _ConnectivityChip extends StatelessWidget {
 class _ConnectivityDialog extends StatefulWidget {
   const _ConnectivityDialog({
     required this.title,
+    required this.canaryFeatures,
+    this.strictSnapshot = false,
+    this.stillCurrent,
+    required this.controller,
+    required this.contactId,
+    required this.sourceIdentity,
+    required this.sourceContact,
     required this.initial,
     required this.global,
     required this.kinds,
@@ -19384,6 +20337,13 @@ class _ConnectivityDialog extends StatefulWidget {
   });
 
   final String title;
+  final bool canaryFeatures;
+  final bool strictSnapshot;
+  final bool Function()? stillCurrent;
+  final MessengerController controller;
+  final String contactId;
+  final IdentityRecord? sourceIdentity;
+  final ContactRecord sourceContact;
   final ContactRoutingPreferences initial;
 
   /// Advanced mode: what goes over which transport, as a table.
@@ -19399,6 +20359,28 @@ class _ConnectivityDialog extends StatefulWidget {
 }
 
 class _ConnectivityDialogState extends State<_ConnectivityDialog> {
+  bool _tierTouched = false;
+  final _tierMoves = <TransportKind>{};
+
+  bool get _sourceCurrent {
+    final current = widget.controller.contacts
+        .where((c) => c.deviceId == widget.contactId)
+        .firstOrNull;
+    return (!widget.strictSnapshot || widget.stillCurrent?.call() == true) &&
+        identical(current, widget.sourceContact) &&
+        identical(widget.controller.identity, widget.sourceIdentity) &&
+        identical(current?.routing, widget.initial) &&
+        identical(widget.controller.identity?.connectivity, widget.global);
+  }
+
+  bool _tierEligible(TransportKind kind, bool sourceCurrent) =>
+      sourceCurrent &&
+      widget.global.policyFor(kind) == TransportPolicy.automatic &&
+      (_policies[kind] == TransportPolicy.automatic ||
+          _policies[kind] == TransportPolicy.preferred) &&
+      (kind != TransportKind.lan || _lan) &&
+      (!kind.isOnline || _online);
+
   late bool _lan = widget.initial.lanEnabled;
   late bool _online = widget.initial.onlineEnabled;
   late bool _irohRelay = widget.initial.irohRelayEnabled;
@@ -19435,94 +20417,149 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final canSave = _lan || _online;
-    return AlertDialog(
-      title: Text(widget.title),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CheckboxListTile(
-            value: _lan,
-            onChanged: widget.global.lanEnabled
-                ? (v) => setState(() => _lan = v ?? false)
-                : null,
-            title: Text(l10nOf(context).uiLAN2ECD17),
-            subtitle: widget.global.lanEnabled
-                ? Text(l10nOf(context).uiSameNetworkDelivery94E793)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
+  Widget build(BuildContext context) => widget.canaryFeatures && widget.advanced
+      ? ListenableBuilder(
+          listenable: widget.controller,
+          builder: (context, _) => _buildDialog(context),
+        )
+      : _buildDialog(context);
+
+  Widget _buildDialog(BuildContext context) {
+    final sourceCurrent = widget.canaryFeatures && widget.advanced
+        ? _sourceCurrent
+        : false;
+    final tierValid =
+        sourceCurrent && _tierMoves.every((kind) => _tierEligible(kind, true));
+    final canSave = (_lan || _online) &&
+        (!widget.strictSnapshot || sourceCurrent) && (!_tierTouched || tierValid);
+    final preview = widget.canaryFeatures && widget.advanced && sourceCurrent
+        ? widget.initial.copyWith(
+            lanEnabled: _lan,
+            onlineEnabled: _online,
+            transportPolicies: _policies,
+          )
+        : null;
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        CheckboxListTile(
+          value: _lan,
+          onChanged: widget.global.lanEnabled
+              ? (v) => setState(() => _lan = v ?? false)
+              : null,
+          title: Text(l10nOf(context).uiLAN2ECD17),
+          subtitle: widget.global.lanEnabled
+              ? Text(l10nOf(context).uiSameNetworkDelivery94E793)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        SwitchListTile.adaptive(
+          value: _irohRelay,
+          onChanged: _online && widget.global.irohRelayEnabled
+              ? (value) => setState(() => _irohRelay = value)
+              : null,
+          title: Text(l10nOf(context).uiAllowIrohRelayFallback35227B),
+          subtitle: widget.global.irohRelayEnabled
+              ? Text(l10nOf(context).uiVisibleAndOnlineOnlyDirectEA8902)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        const SizedBox(height: 8),
+        for (final kind in widget.kinds)
+          _TransportPolicySelector(
+            kind: kind,
+            value: _policies[kind] ?? TransportPolicy.disabled,
+            enabled: widget.global.policyFor(kind) != TransportPolicy.disabled,
+            effectivePolicy: preview?.effectivePolicy(kind, widget.global),
+            onChanged: (value) => setState(() {
+              _policies[kind] = value;
+              if (value != TransportPolicy.automatic &&
+                  value != TransportPolicy.preferred) {
+                _tierMoves.remove(kind);
+              }
+            }),
           ),
-          SwitchListTile.adaptive(
-            value: _irohRelay,
-            onChanged: _online && widget.global.irohRelayEnabled
-                ? (value) => setState(() => _irohRelay = value)
-                : null,
-            title: Text(l10nOf(context).uiAllowIrohRelayFallback35227B),
-            subtitle: widget.global.irohRelayEnabled
-                ? Text(l10nOf(context).uiVisibleAndOnlineOnlyDirectEA8902)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
+        if (widget.canaryFeatures && widget.advanced) ...[
+          TransportTierEditor(
+            key: const ValueKey('contact-tier-editor'),
+            policies: _policies,
+            editable: {
+              for (final kind in widget.kinds)
+                if (_tierEligible(kind, sourceCurrent)) kind,
+            },
+            policyLabel: (policy) => policy == TransportPolicy.preferred
+                ? l10nOf(context).uiPreferred0A3E0D
+                : l10nOf(context).uiAutomaticAC9041,
+            transportLabel: (kind) => transportKindLabel(context, kind),
+            moveLabel: (kind, policy) =>
+                '${transportKindLabel(context, kind)} · ${policy == TransportPolicy.preferred ? l10nOf(context).uiMoveEarlier07DD6F : l10nOf(context).uiMoveLaterBB4C84}',
+            onMove: (kind, policy) {
+              if (!_tierEligible(kind, _sourceCurrent)) {
+                return;
+              }
+              setState(() {
+                _policies[kind] = policy;
+                _tierTouched = true;
+                _tierMoves.add(kind);
+              });
+            },
           ),
           const SizedBox(height: 8),
-          for (final kind in widget.kinds)
-            _TransportPolicySelector(
-              kind: kind,
-              value: _policies[kind] ?? TransportPolicy.disabled,
-              enabled:
-                  widget.global.policyFor(kind) != TransportPolicy.disabled,
-              onChanged: (value) => setState(() => _policies[kind] = value),
-            ),
-          CheckboxListTile(
-            value: _online,
-            onChanged: widget.global.onlineEnabled
-                ? (v) => setState(() => _online = v ?? false)
-                : null,
-            title: Text(l10nOf(context).uiOnlineC3E839),
-            subtitle: widget.global.onlineEnabled
-                ? Text(l10nOf(context).uiRelayInternetDeliveryD64AB6)
-                : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
-            contentPadding: EdgeInsets.zero,
-          ),
-          if (_lan && _online) ...[
-            const SizedBox(height: 8),
-            Text(l10nOf(context).uiPrefer13F662),
-            const SizedBox(height: 4),
-            SegmentedButton<RoutingPreference>(
-              segments: [
-                ButtonSegment(
-                  value: RoutingPreference.lan,
-                  label: Text(l10nOf(context).uiLAN2ECD17),
-                ),
-                ButtonSegment(
-                  value: RoutingPreference.online,
-                  label: Text(l10nOf(context).uiOnlineC3E839),
-                ),
-              ],
-              selected: {_preferred},
-              onSelectionChanged: (sel) =>
-                  setState(() => _preferred = sel.first),
-            ),
-          ],
-          SwitchListTile.adaptive(
-            key: const ValueKey('carry-for-contact'),
-            value: _carry,
-            onChanged: (value) => setState(() => _carry = value),
-            title: Text(l10nOf(context).uiCarryTheirMessages22FD33),
-            subtitle: Text(l10nOf(context).uiWhenThisContactCannotReach5C3FF8),
-            contentPadding: EdgeInsets.zero,
-          ),
-          // On top of this device's own choices, for this contact.
-          ContentRoutingSettings(
-            refusals: _refusals,
-            showTable: widget.advanced,
-            onChanged: (next) => setState(() => _refusals = next),
-          ),
-          const SizedBox(height: 12),
-          Text(_resolvedLabel(), style: Theme.of(context).textTheme.bodySmall),
         ],
-      ),
+        CheckboxListTile(
+          value: _online,
+          onChanged: widget.global.onlineEnabled
+              ? (v) => setState(() => _online = v ?? false)
+              : null,
+          title: Text(l10nOf(context).uiOnlineC3E839),
+          subtitle: widget.global.onlineEnabled
+              ? Text(l10nOf(context).uiRelayInternetDeliveryD64AB6)
+              : Text(l10nOf(context).uiDisabledByGlobalSetting2CB06C),
+          contentPadding: EdgeInsets.zero,
+        ),
+        if (_lan && _online) ...[
+          const SizedBox(height: 8),
+          Text(l10nOf(context).uiPrefer13F662),
+          const SizedBox(height: 4),
+          SegmentedButton<RoutingPreference>(
+            segments: [
+              ButtonSegment(
+                value: RoutingPreference.lan,
+                label: Text(l10nOf(context).uiLAN2ECD17),
+              ),
+              ButtonSegment(
+                value: RoutingPreference.online,
+                label: Text(l10nOf(context).uiOnlineC3E839),
+              ),
+            ],
+            selected: {_preferred},
+            onSelectionChanged: (sel) => setState(() => _preferred = sel.first),
+          ),
+        ],
+        SwitchListTile.adaptive(
+          key: const ValueKey('carry-for-contact'),
+          value: _carry,
+          onChanged: (value) => setState(() => _carry = value),
+          title: Text(l10nOf(context).uiCarryTheirMessages22FD33),
+          subtitle: Text(l10nOf(context).uiWhenThisContactCannotReach5C3FF8),
+          contentPadding: EdgeInsets.zero,
+        ),
+        // On top of this device's own choices, for this contact.
+        ContentRoutingSettings(
+          refusals: _refusals,
+          showTable: widget.advanced,
+          onChanged: (next) => setState(() => _refusals = next),
+        ),
+        const SizedBox(height: 12),
+        Text(_resolvedLabel(), style: Theme.of(context).textTheme.bodySmall),
+      ],
+    );
+    return AlertDialog(
+      title: Text(widget.title),
+      content: widget.canaryFeatures
+          ? SingleChildScrollView(child: content)
+          : content,
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -19531,6 +20568,18 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
         FilledButton(
           onPressed: canSave
               ? () {
+                  if (widget.strictSnapshot &&
+                      (!_sourceCurrent ||
+                          ModalRoute.of(context)?.isCurrent != true)) {
+                    return;
+                  }
+                  if (_tierTouched &&
+                      (!_sourceCurrent ||
+                          !_tierMoves.every(
+                            (kind) => _tierEligible(kind, true),
+                          ))) {
+                    return;
+                  }
                   // From what was there: a setting this dialog does not
                   // show is kept, not reset.
                   widget.onSave(
@@ -19556,23 +20605,41 @@ class _ConnectivityDialogState extends State<_ConnectivityDialog> {
 
 class _TransportPolicySelector extends StatelessWidget {
   const _TransportPolicySelector({
+    super.key,
     required this.kind,
     required this.value,
     required this.enabled,
     required this.onChanged,
+    this.effectivePolicy,
   });
 
   final TransportKind kind;
   final TransportPolicy value;
   final bool enabled;
   final ValueChanged<TransportPolicy> onChanged;
+  final TransportPolicy? effectivePolicy;
 
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),
     child: Row(
       children: [
-        Expanded(child: Text(transportKindLabel(context, kind))),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(transportKindLabel(context, kind)),
+              if (effectivePolicy case final policy?)
+                Text(
+                  l10nOf(context).effectiveTransportPolicy(
+                    _transportPolicyLabel(context, policy),
+                  ),
+                  key: ValueKey('effective-policy-${kind.name}'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+            ],
+          ),
+        ),
         DropdownButton<TransportPolicy>(
           value: value,
           onChanged: enabled
@@ -19584,18 +20651,7 @@ class _TransportPolicySelector extends StatelessWidget {
             for (final policy in TransportPolicy.values)
               DropdownMenuItem(
                 value: policy,
-                child: Text(switch (policy) {
-                  TransportPolicy.automatic => l10nOf(
-                    context,
-                  ).uiAutomaticAC9041,
-                  TransportPolicy.preferred => l10nOf(
-                    context,
-                  ).uiPreferred0A3E0D,
-                  TransportPolicy.disabled => l10nOf(context).uiDisabledF4F447,
-                  TransportPolicy.askBeforeUse => l10nOf(
-                    context,
-                  ).uiAskFirst1AEB84,
-                }),
+                child: Text(_transportPolicyLabel(context, policy)),
               ),
           ],
         ),
@@ -19603,6 +20659,14 @@ class _TransportPolicySelector extends StatelessWidget {
     ),
   );
 }
+
+String _transportPolicyLabel(BuildContext context, TransportPolicy policy) =>
+    switch (policy) {
+      TransportPolicy.automatic => l10nOf(context).uiAutomaticAC9041,
+      TransportPolicy.preferred => l10nOf(context).uiPreferred0A3E0D,
+      TransportPolicy.disabled => l10nOf(context).uiDisabledF4F447,
+      TransportPolicy.askBeforeUse => l10nOf(context).uiAskFirst1AEB84,
+    };
 
 /// Returns true when `messages[chronoIndex]` is the second-or-later member
 /// of an album (same sender + non-null albumId as the previous chronological
@@ -19719,39 +20783,6 @@ String _saveKindForMime(String mimeType) {
   return 'other';
 }
 
-/// Bulk-save a batch of (descriptor, bytes) pairs.
-///
-/// Android: each file routes through `PlatformBridge.saveMediaToGallery` per
-/// its mime kind so images land in `Pictures/conest`, videos in
-/// `Movies/conest`, and everything else in `Download/conest`. One summary
-/// toast at the end.
-///
-/// Desktop: prompts the user for a target directory (default
-/// `~/Downloads/conest`) and writes each file into it with its original
-/// filename. The caller's selection should already have filtered to entries
-/// where `attachmentBytesFor != null`.
-Future<File> _collisionSafeSaveTarget(
-  Directory directory,
-  String requestedName,
-) async {
-  final safeName = sanitizeAttachmentFileName(requestedName);
-  final extension = p.extension(safeName);
-  final stem = p.basenameWithoutExtension(safeName).isEmpty
-      ? 'attachment'
-      : p.basenameWithoutExtension(safeName);
-  for (var suffix = 0; suffix < 10000; suffix++) {
-    final candidateName = suffix == 0 ? safeName : '$stem ($suffix)$extension';
-    final candidate = File(p.join(directory.path, candidateName));
-    if (!isContainedPath(directory.path, candidate.path)) {
-      throw const FileSystemException('Unsafe attachment save path.');
-    }
-    if (!await candidate.exists() && !await Link(candidate.path).exists()) {
-      return candidate;
-    }
-  }
-  throw const FileSystemException('Could not allocate a unique save name.');
-}
-
 Future<void> _streamCopyFile(File source, File target) async {
   final output = await target.open(mode: FileMode.write);
   try {
@@ -19764,21 +20795,57 @@ Future<void> _streamCopyFile(File source, File target) async {
   }
 }
 
-Future<void> bulkSaveAttachments(
+Future<String?> bulkSaveAttachments(
   MessengerController controller,
-  List<AttachmentDescriptor> items,
-) async {
-  if (items.isEmpty) return;
+  List<AttachmentDescriptor> attachments, {
+  List<ChatMessage> groupFiles = const [],
+  bool Function()? stillSelected,
+  AppLocalizations? strings,
+  void Function(int count)? onFailed,
+  void Function(String id, bool group)? onSaved,
+  @visibleForTesting Future<String?> Function()? pickDirectory,
+}) async {
+  final owner = controller.nostrSettingsOwner;
+  bool current() => identical(owner, controller.nostrSettingsOwner) &&
+      (stillSelected?.call() ?? true);
+  final l10n = strings ?? l10nOf(null);
+  final seen = <String>{};
+  final items = [
+    for (final a in attachments)
+      if (seen.add(BulkExportTracker.direct(a.id)))
+        (id: a.id, fileName: a.fileName, mimeType: a.mimeType, group: false),
+    for (final m in groupFiles)
+      if (m.groupFile case final file? when seen.add(BulkExportTracker.group(m.id)))
+        (id: m.id, fileName: file.fileName, mimeType: file.mimeType, group: true),
+  ];
+  if (items.isEmpty || !current()) return null;
+  var saved = 0;
+  var failed = 0;
+  void failedExport() {
+    if (!current()) return;
+    failed++;
+    onFailed?.call(1);
+  }
+
+  String summary() {
+    final text = l10n.bulkExportProgress(saved, items.length, failed);
+    controller.setStatus(text);
+    if (failed > 0) {
+      controller.appendDebugLog('Bulk save: $failed file(s) could not be saved.');
+    }
+    return text;
+  }
+
   if (!kIsWeb && Platform.isAndroid) {
-    var saved = 0;
-    final errors = <String>[];
     for (final descriptor in items) {
+      if (!current()) return null;
       final kind = _saveKindForMime(descriptor.mimeType);
       try {
-        final bytes = controller.attachmentBytesFor(descriptor.id);
-        final sourcePath = bytes == null
-            ? await controller.attachmentCachePathFor(descriptor.id)
-            : null;
+        final bytes = descriptor.group ? null : controller.attachmentBytesFor(descriptor.id);
+        final sourcePath = descriptor.group
+            ? controller.groupFilePathFor(descriptor.id)
+            : bytes == null ? await controller.attachmentCachePathFor(descriptor.id) : null;
+        if (!current()) return null;
         final uri = bytes != null
             ? await controller.platformBridge.saveMediaToGallery(
                 bytes: bytes,
@@ -19796,49 +20863,72 @@ Future<void> bulkSaveAttachments(
               );
         if (uri != null) {
           saved++;
-          await controller.markAttachmentExplicitlySaved(descriptor.id);
+          if (!current()) return null;
+          onSaved?.call(descriptor.id, descriptor.group);
+          if (!descriptor.group) {
+            try { await controller.markAttachmentExplicitlySaved(descriptor.id); }
+            catch (_) { controller.appendDebugLog('Could not update saved-file metadata.'); }
+          }
         } else {
-          errors.add('${descriptor.fileName}: file is no longer available');
+          failedExport();
         }
-      } catch (error) {
-        errors.add('${descriptor.fileName}: $error');
+      } catch (_) {
+        failedExport();
       }
     }
-    final summary = errors.isEmpty
-        ? 'Saved $saved file(s) to gallery.'
-        : 'Saved $saved/${items.length} file(s); '
-              '${errors.length} failed.';
-    controller.setStatus(summary);
-    unawaited(controller.platformBridge.showToast(summary, long: true));
-    if (errors.isNotEmpty) {
-      controller.appendDebugLog('Bulk save errors:\n${errors.join('\n')}');
-    }
-    return;
+    if (!current()) return null;
+    final text = summary();
+    unawaited(controller.platformBridge.showToast(text, long: true));
+    return text;
   }
   // Desktop / web fallback: ask for a directory.
-  final defaultDir = await _resolveConestDownloadsDir();
-  final picked = await FilePicker.getDirectoryPath(
-    dialogTitle: 'Save ${items.length} file(s) to…',
-    initialDirectory: defaultDir?.path,
-  );
-  if (picked == null) {
-    controller.setStatus('Save canceled.');
-    return;
+  final String? picked;
+  try {
+    if (pickDirectory != null) {
+      picked = await pickDirectory();
+    } else {
+      final defaultDir = await _resolveConestDownloadsDir();
+      if (!current()) return null;
+      picked = await FilePicker.getDirectoryPath(
+        dialogTitle: l10n.uiSaveAttachments5A74EA,
+        initialDirectory: defaultDir?.path,
+      );
+    }
+  } catch (_) {
+    if (!current()) return null;
+    failed = items.length;
+    onFailed?.call(failed);
+    return summary();
   }
-  var saved = 0;
-  final errors = <String>[];
+  if (!current()) return null;
+  if (picked == null) {
+    controller.setStatus(l10n.uiSaveCanceled1939D0);
+    return l10n.uiSaveCanceled1939D0;
+  }
   final destination = Directory(picked);
+  final nextSuffix = <String, int>{};
   for (final descriptor in items) {
+    if (!current()) return null;
     File? target;
     try {
-      target = await _collisionSafeSaveTarget(destination, descriptor.fileName);
-      final bytes = controller.attachmentBytesFor(descriptor.id);
+      target = await collisionSafeSaveTarget(
+        destination, descriptor.fileName, nextSuffix: nextSuffix,
+      );
+      if (!current()) {
+        await target.delete();
+        return null;
+      }
+      final bytes = descriptor.group ? null : controller.attachmentBytesFor(descriptor.id);
       if (bytes != null) {
         await target.writeAsBytes(bytes, flush: true);
       } else {
-        final sourcePath = await controller.attachmentCachePathFor(
-          descriptor.id,
-        );
+        final sourcePath = descriptor.group
+            ? controller.groupFilePathFor(descriptor.id)
+            : await controller.attachmentCachePathFor(descriptor.id);
+        if (!current()) {
+          await target.delete();
+          return null;
+        }
         if (sourcePath == null) {
           throw const FileSystemException(
             'The attachment file is no longer available.',
@@ -19846,25 +20936,25 @@ Future<void> bulkSaveAttachments(
         }
         await _streamCopyFile(File(sourcePath), target);
       }
+      target = null;
       saved++;
-      await controller.markAttachmentExplicitlySaved(descriptor.id);
-    } catch (error) {
+      if (!current()) return null;
+      onSaved?.call(descriptor.id, descriptor.group);
+      if (!descriptor.group) {
+        try { await controller.markAttachmentExplicitlySaved(descriptor.id); }
+        catch (_) { controller.appendDebugLog('Could not update saved-file metadata.'); }
+      }
+    } catch (_) {
       if (target != null) {
         try {
           if (await target.exists()) await target.delete();
         } catch (_) {}
       }
-      errors.add('${descriptor.fileName}: $error');
+      failedExport();
     }
   }
-  final summary = errors.isEmpty
-      ? 'Saved $saved file(s) to $picked.'
-      : 'Saved $saved/${items.length} file(s) to $picked; '
-            '${errors.length} failed.';
-  controller.setStatus(summary);
-  if (errors.isNotEmpty) {
-    controller.appendDebugLog('Bulk save errors:\n${errors.join('\n')}');
-  }
+  if (!current()) return null;
+  return summary();
 }
 
 /// Telegram-style album bubble: shows N attachment tiles in a 2- or 3-column
@@ -19880,6 +20970,7 @@ class _AlbumBubble extends StatelessWidget {
     required this.outbound,
     this.selectionMode = false,
     this.selected = false,
+    this.flashing = false,
     this.onToggleSelection,
     this.onForwardAttachment,
     this.onDeleteAttachment,
@@ -19894,6 +20985,7 @@ class _AlbumBubble extends StatelessWidget {
   final bool outbound;
   final bool selectionMode;
   final bool selected;
+  final bool flashing;
   // nightly.10: when non-null, long-press + tap-in-selection-mode invoke
   // this to select the album as a unit (all members toggle together).
   final void Function(List<ChatMessage> members)? onToggleSelection;
@@ -20050,9 +21142,7 @@ class _AlbumBubble extends StatelessWidget {
     final bool anyFailed = members.any(
       (m) => m.outbound && m.state == DeliveryState.failed,
     );
-    final bubbleColor = selected
-        ? palette.primary.withValues(alpha: 0.18)
-        : (outbound ? palette.outboundBubble : palette.inboundBubble);
+    final bubbleColor = outbound ? palette.outboundBubble : palette.inboundBubble;
     final useSelfGradient = outbound && !selected;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -20080,6 +21170,12 @@ class _AlbumBubble extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 520),
           margin: const EdgeInsets.only(bottom: 12),
           padding: const EdgeInsets.all(8),
+          foregroundDecoration: flashing
+              ? BoxDecoration(
+                  color: palette.primary.withValues(alpha: .24),
+                  borderRadius: BorderRadius.circular(18),
+                )
+              : null,
           decoration: BoxDecoration(
             color: useSelfGradient ? null : bubbleColor,
             gradient: useSelfGradient ? palette.outboundBubbleGradient : null,
@@ -20201,8 +21297,109 @@ class _NewMessagesDivider extends StatelessWidget {
   }
 }
 
+class _BulkSelectionProgress extends StatefulWidget {
+  const _BulkSelectionProgress({required this.controller, required this.messages, required this.exports, required this.onStop});
+  final MessengerController controller;
+  final List<ChatMessage> messages;
+  final BulkExportTracker exports;
+  final VoidCallback onStop;
+
+  @override
+  State<_BulkSelectionProgress> createState() => _BulkSelectionProgressState();
+}
+
+class _BulkSelectionProgressState extends State<_BulkSelectionProgress> {
+  late final BulkSelectionMonitor<ChatMessage> _monitor;
+  late final Object? _profile;
+
+  @override
+  void initState() {
+    super.initState();
+    final owner = widget.controller;
+    _profile = owner.nostrSettingsOwner;
+    final unique = <String, ChatMessage>{};
+    for (final message in widget.messages) {
+      if (message.groupFile != null) {
+        unique['group:${message.id}'] = message;
+      } else if (message.attachment != null) {
+        unique['direct:${message.attachment!.id}'] = message;
+      }
+    }
+    _monitor = BulkSelectionMonitor<ChatMessage>(
+      source: Listenable.merge([owner, owner.transferProgressListenable]),
+      keys: unique.values,
+      classify: (message) {
+        if (!identical(_profile, owner.nostrSettingsOwner)) return BulkSelectionState.unavailable;
+        if (message.groupFile != null) {
+          if (owner.groupFilePathFor(message.id) != null) return BulkSelectionState.ready;
+          final session = owner.groupFileSession(message.id);
+          if (session?.preferences.paused == true) return BulkSelectionState.paused;
+          return session == null || session.download.state == GroupFileDownloadState.failed
+              ? BulkSelectionState.unavailable : BulkSelectionState.waiting;
+        }
+        final attachment = message.attachment!;
+        if (owner.attachmentAvailableLocally(attachment.id)) return BulkSelectionState.ready;
+        final pause = owner.pauseStateFor(attachment.id);
+        if (pause?.pausedByMe == true) return BulkSelectionState.paused;
+        return pause == null ? BulkSelectionState.unavailable : BulkSelectionState.waiting;
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _monitor.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _monitor,
+    builder: (context, _) {
+      final counts = _monitor.counts;
+      return Row(children: [
+        Expanded(child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ListenableBuilder(
+                listenable: widget.exports,
+                builder: (context, _) {
+                  final exports = widget.exports;
+                  if (exports.total == 0 ||
+                      !identical(_profile, widget.controller.nostrSettingsOwner)) {
+                    return const SizedBox.shrink();
+                  }
+                  return Text(
+                    l10nOf(context).bulkExportProgress(
+                      exports.saved, exports.total, exports.failed,
+                    ),
+                    key: const ValueKey('selection-export-progress'),
+                    style: Theme.of(context).textTheme.labelLarge,
+                  );
+                },
+              ),
+              if (counts == null)
+                const LinearProgressIndicator()
+              else
+                Text([
+                  l10nOf(context).bulkMonitorSummary(counts.ready, counts.waiting, counts.unavailable),
+                  if (counts.paused > 0) l10nOf(context).bulkMonitorPaused(counts.paused),
+                ].join(' ')),
+            ],
+          ),
+        )),
+        IconButton(onPressed: widget.onStop, tooltip: l10nOf(context).bulkMonitorStop,
+          icon: const Icon(Icons.close)),
+      ]);
+    },
+  );
+}
+
 class _MessageSelectionBar extends StatelessWidget {
   const _MessageSelectionBar({
+    super.key,
     required this.palette,
     required this.count,
     required this.onCancel,
@@ -20216,56 +21413,64 @@ class _MessageSelectionBar extends StatelessWidget {
   final int count;
   final VoidCallback onCancel;
   final VoidCallback onCopy;
-  final VoidCallback onForward;
+  final VoidCallback? onForward;
   final VoidCallback? onSave;
   final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
+    final cancel = IconButton(
+      onPressed: onCancel,
+      icon: const Icon(Icons.close),
+      tooltip: l10nOf(context).uiCancelSelectionF7F56C,
+    );
+    final countLabel = Text(
+      l10nOf(context).uiValueSelectedB1DFAF(count),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: Theme.of(context).textTheme.titleMedium,
+    );
+    final actions = [
+      IconButton(
+        onPressed: onCopy,
+        icon: const Icon(Icons.copy_outlined),
+        tooltip: l10nOf(context).uiCopyAF74F7,
+      ),
+      IconButton(
+        key: const ValueKey('selection-forward'),
+        onPressed: onForward,
+        icon: const Icon(Icons.forward_outlined),
+        tooltip: l10nOf(context).menuForward,
+      ),
+      IconButton(
+        onPressed: onSave,
+        icon: const Icon(Icons.download_outlined),
+        tooltip: l10nOf(context).uiSaveAttachments5A74EA,
+      ),
+      IconButton(
+        onPressed: onDelete,
+        icon: const Icon(Icons.delete_outline),
+        tooltip: l10nOf(context).menuDelete,
+        color: onDelete != null ? Theme.of(context).colorScheme.error : null,
+      ),
+    ];
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: palette.primary.withValues(alpha: 0.12),
         border: Border(bottom: BorderSide(color: palette.stroke)),
       ),
-      child: Row(
-        children: [
-          IconButton(
-            onPressed: onCancel,
-            icon: const Icon(Icons.close),
-            tooltip: l10nOf(context).uiCancelSelectionF7F56C,
-          ),
-          const SizedBox(width: 4),
-          Text(
-            l10nOf(context).uiValueSelectedB1DFAF((count)),
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const Spacer(),
-          IconButton(
-            onPressed: onCopy,
-            icon: const Icon(Icons.copy_outlined),
-            tooltip: l10nOf(context).uiCopyAF74F7,
-          ),
-          IconButton(
-            key: const ValueKey('selection-forward'),
-            onPressed: onForward,
-            icon: const Icon(Icons.forward_outlined),
-            tooltip: l10nOf(context).menuForward,
-          ),
-          IconButton(
-            onPressed: onSave,
-            icon: const Icon(Icons.download_outlined),
-            tooltip: l10nOf(context).uiSaveAttachments5A74EA,
-          ),
-          IconButton(
-            onPressed: onDelete,
-            icon: const Icon(Icons.delete_outline),
-            tooltip: l10nOf(context).menuDelete,
-            color: onDelete != null
-                ? Theme.of(context).colorScheme.error
-                : null,
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final header = Row(children: [cancel, const SizedBox(width: 4), Expanded(child: countLabel)]);
+          if (constraints.maxWidth < 336 || MediaQuery.textScalerOf(context).scale(1) > 1.3) {
+            return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              header,
+              Wrap(alignment: WrapAlignment.end, children: actions),
+            ]);
+          }
+          return Row(children: [Expanded(child: header), ...actions]);
+        },
       ),
     );
   }
@@ -20334,17 +21539,17 @@ class _TransfersScreen extends StatelessWidget {
       ]),
       builder: (context, _) {
         final snapshots = controller.transferSnapshots;
-        final active = snapshots
-            .where(
-              (entry) =>
-                  entry.phase.isActive ||
-                  entry.phase == TransferPhase.paused ||
-                  entry.phase == TransferPhase.awaitingApproval,
-            )
-            .toList(growable: false);
-        final recent = snapshots
-            .where((entry) => !active.contains(entry))
-            .toList(growable: false);
+        final active = <TransferSnapshot>[];
+        final recent = <TransferSnapshot>[];
+        for (final entry in snapshots) {
+          if (entry.phase.isActive ||
+              entry.phase == TransferPhase.paused ||
+              entry.phase == TransferPhase.awaitingApproval) {
+            active.add(entry);
+          } else {
+            recent.add(entry);
+          }
+        }
         return Scaffold(
           appBar: AppBar(
             title: Text(l10nOf(context).uiTransfers812412),
@@ -20601,7 +21806,7 @@ class _TransferManagerTile extends StatelessWidget {
               if ((snapshot.error ?? '').trim().isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Text(
-                  snapshot.error!,
+                  transferErrorLabel(context, snapshot.error!),
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.error,
                   ),
@@ -21234,7 +22439,7 @@ class _AttachmentRow extends StatelessWidget {
             const SizedBox(width: 8),
             Flexible(
               child: Text(
-                'Attachment metadata unavailable',
+                l10nOf(context).uiAttachmentMetadataUnavailableE2C31D,
                 style: TextStyle(color: palette.danger),
               ),
             ),
@@ -21778,7 +22983,14 @@ class _AttachmentRow extends StatelessWidget {
     // or the sender's 60 s stall flipped the state and the bubble should
     // surface that instead of the indefinite spinner that battle tests
     // surfaced in nightly.6.
-    if (snapshot != null && snapshot.phase != TransferPhase.completed) {
+    if (outbound &&
+        messageState.awaitsRecipientAck &&
+        snapshot?.phase != TransferPhase.paused &&
+        snapshot?.phase != TransferPhase.failed &&
+        controller.relayCopyAnnounced(descriptor.id) &&
+        (progress == null || progress == 0)) {
+      statusLine = l10nOf(context).fileCopyUploaded;
+    } else if (snapshot != null && snapshot.phase != TransferPhase.completed) {
       final details = <String>[
         snapshot.phase == TransferPhase.awaitingApproval
             ? l10nOf(context).uiDownloadA479C9
@@ -22671,21 +23883,42 @@ class _MessageRouteLegend extends StatelessWidget {
   }
 }
 
-/// The route a message took, sent or received: a coloured chip, or a dot
-/// and short name in compact layouts.
+Widget _chatTime(
+  BuildContext context,
+  MessengerController controller,
+  ConestPalette palette,
+  ChatMessage message, {
+  required bool courier,
+}) {
+  final label = MessageTimeLabel(
+    message: message,
+    format: courier ? (time) => chatMessageTime(context, time) : formatTimestamp,
+    senderClockOffset: message.outbound
+        ? null
+        : controller.clockOffsetFor(message.senderDeviceId),
+    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+      fontFamily: ConestPalette.monoFont,
+      color: message.outbound ? palette.outboundMeta : palette.inboundMeta,
+    ),
+  );
+  return courier && controller.userMode.showsNetworkDetail && message.effectiveRoute != null
+      ? _MessageRouteChip(message: message, child: label)
+      : label;
+}
+
+/// Courier puts route details on the timestamp, leaving the receipt icon
+/// for delivery state. Message information also lists each route.
 class _MessageRouteChip extends StatelessWidget {
-  const _MessageRouteChip({required this.message, this.compact = false});
+  const _MessageRouteChip({required this.message, this.child});
 
   final ChatMessage message;
-  final bool compact;
+  final Widget? child;
 
   @override
   Widget build(BuildContext context) {
     final route = message.effectiveRoute;
     if (route == null) return const SizedBox.shrink();
     final detail = message.transportDetail;
-    // Every route it took (all members together, in a group), with the
-    // furthest each got: a filled dot arrived, a hollow one is on its way.
     final reached = <MessageRoute, MessageRouteMark>{};
     for (final trace in message.routeTrace) {
       final mark = reached[trace.route];
@@ -22693,9 +23926,6 @@ class _MessageRouteChip extends StatelessWidget {
         reached[trace.route] = trace.mark;
       }
     }
-    final dots = reached.length > 1
-        ? reached.entries.toList()
-        : [MapEntry(route, MessageRouteMark.confirmed)];
     final tooltip = reached.length > 1
         ? [
             for (final entry in reached.entries)
@@ -22705,43 +23935,7 @@ class _MessageRouteChip extends StatelessWidget {
               '${detail == null || detail.isEmpty ? '' : '\n$detail'}';
     return Tooltip(
       message: tooltip,
-      child: compact
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final entry in dots.take(4)) ...[
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color:
-                          entry.value.index >=
-                              MessageRouteMark.reachedDevice.index
-                          ? entry.key.color
-                          : null,
-                      border: Border.all(color: entry.key.color, width: 1.2),
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 2),
-                ],
-                if (dots.length > 4)
-                  Text(
-                    "+${(dots.length - 4)}",
-                    style: TextStyle(fontSize: 9, color: route.color),
-                  ),
-                const SizedBox(width: 1),
-                Text(
-                  route.shortLabel(context),
-                  style: TextStyle(
-                    fontSize: 9,
-                    fontWeight: FontWeight.w600,
-                    color: route.color,
-                  ),
-                ),
-              ],
-            )
-          : Container(
+      child: child ?? Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
                 color: route.color.withValues(alpha: 0.16),
@@ -23189,16 +24383,80 @@ class _ComposerReplyPreview extends StatelessWidget {
     required this.palette,
     required this.senderLabel,
     required this.snippet,
+    this.onReveal,
     required this.onCancel,
   });
 
   final ConestPalette palette;
   final String senderLabel;
   final String snippet;
+  final VoidCallback? onReveal;
   final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
+    final heading = l10nOf(context).uiReplyingToValue645786(senderLabel);
+    if (onReveal != null) {
+      final text = Theme.of(context).textTheme;
+      return Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              key: const ValueKey('composer-reply-source'),
+              onTap: onReveal,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 48,
+                      child: Icon(Icons.reply_rounded, color: palette.primary),
+                    ),
+                    Expanded(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          border: BorderDirectional(
+                            start: BorderSide(color: palette.primary, width: 3),
+                          ),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.only(start: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                heading,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: text.labelLarge?.copyWith(
+                                  color: palette.primary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                snippet,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: text.bodyMedium?.copyWith(color: palette.inkSoft),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            onPressed: onCancel,
+            tooltip: l10nOf(context).uiCancelReplyBD62D2,
+            icon: const Icon(Icons.close),
+          ),
+        ],
+      );
+    }
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
@@ -23214,9 +24472,7 @@ class _ComposerReplyPreview extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  l10nOf(
-                    context,
-                  ).uiReplyingToValue645786((senderLabel).toString()),
+                  heading,
                   style: Theme.of(context).textTheme.labelMedium?.copyWith(
                     color: palette.primary,
                     fontWeight: FontWeight.w700,
@@ -23289,6 +24545,25 @@ Widget _messageTextMenu(
   return const SizedBox.shrink();
 }
 
+/// Finds the rendered bubble only when desktop actions are requested.
+Rect? _messageBubbleBounds(GlobalKey<PopupMenuButtonState<String>> key) {
+  final context = key.currentContext;
+  if (context == null) return null;
+  RenderBox? bubble;
+  context.visitAncestorElements((element) {
+    if (element.widget is AnimatedContainer) {
+      final render = element.findRenderObject();
+      if (render is RenderBox && render.hasSize) {
+        bubble = render;
+        return false;
+      }
+    }
+    return true;
+  });
+  final box = bubble;
+  return box == null ? null : box.localToGlobal(Offset.zero) & box.size;
+}
+
 /// A message bubble's place in its row. On desktops, outside selection,
 /// the bubble keeps long presses (they are for its text): holding the
 /// empty row beside it selects the message, as in Telegram.
@@ -23297,23 +24572,50 @@ class _BubbleAlign extends StatelessWidget {
     required this.selecting,
     required this.alignment,
     required this.child,
+    this.selected,
   });
 
   final bool selecting;
+  // Album tiles expose individual actions and their own selection marks.
+  final bool? selected;
   final AlignmentGeometry alignment;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => Align(
-    alignment: alignment,
-    child: _desktopPointer && !selecting
-        ? GestureDetector(
-            key: const ValueKey('bubble-keeps-long-press'),
-            onLongPress: () {},
-            child: child,
-          )
-        : child,
-  );
+  Widget build(BuildContext context) {
+    final bubble = Align(
+      alignment: alignment,
+      child: _desktopPointer && !selecting
+          ? GestureDetector(
+              key: const ValueKey('bubble-keeps-long-press'),
+              onLongPress: () {},
+              child: child,
+            )
+          : child,
+    );
+    if (!selecting || selected == null) return bubble;
+    final colors = Theme.of(context).colorScheme;
+    // While selecting, taps on links, polls and files toggle the row instead
+    // of opening content or starting a transfer.
+    return Semantics(
+      selected: selected,
+      child: AbsorbPointer(
+        child: Row(
+          children: [
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 8),
+              child: Icon(
+                selected! ? Icons.check_circle : Icons.radio_button_unchecked,
+                color: selected! ? colors.primary : colors.onSurfaceVariant,
+                size: 22,
+              ),
+            ),
+            Expanded(child: bubble),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 bool get _isDesktopPlatform =>
@@ -23494,6 +24796,7 @@ Future<bool> publishGroupFileAsking(
   required String fileName,
   required String mimeType,
   String caption = '',
+  bool Function()? stillCurrent,
 }) async {
   try {
     await controller.publishGroupFile(
@@ -23510,7 +24813,9 @@ Future<bool> publishGroupFileAsking(
           context,
           fileName,
           partial: error.partial,
-        )) {
+        ) ||
+        !context.mounted ||
+        !(stillCurrent?.call() ?? true)) {
       return false;
     }
     await controller.publishGroupFile(

@@ -1,6 +1,8 @@
 part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard05() {
+  _registerContactScaling();
+  _registerLargeHistoryBenchmark();
   group('Read marks', () {
     test(
       'a contact whose clock was ahead cannot hide new messages as read',
@@ -260,7 +262,21 @@ void registerMessengerControllerShard05() {
           .singleWhere((m) => m.hasAttachment);
       expect(received.id, sent.id);
 
+      // Reading the offer alone cannot confirm the bytes. Wait for the
+      // recipient to verify the file and the sender to get that completion.
+      final fileId = received.attachment!.id;
+      if (bob.attachmentAwaitingAcceptance(fileId)) {
+        await bob.acceptIncomingAttachment(fileId);
+      }
+      await _waitForIroh(() {
+        unawaited(alice.pollNow());
+        unawaited(bob.pollNow());
+        return bob.attachmentAvailableLocally(fileId) &&
+            alice.messageForAttachment(fileId)?.state == DeliveryState.delivered;
+      }, reason: 'file completion did not arrive before the read');
+
       await bob.markConversationReadThroughMessage(aliceId, received);
+      await bob.settleReceiptsForTesting();
       await alice.pollNow();
       expect(
         alice
@@ -709,21 +725,24 @@ void registerMessengerControllerShard05() {
       ),
     );
     await tester.pump();
-    Finder chip(String label) => find.widgetWithText(ChoiceChip, label);
-    Future<void> tapChip(String label) async {
-      // The chip row scrolls sideways in the narrow chat list.
+    Finder tab(String label) => find.descendant(
+      of: find.byKey(const ValueKey('courier-source-tabs')),
+      matching: find.text(label),
+    );
+    Future<void> tapTab(String label) async {
+      // The tab row scrolls sideways in the narrow chat list.
       await tester.scrollUntilVisible(
-        chip(label),
+        tab(label),
         label == 'All chats' ? -80 : 80,
         scrollable: find
             .ancestor(
-              of: find.byType(ChoiceChip).first,
+              of: tab('All chats'),
               matching: find.byType(Scrollable),
             )
             .first,
       );
       await tester.pump();
-      await tester.tap(chip(label));
+      await tester.tap(tab(label));
       await tester.pump();
     }
 
@@ -731,23 +750,23 @@ void registerMessengerControllerShard05() {
       ValueKey('courier-chat-${bob.identity!.deviceId}'),
     );
     final clubRow = find.byKey(const ValueKey('courier-chat-matrix:!club:x'));
-    expect(chip('Conest'), findsOneWidget);
+    expect(tab('Conest'), findsOneWidget);
     expect(bobRow, findsOneWidget);
     expect(clubRow, findsOneWidget);
 
-    await tapChip('Matrix');
+    await tapTab('Matrix');
     expect(clubRow, findsOneWidget);
     expect(bobRow, findsNothing);
 
-    await tapChip('Conest');
+    await tapTab('Conest');
     expect(clubRow, findsNothing);
     expect(bobRow, findsOneWidget);
 
     // Conest-only mode shows no Matrix chats and no filters.
-    await tapChip('All chats');
+    await tapTab('All chats');
     await tester.runAsync(() => alice.setAppMode(AppMode.conest));
     await tester.pump();
-    expect(chip('Conest'), findsNothing);
+    expect(tab('Conest'), findsNothing);
     expect(clubRow, findsNothing);
     expect(bobRow, findsOneWidget);
 
@@ -805,12 +824,15 @@ void registerMessengerControllerShard05() {
       ),
     );
     await tester.pump();
-    Finder chip(String label) => find.widgetWithText(ChoiceChip, label);
+    Finder tab(String label) => find.descendant(
+      of: find.byKey(const ValueKey('courier-source-tabs')),
+      matching: find.text(label),
+    );
     final bobRow = find.byKey(
       ValueKey('courier-chat-${bob.identity!.deviceId}'),
     );
     final meshRow = find.byKey(const ValueKey('courier-chat-bitchat:#mesh'));
-    expect(chip('bitchat'), findsOneWidget);
+    expect(tab('bitchat'), findsOneWidget);
     expect(meshRow, findsOneWidget);
     expect(
       find.descendant(of: meshRow, matching: find.textContaining('anyone')),
@@ -818,19 +840,19 @@ void registerMessengerControllerShard05() {
     );
     expect(bobRow, findsOneWidget);
 
-    // The chip row scrolls sideways in the narrow chat list.
+    // The tab row scrolls sideways in the narrow chat list.
     await tester.scrollUntilVisible(
-      chip('bitchat'),
+      tab('bitchat'),
       80,
       scrollable: find
           .ancestor(
-            of: find.byType(ChoiceChip).first,
+            of: tab('All chats'),
             matching: find.byType(Scrollable),
           )
           .first,
     );
     await tester.pump();
-    await tester.tap(chip('bitchat'));
+    await tester.tap(tab('bitchat'));
     await tester.pump();
     expect(meshRow, findsOneWidget);
     expect(bobRow, findsNothing);
@@ -840,7 +862,7 @@ void registerMessengerControllerShard05() {
     await tester.runAsync(() => alice.setShowsChatNetwork('bitchat', false));
     await tester.pump();
     expect(meshRow, findsNothing);
-    expect(chip('bitchat'), findsNothing);
+    expect(tab('bitchat'), findsNothing);
     expect(bobRow, findsOneWidget);
 
     await tester.runAsync(() async {
@@ -1002,6 +1024,8 @@ void registerMessengerControllerShard05() {
       final divider = find.byKey(
         const ValueKey('conversation-sidebar-divider'),
       );
+      expect(find.byKey(const ValueKey('courier-folder-sidebar')), findsNothing);
+      expect(find.byKey(const ValueKey('courier-create-first-folder')), findsOneWidget);
       expect(tester.getTopLeft(divider).dx, 380);
       await tester.drag(divider, const Offset(1000, 0));
       await tester.pump();
@@ -1105,6 +1129,8 @@ void registerMessengerControllerShard05() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    final root = Directory.systemTemp.createTempSync('conest_forward_missing_');
+    addTearDown(() => root.deleteSync(recursive: true));
     late MessengerController alice;
     late MessengerController bob;
     late MessengerController carol;
@@ -1113,6 +1139,8 @@ void registerMessengerControllerShard05() {
       alice = await _createController(
         relayClient: relayClient,
         displayName: 'Alice',
+        attachmentRootProvider: () async =>
+            Directory('${root.path}/a')..createSync(recursive: true),
       );
       bob = await _createController(
         relayClient: relayClient,
@@ -1127,6 +1155,17 @@ void registerMessengerControllerShard05() {
       final bobContact = alice.contacts.firstWhere((c) => c.alias == 'Bob');
       await alice.sendMessage(contact: bobContact, body: 'first to forward');
       await alice.sendMessage(contact: bobContact, body: 'second to forward');
+      await alice.sendAttachment(
+        contact: bobContact,
+        bytes: Uint8List.fromList([1, 2, 3]),
+        fileName: 'missing.pdf',
+        mimeType: 'application/pdf',
+      );
+      final attachment = alice.messagesFor(bob.identity!.deviceId).last.attachment!;
+      final path = await alice.attachmentCachePathFor(attachment.id);
+      expect(path, isNotNull);
+      await File(path!).delete();
+      expect(await alice.attachmentCachePathFor(attachment.id), isNull);
     });
 
     await tester.pumpWidget(
@@ -1153,9 +1192,21 @@ void registerMessengerControllerShard05() {
     await tester.pump();
     await tester.tapAt(beside('second to forward'));
     await tester.pump();
+    await tester.tapAt(beside('missing.pdf'));
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('selection-forward')));
     await tester.pumpAndSettle();
-    expect(find.text('Forward 2 messages'), findsOneWidget);
+    expect(find.text('Forward 3 messages'), findsOneWidget);
+    final forward = find.byKey(const ValueKey('selection-forward'));
+    expect(tester.widget<IconButton>(forward).onPressed, isNull);
+    await tester.tap(find.text('Cancel').last);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('selection-forward')), findsOneWidget);
+    expect(carol.messagesFor(alice.identity!.deviceId), isEmpty);
+    expect(tester.widget<IconButton>(forward).onPressed, isNotNull);
+    await tester.tap(forward);
+    await tester.pumpAndSettle();
+    expect(find.text('Forward 3 messages'), findsOneWidget);
     await tester.tap(find.text('Carol').last);
     await tester.runAsync(() async {
       for (var i = 0; i < 20; i++) {
@@ -1164,7 +1215,11 @@ void registerMessengerControllerShard05() {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
     });
-    await tester.pump();
+    for (var i = 0; i < 30 && find.text('1 selected').evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump();
+    }
+    expect(find.text('1 selected'), findsOneWidget);
     expect(carol.messagesFor(alice.identity!.deviceId).map((m) => m.body), [
       'first to forward',
       'second to forward',
@@ -1180,6 +1235,7 @@ void registerMessengerControllerShard05() {
   testWidgets('album files are selected one by one and have menus', (
     tester,
   ) async {
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(1400, 1000);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1276,6 +1332,7 @@ void registerMessengerControllerShard05() {
     await tester.pump();
 
     // Right-click on the album (its caption): the album's menu.
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     await tester.tap(find.text('two files'), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
     expect(find.text('Select album'), findsOneWidget);
@@ -1283,6 +1340,10 @@ void registerMessengerControllerShard05() {
     await tester.tap(find.text('Select album'));
     await tester.pumpAndSettle();
     expect(find.text('2 selected'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.text('2 selected'), findsNothing);
+    debugDefaultTargetPlatformOverride = null;
 
     await tester.pumpWidget(const SizedBox.shrink());
     alice.dispose();
@@ -1906,6 +1967,15 @@ void registerMessengerControllerShard05() {
     );
     await tester.pump();
     expect(alice.unreadCountFor(bobId), 0);
+
+    final first = alice.messagesFor(bobId).firstWhere((m) => m.albumId != null);
+    final album = find.byKey(ValueKey('reply-swipe-${first.id}'));
+    await tester.dragFrom(tester.getRect(album).centerRight - const Offset(8, 0), const Offset(-120, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('composer-reply-source')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Could not locate this message'), findsNothing);
+    expect(find.byKey(const ValueKey('composer-reply-source')), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     alice.dispose();

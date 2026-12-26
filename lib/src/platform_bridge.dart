@@ -63,6 +63,14 @@ class PlatformBridge {
     }
   }
 
+  /// A missing answer never grants unlimited automatic downloads.
+  Future<({bool metered, bool roaming})> isActiveNetworkMetered() async {
+    final cost = await _channel.invokeMapMethod<String, bool>(
+      'isActiveNetworkMetered',
+    );
+    return (metered: cost?['metered'] != false, roaming: cost?['roaming'] == true);
+  }
+
   final MethodChannel _channel;
   final StreamController<String> _transferControls =
       StreamController<String>.broadcast();
@@ -496,13 +504,14 @@ class PlatformBridge {
   }
 
   Future<bool> setVoiceCallSpeakerphoneEnabled(bool enabled) async {
-    if (!_supportsAndroidSystemCalls) return false;
+    if (!runsOnAndroid) return false;
     try {
-      return await _channel.invokeMethod<bool>(
-            'setVoiceCallSpeakerphoneEnabled',
-            {'enabled': enabled},
-          ) ??
-          false;
+      // Android echoes the requested setting, including false on success.
+      final applied = await _channel.invokeMethod<bool>(
+        'setVoiceCallSpeakerphoneEnabled',
+        {'enabled': enabled},
+      );
+      return applied == enabled;
     } on MissingPluginException {
       return false;
     }

@@ -45,9 +45,6 @@ const List<String> defaultChatmailDomains = [
   'chatmail.woodpeckersnest.space',
 ];
 
-/// Of [domains], those whose IMAP greeting arrives within [timeout] on this
-/// network, fastest first. Every probe's connection is closed (no login is
-/// tried), late ones too. Stops waiting once [enough] have answered.
 /// A mail server answers here, but this network stops its connections
 /// once they carry real mail (see [ImapClient.checkTransfer]).
 class MailServerStallsException implements Exception {
@@ -58,6 +55,13 @@ class MailServerStallsException implements Exception {
       'Mail from $host stops after a few kilobytes on this network.';
 }
 
+class EmailSetupCancelled extends StateError {
+  EmailSetupCancelled() : super('Email setup was superseded.');
+}
+
+/// Of [domains], those whose IMAP greeting arrives within [timeout] on this
+/// network, fastest first. Every probe's connection is closed (no login is
+/// tried), late ones too. Stops waiting once [enough] have answered.
 Future<List<String>> reachableChatmailServers(
   List<String> domains, {
   MailConnector? connector,
@@ -66,6 +70,7 @@ Future<List<String>> reachableChatmailServers(
   int enough = 3,
   int parallel = 4,
   Duration headStart = const Duration(seconds: 4),
+  bool Function()? stillWanted,
   void Function(String line)? log,
 }) async {
   // Port 993 and port 443 at once: on a censoring network the mail port's
@@ -84,6 +89,11 @@ Future<List<String>> reachableChatmailServers(
   final answered = <String>[];
   final done = Completer<void>();
   if (domains.isEmpty) return const [];
+  bool stopped() {
+    if (!done.isCompleted && stillWanted?.call() == false) done.complete();
+    return done.isCompleted;
+  }
+
   var pending = domains.length;
   void settle() {
     if (!done.isCompleted && (answered.length >= enough || pending == 0)) {
@@ -100,7 +110,7 @@ Future<List<String>> reachableChatmailServers(
   final queue = Queue.of(domains);
   var slots = parallel;
   void launch() {
-    while (slots > 0 && queue.isNotEmpty && !done.isCompleted) {
+    while (slots > 0 && queue.isNotEmpty && !stopped()) {
       slots--;
       final domain = queue.removeFirst();
       final freed = Completer<void>();
@@ -129,10 +139,11 @@ Future<List<String>> reachableChatmailServers(
         final port = index == 0 ? '993' : '443';
         attempt.then(
           (client) {
+            unawaited(client.close().catchError((Object _) {}));
+            if (stopped()) return;
             log?.call(
               '$domain:$port answered in ${watch.elapsedMilliseconds} ms',
             );
-            unawaited(client.close().catchError((Object _) {}));
             if (won) return;
             won = true;
             if (!done.isCompleted) {
@@ -148,6 +159,7 @@ Future<List<String>> reachableChatmailServers(
             free();
           },
           onError: (Object error) {
+            if (stopped()) return;
             log?.call(
               '$domain:$port failed after ${watch.elapsedMilliseconds} ms: '
               '$error',
@@ -165,11 +177,16 @@ Future<List<String>> reachableChatmailServers(
   }
 
   launch();
-  await done.future.timeout(timeout, onTimeout: () {});
+  await done.future.timeout(
+    timeout,
+    onTimeout: () {
+      if (!done.isCompleted) done.complete();
+    },
+  );
   for (final timer in timers) {
     timer.cancel();
   }
-  return List.unmodifiable(answered);
+  return stillWanted?.call() == false ? const [] : List.unmodifiable(answered);
 }
 
 /// A device's address on the email carrier: its mail address and the
@@ -521,7 +538,9 @@ class EmailCarrierChannel
     bool tls = true,
     void Function(String line)? log,
     Duration transferTimeout = transferCheckTimeout,
+    bool Function()? stillWanted,
   }) async {
+    if (stillWanted?.call() == false) throw EmailSetupCancelled();
     final watch = Stopwatch()..start();
     String took() =>
         '${(watch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s';
@@ -532,16 +551,24 @@ class EmailCarrierChannel
       connector:
           connector ??
           (config.chatmail
-              ? chatmailFallback(log: log, viaHttps: chatmailReachedViaHttps)
+              ? chatmailFallback(
+                  log: log,
+                  viaHttps: chatmailReachedViaHttps,
+                  stillWanted: stillWanted,
+                )
               : null),
       // No data for this long is a stall; a slow link that keeps moving is
       // not.
       lineTimeout: transferTimeout,
     );
-    log?.call('IMAP ${config.imapHost} answered in ${took()}');
     var frozen = false;
     try {
+      // A server can take a long time to greet us. LOGIN itself creates
+      // the mailbox, so withdrawal must be checked before sending it.
+      if (stillWanted?.call() == false) throw EmailSetupCancelled();
+      log?.call('IMAP ${config.imapHost} answered in ${took()}');
       await client.login(config.mail, config.password);
+      if (stillWanted?.call() == false) throw EmailSetupCancelled();
       log?.call('IMAP login at ${config.imapHost} done in ${took()}');
       if (config.chatmail) {
         // A greeting and a login are a few hundred bytes; carrier mail is
@@ -564,7 +591,7 @@ class EmailCarrierChannel
         }
       }
     } finally {
-      if (frozen) {
+      if (frozen || stillWanted?.call() == false) {
         // A LOGOUT would wait on the frozen connection too.
         await client
             .close()

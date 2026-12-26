@@ -515,12 +515,17 @@ LanAttachmentBlock _decodeAttachmentBlock(Uint8List bytes) {
   return LanAttachmentBlock(
     attachmentId: attachmentId,
     index: index,
-    hash: Uint8List.sublistView(bytes, 15, 47),
+    // The digest crosses the worker port separately from the transferable
+    // ciphertext. A view would copy the entire HTTP body with those 32 bytes.
+    hash: bytes.sublist(15, 47),
     ciphertext: Uint8List.sublistView(bytes, 47 + idLength),
   );
 }
 
 bool isValidLanDirectHost(String host) {
+  // A zone (`fe80::1%3`) names a link of this machine: not for a contact to
+  // choose.
+  if (host.contains('%')) return false;
   final address = InternetAddress.tryParse(host.trim());
   if (address == null || address.address != host.trim()) return false;
   final bytes = address.rawAddress;

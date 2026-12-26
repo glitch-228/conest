@@ -19,12 +19,15 @@ class GroupFileService {
     required this.root,
     required this.authorizeEvent,
     required this.authorizePeer,
+    this.authorizeWrite,
     required this.receiveAllowed,
+    this.automaticDownloadAllowed,
     required this.loadPreferences,
     required this.savePreferences,
     required this.sendEncrypted,
     required this.cancelAndDrain,
     this.onChanged,
+    this.onVerified,
   });
 
   final Directory root;
@@ -32,9 +35,15 @@ class GroupFileService {
   final Future<bool> Function(GroupHistoryEvent event, String peer)
   authorizePeer;
 
+  /// Rechecks both the local recipient and provider for a downloaded piece.
+  final Future<bool Function()?> Function(GroupHistoryEvent event, String peer)?
+  authorizeWrite;
+
   /// Current route, reachability, receive settings and storage policy.
   final bool Function(GroupHistoryEvent event, String peer, bool lan)
   receiveAllowed;
+  final bool Function(GroupFileManifest manifest, {required bool lan})?
+  automaticDownloadAllowed;
   final Future<GroupFilePreference> Function(GroupHistoryEvent event)
   loadPreferences;
   final Future<void> Function(
@@ -56,6 +65,7 @@ class GroupFileService {
   )
   cancelAndDrain;
   final void Function(String eventId)? onChanged;
+  final void Function(String eventId, int piece, Uint8List bytes)? onVerified;
   final _sessions = <String, Future<GroupFileSession>>{};
   bool _closed = false;
 
@@ -139,6 +149,7 @@ class GroupFileSession {
       // fetched: it takes longer than one over LAN or Iroh.
       timeout: const Duration(seconds: 90),
     );
+    final authorizeWrite = _service.authorizeWrite;
     download = GroupFileDownload(
       store: store,
       fetch: (request) => transport.requestPiece(
@@ -148,12 +159,20 @@ class GroupFileSession {
       ),
       allowed: (peer, lan) =>
           !_closed &&
+          !_service._closed &&
           !_pauseRequested &&
           !_preferences.paused &&
-          (_preferences.accepted || manifest.automaticallyDownload(lan: lan)) &&
+          (_preferences.accepted ||
+              (_service.automaticDownloadAllowed?.call(manifest, lan: lan) ??
+                  manifest.automaticallyDownload(lan: lan))) &&
           _service.receiveAllowed(event, peer, lan),
       authorize: _authorize,
+      authorizeWrite: authorizeWrite == null
+          ? null
+          : (peer) => authorizeWrite(event, peer),
       onChanged: _changed,
+      onVerified: (piece, bytes) =>
+          _service.onVerified?.call(event.eventId, piece, bytes),
     );
     if (_preferences.paused) download.pause();
   }
@@ -253,6 +272,50 @@ class GroupFileSession {
     await updateProvider(peer, pieces, lan: lan);
   }
 
+  final _probes = <String, Future<void>>{};
+  int _nextMember = 0;
+
+  /// One member may not have received the announcement yet. Let the caller
+  /// retry peers who answered without waiting out that member's full relay
+  /// timeout. Keep unanswered queries in their slots until they drain.
+  Future<void> discoverProviders(
+    List<String> peers, {
+    required bool Function(String peer) lanFor,
+    required void Function(Object error) onError,
+  }) async {
+    if (_closed || _pauseRequested || _preferences.paused) return;
+    Future<void> probe(String peer) async {
+      try {
+        await discoverProvider(peer, lan: lanFor(peer));
+      } catch (error) {
+        if (!_closed) onError(error);
+      }
+    }
+
+    void start(String peer) {
+      if (_probes.length == GroupFileTransport.maxQueries) return;
+      _probes.putIfAbsent(
+        peer,
+        () => probe(peer).whenComplete(() {
+          _probes.remove(peer);
+        }),
+      );
+    }
+
+    // Prefer the author, then rotate remaining slots through larger groups.
+    final author = event.authorDeviceId;
+    if (peers.contains(author)) start(author);
+    for (var i = 0; i < peers.length; i++) {
+      if (_probes.length == GroupFileTransport.maxQueries) break;
+      _nextMember %= peers.length;
+      start(peers[_nextMember++]);
+    }
+    if (_probes.isNotEmpty) await Future.any(_probes.values);
+    // A different reply may already have started a download. Wait until it
+    // settles before deciding whether another discovery round is needed.
+    await _waking;
+  }
+
   /// Import an app-owned staged copy; each piece and the complete file are
   /// verified against the signed manifest before reporting completion.
   Future<File> seedExisting(String path) async {
@@ -274,10 +337,10 @@ class GroupFileSession {
     } finally {
       await input.close();
     }
-    final completed = await store.assemble();
-    download.scheduler.restoreVerified(await store.recover());
-    _changed();
-    return completed;
+    if (!await download.recoverLocal(seeded: true)) {
+      throw download.lastError ?? StateError('Group file assembly failed.');
+    }
+    return download.completedFile!;
   }
 
   void removeProvider(String peer) => download.scheduler.removeProvider(peer);

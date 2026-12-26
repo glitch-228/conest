@@ -369,6 +369,67 @@ void registerMessengerControllerShard14() {
   });
 
   group('MeshCore carrier', () {
+    test('MeshCore ACKs confirm only unambiguous retained app messages', () async {
+      final vault = _MemoryVaultStore();
+      final original = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      original.dispose();
+      final a = RadioChats.direct('aaaaaaaaaaaa');
+      final b = RadioChats.direct('bbbbbbbbbbbb');
+      RadioChatMessage row(int code, int n, {bool outgoing = true}) =>
+          RadioChatMessage(
+            id: 'ack:$code:$n',
+            from: outgoing ? 'me' : 'peer',
+            name: 'Radio',
+            text: 'repeat',
+            at: DateTime.utc(2026, 1, 1, 0, 0, 0, n),
+            outgoing: outgoing,
+          );
+      final chats = const RadioChats()
+          .add(a, row(1, 1))
+          .add(b, row(1, 2))
+          .add(a, row(2, 3))
+          .markDelivered(a, 'ack:2:3')
+          .add(a, row(2, 4))
+          .add(a, row(3, 5))
+          .add(b, row(3, 6, outgoing: false))
+          .add(b, row(31, 7))
+          .add(a, row(4, 8))
+          .add(b, row(4, 9))
+          .markDelivered(b, 'ack:4:9');
+      vault._snapshot = vault._snapshot.copyWith(
+        networkChats: {TransportKind.meshCore.name: chats.toJson()},
+      );
+      final radio = FakeMeshCoreMesh().radio(1);
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: vault,
+        createIdentity: false,
+        meshCoreConnector: (_) async => radio,
+      );
+      addTearDown(alice.dispose);
+      await alice.enableMeshCoreCarrier(
+        link: MeshCoreLink.serial,
+        host: '/dev/ttyACM0',
+      );
+      final ack = alice.meshCoreChannel!.onAck!;
+      final before = alice.meshCoreChats;
+      expect(before.chats[a], hasLength(5));
+      for (final code in [1, 2, 4, 1, 2, 999]) {
+        ack(code);
+        expect(alice.meshCoreChats, same(before), reason: 'ambiguous or unknown $code');
+      }
+      ack(3);
+      final delivered = alice.meshCoreChats;
+      expect(delivered.toJson(), chats.markDelivered(a, 'ack:3:5').toJson());
+      ack(3);
+      expect(alice.meshCoreChats, same(delivered));
+    });
+
     test('MeshCore app users chat directly and on channels', () async {
       final mesh = FakeMeshCoreMesh();
       final aliceRadio = mesh.radio(1);
@@ -440,6 +501,109 @@ void registerMessengerControllerShard14() {
         throwsArgumentError,
       );
     });
+
+    for (final next in [
+      'withdrawal',
+      'echo',
+      'capabilities',
+      'clock correction',
+    ]) {
+      test('an older heartbeat still allows a refresh for $next', () async {
+        final relay = _FakeRelayClient();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+
+        final sender = CryptoService(identityProvider: () => alice.identity!);
+        final target = alice.contacts.single;
+        final invite = (await alice.buildInvite()).encodePayload();
+        final at = DateTime.now().toUtc().add(const Duration(seconds: 10));
+        var serial = 0;
+        Future<void> receive(
+          String kind,
+          int offset,
+          Map<String, Object> fields,
+        ) async {
+          final update = await sender.encryptPayloadEnvelope(
+            kind: kind,
+            messageId: 'update-${serial++}',
+            conversationId: '${kind.replaceAll('_', '-')}-${target.deviceId}',
+            senderAccountId: alice.identity!.accountId,
+            senderDeviceId: alice.identity!.deviceId,
+            recipientDeviceId: target.deviceId,
+            contact: target,
+            plaintext: jsonEncode({'invitePayload': invite, ...fields}),
+            createdAt: at.add(Duration(seconds: offset)),
+          );
+          expect(
+            await bob.processEnvelopesForTesting([
+              update,
+            ], failOnProcessingError: true),
+            1,
+          );
+        }
+
+        // The relay can deliver a new profile before an earlier heartbeat.
+        await receive('contact_exchange', 0, {
+          'exchangeVersion': 2,
+          'carrierAddresses': {'nostr': 'direct'},
+        });
+        expect(
+          bob.contacts.single.carrierAddress(TransportKind.nostr),
+          'direct',
+        );
+        int refreshes() => bob.recentDebugLog
+            .where(
+              (line) =>
+                  line.contains('has new routes; asking') ||
+                  line.contains('updated; asking what it can do'),
+            )
+            .length;
+        final before = refreshes();
+        // The digest of an empty address list, also sent on withdrawal.
+        final empty = await Sha256().hash(const []);
+        final heartbeat = {
+          'reason': 'heartbeat',
+          'carrierDigest': base64Encode(empty.bytes.take(9).toList()),
+        };
+        await receive('route_update', -1, heartbeat);
+        expect(refreshes(), before);
+        final offset = switch (next) {
+          'withdrawal' => 1,
+          'clock correction' => -3600,
+          _ => -2,
+        };
+        await receive('route_update', offset, {
+          ...heartbeat,
+          if (next == 'echo') 'probeId': 'our-probe',
+          if (next == 'capabilities') 'capabilityDigest': 'changed',
+        });
+        expect(refreshes(), before + 1);
+        await receive('route_update', 2, {
+          ...heartbeat,
+          'carrierDigest': 'another',
+        });
+        expect(refreshes(), before + 1, reason: 'keep the ordinary cooldown');
+        if (next == 'withdrawal') {
+          await receive('contact_exchange', 3, {
+            'exchangeVersion': 2,
+            'carrierAddresses': <String, String>{},
+          });
+          expect(
+            bob.contacts.single.carrierAddress(TransportKind.nostr),
+            isNull,
+          );
+        }
+      });
+    }
 
     test('two devices talk once their radios know each other', () async {
       final mesh = FakeMeshCoreMesh();

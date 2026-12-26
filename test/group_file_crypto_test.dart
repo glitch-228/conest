@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/group_file_crypto.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -13,6 +15,67 @@ void main() {
     recipient: 'dev-b',
     epoch: epoch,
   );
+
+  test(
+    'each recipient gets its own immutable ciphertext and transport digest',
+    () async {
+      final original = Uint8List(1024 * 1024)..last = 123;
+      final frames = await Future.wait([
+        for (final recipient in ['dev-b', 'dev-c'])
+          sealGroupFileBinary(
+            pairwiseKey: key,
+            header: GroupFileBinaryHeader.decode({
+              ...header().toJson(),
+              'recipient': recipient,
+            }),
+            cleartext: original,
+          ),
+      ]);
+      for (final frame in frames) {
+        expect(frame.hash, crypto.sha256.convert(frame.bytes).bytes);
+        expect(() => frame.bytes[0] = 0, throwsUnsupportedError);
+        expect(() => frame.hash[0] = 0, throwsUnsupportedError);
+      }
+      expect(peekGroupFileBinary(frames.first.bytes).recipient, 'dev-b');
+      expect(peekGroupFileBinary(frames.last.bytes).recipient, 'dev-c');
+      expect(frames.first.hash, isNot(orderedEquals(frames.last.hash)));
+    },
+  );
+
+  for (final size in [3, 1024 * 1024]) {
+    test(
+      'only the verified frame slice survives buffer reuse ($size)',
+      () async {
+        final sealed = await sealGroupFileBinary(
+          pairwiseKey: key,
+          header: header(),
+          cleartext: Uint8List(size)..last = 123,
+        );
+        final digest = base64Encode(sealed.hash);
+        final packet = Uint8List(sealed.bytes.length + 20);
+        final slice = Uint8List.sublistView(packet, 10, packet.length - 10);
+        slice.setAll(0, sealed.bytes);
+        final pending = verifyGroupFileTransportDigest(slice, digest);
+        slice.last ^= 1;
+        final checked = (await pending)!;
+        expect(checked.last, sealed.bytes.last);
+        expect(() => checked.last = 0, throwsUnsupportedError);
+        expect(
+          (await decryptGroupFileBinary(
+            pairwiseKey: key,
+            expected: header(),
+            frame: checked,
+          )).last,
+          123,
+        );
+        expect(await verifyGroupFileTransportDigest(slice, digest), isNull);
+        expect(
+          await verifyGroupFileTransportDigest(sealed.bytes, '$digest '),
+          isNull,
+        );
+      },
+    );
+  }
 
   test('epoch frames round-trip and name their epoch', () async {
     final frame = await encryptGroupFileBinary(

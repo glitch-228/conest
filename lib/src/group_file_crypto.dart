@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
 /// Routing metadata is untrusted until [decryptGroupFileBinary] succeeds.
@@ -99,9 +100,68 @@ GroupFileBinaryHeader peekGroupFileBinary(Uint8List bytes) {
   return GroupFileBinaryHeader.decode(decoded);
 }
 
+/// Check the transport digest before looking up a sender or a file. Only
+/// return the snapshot actually checked. The frame still needs membership
+/// authorization and authenticated decryption.
+Future<Uint8List?> verifyGroupFileTransportDigest(
+  Uint8List frame,
+  String expectedBase64,
+) {
+  if (expectedBase64.length != 44) return Future.value();
+  try {
+    _headerEnd(frame);
+  } on FormatException {
+    return Future.value();
+  }
+  if (frame.length <= 64 * 1024) {
+    return Future.value(
+      _checkedFrame(Uint8List.fromList(frame), expectedBase64),
+    );
+  }
+  // Snapshot just the frame slice. The LAN block and its buffer may be
+  // reused as soon as the handler yields.
+  return _checkLargeFrame(
+    TransferableTypedData.fromList([frame]),
+    expectedBase64,
+  );
+}
+
+Future<Uint8List?> _checkLargeFrame(
+  TransferableTypedData data,
+  String digest,
+) => Isolate.run(() => _checkedFrame(data.materialize().asUint8List(), digest));
+
+Uint8List? _checkedFrame(Uint8List bytes, String digest) =>
+    base64Encode(crypto.sha256.convert(bytes).bytes) == digest
+    ? bytes.asUnmodifiableView()
+    : null;
+
+/// One encryption operation owns both values. Route retries can share
+/// these immutable bytes without recomputing the transport digest.
+final class SealedGroupFileFrame {
+  SealedGroupFileFrame._(Uint8List frame)
+    : bytes = frame.asUnmodifiableView(),
+      hash = Uint8List.fromList(
+        crypto.sha256.convert(frame).bytes,
+      ).asUnmodifiableView();
+
+  final Uint8List bytes;
+  final Uint8List hash;
+}
+
 /// Domain-separated key and authenticated routing header prevent substituting
 /// another file/group/recipient or reinterpreting a direct-message ciphertext.
 Future<Uint8List> encryptGroupFileBinary({
+  required List<int> pairwiseKey,
+  required GroupFileBinaryHeader header,
+  required Uint8List cleartext,
+}) => sealGroupFileBinary(
+  pairwiseKey: pairwiseKey,
+  header: header,
+  cleartext: cleartext,
+).then((frame) => frame.bytes);
+
+Future<SealedGroupFileFrame> sealGroupFileBinary({
   required List<int> pairwiseKey,
   required GroupFileBinaryHeader header,
   required Uint8List cleartext,
@@ -122,7 +182,7 @@ Future<SecretKey> _key(List<int> pairwiseKey, {required bool epoch}) =>
       ),
     );
 
-Future<Uint8List> _encrypt(
+Future<SealedGroupFileFrame> _encrypt(
   List<int> pairwiseKey,
   GroupFileBinaryHeader header,
   Uint8List cleartext,
@@ -141,7 +201,7 @@ Future<Uint8List> _encrypt(
   result.setRange(aad.length, aad.length + 12, box.nonce);
   result.setRange(aad.length + 12, result.length - 16, box.cipherText);
   result.setRange(result.length - 16, result.length, box.mac.bytes);
-  return result;
+  return SealedGroupFileFrame._(result);
 });
 
 Future<Uint8List> decryptGroupFileBinary({

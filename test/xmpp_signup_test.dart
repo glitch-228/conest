@@ -33,17 +33,75 @@ Future<XmppCarrierConfig> _setUp(
   List<XmppServerEntry> entries,
   Map<String, FakeXmppServer> servers, {
   XmppCaptchaSolver? solver,
+  bool Function()? automaticWhile,
 }) => setUpXmppCarrierAccount(
   entries,
   resource: 'conest-x',
   connector: _network(servers),
   webSocketLookup: null,
   captchaSolver: solver,
+  automaticWhile: automaticWhile,
   headStart: const Duration(milliseconds: 10),
   probeTimeout: const Duration(seconds: 5),
 );
 
 void main() {
+  group('automatic onboarding', () {
+    test('stops after two registration attempts across servers', () async {
+      final servers = {
+        for (final name in ['one.test', 'two.test', 'three.test'])
+          name: FakeXmppServer(domain: name)..forbidRegistration = true,
+      };
+      await expectLater(
+        _setUp(
+          [for (final domain in servers.keys) XmppServerEntry(domain)],
+          servers,
+          automaticWhile: () => true,
+        ),
+        throwsA(isA<XmppAccountCreationException>().having(
+          (e) => e.outcomes.where((o) => o.status == XmppServerStatus.forbidden).length,
+          'refusals',
+          2,
+        )),
+      );
+    });
+
+    test('shows a CAPTCHA on the first attempt', () async {
+      final server = FakeXmppServer()..captchaAnswer = 'yes';
+      var requests = 0;
+      await _setUp(
+        const [XmppServerEntry('xmpp.test')],
+        {'xmpp.test': server},
+        automaticWhile: () => true,
+        solver: (_) async {
+          requests++;
+          return 'yes';
+        },
+      );
+      expect(requests, 1);
+      expect(server.captchaAnswers, ['yes']);
+      expect(server.passwords, hasLength(1));
+    });
+
+    test('profile change during CAPTCHA prevents submission', () async {
+      final server = FakeXmppServer()..captchaAnswer = 'yes';
+      var current = true;
+      await expectLater(
+        _setUp(
+          const [XmppServerEntry('xmpp.test')],
+          {'xmpp.test': server},
+          automaticWhile: () => current,
+          solver: (_) async {
+            current = false;
+            return 'yes';
+          },
+        ),
+        throwsA(isA<XmppRegistrationCancelled>()),
+      );
+      expect(server.captchaAnswers, isEmpty);
+      expect(server.passwords, isEmpty);
+    });
+  });
   group('creating an account', () {
     test(
       'a server with closed sign-up is skipped, the next one is used',

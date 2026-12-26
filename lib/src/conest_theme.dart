@@ -365,6 +365,9 @@ class ConestThemeController extends ChangeNotifier {
     ColorScheme? lightDynamic,
     ColorScheme? darkDynamic,
   }) {
+    if (shell == ConestShell.courier && mode == ConestThemeMode.system) {
+      return ConestPalette._courier(platformBrightness);
+    }
     return ConestPalette.resolve(
       mode: _prefs.mode,
       platformBrightness: platformBrightness,
@@ -685,13 +688,68 @@ class ConestPalette {
       inputFill: const Color(0xFFFBFAF6),
       outboundBubble: accent,
       outboundBubbleEnd: const Color(0xFF009E5C),
-      outboundText: Colors.white,
-      outboundMeta: const Color(0xE6FFFFFF),
+      outboundText: const Color(0xFF001A10),
+      outboundMeta: const Color(0xFF001A10),
       inboundBubble: const Color(0xFFFBFAF6),
       inboundText: const Color(0xFF0E0F11),
       inboundMeta: const Color(0xFF5A5651),
       qrInk: const Color(0xFF111111),
       shadow: const Color(0x1F111827),
+    );
+  }
+
+  // The default conversation shell follows the device appearance. An
+  // explicit Signature or dynamic theme keeps the user's chosen palette.
+  static ConestPalette _courier(Brightness brightness) {
+    final dark = brightness == Brightness.dark;
+    Color tone(int day, int night) => Color(dark ? night : day);
+    final panel = tone(0xffffffff, 0xff17212b);
+    final accent = tone(0xff176bac, 0xff77c4fe);
+    final ink = tone(0xff172330, 0xfff0f5fa);
+    final muted = tone(0xff596c7b, 0xffa5b6c6);
+    final background = tone(0xffdfebef, 0xff0e1821);
+    final sent = tone(0xffe1f7d1, 0xff244e70);
+    return ConestPalette._raw(
+      mode: ConestThemeMode.system,
+      brightness: brightness,
+      tier: dark ? SignatureBrightness.dark : SignatureBrightness.light,
+      glow: false,
+      usingDynamicColor: false,
+      appBackground: background,
+      backgroundGlowStart: tone(0xffd7e8ee, 0xff0f1b26),
+      backgroundGlowEnd: tone(0xffe1efdc, 0xff101c22),
+      panel: panel,
+      panelStrong: tone(0xffedf3f7, 0xff1e2c39),
+      panel2: tone(0xfff0f4f7, 0xff223241),
+      panel3: tone(0xffdfe9f1, 0xff314659),
+      surface: panel,
+      surfaceElevated: panel,
+      border: tone(0xffdae3e9, 0xff2a3a47),
+      borderStrong: tone(0xff95aaba, 0xff607586),
+      textPrimary: ink,
+      textMuted: muted,
+      textFaint: tone(0xff647582, 0xff9aafbf),
+      primary: accent,
+      onPrimary: tone(0xffffffff, 0xff092338),
+      secondary: tone(0xff2568a2, 0xff427bb0),
+      onSecondary: Colors.white,
+      accent2: accent,
+      success: tone(0xff167045, 0xff6fd099),
+      warning: tone(0xff8a5708, 0xffefb75c),
+      danger: tone(0xffb4263b, 0xffff8698),
+      unread: tone(0xff1975b6, 0xff2671a6),
+      selection: tone(0xffe3f2ff, 0xff264860),
+      chipBackground: tone(0xffeaf2f8, 0xff263c50),
+      inputFill: tone(0xfff0f4f7, 0xff223241),
+      outboundBubble: sent,
+      outboundBubbleEnd: sent,
+      outboundText: ink,
+      outboundMeta: tone(0xff397043, 0xffb4d8f6),
+      inboundBubble: panel,
+      inboundText: ink,
+      inboundMeta: muted,
+      qrInk: const Color(0xff111111),
+      shadow: tone(0x17112838, 0x40000000),
     );
   }
 

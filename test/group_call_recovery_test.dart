@@ -483,6 +483,25 @@ void main() {
     },
   );
 
+  test('releasing and pressing again cannot send old captured audio', () async {
+    final net = await network(2);
+    await net.connect(net.peers.keys);
+    final sender = net.peers['p0']!.service;
+    await sender.setPushToTalk(true, held: true);
+    final gate = Completer<void>();
+    net.signingGates['p0'] = gate.future;
+    final sending = sender.sendAudio(Uint8List.fromList([9]));
+    await Future<void>.delayed(Duration.zero);
+    await sender.setPushToTalk(true);
+    await sender.setPushToTalk(true, held: true);
+    gate.complete();
+    await sending;
+    await sender.sendAudio(Uint8List.fromList([7]));
+    await net.flush();
+    expect(net.datagrams, hasLength(1));
+    expect(net.peers['p1']!.media.played.single.$3, [7]);
+  });
+
   test(
     'discovery cannot forge another starter or another call identity',
     () async {

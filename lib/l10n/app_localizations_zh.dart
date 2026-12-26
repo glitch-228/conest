@@ -9,6 +9,191 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
+  String get autoMediaLimitHelp => '每个文件的大小上限';
+
+  @override
+  String get autoMediaTitle => '自动下载';
+
+  @override
+  String get autoMediaHelp => '设置此设备在非计量连接下的下载限制。你也可手动下载。';
+
+  @override
+  String get autoMediaLegacy => '此配置仍使用原有下载方式。选择默认值以设置限制。';
+
+  @override
+  String get autoMediaUseDefaults => '使用默认值';
+
+  @override
+  String get autoMediaEnabled => '自动下载';
+
+  @override
+  String get autoMediaDirect => '私聊';
+
+  @override
+  String get autoMediaGroups => '群组';
+
+  @override
+  String get autoMediaPhotos => '照片';
+
+  @override
+  String get autoMediaVideos => '视频';
+
+  @override
+  String get autoMediaVoice => '语音消息';
+
+  @override
+  String get autoMediaMusic => '音乐';
+
+  @override
+  String get autoMediaFiles => '文件';
+
+  @override
+  String get autoMediaOff => '关闭';
+
+  @override
+  String get autoMediaReset => '恢复默认值';
+
+  @override
+  String get autoMediaPaidPreset => '计费网络预设';
+
+  @override
+  String get autoMediaManual => '手动';
+
+  @override
+  String bulkExportProgress(int saved, int total, int failed) {
+    return '已保存 $saved/$total · 失败 $failed';
+  }
+
+  @override
+  String bulkMonitorSummary(int ready, int waiting, int unavailable) {
+    return '就绪：$ready · 等待：$waiting · 不可用：$unavailable';
+  }
+
+  @override
+  String bulkMonitorPaused(int count) {
+    return '已暂停：$count。再次操作所选文件以继续。';
+  }
+
+  @override
+  String bulkAlreadySaved(int count) {
+    return '已保存：$count。本次已跳过。';
+  }
+
+  @override
+  String get bulkMonitorStop => '停止监控';
+
+  @override
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return '已下载：$completed；已请求：$requested；等待：$waiting；不可用：$unavailable；失败：$failed。';
+  }
+
+  @override
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return '已恢复 $resumed；等待 $waiting；不可用 $unavailable；失败 $failed。再次选择以重试或保存已完成的文件。';
+  }
+
+  @override
+  String get courierSelectChat => '选择聊天';
+
+  @override
+  String get beamNoteMenu => 'Conest Beam · USB 和二维码';
+
+  @override
+  String get beamNoteAction => '保存或打开加密笔记。可通过 USB 线复制文件。';
+
+  @override
+  String get beamNoteNoContacts => '请先添加并验证联系人，再交换笔记。';
+
+  @override
+  String get beamNoteTitle => '加密便笺文件';
+
+  @override
+  String get beamNoteIntro =>
+      '保存新的 .beam 文件。解锁 Android 设备并选择 USB 文件传输。通过 Windows 文件资源管理器复制文件。在另一台设备上打开 Beam，选择发件人并打开副本。';
+
+  @override
+  String get beamNotePrivacy => '请选择本地存储。同步文件夹可能会上传文件。正文已加密，但标识符、时间和大小仍可见。';
+
+  @override
+  String get beamNoteText => '便笺（最多 4096 个 UTF-8 字节）';
+
+  @override
+  String get beamNoteChoose => '选择保存位置';
+
+  @override
+  String get beamNoteOpen => '打开来自此联系人的便笺';
+
+  @override
+  String get beamNoteConfirm => '将加密便笺保存到所选位置？';
+
+  @override
+  String get beamNoteSaved => '已保存文件。请将其复制到另一台设备。';
+
+  @override
+  String get beamNoteError => '未能完成。请检查文件、联系人和便笺大小。';
+
+  @override
+  String get beamNoteRetired => '联系人或个人资料已更改。请重新打开交换页面。';
+
+  @override
+  String get beamNoteUncertain => '文件可能已经保存。请先检查目标文件夹再重试。';
+
+  @override
+  String get beamNoteEmpty => '取消或中断保存可能会留下空文件或不完整的文件。重试前请检查目标文件夹。';
+
+  @override
+  String groupAccountsHeading(int count) {
+    return '成员账号（$count）';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return '设备（$count） · 群主：$name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return '账号 $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return '群内设备：$count';
+  }
+
+  @override
+  String get groupAccountConflict => '账号密钥与联系人密钥不同';
+
+  @override
+  String get groupAccountFork => '设备列表冲突';
+
+  @override
+  String get groupAwaitingDevices => '部分设备正在等待批准。';
+
+  @override
+  String get groupUnverifiedDevices => '部分设备无法验证。';
+
+  @override
+  String get groupAccountUnknown => '无法获取账号状态';
+
+  @override
+  String get jumpToCarrierSettings => '跳转到传输设置';
+
+  @override
+  String get savedCarrierSettings => '已保存设置';
+
+  @override
   String get modeChooseTitle => '你希望 Conest 如何显示？';
 
   @override
@@ -238,6 +423,91 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get actionSearch => '搜索';
+
+  @override
+  String get settingsProfileHint => '姓名、语言和外观';
+
+  @override
+  String get settingsVoiceHint => '麦克风和声音';
+
+  @override
+  String get settingsDevicesHint => '关联或移除设备';
+
+  @override
+  String get settingsConnectivityHint => '网络、账号和文件限制';
+
+  @override
+  String get settingsRelayHint => '添加或检查 Conest 中继';
+
+  @override
+  String get settingsStorageHint => '自动下载和可用空间';
+
+  @override
+  String get settingsUpdatesHint => '应用版本和更新';
+
+  @override
+  String get settingsResetHint => '在此设备上重置 Conest';
+
+  @override
+  String get settingsLocalNetwork => '局域网 (LAN)';
+
+  @override
+  String get settingsLocalHint => '无需互联网，即可发现附近设备并在同一网络中聊天。';
+
+  @override
+  String get settingsOnlineHint => '通过互联网发送消息和文件。';
+
+  @override
+  String get settingsRelayFallback => '必要时使用中继';
+
+  @override
+  String get settingsRelayFallbackHint => '直连失败时使用 Iroh 中继。双方设备都必须在线。';
+
+  @override
+  String get settingsFileLimitHint => '关闭后可通过互联网传输更大的文件，耗时可能更长。局域网传输的上限更高。';
+
+  @override
+  String get settingsRouteHint => '聊天只能使用此处允许的连接。';
+
+  @override
+  String get settingsActionFailed => '无法应用更改，请重试。';
+
+  @override
+  String get settingsPortRange => '请输入 1 到 65535 之间的端口。';
+
+  @override
+  String get inviteInputHint => '扫描二维码、粘贴邀请或输入当前口令。';
+
+  @override
+  String get inviteInvalid => '无法验证此邀请，请对方重新发送。';
+
+  @override
+  String get inviteNoMatch => '请对方保持邀请页面打开，并核对当前口令。';
+
+  @override
+  String get inviteOwnDevice => '这是你自己的邀请。请对方发送他们的邀请。';
+
+  @override
+  String get inviteAlreadyAdded => '此人已在你的联系人中。';
+
+  @override
+  String get inviteAddFailed => '无法添加联系人，请检查邀请后重试。';
+
+  @override
+  String get inviteTextLabel => '邀请文本或二维码';
+
+  @override
+  String get inviteTrustLabel => '信任邀请';
+
+  @override
+  String get autoMediaUnmetered => '非按流量计费';
+
+  @override
+  String get autoMediaLocalGroups =>
+      '局域网内的群组文件也使用这些限制。在其他网络中，15 MiB 及以上的群组文件需要你确认。';
+
+  @override
+  String get autoMediaMetered => '按流量计费和漫游';
 
   @override
   String get settingsPersonal => '个人';
@@ -1127,7 +1397,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get uiCustomIrohRelayURLsDBF979 => '自定义 Iroh 中继 URL';
 
   @override
-  String get uiOneHTTPSURLPerLineDA8E70 => '每行一个 HTTPS URL；留空则使用标准 N0 中继。';
+  String get uiOneHTTPSURLPerLineDA8E70 => '每行一个 HTTPS 地址。留空使用默认中继。';
 
   @override
   String get uiSaveIrohRelaysC144AD => '保存 Iroh 中继';
@@ -4887,6 +5157,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get transferTapRetry => '点击重试';
 
   @override
+  String get transferVerifyRetry => '无法验证已下载的文件。请点按“重试”。';
+
+  @override
+  String get transferVerifyDownload => '无法验证已保存的文件。请点按“下载”重新下载。';
+
+  @override
   String get transferRerouting => '切换路由';
 
   @override
@@ -5021,6 +5297,15 @@ class AppLocalizationsZh extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get chatDayToday => '今天';
+
+  @override
+  String get chatDayYesterday => '昨天';
+
+  @override
+  String get forwardRetryRemaining => '无法转发剩余消息。请重试。';
 
   @override
   String forwardedSummary(int count) {
@@ -5248,8 +5533,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get contentRoutingTitle => '通过互联网发送哪些内容';
 
   @override
-  String get contentRoutingHelp =>
-      '本地网络始终传送所有内容。你的联系人会知道这个选择：被排除的内容会等待允许传送它的方式。';
+  String get contentRoutingHelp => '预设不会限制局域网传输。联系人会收到你的设置。消息和文件会等待允许的连接。';
 
   @override
   String get contentRoutingEverything => '全部';
@@ -5276,13 +5560,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get contentClassHistory => '历史记录';
 
   @override
-  String get contentClassFileSmall => '≤1 MB 文件';
+  String get contentClassFileSmall => '文件 · 不超过 1 MiB';
 
   @override
-  String get contentClassFileMedium => '≤30 MB 文件';
+  String get contentClassFileMedium => '文件 · 大于 1 MiB 且不超过 30 MiB';
 
   @override
-  String get contentClassFileLarge => '更大的文件';
+  String get contentClassFileLarge => '文件 · 超过 30 MiB';
 
   @override
   String get contentClassCallSignal => '通话';
@@ -5818,6 +6102,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramConnecting => '正在连接…';
 
   @override
+  String get telegramFilterBlocked => '消息过滤器阻止了这条草稿的发送。';
+
+  @override
+  String get telegramStaleTarget => '原消息已更改或删除。请重新选择。';
+
+  @override
   String get telegramMods => '模组设置';
 
   @override
@@ -5845,6 +6135,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramSendSilently => '静默发送';
 
   @override
+  String get telegramChooseFutureTime => '请选择有效的未来时间。';
+
+  @override
   String get telegramSchedule => '稍后发送…';
 
   @override
@@ -5858,6 +6151,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telegramDeleteForMe => '仅为我删除';
+
+  @override
+  String get telegramStopDownload => '停止在所有聊天中下载此文件';
 
   @override
   String get telegramDownload => '下载';
@@ -5905,6 +6201,26 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telegramDownloads => '下载';
+
+  @override
+  String get telegramLatestMessages => '转到最新消息';
+
+  @override
+  String get telegramEarlierMessages => '更早的消息';
+
+  @override
+  String get telegramNoEarlier => '没有可显示的更早消息。';
+
+  @override
+  String telegramHistoryLimit(int limit) {
+    return '此聊天已达到 $limit 条消息的加载上限。';
+  }
+
+  @override
+  String get telegramRetryOpen => '重新加载消息';
+
+  @override
+  String get telegramRetryList => '重新加载聊天';
 
   @override
   String get telegramLoadOlder => '加载更早的消息';
@@ -5963,6 +6279,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get discordDirectMessages => '私信';
+
+  @override
+  String get discordListSearch => '搜索私信、服务器和已加载的频道';
 
   @override
   String get discordNoChats => '还没有 Discord 聊天';
@@ -6106,6 +6425,62 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get linkLeaveAndContinue => '退出该账号并继续';
+
+  @override
+  String get devicesCheckSync => '查看同步状态';
+
+  @override
+  String devicesSyncWaiting(int count) {
+    return '等待同步历史记录的聊天数 $count';
+  }
+
+  @override
+  String get devicesSyncPartial => '历史记录队列过长，无法在此统计。';
+
+  @override
+  String get devicesSyncRefresh => '刷新';
+
+  @override
+  String get devicesSyncRetired => '请重新打开“设备”查看当前状态。';
+
+  @override
+  String get devicesSyncSnapshot => '上次检查时的同步状态';
+
+  @override
+  String devicesSyncDeferred(int count) {
+    return '已安排重试历史记录请求的聊天数：$count';
+  }
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return '排队中的更新 $queued · 当前历史记录请求 $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => '队列为空并不代表已送达。';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return '历史记录同步 · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => '此设备已暂停同步。';
+
+  @override
+  String get devicesSyncCold => '在冷模式下打开应用即可恢复历史记录和文件同步。';
+
+  @override
+  String get devicesSyncLowBattery => '电量低，历史记录和文件同步已暂停。';
+
+  @override
+  String get devicesSyncSaver => '省电模式已暂停历史记录和文件同步。';
+
+  @override
+  String get devicesSyncMetered => '文件和快速同步需要非计费网络。';
+
+  @override
+  String get devicesSyncConfirmAgain => '需再次确认快速同步。';
 
   @override
   String get devicesSyncSpeed => '与我的设备同步';
@@ -6410,4 +6785,181 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get reportProblemSaveTitle => '保存报告';
+
+  @override
+  String get cableLinksTitle => '网线和 USB';
+
+  @override
+  String get cableLinksSwitchTitle => '使用网线和 USB 连接';
+
+  @override
+  String get cableLinksSwitchHint => '通过网线或 USB 共享网络找到联系人，无需路由器和互联网。';
+
+  @override
+  String get cableLinksNone => '未找到网线或 USB 连接。';
+
+  @override
+  String get cableLinksKindUsb => 'USB 共享网络';
+
+  @override
+  String get cableLinksKindCable => '以太网线';
+
+  @override
+  String get cableLinksKindWifi => 'Wi-Fi';
+
+  @override
+  String get cableLinksKindOther => '网络连接';
+
+  @override
+  String cableLinksContacts(String names) {
+    return '可达：$names';
+  }
+
+  @override
+  String get cableLinksLooking => '正在查找联系人';
+
+  @override
+  String get cableLinksOpenTethering => '打开网络共享设置';
+
+  @override
+  String get cableLinksHelpPlug =>
+      '插上网线或开启 USB 共享网络。Conest 会自动找到联系人，无需路由器和互联网。';
+
+  @override
+  String get cableLinksHelpLinux => '在没有路由器的 Linux 上，请在两端的网络设置中选择“仅本地链路”。';
+
+  @override
+  String get cableLinksHelpWindows => 'Windows 可能会询问是否允许 Conest 使用此网络：请选择“是”。';
+
+  @override
+  String get cableLinksOff => '关闭';
+
+  @override
+  String get profileImportTelegramName => '从 Telegram 导入名称';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return '保存后的策略：$policy';
+  }
+
+  @override
+  String get linkedHistory => '聊天记录';
+
+  @override
+  String get linkedHistoryScope => '限制本设备与关联设备交换的私聊和收藏记录的时间范围。已有消息会保留，新消息不受影响。';
+
+  @override
+  String get linkedHistorySaved => '收藏不限制日期';
+
+  @override
+  String get linkedHistoryExpand => '允许本设备与关联设备交换更早的消息吗？';
+
+  @override
+  String get linkedHistoryFailed => '无法保存聊天记录限制。请检查设置。';
+
+  @override
+  String get savedHistoryRequest => '向我的另一台设备请求收藏记录';
+
+  @override
+  String get savedHistoryStarted => '已在本设备上开始请求收藏记录。';
+
+  @override
+  String get savedHistoryBusy => '无法发起请求。请检查同步状态，稍后再试。';
+
+  @override
+  String get setupName => '选择显示名称';
+
+  @override
+  String get setupNameHint => '联系人将看到此名称。无需手机号。';
+
+  @override
+  String get setupOptions => '更多选项';
+
+  @override
+  String get setupConnect => '你想如何连接？';
+
+  @override
+  String get setupAutoHelp =>
+      '使用附近设备和互联网。Conest 可为你创建独立的 Chatmail 和 XMPP 账号。蓝牙和 Tor 可能增加耗电。';
+
+  @override
+  String get setupGuided => '引导设置';
+
+  @override
+  String get setupGuidedHint => '逐一选择连接方式并查看建议。';
+
+  @override
+  String get setupManual => '手动';
+
+  @override
+  String get setupManualHint => '自行设置开关、账号和设备。';
+
+  @override
+  String get setupSkip => '跳过并在后台自动设置';
+
+  @override
+  String get setupChats => '打开聊天';
+
+  @override
+  String get setupResults => '连接设置';
+
+  @override
+  String get setupRunning => '正在设置连接…';
+
+  @override
+  String get setupConfigured => '已设置';
+
+  @override
+  String get setupInput => '需要你操作';
+
+  @override
+  String get setupFailed => '设置失败';
+
+  @override
+  String get setupYes => '是';
+
+  @override
+  String get setupNo => '否';
+
+  @override
+  String get setupRecommended => '推荐';
+
+  @override
+  String get setupNearby => '无需互联网即可在同一局域网聊天。';
+
+  @override
+  String get setupDirect => '尽可能通过互联网直连。';
+
+  @override
+  String get setupRelay => '无法直连时使用已配置的服务器。';
+
+  @override
+  String get setupTor => '通过 Tor 网络发送消息。保持连接会增加耗电。';
+
+  @override
+  String get setupBattery => '通过蓝牙查找附近设备。扫描更耗电，可能需要授予权限。';
+
+  @override
+  String get setupSignup => 'Conest 可创建独立账号。可能需要填写验证码。';
+
+  @override
+  String get setupService => '登录或配置账号后使用此方式。';
+
+  @override
+  String get setupRadio => '需要兼容设备或本地服务。';
+
+  @override
+  String get setupOptical => '面对面通过摄像头和屏幕交换数据。';
+
+  @override
+  String get setupNostr => '通过独立中继发送，无需登录。';
+
+  @override
+  String get setupUnavailable => '此设备不可用';
+
+  @override
+  String get fileCopyUploaded => '加密副本已上传 · 等待送达';
+
+  @override
+  String get fileWaitingDelivery => '等待文件送达';
 }

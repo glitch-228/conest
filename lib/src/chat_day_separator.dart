@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'app_locales.dart';
+
 bool sameChatDay(DateTime left, DateTime right) {
   final a = left.toLocal();
   final b = right.toLocal();
@@ -29,9 +31,9 @@ class ChatDaySeparator extends StatelessWidget {
     final yesterday = DateTime(now.year, now.month, now.day - 1);
     final date = timestamp.toLocal();
     final label = sameChatDay(date, now)
-        ? 'Today'
+        ? l10nOf(context).chatDayToday
         : sameChatDay(date, yesterday)
-        ? 'Yesterday'
+        ? l10nOf(context).chatDayYesterday
         : '${MaterialLocalizations.of(context).formatMediumDate(date)}${date.year == now.year ? '' : ', ${date.year}'}';
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),

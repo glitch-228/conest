@@ -25,13 +25,35 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   final _phone = TextEditingController();
   final _code = TextEditingController();
   final _password = TextEditingController();
+  late TelegramClient? _client;
+  bool _enterPhone = false;
   bool _busy = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    _client = widget.controller.telegram.client;
     widget.controller.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(covariant TelegramClientPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.controller, widget.controller)) return;
+    oldWidget.controller.removeListener(_changed);
+    widget.controller.addListener(_changed);
+    _busy = false;
+    _resetLogin();
+  }
+
+  void _resetLogin() {
+    _client = widget.controller.telegram.client;
+    _enterPhone = false;
+    _error = null;
+    _phone.clear();
+    _code.clear();
+    _password.clear();
   }
 
   @override
@@ -44,10 +66,19 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final client = widget.controller.telegram.client;
+    if (!identical(_client, client)) _resetLogin();
+    if (client?.auth != TgAuth.waitQr && client?.auth != TgAuth.noAccount) {
+      _enterPhone = false;
+    }
+    setState(() {});
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    final owner = widget.controller;
+    final client = _client;
+    bool current() => mounted && identical(owner, widget.controller);
     setState(() {
       _busy = true;
       _error = null;
@@ -55,9 +86,11 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
     try {
       await action();
     } catch (error) {
-      if (mounted) setState(() => _error = describeActionError(error));
+      if (current() && identical(client, _client)) {
+        setState(() => _error = describeActionError(error));
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (current()) setState(() => _busy = false);
     }
   }
 
@@ -101,6 +134,8 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               : (value) => _run(value ? service.enable : service.disable),
         ),
         if (on) Text(l10n.telegramUnofficial, style: theme.textTheme.bodySmall),
+        if (on && client == null && service.canConnect?.call() == false)
+          Text(l10n.uiOfflineE01FA7, key: const ValueKey('telegram-offline')),
         if (on && client != null) ..._signIn(client, l10n, theme),
         if (_error != null)
           Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
@@ -124,7 +159,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
           ),
         );
     return [
-      switch (client.auth) {
+      switch (_enterPhone ? TgAuth.waitPhone : client.auth) {
         TgAuth.starting || TgAuth.closed => ListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,
@@ -149,7 +184,12 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             ),
             TextButton(
               key: const ValueKey('telegram-qr-login'),
-              onPressed: _busy ? null : () => _run(client.requestQrLogin),
+              onPressed: _busy
+                  ? null
+                  : () {
+                      _enterPhone = false;
+                      _run(client.requestQrLogin);
+                    },
               child: Text(l10n.telegramQrLogin),
             ),
           ],
@@ -167,7 +207,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               const ValueKey('telegram-code-continue'),
               () async {
                 await client.submitCode(_code.text);
-                _code.clear();
+                if (mounted && identical(client, _client)) _code.clear();
               },
             ),
             TextButton(
@@ -190,7 +230,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               const ValueKey('telegram-password-continue'),
               () async {
                 await client.submitPassword(_password.text);
-                _password.clear();
+                if (mounted && identical(client, _client)) _password.clear();
               },
             ),
           ],
@@ -209,9 +249,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               ),
             Text(l10n.telegramQrHint, style: theme.textTheme.bodySmall),
             TextButton(
+              key: const ValueKey('telegram-back-to-phone'),
               onPressed: _busy
                   ? null
-                  : () => _run(() => client.submitPhone(_phone.text)),
+                  : () => setState(() => _enterPhone = true),
               child: Text(l10n.telegramPhoneField),
             ),
           ],
@@ -224,9 +265,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               key: const ValueKey('telegram-no-account'),
             ),
             TextButton(
+              key: const ValueKey('telegram-back-to-phone'),
               onPressed: _busy
                   ? null
-                  : () => _run(() => client.submitPhone(_phone.text)),
+                  : () => setState(() => _enterPhone = true),
               child: Text(l10n.telegramPhoneField),
             ),
           ],

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:conest/src/group_file_manifest.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/group_history_journal.dart';
 import 'package:conest/src/group_history_sync.dart';
@@ -107,7 +108,11 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  Future<GroupHistoryEvent> send(String device) async {
+  Future<GroupHistoryEvent> send(
+    String device, {
+    GroupFileManifest? file,
+    String? text,
+  }) async {
     final last = previous[device];
     final event = await GroupHistoryEvent.sign(
       groupId: 'group',
@@ -118,8 +123,10 @@ void main() {
       previousEventId: last?.eventId,
       lamport: ++lamport,
       membershipId: root.eventId,
-      kind: GroupEventKind.message,
-      payload: {'text': 'Message from $device at $lamport'},
+      kind: file == null ? GroupEventKind.message : GroupEventKind.attachment,
+      payload:
+          file?.toPayload() ??
+          {'text': text ?? 'Message from $device at $lamport'},
     );
     await replicas[device]!.importEvent(event, carrierDeviceId: device);
     previous[device] = event;
@@ -254,6 +261,96 @@ void main() {
     },
   );
 
+  test('file catch-up fills bounded inventory pages across authors', () async {
+    for (final author in ['a', 'b', 'c']) {
+      for (var index = 0; index < 20; index++) {
+        final event = await send(author);
+        if (author != 'a') {
+          await replicas['a']!.importEvent(event, carrierDeviceId: author);
+        }
+      }
+    }
+    final file = await send(
+      'c',
+      file: GroupFileManifest(
+        fileName: 'one.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 1024 * 1024,
+        fileHash: 'a' * 64,
+        pieceHashes: ['a' * 64],
+      ),
+    );
+    await replicas['a']!.importEvent(file, carrierDeviceId: 'c');
+    await replicas['a']!.journal.close();
+    await restore('a');
+    final peer = _InterruptedPeer(replicas['a']!);
+    final receiver = replicas['d']!;
+    expect(await receiver.pullFrom(peer, carrierDeviceId: 'a'), 61);
+    expect(await messages('d'), await messages('a'));
+    expect(
+      (await receiver.journal.readEvents([file.eventId])).single.payload,
+      file.payload,
+    );
+    expect(peer.inventories, 2);
+    expect(peer.requests, 2);
+    expect(await receiver.pullFrom(peer, carrierDeviceId: 'a'), 0);
+    expect(peer.inventories, 4);
+    expect(peer.requests, 2);
+
+    // Older peers may resume at the end of the previous author.
+    final page = await peer.inventory(
+      'd',
+      cursor: GroupSyncCursor(
+        authorDeviceId: 'a',
+        afterSequence: previous['a']!.sequence,
+      ),
+    );
+    expect(page.entries, hasLength(groupSyncPageSize));
+    expect(page.entries.first.authorDeviceId, 'b');
+    expect(page.entries.first.sequence, 1);
+    expect(page.next?.authorDeviceId, 'c');
+    expect(page.next?.afterSequence, 12);
+    final tail = await peer.inventory('d', cursor: page.next);
+    expect(tail.entries, hasLength(9));
+    expect(tail.entries.first.sequence, 13);
+    expect(tail.entries.last.eventId, file.eventId);
+    expect(tail.next, isNull);
+  });
+
+  test(
+    'a small multi-author history needs one inventory and one fetch',
+    () async {
+      final sender = replicas['a']!;
+      for (final author in ['b', 'c']) {
+        await sender.importEvent(await send(author), carrierDeviceId: author);
+      }
+      final peer = _InterruptedPeer(sender);
+      expect(await replicas['d']!.pullFrom(peer, carrierDeviceId: 'a'), 2);
+      expect(peer.inventories, 1);
+      expect(peer.requests, 1);
+      expect(await messages('d'), await messages('a'));
+      final skip = await peer.inventory(
+        'd',
+        cursor: const GroupSyncCursor(
+          authorDeviceId: 'between',
+          afterSequence: 4,
+        ),
+      );
+      expect(skip.entries.single.authorDeviceId, 'c');
+      expect(skip.next, isNull);
+    },
+  );
+
+  test('inventory continues after a short byte-limited page', () async {
+    for (var index = 0; index < 12; index++) {
+      await send('a', text: 'z' * (100 * 1024));
+    }
+    final peer = _InterruptedPeer(replicas['a']!);
+    expect(await replicas['b']!.pullFrom(peer, carrierDeviceId: 'a'), 12);
+    expect(await messages('b'), await messages('a'));
+    expect(peer.inventories, 2);
+  });
+
   test(
     'bounded partial responses complete without treating the provider as missing',
     () async {
@@ -350,6 +447,7 @@ class _InterruptedPeer implements GroupHistoryExchange {
   final int? failRequest;
   final int? takeAtMost;
   var requests = 0;
+  var inventories = 0;
   final requested = <String>{};
 
   @override
@@ -361,7 +459,11 @@ class _InterruptedPeer implements GroupHistoryExchange {
   Future<GroupSyncInventory> inventory(
     String requesterDeviceId, {
     GroupSyncCursor? cursor,
-  }) => delegate.inventory(requesterDeviceId, cursor: cursor);
+  }) {
+    inventories++;
+    return delegate.inventory(requesterDeviceId, cursor: cursor);
+  }
+
   @override
   Future<List<GroupHistoryEvent>> events(
     String requesterDeviceId,

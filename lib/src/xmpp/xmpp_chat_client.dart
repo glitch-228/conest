@@ -67,6 +67,12 @@ class XmppClientConfig {
 typedef XmppHttpPut =
     Future<void> Function(Uri url, Map<String, String> headers, File file);
 
+final class _UploadCapability {
+  const _UploadCapability(this.service, this.maxBytes);
+  final String service;
+  final int? maxBytes;
+}
+
 /// PUTs over HTTPS only, with a timeout.
 Future<void> xmppHttpPut(
   Uri url,
@@ -148,8 +154,11 @@ class XmppChatClient {
   XmppChats get chats => _chats();
 
   bool _started = false;
-  String? _uploadService;
-  int? _uploadMaxBytes;
+  int _clientGeneration = 0;
+  Object _uploadTurn = Object();
+  _UploadCapability? _upload;
+  bool _uploadDiscovering = false;
+  bool _uploadInterrupted = false;
   final Map<String, String?> _mamQueries = {};
 
   /// Contacts with a presence subscription either way.
@@ -157,9 +166,13 @@ class XmppChatClient {
 
   bool get connected => session.state == XmppSessionState.connected;
 
+  /// Local lifetime of a started client, for retiring delayed UI actions.
+  int? get readGeneration => _started ? _clientGeneration : null;
+
   void start() {
     if (_started) return;
     _started = true;
+    _clientGeneration++;
     session.addListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) {
       session.start();
@@ -172,6 +185,11 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _clientGeneration++;
+    _uploadTurn = Object();
+    _upload = null;
+    _uploadDiscovering = false;
+    _uploadInterrupted = false;
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -182,20 +200,32 @@ class XmppChatClient {
   // Connection.
 
   void _onConnected(bool resumed) {
-    if (resumed) return;
+    if (!_started) return;
+    if (resumed) {
+      if (_upload == null && !_uploadDiscovering && _uploadInterrupted) {
+        _uploadInterrupted = false;
+        final turn = _uploadTurn = Object();
+        unawaited(_runUploadDiscovery(turn));
+      }
+      return;
+    }
+    final turn = _uploadTurn = Object();
+    _upload = null;
+    _uploadDiscovering = false;
+    _uploadInterrupted = false;
     unawaited(
-      _setUp().catchError((Object error) {
+      _setUp(turn).catchError((Object error) {
         log?.call('XMPP chats: setup after connecting failed: $error');
       }),
     );
   }
 
-  Future<void> _setUp() async {
+  Future<void> _setUp(Object uploadTurn) async {
     await Future.wait([
       _loadRoster(),
       _loadBlocklist(),
       _enableCarbons(),
-      _discoverUpload(),
+      _runUploadDiscovery(uploadTurn),
     ]);
     await _setUpOmemo();
     await _catchUp(null);
@@ -279,7 +309,24 @@ class XmppChatClient {
     }
   }
 
-  Future<void> _discoverUpload() async {
+  Future<void> _runUploadDiscovery(Object turn) async {
+    if (!_started || !identical(turn, _uploadTurn)) return;
+    _uploadDiscovering = true;
+    try {
+      await _discoverUpload(turn);
+    } finally {
+      if (identical(turn, _uploadTurn)) {
+        _uploadDiscovering = false;
+        if (_started && !connected) _uploadInterrupted = true;
+      }
+    }
+  }
+
+  Future<void> _discoverUpload(Object turn) async {
+    final generation = _clientGeneration;
+    bool current() => _started && connected && generation == _clientGeneration &&
+        identical(turn, _uploadTurn);
+    if (!current()) return;
     try {
       final items = await session.request(
         _iq(
@@ -288,6 +335,7 @@ class XmppChatClient {
           to: session.domain,
         ),
       );
+      if (!current()) return;
       final candidates = [
         session.domain,
         for (final item
@@ -304,29 +352,31 @@ class XmppChatClient {
             to: candidate,
           ),
         );
+        if (!current()) return;
         final query = info.child('query', XmppNs.discoInfo);
         if (query == null) continue;
         if (query
             .all('feature')
             .any((f) => f.attr('var') == XmppNs.httpUpload)) {
-          _uploadService = candidate;
+          int? maxBytes;
           for (final form in query.all('x', XmppNs.dataForms)) {
             for (final field in form.all('field')) {
               if (field.attr('var') == 'max-file-size') {
-                _uploadMaxBytes = int.tryParse(field.childText('value') ?? '');
+                maxBytes = int.tryParse(field.childText('value') ?? '');
               }
             }
           }
+          if (current()) _upload = _UploadCapability(candidate, maxBytes);
           return;
         }
       }
     } catch (error) {
-      log?.call('XMPP chats: no file upload service: $error');
+      if (current()) log?.call('XMPP chats: no file upload service: $error');
     }
   }
 
   /// Whether files can be sent (the server offers HTTP upload).
-  bool get canSendFiles => _uploadService != null;
+  bool get canSendFiles => _started && connected && _upload != null;
 
   /// History after the last message seen: this account's archive (null) or
   /// a room's, at most [maxCatchUp] messages.
@@ -499,13 +549,7 @@ class XmppChatClient {
       final id = message.attr('id');
       final peer = bareJid(from);
       if (id != null && peer != null) {
-        _update(
-          (chats) => chats.updateMessage(
-            peer,
-            (m) => m.outgoing && m.id == id,
-            (m) => m.copyWith(state: XmppMessageState.failed),
-          ),
-        );
+        _markFailed(peer, id);
       }
       return;
     }
@@ -1036,6 +1080,23 @@ class XmppChatClient {
   void _send(XmppElement stanza) =>
       unawaited(session.send(stanza).catchError((Object _) {}));
 
+  void _markFailed(String jid, String id) {
+    // A peer receipt can precede a transport failure or a late stanza error.
+    // Once confirmed, a message must not be offered for retry.
+    _update(
+      (chats) => chats.updateMessage(
+        jid,
+        (m) =>
+            m.outgoing &&
+            !m.retracted &&
+            m.id == id &&
+            (m.state == XmppMessageState.sending ||
+                m.state == XmppMessageState.sent),
+        (m) => m.copyWith(state: XmppMessageState.failed),
+      ),
+    );
+  }
+
   XmppChat _chat(String jid) {
     final chat = chats.chats[jid];
     if (chat == null) throw StateError('No such XMPP chat.');
@@ -1124,13 +1185,7 @@ class XmppChatClient {
         ),
       );
     } catch (error) {
-      _update(
-        (chats) => chats.updateMessage(
-          jid,
-          (m) => m.outgoing && m.id == id,
-          (m) => m.copyWith(state: XmppMessageState.failed),
-        ),
-      );
+      _markFailed(jid, id);
       rethrow;
     }
     return id;
@@ -1147,6 +1202,13 @@ class XmppChatClient {
     if (trimmed.isEmpty || trimmed.length > XmppChats.maxTextChars) {
       throw ArgumentError('Not a valid correction.');
     }
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    final revision = original.revision;
     final correction = _message(chat, session.newId())
       ..add(XmppElement('body', text: trimmed))
       ..add(
@@ -1162,11 +1224,33 @@ class XmppChatClient {
       correction,
       mustEncrypt: original.security != XmppSecurity.plain,
     );
+    bool stillEditable(XmppChatMessage m) =>
+        identical(m.revision, revision) &&
+        m.id == id &&
+        m.outgoing &&
+        !m.retracted;
+    bool currentChat() {
+      final current = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          current != null &&
+          identical(current.incarnation, chatIdentity) &&
+          current.room == room &&
+          current.nick == nick &&
+          current.request == request &&
+          current.encryption == encryption &&
+          current.messages.any(stillEditable);
+    }
+
+    if (!currentChat()) {
+      throw StateError('Only your own messages can be corrected.');
+    }
     await session.send(correction);
+    if (!currentChat()) return;
     _update(
       (chats) => chats.updateMessage(
         jid,
-        (m) => m.id == id && m.outgoing,
+        stillEditable,
         (m) => m.copyWith(text: trimmed, editedAt: _now().toUtc()),
       ),
     );
@@ -1174,13 +1258,21 @@ class XmppChatClient {
 
   /// Retracts this account's message [id] (XEP-0424).
   Future<void> retract(String jid, String id) async {
+    if (!_started) throw StateError('The XMPP client is unavailable.');
     final chat = _chat(jid);
     final original = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (original == null || !original.outgoing) {
+    if (original == null || !original.outgoing || original.retracted) {
       throw StateError('Only your own messages can be retracted.');
     }
     final target = chat.room ? original.stanzaId : original.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final revision = original.revision;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
     final retraction = _message(chat, session.newId())
       ..add(
         XmppElement(
@@ -1210,11 +1302,34 @@ class XmppChatClient {
       retraction,
       mustEncrypt: original.security != XmppSecurity.plain,
     );
+    bool stillAvailable(XmppChatMessage m) =>
+        identical(m.revision, revision) &&
+        m.id == id &&
+        m.outgoing &&
+        !m.retracted &&
+        (!room || m.stanzaId == target);
+    bool current() {
+      final live = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          live != null &&
+          identical(live.incarnation, chatIdentity) &&
+          live.room == room &&
+          live.nick == nick &&
+          live.request == request &&
+          live.encryption == encryption &&
+          live.messages.any(stillAvailable);
+    }
+
+    if (!current()) {
+      throw StateError('The XMPP message is no longer available.');
+    }
     await session.send(retraction);
+    if (!current()) return;
     _update(
       (chats) => chats.updateMessage(
         jid,
-        (m) => m.id == id && m.outgoing,
+        stillAvailable,
         (m) => m.copyWith(retracted: true, text: ''),
       ),
     );
@@ -1224,10 +1339,22 @@ class XmppChatClient {
   Future<void> react(String jid, String id, Set<String> emoji) async {
     final chat = _chat(jid);
     final message = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (message == null || message.retracted) return;
+    if (!_started || message == null || message.retracted) return;
     final target = chat.room ? message.stanzaId : message.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
     final me = chat.room ? (chat.nick ?? _defaultNick) : this.jid;
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final revision = message.revision;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    final selected = Set<String>.unmodifiable(emoji.take(16));
+    final ownBefore = {
+      for (final entry in message.reactions.entries)
+        if (entry.value.contains(me)) entry.key,
+    };
     final reaction = _message(chat, session.newId())
       ..add(
         XmppElement(
@@ -1235,32 +1362,53 @@ class XmppChatClient {
           xmlns: XmppNs.reactions,
           attributes: {'id': target},
           children: [
-            for (final symbol in emoji.take(16))
+            for (final symbol in selected)
               XmppElement('reaction', text: symbol),
           ],
         ),
       )
       ..add(XmppElement('store', xmlns: XmppNs.hints));
-    // The menu, encryption and send can all outlive the target. Never
-    // attach a late reaction to a retraction or a different sender's id.
-    bool stillAvailable(XmppChatMessage m) =>
-        m.id == id &&
-        m.from == message.from &&
-        (!chat.room || m.stanzaId == target) &&
-        !m.retracted;
+    bool stillAvailable(XmppChatMessage m) {
+      if (!identical(m.revision, revision) ||
+          m.id != id ||
+          m.retracted ||
+          (room && m.stanzaId != target)) {
+        return false;
+      }
+      final ownNow = {
+        for (final entry in m.reactions.entries)
+          if (entry.value.contains(me)) entry.key,
+      };
+      return ownNow.length == ownBefore.length && ownNow.containsAll(ownBefore);
+    }
+
+    bool current() {
+      final live = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          live != null &&
+          identical(live.incarnation, chatIdentity) &&
+          live.room == room &&
+          live.nick == nick &&
+          live.request == request &&
+          live.encryption == encryption &&
+          live.messages.any(stillAvailable);
+    }
+
     // A reaction to an encrypted message is encrypted as well (OMEMO 2).
     if (message.security != XmppSecurity.plain) {
       await _encryptStanza(chat, reaction, mustEncrypt: true);
-      if (chats.chats[jid]?.messages.any(stillAvailable) != true) return;
     }
+    if (!current()) return;
     await session.send(reaction);
+    if (!current()) return;
     _update(
       (chats) => chats.updateMessage(jid, stillAvailable, (m) {
         final next = <String, Set<String>>{
           for (final MapEntry(:key, :value) in m.reactions.entries)
             key: {...value}..remove(me),
         };
-        for (final symbol in emoji) {
+        for (final symbol in selected) {
           (next[symbol] ??= {}).add(me);
         }
         next.removeWhere((_, senders) => senders.isEmpty);
@@ -1425,16 +1573,24 @@ class XmppChatClient {
   /// Sends the file at [path] (already a private, metadata-stripped copy)
   /// through the server's HTTP upload.
   Future<String> sendFile(String jid, File file, {String? contentType}) async {
-    final service = _uploadService;
-    if (service == null) throw StateError('This server takes no files.');
-    if (await _wouldEncrypt(_chat(jid))) {
+    final capability = canSendFiles ? _upload : null;
+    if (capability == null) throw StateError('This server takes no files.');
+    void requireCurrent() {
+      if (!canSendFiles || !identical(_upload, capability)) {
+        throw StateError('File upload is no longer available.');
+      }
+    }
+    final encrypted = await _wouldEncrypt(_chat(jid));
+    requireCurrent();
+    if (encrypted) {
       throw StateError(
         'Files are not encrypted yet. Turn encryption off for this chat to '
         'send one.',
       );
     }
     final size = await file.length();
-    if (_uploadMaxBytes case final max? when size > max) {
+    requireCurrent();
+    if (capability.maxBytes case final max? when size > max) {
       throw ArgumentError(
         'The server takes files up to ${max ~/ (1024 * 1024)} MB.',
       );
@@ -1454,9 +1610,10 @@ class XmppChatClient {
             'content-type': contentType ?? 'application/octet-stream',
           },
         ),
-        to: service,
+        to: capability.service,
       ),
     );
+    requireCurrent();
     final element = slot.child('slot', XmppNs.httpUpload);
     final put = Uri.tryParse(element?.child('put')?.attr('url') ?? '');
     final get = element?.child('get')?.attr('url');
@@ -1473,8 +1630,10 @@ class XmppChatClient {
           header.attr('name')!: header.text,
     };
     await httpPut(put, headers, file);
+    requireCurrent();
     final chat = _chat(jid);
     final id = session.newId();
+    requireCurrent();
     await session.send(
       _message(chat, id)
         ..add(XmppElement('body', text: get))
@@ -1493,20 +1652,26 @@ class XmppChatClient {
           ),
         ),
     );
+    requireCurrent();
+    final at = _now().toUtc();
+    requireCurrent();
     _update(
-      (chats) => chats.addMessage(
-        jid,
-        XmppChatMessage(
-          id: id,
-          from: chat.room ? (chat.nick ?? _defaultNick) : this.jid,
-          text: get,
-          at: _now().toUtc(),
-          outgoing: true,
-          fileUrl: get,
-        ),
-        room: chat.room,
-        countUnread: false,
-      ),
+      (chats) {
+        requireCurrent();
+        return chats.addMessage(
+          jid,
+          XmppChatMessage(
+            id: id,
+            from: chat.room ? (chat.nick ?? _defaultNick) : this.jid,
+            text: get,
+            at: at,
+            outgoing: true,
+            fileUrl: get,
+          ),
+          room: chat.room,
+          countUnread: false,
+        );
+      },
     );
     return id;
   }

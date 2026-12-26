@@ -65,6 +65,11 @@ devices and troubleshooting.
 **Files**
 - Resumable, hash-verified transfers up to 2 GiB with pause, retry,
   keep-offline and a managed cache; a 30 MiB cap for relay routes.
+- Set automatic download limits by media type for private chats and groups
+  in **Settings → Automatic downloads**. You can still download files manually.
+- A cloud check means an encrypted copy was uploaded for temporary pickup.
+  A single check means the recipient verified the file. Keep Conest running
+  until one of these appears if you need to go offline.
 - Conest Beam: animated-QR transfer of files and invites between screens,
   with no network at all.
 

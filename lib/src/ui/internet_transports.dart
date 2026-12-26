@@ -35,11 +35,38 @@ class _TransportsStepState extends State<TransportsStep> {
   final Set<TransportKind> _chosen = {};
   final List<String> _errors = [];
   bool _busy = false;
+  late Object _owner;
 
   @override
   void initState() {
     super.initState();
+    _owner = widget.controller.nostrSettingsOwner;
+    widget.controller.addListener(_ownerChanged);
     unawaited(_check());
+  }
+
+  void _ownerChanged() {
+    if (!mounted || identical(_owner, widget.controller.nostrSettingsOwner)) return;
+    _owner = widget.controller.nostrSettingsOwner;
+    setState(() { _busy = false; _errors.clear(); });
+  }
+
+  @override
+  void didUpdateWidget(TransportsStep oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_ownerChanged);
+      _owner = widget.controller.nostrSettingsOwner;
+      widget.controller.addListener(_ownerChanged);
+      _busy = false;
+      _errors.clear();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_ownerChanged);
+    super.dispose();
   }
 
   Future<void> _check() async {
@@ -69,6 +96,10 @@ class _TransportsStepState extends State<TransportsStep> {
   ].length;
 
   Future<void> _finish() async {
+    final controller = widget.controller;
+    final owner = controller.nostrSettingsOwner;
+    bool current() => mounted && identical(widget.controller, controller) &&
+        identical(controller.nostrSettingsOwner, owner);
     final l10n = l10nOf(context);
     if (_count == 0) {
       final go = await showDialog<bool>(
@@ -89,31 +120,39 @@ class _TransportsStepState extends State<TransportsStep> {
           ],
         ),
       );
-      if (go != true || !mounted) return;
+      if (go != true || !current()) return;
     }
     setState(() {
       _busy = true;
       _errors.clear();
     });
-    for (final kind in _chosen) {
+    for (final kind in List<TransportKind>.of(_chosen)) {
+      if (!current()) return;
       try {
         switch (kind) {
           case TransportKind.nostr:
-            await widget.controller.enableNostrCarrier();
+            if (!await controller.enableNostrCarrier()) {
+              if (current()) setState(() => _busy = false);
+              return;
+            }
           case TransportKind.deltaChat:
             await widget.controller.enableChatmailCarrier();
           case TransportKind.xmpp:
-            await widget.controller.enableXmppCarrier();
+            if (await controller.enableXmppCarrier() == null) {
+              if (current()) setState(() => _busy = false);
+              return;
+            }
           default:
             break;
         }
       } catch (error) {
+        if (!current()) return;
         _errors.add(
           l10n.transportsTurnOnFailed(kind.label, describeActionError(error)),
         );
       }
     }
-    if (!mounted) return;
+    if (!current()) return;
     if (_errors.isNotEmpty) {
       // Shown; the user can go on or try again.
       setState(() => _busy = false);
@@ -121,7 +160,7 @@ class _TransportsStepState extends State<TransportsStep> {
       return;
     }
     await widget.onDone();
-    if (mounted) setState(() => _busy = false);
+    if (current()) setState(() => _busy = false);
   }
 
   @override

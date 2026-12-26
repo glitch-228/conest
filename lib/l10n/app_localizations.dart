@@ -106,6 +106,323 @@ abstract class AppLocalizations {
     Locale('zh'),
   ];
 
+  /// Automatic download settings: Maximum size per file
+  ///
+  /// In en, this message translates to:
+  /// **'Maximum size per file'**
+  String get autoMediaLimitHelp;
+
+  /// Automatic download settings: Automatic downloads
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic downloads'**
+  String get autoMediaTitle;
+
+  /// Automatic download settings: Set limits for unmetered connections on this device. You can always start a download manually.
+  ///
+  /// In en, this message translates to:
+  /// **'Set limits for unmetered connections on this device. You can always start a download manually.'**
+  String get autoMediaHelp;
+
+  /// Automatic download settings: This profile still uses its previous download behavior. Choose defaults to configure limits.
+  ///
+  /// In en, this message translates to:
+  /// **'This profile still uses its previous download behavior. Choose defaults to configure limits.'**
+  String get autoMediaLegacy;
+
+  /// Automatic download settings: Use defaults
+  ///
+  /// In en, this message translates to:
+  /// **'Use defaults'**
+  String get autoMediaUseDefaults;
+
+  /// Automatic download settings: Automatic downloads
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic downloads'**
+  String get autoMediaEnabled;
+
+  /// Automatic download settings: Private chats
+  ///
+  /// In en, this message translates to:
+  /// **'Private chats'**
+  String get autoMediaDirect;
+
+  /// Automatic download settings: Groups
+  ///
+  /// In en, this message translates to:
+  /// **'Groups'**
+  String get autoMediaGroups;
+
+  /// Automatic download settings: Photos
+  ///
+  /// In en, this message translates to:
+  /// **'Photos'**
+  String get autoMediaPhotos;
+
+  /// Automatic download settings: Videos
+  ///
+  /// In en, this message translates to:
+  /// **'Videos'**
+  String get autoMediaVideos;
+
+  /// Automatic download settings: Voice messages
+  ///
+  /// In en, this message translates to:
+  /// **'Voice messages'**
+  String get autoMediaVoice;
+
+  /// Automatic download settings: Music
+  ///
+  /// In en, this message translates to:
+  /// **'Music'**
+  String get autoMediaMusic;
+
+  /// Automatic download settings: Files
+  ///
+  /// In en, this message translates to:
+  /// **'Files'**
+  String get autoMediaFiles;
+
+  /// Automatic download settings: Off
+  ///
+  /// In en, this message translates to:
+  /// **'Off'**
+  String get autoMediaOff;
+
+  /// Automatic download settings: Reset to defaults
+  ///
+  /// In en, this message translates to:
+  /// **'Reset to defaults'**
+  String get autoMediaReset;
+
+  /// Automatic download settings: Paid-data preset
+  ///
+  /// In en, this message translates to:
+  /// **'Paid-data preset'**
+  String get autoMediaPaidPreset;
+
+  /// Automatic download settings: Manual
+  ///
+  /// In en, this message translates to:
+  /// **'Manual'**
+  String get autoMediaManual;
+
+  /// Number of selected files saved and number of failed exports.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved {saved}/{total} · Failed {failed}'**
+  String bulkExportProgress(int saved, int total, int failed);
+
+  /// Selected attachment transfer status: Ready: {ready} · Waiting: {waiting} · Unavailable: {unavailable}
+  ///
+  /// In en, this message translates to:
+  /// **'Ready: {ready} · Waiting: {waiting} · Unavailable: {unavailable}'**
+  String bulkMonitorSummary(int ready, int waiting, int unavailable);
+
+  /// Selected downloads paused locally; repeat the bulk action to resume them.
+  ///
+  /// In en, this message translates to:
+  /// **'Paused: {count}. Retry the selection to resume.'**
+  String bulkMonitorPaused(int count);
+
+  /// Files already exported in the current selection were skipped during this bulk action.
+  ///
+  /// In en, this message translates to:
+  /// **'Already saved: {count}. Skipped this time.'**
+  String bulkAlreadySaved(int count);
+
+  /// Selected attachment transfer status: Stop monitoring
+  ///
+  /// In en, this message translates to:
+  /// **'Stop monitoring'**
+  String get bulkMonitorStop;
+
+  /// Selected attachment transfer status: Already downloaded: {completed}; requested: {requested}; waiting: {waiting}; unavailable: {unavailable}; failed: {failed}.
+  ///
+  /// In en, this message translates to:
+  /// **'Already downloaded: {completed}; requested: {requested}; waiting: {waiting}; unavailable: {unavailable}; failed: {failed}.'**
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  );
+
+  /// Selected attachment transfer status: Resumed {resumed}; waiting {waiting}; unavailable {unavailable}; failed {failed}. Select again to retry or save completed files.
+  ///
+  /// In en, this message translates to:
+  /// **'Resumed {resumed}; waiting {waiting}; unavailable {unavailable}; failed {failed}. Select again to retry or save completed files.'**
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  );
+
+  /// Empty conversation pane prompts the user to select a chat.
+  ///
+  /// In en, this message translates to:
+  /// **'Select a chat'**
+  String get courierSelectChat;
+
+  /// Manual Beam exchange. Conest Beam · USB & QR
+  ///
+  /// In en, this message translates to:
+  /// **'Conest Beam · USB & QR'**
+  String get beamNoteMenu;
+
+  /// Manual Beam exchange. Save or open an encrypted note. You can copy it by USB cable.
+  ///
+  /// In en, this message translates to:
+  /// **'Save or open an encrypted note. You can copy it by USB cable.'**
+  String get beamNoteAction;
+
+  /// Manual Beam exchange. Add and verify a contact before exchanging notes.
+  ///
+  /// In en, this message translates to:
+  /// **'Add and verify a contact before exchanging notes.'**
+  String get beamNoteNoContacts;
+
+  /// Manual encrypted note exchange. Title.
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted note file'**
+  String get beamNoteTitle;
+
+  /// Manual encrypted note exchange. Intro.
+  ///
+  /// In en, this message translates to:
+  /// **'Save a new .beam file. Unlock Android and select USB File Transfer. Copy the file with Windows File Explorer. On the other device, open Beam, choose the sender and open the copy.'**
+  String get beamNoteIntro;
+
+  /// Manual encrypted note exchange. Privacy.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose local storage. A synced folder can upload the file. The text is encrypted, but identifiers, time and size remain visible.'**
+  String get beamNotePrivacy;
+
+  /// Manual encrypted note exchange. Text.
+  ///
+  /// In en, this message translates to:
+  /// **'Note (up to 4,096 UTF-8 bytes)'**
+  String get beamNoteText;
+
+  /// Manual encrypted note exchange. Choose.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose where to save'**
+  String get beamNoteChoose;
+
+  /// Manual encrypted note exchange. Open.
+  ///
+  /// In en, this message translates to:
+  /// **'Open a note from this contact'**
+  String get beamNoteOpen;
+
+  /// Manual encrypted note exchange. Confirm.
+  ///
+  /// In en, this message translates to:
+  /// **'Save the encrypted note to the selected location?'**
+  String get beamNoteConfirm;
+
+  /// Manual encrypted note exchange. Saved.
+  ///
+  /// In en, this message translates to:
+  /// **'File saved. Copy it to the other device.'**
+  String get beamNoteSaved;
+
+  /// Manual encrypted note exchange. Error.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not finish. Check the file, the contact and the note size.'**
+  String get beamNoteError;
+
+  /// Manual encrypted note exchange. Retired.
+  ///
+  /// In en, this message translates to:
+  /// **'This contact or profile changed. Open the exchange again.'**
+  String get beamNoteRetired;
+
+  /// Manual note export after an interrupted write.
+  ///
+  /// In en, this message translates to:
+  /// **'The file may already be saved. Check the destination before trying again.'**
+  String get beamNoteUncertain;
+
+  /// Manual encrypted note exchange. Empty.
+  ///
+  /// In en, this message translates to:
+  /// **'A cancelled or interrupted save can leave an empty or partial file. Check the destination before trying again.'**
+  String get beamNoteEmpty;
+
+  /// Group details, account membership. Member accounts ({count})
+  ///
+  /// In en, this message translates to:
+  /// **'Member accounts ({count})'**
+  String groupAccountsHeading(int count);
+
+  /// Group details, account membership. Devices ({count}) · Owner: {name}
+  ///
+  /// In en, this message translates to:
+  /// **'Devices ({count}) · Owner: {name}'**
+  String groupDevicesHeading(int count, String name);
+
+  /// Group details, account membership. Account {count}
+  ///
+  /// In en, this message translates to:
+  /// **'Account {count}'**
+  String groupAccountIndex(int count);
+
+  /// Group details, account membership. Devices in group: {count}
+  ///
+  /// In en, this message translates to:
+  /// **'Devices in group: {count}'**
+  String groupAccountDevices(int count);
+
+  /// Group details, account membership. Account key differs from your contact’s key
+  ///
+  /// In en, this message translates to:
+  /// **'Account key differs from your contact’s key'**
+  String get groupAccountConflict;
+
+  /// Group details, account membership. Conflicting device lists
+  ///
+  /// In en, this message translates to:
+  /// **'Conflicting device lists'**
+  String get groupAccountFork;
+
+  /// Group details, account membership. Some devices are awaiting approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Some devices are awaiting approval.'**
+  String get groupAwaitingDevices;
+
+  /// Group details, account membership. Some devices could not be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Some devices could not be verified.'**
+  String get groupUnverifiedDevices;
+
+  /// Group details, account membership. Account status unavailable
+  ///
+  /// In en, this message translates to:
+  /// **'Account status unavailable'**
+  String get groupAccountUnknown;
+
+  /// Open shortcuts to carrier panels in Connectivity.
+  ///
+  /// In en, this message translates to:
+  /// **'Jump to carrier settings'**
+  String get jumpToCarrierSettings;
+
+  /// A carrier has a locally stored configuration. No assertion about online status.
+  ///
+  /// In en, this message translates to:
+  /// **'Settings saved'**
+  String get savedCarrierSettings;
+
   /// Heading of the screen where a new user picks Simple, Standard or Advanced mode.
   ///
   /// In en, this message translates to:
@@ -513,6 +830,174 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Search'**
   String get actionSearch;
+
+  /// Courier settings. Name, language and appearance
+  ///
+  /// In en, this message translates to:
+  /// **'Name, language and appearance'**
+  String get settingsProfileHint;
+
+  /// Courier settings. Microphone and sound
+  ///
+  /// In en, this message translates to:
+  /// **'Microphone and sound'**
+  String get settingsVoiceHint;
+
+  /// Courier settings. Link or remove a device
+  ///
+  /// In en, this message translates to:
+  /// **'Link or remove a device'**
+  String get settingsDevicesHint;
+
+  /// Courier settings. Networks, accounts and file limits
+  ///
+  /// In en, this message translates to:
+  /// **'Networks, accounts and file limits'**
+  String get settingsConnectivityHint;
+
+  /// Courier settings. Add or check a Conest relay
+  ///
+  /// In en, this message translates to:
+  /// **'Add or check a Conest relay'**
+  String get settingsRelayHint;
+
+  /// Courier settings. Automatic downloads and free space
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic downloads and free space'**
+  String get settingsStorageHint;
+
+  /// Courier settings. App version and updates
+  ///
+  /// In en, this message translates to:
+  /// **'App version and updates'**
+  String get settingsUpdatesHint;
+
+  /// Courier settings. Reset Conest on this device
+  ///
+  /// In en, this message translates to:
+  /// **'Reset Conest on this device'**
+  String get settingsResetHint;
+
+  /// Courier settings. Local network (LAN)
+  ///
+  /// In en, this message translates to:
+  /// **'Local network (LAN)'**
+  String get settingsLocalNetwork;
+
+  /// Courier settings. Find nearby devices and chat on the same network without internet.
+  ///
+  /// In en, this message translates to:
+  /// **'Find nearby devices and chat on the same network without internet.'**
+  String get settingsLocalHint;
+
+  /// Courier settings. Send messages and files over the internet.
+  ///
+  /// In en, this message translates to:
+  /// **'Send messages and files over the internet.'**
+  String get settingsOnlineHint;
+
+  /// Courier settings. Use a relay if needed
+  ///
+  /// In en, this message translates to:
+  /// **'Use a relay if needed'**
+  String get settingsRelayFallback;
+
+  /// Courier settings. If a direct connection fails, use an Iroh relay. Both devices must be online.
+  ///
+  /// In en, this message translates to:
+  /// **'If a direct connection fails, use an Iroh relay. Both devices must be online.'**
+  String get settingsRelayFallbackHint;
+
+  /// Courier settings. Turn this off for larger online transfers, which can take longer. Local transfers have a higher limit.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn this off for larger online transfers, which can take longer. Local transfers have a higher limit.'**
+  String get settingsFileLimitHint;
+
+  /// Courier settings. Each chat can use only the connections you allow here.
+  ///
+  /// In en, this message translates to:
+  /// **'Each chat can use only the connections you allow here.'**
+  String get settingsRouteHint;
+
+  /// Courier settings. Couldn’t apply this change. Please try again.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t apply this change. Please try again.'**
+  String get settingsActionFailed;
+
+  /// Input validation and invitations. Enter a port from 1 to 65535.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a port from 1 to 65535.'**
+  String get settingsPortRange;
+
+  /// Input validation and invitations. Scan a QR code, paste an invite or enter the current codephrase.
+  ///
+  /// In en, this message translates to:
+  /// **'Scan a QR code, paste an invite or enter the current codephrase.'**
+  String get inviteInputHint;
+
+  /// Input validation and invitations. Can’t verify this invite. Ask for a new one.
+  ///
+  /// In en, this message translates to:
+  /// **'Can’t verify this invite. Ask for a new one.'**
+  String get inviteInvalid;
+
+  /// Input validation and invitations. Ask your contact to keep their invite open and check the current codephrase.
+  ///
+  /// In en, this message translates to:
+  /// **'Ask your contact to keep their invite open and check the current codephrase.'**
+  String get inviteNoMatch;
+
+  /// Input validation and invitations. This is your own invite. Ask your contact for theirs.
+  ///
+  /// In en, this message translates to:
+  /// **'This is your own invite. Ask your contact for theirs.'**
+  String get inviteOwnDevice;
+
+  /// Input validation and invitations. This person is already in your contacts.
+  ///
+  /// In en, this message translates to:
+  /// **'This person is already in your contacts.'**
+  String get inviteAlreadyAdded;
+
+  /// Input validation and invitations. Couldn’t add the contact. Check the invite and try again.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t add the contact. Check the invite and try again.'**
+  String get inviteAddFailed;
+
+  /// Input validation and invitations. Invite text or QR code
+  ///
+  /// In en, this message translates to:
+  /// **'Invite text or QR code'**
+  String get inviteTextLabel;
+
+  /// Input validation and invitations. Trust invite
+  ///
+  /// In en, this message translates to:
+  /// **'Trust invite'**
+  String get inviteTrustLabel;
+
+  /// Automatic downloads. Unmetered data
+  ///
+  /// In en, this message translates to:
+  /// **'Unmetered data'**
+  String get autoMediaUnmetered;
+
+  /// Automatic downloads. Group files on the local network use these limits too. Elsewhere, group files of 15 MiB or more need your approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Group files on the local network use these limits too. Elsewhere, group files of 15 MiB or more need your approval.'**
+  String get autoMediaLocalGroups;
+
+  /// Automatic downloads. Metered data and roaming
+  ///
+  /// In en, this message translates to:
+  /// **'Metered data and roaming'**
+  String get autoMediaMetered;
 
   /// Settings section and tab: profile, look, language, privacy.
   ///
@@ -2125,7 +2610,7 @@ abstract class AppLocalizations {
   /// App-owned interface/status text in lib/main.dart:14719. English: One HTTPS URL per line; blank uses the standard N0 relay set.
   ///
   /// In en, this message translates to:
-  /// **'One HTTPS URL per line; blank uses the standard N0 relay set.'**
+  /// **'One HTTPS address per line. Leave blank for the default relays.'**
   String get uiOneHTTPSURLPerLineDA8E70;
 
   /// App-owned interface/status text in lib/main.dart:14751. English: Save Iroh relays
@@ -8075,6 +8560,18 @@ abstract class AppLocalizations {
   /// **'tap to retry'**
   String get transferTapRetry;
 
+  /// Retry verification of an already downloaded file.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not verify the completed file. Tap Retry.'**
+  String get transferVerifyRetry;
+
+  /// An incomplete or corrupt local file requires a new download.
+  ///
+  /// In en, this message translates to:
+  /// **'The saved file could not be verified. Tap Download to restart.'**
+  String get transferVerifyDownload;
+
   /// Presentation text for message route information or attachment transfer progress.
   ///
   /// In en, this message translates to:
@@ -8320,6 +8817,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{count, plural, one{Forward 1 message} other{Forward {count} messages}}'**
   String forwardSelectedTitle(int count);
+
+  /// Day divider for messages sent today.
+  ///
+  /// In en, this message translates to:
+  /// **'Today'**
+  String get chatDayToday;
+
+  /// Day divider for messages sent yesterday.
+  ///
+  /// In en, this message translates to:
+  /// **'Yesterday'**
+  String get chatDayYesterday;
+
+  /// Shown when forwarding stops before all selected messages were sent; the remaining selection can be retried.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not forward the remaining messages. Try again.'**
+  String get forwardRetryRemaining;
 
   /// After forwarding several messages
   ///
@@ -8690,7 +9205,7 @@ abstract class AppLocalizations {
   /// Help under the setting.
   ///
   /// In en, this message translates to:
-  /// **'Your local network always carries everything. Your contacts learn this choice: what is left out waits for a transport that may carry it.'**
+  /// **'Presets leave local transfers unrestricted. Your contacts receive these choices. Messages and files wait for an allowed connection.'**
   String get contentRoutingHelp;
 
   /// Choice: every transport carries all it can.
@@ -8744,19 +9259,19 @@ abstract class AppLocalizations {
   /// Table column: files up to 1 MB.
   ///
   /// In en, this message translates to:
-  /// **'Files to 1 MB'**
+  /// **'Files · Up to 1 MiB'**
   String get contentClassFileSmall;
 
   /// Table column: files up to 30 MB.
   ///
   /// In en, this message translates to:
-  /// **'Files to 30 MB'**
+  /// **'Files · Over 1 to 30 MiB'**
   String get contentClassFileMedium;
 
   /// Table column: files over 30 MB.
   ///
   /// In en, this message translates to:
-  /// **'Larger files'**
+  /// **'Files · Over 30 MiB'**
   String get contentClassFileLarge;
 
   /// Table column: setting up and ending calls.
@@ -9767,6 +10282,18 @@ abstract class AppLocalizations {
   /// **'Connecting…'**
   String get telegramConnecting;
 
+  /// Telegram composer. A message filter blocked this draft.
+  ///
+  /// In en, this message translates to:
+  /// **'A message filter blocked this draft.'**
+  String get telegramFilterBlocked;
+
+  /// Telegram composer. The original message changed or was removed. Select it again.
+  ///
+  /// In en, this message translates to:
+  /// **'The original message changed or was removed. Select it again.'**
+  String get telegramStaleTarget;
+
   /// Settings: open the Telegram mod settings.
   ///
   /// In en, this message translates to:
@@ -9821,6 +10348,12 @@ abstract class AppLocalizations {
   /// **'Send silently'**
   String get telegramSendSilently;
 
+  /// Telegram composer. The selected time has passed or does not exist in local time.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a valid time in the future.'**
+  String get telegramChooseFutureTime;
+
   /// Telegram client: send later.
   ///
   /// In en, this message translates to:
@@ -9850,6 +10383,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Delete for me'**
   String get telegramDeleteForMe;
+
+  /// Stops one Telegram file download shared across chats on this device.
+  ///
+  /// In en, this message translates to:
+  /// **'Stop this download in all chats'**
+  String get telegramStopDownload;
 
   /// Telegram client: download a file.
   ///
@@ -9940,6 +10479,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Downloads'**
   String get telegramDownloads;
+
+  /// Return to the latest messages in the live Telegram chat.
+  ///
+  /// In en, this message translates to:
+  /// **'Go to latest messages'**
+  String get telegramLatestMessages;
+
+  /// Open a read-only page of older Telegram messages.
+  ///
+  /// In en, this message translates to:
+  /// **'Earlier messages'**
+  String get telegramEarlierMessages;
+
+  /// The response contained no older messages to show on this page.
+  ///
+  /// In en, this message translates to:
+  /// **'No earlier messages to show.'**
+  String get telegramNoEarlier;
+
+  /// Telegram chat. The local message window is full.
+  ///
+  /// In en, this message translates to:
+  /// **'This chat has reached its limit of {limit} loaded messages.'**
+  String telegramHistoryLimit(int limit);
+
+  /// Telegram conversation recovery. Retry loading messages
+  ///
+  /// In en, this message translates to:
+  /// **'Retry loading messages'**
+  String get telegramRetryOpen;
+
+  /// Telegram conversation recovery. Retry loading chats
+  ///
+  /// In en, this message translates to:
+  /// **'Retry loading chats'**
+  String get telegramRetryList;
 
   /// Telegram client: load older messages.
   ///
@@ -10042,6 +10617,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Direct messages'**
   String get discordDirectMessages;
+
+  /// Search titles already loaded by the Discord chat list.
+  ///
+  /// In en, this message translates to:
+  /// **'Search DMs, servers and loaded channels'**
+  String get discordListSearch;
 
   /// Discord client: nothing to show.
   ///
@@ -10306,6 +10887,102 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Leave that account and continue'**
   String get linkLeaveAndContinue;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Check sync status'**
+  String get devicesCheckSync;
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Chats waiting for history {count}'**
+  String devicesSyncWaiting(int count);
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'The history queue is too long to count here.'**
+  String get devicesSyncPartial;
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get devicesSyncRefresh;
+
+  /// Devices. On-demand sync status for this profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Devices again to check the current status.'**
+  String get devicesSyncRetired;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync status at last check'**
+  String get devicesSyncSnapshot;
+
+  /// Chats scheduled for a later history request. Shown separately from active requests.
+  ///
+  /// In en, this message translates to:
+  /// **'Chats with a history retry scheduled: {count}'**
+  String devicesSyncDeferred(int count);
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Queued updates {queued} · Active history requests {asked}'**
+  String devicesSyncCounts(int queued, int asked);
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'An empty queue does not confirm delivery.'**
+  String get devicesSyncQueueHint;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'History sync · {speed}'**
+  String devicesSyncHistorySpeed(String speed);
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync is paused on this device.'**
+  String get devicesSyncPauseHint;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Open the app to resume history and files in cold mode.'**
+  String get devicesSyncCold;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'History and files are waiting for more battery power.'**
+  String get devicesSyncLowBattery;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Battery saver has paused history and files.'**
+  String get devicesSyncSaver;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Files and fast sync need an unmetered network.'**
+  String get devicesSyncMetered;
+
+  /// Settings, Devices. Local linked-device sync status snapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'Fast sync needs confirmation again.'**
+  String get devicesSyncConfirmAgain;
 
   /// Settings, Devices: label of the sync speed choice between own devices.
   ///
@@ -10826,6 +11503,348 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Save the report'**
   String get reportProblemSaveTitle;
+
+  /// Settings → Connectivity: page for contacts reached over a cable or USB tethering.
+  ///
+  /// In en, this message translates to:
+  /// **'Cable and USB'**
+  String get cableLinksTitle;
+
+  /// Cable and USB page: the on/off switch.
+  ///
+  /// In en, this message translates to:
+  /// **'Use cable and USB links'**
+  String get cableLinksSwitchTitle;
+
+  /// Under the cable and USB switch.
+  ///
+  /// In en, this message translates to:
+  /// **'Find your contacts on a cable or USB tethering, with no router and no internet.'**
+  String get cableLinksSwitchHint;
+
+  /// Cable and USB page: no link is up.
+  ///
+  /// In en, this message translates to:
+  /// **'No cable or USB link found.'**
+  String get cableLinksNone;
+
+  /// Cable and USB page: a link made by USB tethering.
+  ///
+  /// In en, this message translates to:
+  /// **'USB tethering'**
+  String get cableLinksKindUsb;
+
+  /// Cable and USB page: a link made by an Ethernet cable.
+  ///
+  /// In en, this message translates to:
+  /// **'Ethernet cable'**
+  String get cableLinksKindCable;
+
+  /// Cable and USB page: a Wi-Fi link.
+  ///
+  /// In en, this message translates to:
+  /// **'Wi-Fi'**
+  String get cableLinksKindWifi;
+
+  /// Cable and USB page: any other network link.
+  ///
+  /// In en, this message translates to:
+  /// **'Network link'**
+  String get cableLinksKindOther;
+
+  /// Cable and USB page: the contacts that answered on a link. {names} is a comma-separated list of contact names.
+  ///
+  /// In en, this message translates to:
+  /// **'Reachable: {names}'**
+  String cableLinksContacts(String names);
+
+  /// Cable and USB page: a link where no contact answered yet.
+  ///
+  /// In en, this message translates to:
+  /// **'Looking for contacts'**
+  String get cableLinksLooking;
+
+  /// Cable and USB page, Android: opens the system page where USB tethering is switched on.
+  ///
+  /// In en, this message translates to:
+  /// **'Open tethering settings'**
+  String get cableLinksOpenTethering;
+
+  /// Cable and USB page: short help.
+  ///
+  /// In en, this message translates to:
+  /// **'Plug in a cable or turn on USB tethering. Conest finds your contacts on it by itself, with no router and no internet.'**
+  String get cableLinksHelpPlug;
+
+  /// Cable and USB page: help shown on Linux. "Link-local only" is the name of the setting in NetworkManager.
+  ///
+  /// In en, this message translates to:
+  /// **'On Linux with no router, set \"Link-local only\" in the network settings of both ends.'**
+  String get cableLinksHelpLinux;
+
+  /// Cable and USB page: help shown on Windows.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows may ask to allow Conest on this network: choose yes.'**
+  String get cableLinksHelpWindows;
+
+  /// Cable and USB page: the switch is off.
+  ///
+  /// In en, this message translates to:
+  /// **'Off'**
+  String get cableLinksOff;
+
+  /// Settings button to preview the current Telegram display name before importing it.
+  ///
+  /// In en, this message translates to:
+  /// **'Import name from Telegram'**
+  String get profileImportTelegramName;
+
+  /// Effective contact transport policy after global settings are applied.
+  ///
+  /// In en, this message translates to:
+  /// **'Policy after saving: {policy}'**
+  String effectiveTransportPolicy(String policy);
+
+  /// Devices panel. Chat history
+  ///
+  /// In en, this message translates to:
+  /// **'Chat history'**
+  String get linkedHistory;
+
+  /// Devices panel. Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.
+  ///
+  /// In en, this message translates to:
+  /// **'Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.'**
+  String get linkedHistoryScope;
+
+  /// Devices panel. No date limit for Saved
+  ///
+  /// In en, this message translates to:
+  /// **'No date limit for Saved'**
+  String get linkedHistorySaved;
+
+  /// Devices panel. Allow linked devices to exchange older messages with this device?
+  ///
+  /// In en, this message translates to:
+  /// **'Allow linked devices to exchange older messages with this device?'**
+  String get linkedHistoryExpand;
+
+  /// Devices panel. Could not save history limits. Check your settings.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save history limits. Check your settings.'**
+  String get linkedHistoryFailed;
+
+  /// Devices panel. Request Saved history from my other device
+  ///
+  /// In en, this message translates to:
+  /// **'Request Saved history from my other device'**
+  String get savedHistoryRequest;
+
+  /// Devices panel. Started a request for Saved history on this device.
+  ///
+  /// In en, this message translates to:
+  /// **'Started a request for Saved history on this device.'**
+  String get savedHistoryStarted;
+
+  /// Devices panel. Could not start the request. Check sync status and try again later.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not start the request. Check sync status and try again later.'**
+  String get savedHistoryBusy;
+
+  /// First-run connection setup: Choose a display name
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a display name'**
+  String get setupName;
+
+  /// First-run connection setup: Your contacts see this name. No phone number needed.
+  ///
+  /// In en, this message translates to:
+  /// **'Your contacts see this name. No phone number needed.'**
+  String get setupNameHint;
+
+  /// First-run connection setup: More options
+  ///
+  /// In en, this message translates to:
+  /// **'More options'**
+  String get setupOptions;
+
+  /// First-run connection setup: How would you like to connect?
+  ///
+  /// In en, this message translates to:
+  /// **'How would you like to connect?'**
+  String get setupConnect;
+
+  /// First-run connection setup: Use nearby devices and internet routes. Conest can create separate Chatmail and XMPP accounts for you. Bluetooth and Tor may use more battery.
+  ///
+  /// In en, this message translates to:
+  /// **'Use nearby devices and internet routes. Conest can create separate Chatmail and XMPP accounts for you. Bluetooth and Tor may use more battery.'**
+  String get setupAutoHelp;
+
+  /// First-run connection setup: Guided
+  ///
+  /// In en, this message translates to:
+  /// **'Guided'**
+  String get setupGuided;
+
+  /// First-run connection setup: Choose one connection at a time, with recommendations.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose one connection at a time, with recommendations.'**
+  String get setupGuidedHint;
+
+  /// First-run connection setup: Manual
+  ///
+  /// In en, this message translates to:
+  /// **'Manual'**
+  String get setupManual;
+
+  /// First-run connection setup: Set switches, accounts and devices yourself.
+  ///
+  /// In en, this message translates to:
+  /// **'Set switches, accounts and devices yourself.'**
+  String get setupManualHint;
+
+  /// First-run connection setup: Skip and run Automatic in the background
+  ///
+  /// In en, this message translates to:
+  /// **'Skip and run Automatic in the background'**
+  String get setupSkip;
+
+  /// First-run connection setup: Open chats
+  ///
+  /// In en, this message translates to:
+  /// **'Open chats'**
+  String get setupChats;
+
+  /// First-run connection setup: Connection setup
+  ///
+  /// In en, this message translates to:
+  /// **'Connection setup'**
+  String get setupResults;
+
+  /// First-run connection setup: Setting up connections…
+  ///
+  /// In en, this message translates to:
+  /// **'Setting up connections…'**
+  String get setupRunning;
+
+  /// First-run connection setup: Set up
+  ///
+  /// In en, this message translates to:
+  /// **'Set up'**
+  String get setupConfigured;
+
+  /// First-run connection setup: Needs your input
+  ///
+  /// In en, this message translates to:
+  /// **'Needs your input'**
+  String get setupInput;
+
+  /// First-run connection setup: Couldn’t set up
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t set up'**
+  String get setupFailed;
+
+  /// First-run connection setup: Yes
+  ///
+  /// In en, this message translates to:
+  /// **'Yes'**
+  String get setupYes;
+
+  /// First-run connection setup: No
+  ///
+  /// In en, this message translates to:
+  /// **'No'**
+  String get setupNo;
+
+  /// First-run connection setup: Recommended
+  ///
+  /// In en, this message translates to:
+  /// **'Recommended'**
+  String get setupRecommended;
+
+  /// First-run connection setup: Chat on the same local network without internet.
+  ///
+  /// In en, this message translates to:
+  /// **'Chat on the same local network without internet.'**
+  String get setupNearby;
+
+  /// First-run connection setup: Connect directly over the internet when possible.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect directly over the internet when possible.'**
+  String get setupDirect;
+
+  /// First-run connection setup: Use configured servers when a direct connection fails.
+  ///
+  /// In en, this message translates to:
+  /// **'Use configured servers when a direct connection fails.'**
+  String get setupRelay;
+
+  /// First-run guidance for the optional Tor connection.
+  ///
+  /// In en, this message translates to:
+  /// **'Send messages over the Tor network. Keeping it connected uses more battery.'**
+  String get setupTor;
+
+  /// First-run connection setup: Find nearby devices over Bluetooth. Scanning uses more battery and may need permission.
+  ///
+  /// In en, this message translates to:
+  /// **'Find nearby devices over Bluetooth. Scanning uses more battery and may need permission.'**
+  String get setupBattery;
+
+  /// First-run connection setup: Conest can create a separate account. You may see a CAPTCHA.
+  ///
+  /// In en, this message translates to:
+  /// **'Conest can create a separate account. You may see a CAPTCHA.'**
+  String get setupSignup;
+
+  /// First-run connection setup: Sign in or configure your account to use this option.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in or configure your account to use this option.'**
+  String get setupService;
+
+  /// First-run connection setup: Requires a compatible device or local service.
+  ///
+  /// In en, this message translates to:
+  /// **'Requires a compatible device or local service.'**
+  String get setupRadio;
+
+  /// First-run connection setup: Exchange data in person using the camera and screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Exchange data in person using the camera and screen.'**
+  String get setupOptical;
+
+  /// First-run connection setup: Send through independent relays without signing in.
+  ///
+  /// In en, this message translates to:
+  /// **'Send through independent relays without signing in.'**
+  String get setupNostr;
+
+  /// First-run connection setup: Unavailable on this device
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable on this device'**
+  String get setupUnavailable;
+
+  /// File delivery status shown in a conversation: Encrypted copy uploaded · Waiting for delivery
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted copy uploaded · Waiting for delivery'**
+  String get fileCopyUploaded;
+
+  /// File delivery status shown in a conversation: Waiting for file delivery
+  ///
+  /// In en, this message translates to:
+  /// **'Waiting for file delivery'**
+  String get fileWaitingDelivery;
 }
 
 class _AppLocalizationsDelegate

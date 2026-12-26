@@ -4,10 +4,13 @@ import '../../l10n/app_localizations.dart';
 import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../models.dart';
+import '../connection_setup.dart';
 import 'internet_transports.dart';
+import 'setup_routes.dart';
 
-/// After creating an identity: how much of Conest to show, then the ways
-/// to reach people beyond this network (checked on it), in every mode.
+enum _Step { choose, guided, manual, automatic, modes }
+
+/// Optional route setup after a new profile has chosen its name.
 class UserModeScreen extends StatefulWidget {
   const UserModeScreen({super.key, required this.controller});
 
@@ -18,11 +21,32 @@ class UserModeScreen extends StatefulWidget {
 }
 
 class _UserModeScreenState extends State<UserModeScreen> {
+  _Step _step = _Step.choose;
+  late final Object _owner = widget.controller.nostrSettingsOwner;
+
+  bool get _current =>
+      mounted && identical(_owner, widget.controller.nostrSettingsOwner);
   UserMode _mode = UserMode.normal;
   bool _showRoutes = false;
   bool _saving = false;
 
+  void _automatic({required bool background}) {
+    if (_saving || !_current) return;
+    final setup = ConnectionSetup.forProfile(widget.controller);
+    setup.start(
+      automaticRoutes,
+      background: background,
+      solve: setupSolver(context, setup),
+    );
+    if (background) {
+      _finish();
+    } else {
+      setState(() => _step = _Step.automatic);
+    }
+  }
+
   Future<void> _finish() async {
+    if (_saving || !_current) return;
     setState(() => _saving = true);
     try {
       await widget.controller.setUserMode(_mode);
@@ -36,11 +60,30 @@ class _UserModeScreenState extends State<UserModeScreen> {
     final theme = Theme.of(context);
     final l10n = l10nOf(context);
     return Scaffold(
+      bottomNavigationBar: _step == _Step.automatic
+          ? SafeArea(
+              top: false,
+              minimum: const EdgeInsets.fromLTRB(24, 8, 24, 16),
+              child: Center(
+                heightFactor: 1,
+                child: SizedBox(
+                  width: 512,
+                  child: FilledButton(
+                    key: const ValueKey('setup-open-chats'),
+                    onPressed: _saving ? null : _finish,
+                    child: Text(l10n.setupChats),
+                  ),
+                ),
+              ),
+            )
+          : null,
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 560),
             child: ListView(
+              key: ValueKey((_step, _showRoutes)),
+              shrinkWrap: !_showRoutes && _step == _Step.choose,
               padding: const EdgeInsets.all(24),
               children: _showRoutes
                   ? [
@@ -50,7 +93,92 @@ class _UserModeScreenState extends State<UserModeScreen> {
                         onDone: _finish,
                       ),
                     ]
-                  : _modes(theme, l10n),
+                  : switch (_step) {
+                      _Step.modes => [
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: BackButton(
+                            onPressed: () =>
+                                setState(() => _step = _Step.choose),
+                          ),
+                        ),
+                        ..._modes(theme, l10n),
+                      ],
+                      _Step.choose => [
+                        Text(
+                          l10n.setupConnect,
+                          style: theme.textTheme.headlineSmall,
+                        ),
+                        const SizedBox(height: 16),
+                        Material(
+                          color: theme.colorScheme.primary.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(12),
+                          clipBehavior: Clip.antiAlias,
+                          child: ListTile(
+                            key: const ValueKey('setup-automatic'),
+                            leading: Icon(Icons.auto_awesome_outlined,
+                              color: theme.colorScheme.primary),
+                            title: Text(l10n.uiAutomaticAC9041,
+                              style: const TextStyle(fontWeight: FontWeight.w600)),
+                            subtitle: Text(l10n.setupAutoHelp),
+                            onTap: _saving
+                                ? null
+                                : () => _automatic(background: false),
+                          ),
+                        ),
+                        const Divider(),
+                        ListTile(
+                          key: const ValueKey('setup-guided'),
+                          leading: const Icon(Icons.explore_outlined),
+                          title: Text(l10n.setupGuided),
+                          subtitle: Text(l10n.setupGuidedHint),
+                          onTap: _saving
+                              ? null
+                              : () => setState(() => _step = _Step.guided),
+                        ),
+                        ListTile(
+                          key: const ValueKey('setup-manual'),
+                          leading: const Icon(Icons.tune),
+                          title: Text(l10n.setupManual),
+                          subtitle: Text(l10n.setupManualHint),
+                          onTap: _saving
+                              ? null
+                              : () => setState(() => _step = _Step.manual),
+                        ),
+                        const SizedBox(height: 16),
+                        OutlinedButton(
+                          key: const ValueKey('setup-skip'),
+                          onPressed: _saving
+                              ? null
+                              : () => _automatic(background: true),
+                          child: Text(
+                            l10n.setupSkip,
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                        TextButton(
+                          key: const ValueKey('setup-modes'),
+                          onPressed: _saving
+                              ? null
+                              : () => setState(() => _step = _Step.modes),
+                          child: Text(l10n.modeChooseTitle),
+                        ),
+                      ],
+                      _Step.automatic => [
+                        SetupReport(
+                          controller: widget.controller,
+                          setup: ConnectionSetup.forProfile(widget.controller),
+                        ),
+                      ],
+                      _Step.guided || _Step.manual => [
+                        RouteChoices(
+                          controller: widget.controller,
+                          guided: _step == _Step.guided,
+                          onDone: _finish,
+                          onBack: () => setState(() => _step = _Step.choose),
+                        ),
+                      ],
+                    },
             ),
           ),
         ),

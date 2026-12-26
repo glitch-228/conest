@@ -61,5 +61,13 @@ void main() {
       expect(records, hasLength(1));
       expect(tracker.stateFor('dev-bob'), ContactReachabilityState.unknown);
     });
+
+    test('ensure keeps an existing list and its last observation', () {
+      tracker.noteTwoWaySuccess('dev-bob');
+      final prior = records;
+      tracker.ensure('dev-bob');
+      expect(records, same(prior));
+      expect(tracker.stateFor('dev-bob'), ContactReachabilityState.online);
+    });
   });
 }

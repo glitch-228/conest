@@ -1,11 +1,15 @@
+import 'group_account_member.dart';
+import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 
+import 'automatic_downloads.dart';
 import 'circumvention/circumvention.dart';
 import 'links/link_preview_data.dart';
+import 'net/link_scope.dart';
 import 'transport_models.dart';
 import 'group_file_manifest.dart';
 import 'cold_mode.dart'
@@ -505,13 +509,23 @@ List<PeerEndpoint> dedupePeerEndpoints(Iterable<PeerEndpoint> routes) {
   return deduped;
 }
 
+/// Keeps at most [maxLan], [maxDirectInternet] and [maxRelay] routes of each
+/// kind. With [dropLinkScoped] link-local hosts and zones (169.254, fe80,
+/// `%`) are left out: those mean something on one cable only, so they are
+/// never saved or taken from a contact. The flag is off for what is read
+/// from the vault, which is never trimmed of what it already holds.
 List<PeerEndpoint> prunePeerEndpointsByKind(
   Iterable<PeerEndpoint> routes, {
   int maxLan = 6,
   int maxDirectInternet = 4,
   int maxRelay = 4,
+  bool dropLinkScoped = false,
 }) {
-  final deduped = dedupePeerEndpoints(routes);
+  final deduped = dedupePeerEndpoints(
+    dropLinkScoped
+        ? routes.where((route) => !isLinkScopedHost(route.host))
+        : routes,
+  );
   final pruned = <PeerEndpoint>[];
   var lanCount = 0;
   var directInternetCount = 0;
@@ -745,11 +759,13 @@ extension AutoDownloadPresetPolicy on AutoDownloadPreset {
 class GlobalConnectivityPreferences {
   const GlobalConnectivityPreferences({
     this.lanEnabled = true,
+    this.cableLinksEnabled = true,
     this.onlineEnabled = true,
     this.irohRelayEnabled = true,
     this.irohRelayUrls = const [],
     this.irohCustomRelaysBulkCapable = false,
     this.autoDownloadPreset = AutoDownloadPreset.medium,
+    this.automaticDownloads,
     this.storageReserveEnabled = true,
     this.irohTransferLimitEnabled = true,
     this.shareIdentifyingCarriersWithGroups = false,
@@ -784,6 +800,10 @@ class GlobalConnectivityPreferences {
   });
 
   final bool lanEnabled;
+
+  /// Whether Conest looks for contacts on cables and USB tethering links
+  /// (169.254, tethering subnets). Off: no ping, no hints from them.
+  final bool cableLinksEnabled;
   final bool onlineEnabled;
   final bool irohRelayEnabled;
 
@@ -798,6 +818,10 @@ class GlobalConnectivityPreferences {
   /// this setting implicitly.
   final bool irohCustomRelaysBulkCapable;
   final AutoDownloadPreset autoDownloadPreset;
+
+  /// Scoped to this profile on this device. Existing profiles keep using
+  /// their original preset until they explicitly customize unmetered data.
+  final AutomaticDownloads? automaticDownloads;
   final bool storageReserveEnabled;
   final bool irohTransferLimitEnabled;
 
@@ -854,11 +878,13 @@ class GlobalConnectivityPreferences {
 
   GlobalConnectivityPreferences copyWith({
     bool? lanEnabled,
+    bool? cableLinksEnabled,
     bool? onlineEnabled,
     bool? irohRelayEnabled,
     List<String>? irohRelayUrls,
     bool? irohCustomRelaysBulkCapable,
     AutoDownloadPreset? autoDownloadPreset,
+    AutomaticDownloads? automaticDownloads,
     bool? storageReserveEnabled,
     bool? irohTransferLimitEnabled,
     bool? shareIdentifyingCarriersWithGroups,
@@ -889,12 +915,19 @@ class GlobalConnectivityPreferences {
           shareIdentifyingCarriersWithGroups ??
           this.shareIdentifyingCarriersWithGroups,
       lanEnabled: lanEnabled ?? this.lanEnabled,
+      cableLinksEnabled: cableLinksEnabled ?? this.cableLinksEnabled,
       onlineEnabled: onlineEnabled ?? this.onlineEnabled,
       irohRelayEnabled: irohRelayEnabled ?? this.irohRelayEnabled,
       irohRelayUrls: irohRelayUrls ?? this.irohRelayUrls,
       irohCustomRelaysBulkCapable:
           irohCustomRelaysBulkCapable ?? this.irohCustomRelaysBulkCapable,
       autoDownloadPreset: autoDownloadPreset ?? this.autoDownloadPreset,
+      // Older callers use custom to mean an entirely manual receiver.
+      // An explicit unmetered policy takes precedence for split settings.
+      automaticDownloads: automaticDownloads ??
+          (autoDownloadPreset == AutoDownloadPreset.custom
+              ? this.automaticDownloads?.withEnabled(false)
+              : this.automaticDownloads),
       irohTransferLimitEnabled:
           irohTransferLimitEnabled ?? this.irohTransferLimitEnabled,
       storageReserveEnabled:
@@ -905,11 +938,14 @@ class GlobalConnectivityPreferences {
 
   Map<String, dynamic> toJson() => {
     'lanEnabled': lanEnabled,
+    if (!cableLinksEnabled) 'cableLinksEnabled': false,
     'onlineEnabled': onlineEnabled,
     'irohRelayEnabled': irohRelayEnabled,
     'irohRelayUrls': irohRelayUrls,
     'irohCustomRelaysBulkCapable': irohCustomRelaysBulkCapable,
     'autoDownloadPreset': autoDownloadPreset.name,
+    if (automaticDownloads != null)
+      'automaticDownloads': automaticDownloads!.toJson(),
     'storageReserveEnabled': storageReserveEnabled,
     'irohTransferLimitEnabled': irohTransferLimitEnabled,
     if (shareIdentifyingCarriersWithGroups)
@@ -945,6 +981,7 @@ class GlobalConnectivityPreferences {
     );
     return GlobalConnectivityPreferences(
       lanEnabled: lanEnabled,
+      cableLinksEnabled: json['cableLinksEnabled'] != false,
       onlineEnabled: onlineEnabled,
       storageReserveEnabled: json['storageReserveEnabled'] as bool? ?? true,
       irohTransferLimitEnabled:
@@ -992,6 +1029,9 @@ class GlobalConnectivityPreferences {
       ),
       irohCustomRelaysBulkCapable:
           json['irohCustomRelaysBulkCapable'] as bool? ?? false,
+      automaticDownloads: json.containsKey('automaticDownloads')
+          ? AutomaticDownloads.fromJson(json['automaticDownloads'])
+          : null,
       autoDownloadPreset:
           AutoDownloadPreset.values
               .where((value) => value.name == json['autoDownloadPreset'])
@@ -2749,7 +2789,7 @@ Map<TransportKind, String>? _carrierAddressMapFromJson(Object? json) {
   return {
     for (final MapEntry(:key, :value) in json.entries.take(16))
       if (TransportKind.values.where((kind) => kind.name == key).firstOrNull
-          case final kind?
+          case TransportKind kind
           when kind.isCarrier &&
               value is String &&
               value.isNotEmpty &&
@@ -2765,7 +2805,7 @@ Map<TransportKind, CarrierAddress> _carrierAddressesFromJson(Object? json) {
       if (TransportKind.values
               .where((kind) => kind.name == entry.key)
               .firstOrNull
-          case final kind? when kind.isCarrier && kind != TransportKind.matrix)
+          case TransportKind kind when kind.isCarrier && kind != TransportKind.matrix)
         kind: ?CarrierAddress.fromJson(entry.value),
   };
 }
@@ -3022,7 +3062,7 @@ enum MessageRoute {
     final names = MessageRoute.values.asNameMap();
     final named = {
       for (final name in value.take(MessageRoute.values.length))
-        if (names[name] case final route?) route,
+        ?names[name],
     };
     return named.isEmpty ? null : named;
   }
@@ -3063,6 +3103,7 @@ class ChatMessage {
     this.senderDisplayName,
     this.untrusted = false,
     this.editedAt,
+    this.editClock,
     this.receivedAt,
     this.deleted = false,
     this.replyToMessageId,
@@ -3091,24 +3132,28 @@ class ChatMessage {
     List<RouteTrace>? routeTrace,
     Map<String, DateTime>? recipientReadAt,
     this.linkPreview,
-  }) : routeTrace = List.unmodifiable(routeTrace ?? const <RouteTrace>[]),
-       recipientReadAt = Map.unmodifiable(
-         recipientReadAt ?? const <String, DateTime>{},
-       ),
-       recipientStates = Map.unmodifiable(
-         recipientStates ?? const <String, DeliveryState>{},
-       ),
-       reactions = Map.unmodifiable({
-         for (final entry
-             in (reactions ?? const <String, Set<String>>{}).entries)
-           entry.key: Set<String>.unmodifiable(entry.value),
-       }),
-       reactionClocks = Map.unmodifiable(
-         reactionClocks ?? const <String, DateTime>{},
-       ),
-       pollClosedCheckpoint = Map.unmodifiable(
-         pollClosedCheckpoint ?? const <String, String>{},
-       );
+  }) : routeTrace = routeTrace == null || routeTrace.isEmpty
+           ? const <RouteTrace>[]
+           : List.unmodifiable(routeTrace),
+       recipientReadAt = recipientReadAt == null || recipientReadAt.isEmpty
+           ? const <String, DateTime>{}
+           : Map.unmodifiable(recipientReadAt),
+       recipientStates = recipientStates == null || recipientStates.isEmpty
+           ? const <String, DeliveryState>{}
+           : Map.unmodifiable(recipientStates),
+       reactions = reactions == null || reactions.isEmpty
+           ? const <String, Set<String>>{}
+           : Map.unmodifiable({
+               for (final entry in reactions.entries)
+                 entry.key: Set<String>.unmodifiable(entry.value),
+             }),
+       reactionClocks = reactionClocks == null || reactionClocks.isEmpty
+           ? const <String, DateTime>{}
+           : Map.unmodifiable(reactionClocks),
+       pollClosedCheckpoint =
+           pollClosedCheckpoint == null || pollClosedCheckpoint.isEmpty
+           ? const <String, String>{}
+           : Map.unmodifiable(pollClosedCheckpoint);
 
   final String id;
   final String conversationId;
@@ -3121,6 +3166,9 @@ class ChatMessage {
   final String? senderDisplayName;
   final bool untrusted;
   final DateTime? editedAt;
+
+  /// Local ordering metadata for the current edit; absent in older vaults.
+  final String? editClock;
 
   /// When this device got it (this device's clock). What has been read is
   /// decided by this, not by the sender's time: a sender's clock, or the
@@ -3222,6 +3270,9 @@ class ChatMessage {
                   route: trace.route,
                   mark: trace.mark,
                   at: trace.at,
+                  signedAt: trace.signedAt,
+                  observedAt: trace.observedAt,
+                  receiptDeviceId: trace.receiptDeviceId,
                   deviceId: trace.deviceId,
                   bytes: max(existing.bytes ?? 0, trace.bytes ?? 0) > 0
                       ? max(existing.bytes ?? 0, trace.bytes ?? 0)
@@ -3232,6 +3283,9 @@ class ChatMessage {
                   route: existing.route,
                   mark: existing.mark,
                   at: existing.at,
+                  signedAt: existing.signedAt,
+                  observedAt: existing.observedAt,
+                  receiptDeviceId: existing.receiptDeviceId,
                   deviceId: existing.deviceId,
                   bytes: trace.bytes,
                 )
@@ -3259,6 +3313,7 @@ class ChatMessage {
     String? body,
     DeliveryState? state,
     DateTime? editedAt,
+    String? editClock,
     DateTime? receivedAt,
     bool? deleted,
     String? replyToMessageId,
@@ -3302,6 +3357,15 @@ class ChatMessage {
       senderDisplayName: senderDisplayName,
       untrusted: untrusted,
       editedAt: editedAt ?? this.editedAt,
+      // An explicitly supplied edit body and time are a new revision even
+      // when the timestamp equals the old one; do not inherit its stamp.
+      editClock:
+          editClock ??
+          ((editedAt != null &&
+                  (body != null ||
+                      !(this.editedAt?.isAtSameMomentAs(editedAt) ?? false)))
+              ? null
+              : this.editClock),
       receivedAt: receivedAt ?? this.receivedAt,
       deleted: deleted ?? this.deleted,
       replyToMessageId: replyToMessageId ?? this.replyToMessageId,
@@ -3335,7 +3399,7 @@ class ChatMessage {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({bool forSync = false}) {
     return {
       'id': id,
       'conversationId': conversationId,
@@ -3348,6 +3412,7 @@ class ChatMessage {
       'senderDisplayName': senderDisplayName,
       'untrusted': untrusted,
       'editedAt': editedAt?.toIso8601String(),
+      if (!forSync && editClock != null) 'editClock': editClock,
       if (receivedAt != null) 'receivedAt': receivedAt!.toIso8601String(),
       if (deleted) 'deleted': true,
       'replyToMessageId': replyToMessageId,
@@ -3399,7 +3464,10 @@ class ChatMessage {
     };
   }
 
-  factory ChatMessage.fromJson(Map<String, dynamic> json) {
+  factory ChatMessage.fromJson(
+    Map<String, dynamic> json, {
+    bool forSync = false,
+  }) {
     final rawRecipientStates =
         json['recipientStates'] as Map<String, dynamic>? ?? const {};
     final rawReactions = json['reactions'] as Map<String, dynamic>? ?? const {};
@@ -3427,6 +3495,12 @@ class ChatMessage {
       editedAt: json['editedAt'] == null
           ? null
           : DateTime.parse(json['editedAt'] as String),
+      editClock:
+          !forSync &&
+              json['editClock'] is String &&
+              (json['editClock'] as String).length <= 200
+          ? json['editClock'] as String
+          : null,
       receivedAt: DateTime.tryParse(json['receivedAt'] as String? ?? ''),
       replyToMessageId: json['replyToMessageId'] as String?,
       replySnippet: json['replySnippet'] as String?,
@@ -3510,6 +3584,9 @@ class RouteTrace {
     required this.route,
     required this.mark,
     required this.at,
+    this.signedAt,
+    this.observedAt,
+    this.receiptDeviceId,
     this.deviceId,
     this.bytes,
   });
@@ -3521,6 +3598,15 @@ class RouteTrace {
   final MessageRouteMark mark;
   final DateTime at;
 
+  /// Original timestamp carried by a signed remote receipt, when known.
+  final DateTime? signedAt;
+
+  /// Time this device received that receipt, on this device's wall clock.
+  final DateTime? observedAt;
+
+  /// Authenticated sender of the receipt, including for direct chats.
+  final String? receiptDeviceId;
+
   /// The group member this is about; null in a direct chat.
   final String? deviceId;
 
@@ -3531,6 +3617,9 @@ class RouteTrace {
     'route': route.name,
     'mark': mark.name,
     'at': at.toUtc().toIso8601String(),
+    if (signedAt != null) 'signedAt': signedAt!.toUtc().toIso8601String(),
+    if (observedAt != null) 'observedAt': observedAt!.toUtc().toIso8601String(),
+    if (receiptDeviceId != null) 'receiptDeviceId': receiptDeviceId,
     if (deviceId != null) 'deviceId': deviceId,
     if (bytes != null) 'bytes': bytes,
   };
@@ -3549,6 +3638,9 @@ class RouteTrace {
       route: route,
       mark: mark,
       at: at,
+      signedAt: json['signedAt'] is String ? DateTime.tryParse(json['signedAt'] as String)?.toUtc() : null,
+      observedAt: json['observedAt'] is String ? DateTime.tryParse(json['observedAt'] as String)?.toUtc() : null,
+      receiptDeviceId: json['receiptDeviceId'] is String ? json['receiptDeviceId'] as String : null,
       deviceId: deviceId is String ? deviceId : null,
       bytes: bytes is int && bytes >= 0 ? bytes : null,
     );
@@ -3709,6 +3801,10 @@ class GroupRecord {
     this.localRemovedAt,
     this.dissolvedAt,
     this.mirroredVia,
+    this.memberAccounts = const <GroupAccountMember>[],
+    this.confirmNewDevices = false,
+    List<GroupMemberProfile> siblingProfiles = const <GroupMemberProfile>[],
+    List<String> suppressedDeviceIds = const <String>[],
   }) : adminDeviceIds = _normalizedGroupRoleIds(
          ownerDeviceId: ownerDeviceId,
          memberDeviceIds: memberDeviceIds,
@@ -3731,7 +3827,9 @@ class GroupRecord {
        removedDeviceIds = _dedupeIds(
          removedDeviceIds,
        ).where((deviceId) => deviceId != ownerDeviceId).toList(),
-       memberProfiles = _dedupeMemberProfiles(memberProfiles);
+       memberProfiles = _dedupeMemberProfiles(memberProfiles),
+       siblingProfiles = _dedupeMemberProfiles(siblingProfiles),
+       suppressedDeviceIds = List.unmodifiable(suppressedDeviceIds);
 
   final String groupId;
   final String title;
@@ -3770,11 +3868,41 @@ class GroupRecord {
 
   bool get isDissolved => dissolvedAt != null;
 
+  /// This record as members sign and hold it: without the local, resolved
+  /// view of effective siblings.
+  GroupRecord get signedView =>
+      siblingProfiles.isEmpty && suppressedDeviceIds.isEmpty
+      ? this
+      : copyWith(siblingProfiles: const [], suppressedDeviceIds: const []);
+
+  /// Account members (M29): signed, with a device list pinned by digest.
+  /// The device fields above hold their *projection*, which is what apps
+  /// without groupAccountsV1 read. Empty for every group made before.
+  final List<GroupAccountMember> memberAccounts;
+
+  /// Owner-set: a new device of a member account waits for approval.
+  final bool confirmNewDevices;
+
+  /// Local only, never serialized and never on the wire: devices of member
+  /// accounts that act in this group without being in the projection, and
+  /// projected devices that are revoked or unusable here. Rebuilt by
+  /// `resolveGroup` from the signed record and the device lists.
+  final List<GroupMemberProfile> siblingProfiles;
+  final List<String> suppressedDeviceIds;
+
   List<String> get activeMemberDeviceIds => isDissolved
       ? const <String>[]
-      : memberDeviceIds
-            .where((deviceId) => !removedDeviceIds.contains(deviceId))
-            .toList(growable: false);
+      : [
+          for (final deviceId in memberDeviceIds)
+            if (!removedDeviceIds.contains(deviceId) &&
+                !suppressedDeviceIds.contains(deviceId))
+              deviceId,
+          for (final profile in siblingProfiles)
+            if (!removedDeviceIds.contains(profile.deviceId) &&
+                !suppressedDeviceIds.contains(profile.deviceId) &&
+                !memberDeviceIds.contains(profile.deviceId))
+              profile.deviceId,
+        ];
 
   bool hasActiveMember(String deviceId) =>
       activeMemberDeviceIds.contains(deviceId);
@@ -3831,7 +3959,45 @@ class GroupRecord {
         return profile;
       }
     }
+    for (final profile in siblingProfiles) {
+      if (profile.deviceId == deviceId) {
+        return profile;
+      }
+    }
     return null;
+  }
+
+  /// The member account [deviceId] belongs to, if it is one of a member
+  /// account's devices (projected or not).
+  GroupAccountMember? accountOf(String deviceId) {
+    final accountId = memberProfileFor(deviceId)?.accountId;
+    if (accountId == null) return null;
+    for (final entry in memberAccounts) {
+      if (entry.accountId == accountId) return entry;
+    }
+    return null;
+  }
+
+  /// This record with every link-local or zoned route (169.254, fe80, `%`)
+  /// of its member profiles left out: a group record from the network never
+  /// brings those in. The same record when there is none.
+  GroupRecord withoutLinkScopedRoutes() {
+    bool scoped(GroupMemberProfile profile) =>
+        profile.routeHints.any((route) => isLinkScopedHost(route.host));
+    if (!memberProfiles.any(scoped)) return this;
+    return copyWith(
+      memberProfiles: [
+        for (final profile in memberProfiles)
+          scoped(profile)
+              ? profile.copyWith(
+                  routeHints: prunePeerEndpointsByKind(
+                    profile.routeHints,
+                    dropLinkScoped: true,
+                  ),
+                )
+              : profile,
+      ],
+    );
   }
 
   GroupRecord copyWith({
@@ -3849,8 +4015,16 @@ class GroupRecord {
     DateTime? dissolvedAt,
     bool clearLocalRemovedAt = false,
     String? mirroredVia,
+    List<GroupAccountMember>? memberAccounts,
+    bool? confirmNewDevices,
+    List<GroupMemberProfile>? siblingProfiles,
+    List<String>? suppressedDeviceIds,
   }) {
     return GroupRecord(
+      memberAccounts: memberAccounts ?? this.memberAccounts,
+      confirmNewDevices: confirmNewDevices ?? this.confirmNewDevices,
+      siblingProfiles: siblingProfiles ?? this.siblingProfiles,
+      suppressedDeviceIds: suppressedDeviceIds ?? this.suppressedDeviceIds,
       groupId: groupId,
       title: title ?? this.title,
       ownerDeviceId: ownerDeviceId ?? this.ownerDeviceId,
@@ -3890,12 +4064,25 @@ class GroupRecord {
       'localRemovedAt': localRemovedAt?.toIso8601String(),
       'dissolvedAt': dissolvedAt?.toIso8601String(),
       if (mirroredVia != null) 'mirroredVia': mirroredVia,
+      if (memberAccounts.isNotEmpty)
+        'memberAccounts': [for (final entry in memberAccounts) entry.toJson()],
+      if (confirmNewDevices) 'confirmNewDevices': true,
     };
   }
 
   factory GroupRecord.fromJson(Map<String, dynamic> json) {
     final createdAt = DateTime.parse(json['createdAt'] as String);
     return GroupRecord(
+      // Lenient here (a bad entry is dropped); the membership history parses
+      // the same field strictly before it believes a signed record.
+      memberAccounts: [
+        if (json['memberAccounts'] is List)
+          for (final raw in (json['memberAccounts'] as List).take(
+            maxGroupAccounts,
+          ))
+            ?GroupAccountMember.tryParse(raw),
+      ],
+      confirmNewDevices: json['confirmNewDevices'] == true,
       groupId: json['groupId'] as String,
       title: json['title'] as String,
       ownerDeviceId: json['ownerDeviceId'] as String,
@@ -3980,6 +4167,12 @@ List<String> _dedupeIds(Iterable<String> ids) {
   return result;
 }
 
+// The decoder owns the backing list. A caller-supplied unmodifiable view
+// would not suffice, since its original list could still change.
+final class _DecodedHistory extends UnmodifiableListView<ChatMessage> {
+  _DecodedHistory(super.source);
+}
+
 class ConversationRecord {
   ConversationRecord({
     required this.id,
@@ -3999,6 +4192,11 @@ class ConversationRecord {
   final ConversationKind kind;
   final String peerDeviceId;
   final List<ChatMessage> messages;
+
+  bool get hasDecodedHistory => messages is _DecodedHistory;
+  bool get hasDecodedDirectHistory =>
+      kind == ConversationKind.direct && hasDecodedHistory;
+
   final DateTime? lastReadAt;
 
   /// Local-only composer text, encrypted with the vault and never advertised.
@@ -4077,6 +4275,7 @@ class ConversationRecord {
                       (left, right) => left.isAfter(right) ? left : right,
                     ))
         : DateTime.tryParse(lastReadAtValue);
+    final kind = ConversationKind.values.byName(json['kind'] as String);
     return ConversationRecord(
       draft: json['draft'] as String? ?? '',
       pinned: json['pinned'] == true,
@@ -4085,9 +4284,11 @@ class ConversationRecord {
       mutedUntil: DateTime.tryParse(json['mutedUntil'] as String? ?? ''),
       mentionsOnly: json['mentionsOnly'] == true,
       id: json['id'] as String,
-      kind: ConversationKind.values.byName(json['kind'] as String),
+      kind: kind,
       peerDeviceId: json['peerDeviceId'] as String,
-      messages: messages,
+      messages: kind != ConversationKind.lanLobby && messages.isNotEmpty
+          ? _DecodedHistory(messages)
+          : messages,
       lastReadAt: inferredLastReadAt,
     );
   }
@@ -4596,6 +4797,11 @@ enum TransferDirection { outbound, inbound }
 enum TransferSourceKind { privateSpool, originalPath, partialFile }
 
 class TransferSession {
+  // Persisted notices are rendered in the current locale on display.
+  static const verifyRetry = 'Could not verify the completed file. Tap Retry.';
+  static const verifyDownload =
+      'The saved file could not be verified. Tap Download to restart.';
+
   const TransferSession({
     required this.id,
     required this.attachment,
@@ -4620,6 +4826,8 @@ class TransferSession {
     this.lastError,
     this.storageReserveBlocked = false,
     this.chatDeviceId,
+    this.relayBlobOffer,
+    this.automaticAdmission = false,
   });
 
   final String id;
@@ -4630,6 +4838,14 @@ class TransferSession {
   /// message is in, when that is not the device the blocks come from: a
   /// file that an own device of this account passed on. Null otherwise.
   final String? chatDeviceId;
+
+  /// Authenticated relay locations and block metadata for an unfinished
+  /// transfer. Private to the encrypted vault, like the file key.
+  final Map<String, dynamic>? relayBlobOffer;
+
+  /// Automatic partials must keep observing network limits after restart.
+  /// Legacy partials retain the consent they had before this field existed.
+  final bool automaticAdmission;
   final TransferState state;
   final List<int> completedChunks;
   final DateTime createdAt;
@@ -4662,6 +4878,8 @@ class TransferSession {
     String? lastError,
     bool clearLastError = false,
     bool? storageReserveBlocked,
+    Map<String, dynamic>? relayBlobOffer,
+    bool? automaticAdmission,
   }) {
     return TransferSession(
       id: id,
@@ -4689,6 +4907,11 @@ class TransferSession {
           ? false
           : (storageReserveBlocked ?? this.storageReserveBlocked),
       chatDeviceId: chatDeviceId,
+      automaticAdmission: automaticAdmission ?? this.automaticAdmission,
+      relayBlobOffer:
+          state == TransferState.canceled || state == TransferState.completed
+          ? null
+          : relayBlobOffer ?? this.relayBlobOffer,
     );
   }
 
@@ -4697,6 +4920,8 @@ class TransferSession {
       'id': id,
       'attachment': attachment.toJson(),
       if (chatDeviceId != null) 'chatDeviceId': chatDeviceId,
+      if (automaticAdmission) 'automaticAdmission': true,
+      if (relayBlobOffer != null) 'relayBlobOffer': relayBlobOffer,
       'peerDeviceIds': peerDeviceIds,
       'state': state.name,
       'completedRanges': _encodeChunkRanges(completedChunks),
@@ -4760,6 +4985,10 @@ class TransferSession {
       lastError: json['lastError'] as String?,
       storageReserveBlocked: json['storageReserveBlocked'] as bool? ?? false,
       chatDeviceId: json['chatDeviceId'] as String?,
+      automaticAdmission: json['automaticAdmission'] == true,
+      relayBlobOffer: json['relayBlobOffer'] is Map<String, dynamic>
+          ? json['relayBlobOffer'] as Map<String, dynamic>
+          : null,
     );
   }
 }
@@ -4970,6 +5199,7 @@ class PendingAckDelivery {
     DateTime? lastAttemptedAt,
     int? attempts,
     bool? requiresPeerUpdate,
+    QueuedEnvelopePayload? payload,
   }) {
     return PendingAckDelivery(
       targetDeviceId: targetDeviceId,
@@ -4979,7 +5209,7 @@ class PendingAckDelivery {
       lastAttemptedAt: lastAttemptedAt ?? this.lastAttemptedAt,
       attempts: attempts ?? this.attempts,
       envelopeJson: envelopeJson,
-      payload: payload,
+      payload: payload ?? this.payload,
       requiresPeerUpdate: requiresPeerUpdate ?? this.requiresPeerUpdate,
     );
   }
@@ -5084,6 +5314,7 @@ class HeldEnvelope {
     required this.receivedAt,
     this.peerKey = '',
     this.replays = 0,
+    this.lanIngress = false,
   });
 
   final String senderDeviceId;
@@ -5098,6 +5329,10 @@ class HeldEnvelope {
   /// How often a parked envelope was read again and still failed.
   final int replays;
 
+  /// Stamped locally by the receiving transport, never by the sender.
+  /// Legacy parked entries retain the previous online policy.
+  final bool lanIngress;
+
   Map<String, dynamic> toJson() => {
     'senderDeviceId': senderDeviceId,
     'conversationId': conversationId,
@@ -5105,6 +5340,7 @@ class HeldEnvelope {
     'receivedAt': receivedAt.toIso8601String(),
     if (peerKey.isNotEmpty) 'peerKey': peerKey,
     if (replays > 0) 'replays': replays,
+    if (lanIngress) 'lanIngress': true,
   };
 
   factory HeldEnvelope.fromJson(Map<String, dynamic> json) => HeldEnvelope(
@@ -5112,6 +5348,7 @@ class HeldEnvelope {
     conversationId: json['conversationId'] as String? ?? '',
     peerKey: json['peerKey'] as String? ?? '',
     replays: (json['replays'] as num?)?.toInt() ?? 0,
+    lanIngress: json['lanIngress'] == true,
     envelopeJson: json['envelopeJson'] as String,
     receivedAt:
         DateTime.tryParse(json['receivedAt'] as String? ?? '') ??
@@ -5487,6 +5724,8 @@ class VaultSnapshot {
     this.pinnedRelayIdentityKeys = const <String, String>{},
     this.relayTokens = const <String, String>{},
     this.pendingAckDeliveries = const <PendingAckDelivery>[],
+    this.pinnedDeviceLists = const <Map<String, dynamic>>[],
+    this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
     this.seenMessageDigests = const <String, String>{},
     this.defaultRelayRouteKeys = const <String>{},
@@ -5495,6 +5734,7 @@ class VaultSnapshot {
     this.customRelaySources = const <CustomRelaySource>[],
     this.heldUnverifiedEnvelopes = const <HeldEnvelope>[],
     this.parkedUnreadable = const <HeldEnvelope>[],
+    this.parkedSiblingEnvelopes = const <HeldEnvelope>[],
     this.pendingContactRequests = const <PendingContactRequest>[],
     this.contactRemovalTombstones = const <String, ContactRemovalTombstone>{},
     this.transferSessions = const <TransferSession>[],
@@ -5564,6 +5804,14 @@ class VaultSnapshot {
   /// with backoff; persisted so retries survive process restarts.
   final List<PendingAckDelivery> pendingAckDeliveries;
 
+  /// Account device lists by digest (M29), as the group membership records
+  /// pin them. Kept while a record references them.
+  final List<Map<String, dynamic>> pinnedDeviceLists;
+
+  /// When the owner's app first saw a device of an account in a group
+  /// ("groupId|deviceId" -> time): admin powers follow 24 hours later.
+  final Map<String, String> groupDeviceFirstSeen;
+
   /// Messages this device carries for a contact, to devices that contact
   /// could not reach. Persisted so they survive restarts; dropped after a
   /// week or once delivered.
@@ -5610,6 +5858,10 @@ class VaultSnapshot {
   /// read again when the peer's bundle arrives. A separate list from the
   /// quarantine above, bounded in bytes, dropped after a day.
   final List<HeldEnvelope> parkedUnreadable;
+
+  /// Group envelopes from a device of a member account whose device list
+  /// has not arrived yet (M29); read again when it does.
+  final List<HeldEnvelope> parkedSiblingEnvelopes;
 
   /// Bootstrap contact exchanges from unknown devices awaiting an explicit
   /// local approval decision.
@@ -5707,6 +5959,8 @@ class VaultSnapshot {
           const <PendingGroupMembershipDelivery>[],
       pinnedRelayIdentityKeys: const <String, String>{},
       pendingAckDeliveries: const <PendingAckDelivery>[],
+      pinnedDeviceLists: const <Map<String, dynamic>>[],
+      groupDeviceFirstSeen: const <String, String>{},
       pendingForwards: const <PendingForward>[],
       seenMessageDigests: const <String, String>{},
       defaultRelayRouteKeys: const <String>{},
@@ -5715,6 +5969,7 @@ class VaultSnapshot {
       customRelaySources: const <CustomRelaySource>[],
       heldUnverifiedEnvelopes: const <HeldEnvelope>[],
       parkedUnreadable: const <HeldEnvelope>[],
+      parkedSiblingEnvelopes: const <HeldEnvelope>[],
       pendingContactRequests: const <PendingContactRequest>[],
       transferSessions: const <TransferSession>[],
       attachmentCacheReferences: const <AttachmentCacheReference>[],
@@ -5737,6 +5992,8 @@ class VaultSnapshot {
     Map<String, String>? pinnedRelayIdentityKeys,
     Map<String, String>? relayTokens,
     List<PendingAckDelivery>? pendingAckDeliveries,
+    List<Map<String, dynamic>>? pinnedDeviceLists,
+    Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
     Map<String, String>? seenMessageDigests,
     Set<String>? defaultRelayRouteKeys,
@@ -5746,6 +6003,7 @@ class VaultSnapshot {
     List<CustomRelaySource>? customRelaySources,
     List<HeldEnvelope>? heldUnverifiedEnvelopes,
     List<HeldEnvelope>? parkedUnreadable,
+    List<HeldEnvelope>? parkedSiblingEnvelopes,
     List<PendingContactRequest>? pendingContactRequests,
     Map<String, ContactRemovalTombstone>? contactRemovalTombstones,
     List<TransferSession>? transferSessions,
@@ -5796,6 +6054,8 @@ class VaultSnapshot {
           pinnedRelayIdentityKeys ?? this.pinnedRelayIdentityKeys,
       relayTokens: relayTokens ?? this.relayTokens,
       pendingAckDeliveries: pendingAckDeliveries ?? this.pendingAckDeliveries,
+      pinnedDeviceLists: pinnedDeviceLists ?? this.pinnedDeviceLists,
+      groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
       defaultRelayRouteKeys:
@@ -5808,6 +6068,8 @@ class VaultSnapshot {
       heldUnverifiedEnvelopes:
           heldUnverifiedEnvelopes ?? this.heldUnverifiedEnvelopes,
       parkedUnreadable: parkedUnreadable ?? this.parkedUnreadable,
+      parkedSiblingEnvelopes:
+          parkedSiblingEnvelopes ?? this.parkedSiblingEnvelopes,
       pendingContactRequests:
           pendingContactRequests ?? this.pendingContactRequests,
       contactRemovalTombstones:
@@ -5870,6 +6132,9 @@ class VaultSnapshot {
       'pendingAckDeliveries': pendingAckDeliveries
           .map((entry) => entry.toJson())
           .toList(),
+      if (pinnedDeviceLists.isNotEmpty) 'pinnedDeviceLists': pinnedDeviceLists,
+      if (groupDeviceFirstSeen.isNotEmpty)
+        'groupDeviceFirstSeen': groupDeviceFirstSeen,
       if (pendingForwards.isNotEmpty)
         'pendingForwards': pendingForwards
             .map((entry) => entry.toJson())
@@ -5889,6 +6154,10 @@ class VaultSnapshot {
           .toList(),
       if (parkedUnreadable.isNotEmpty)
         'parkedUnreadable': parkedUnreadable
+            .map((entry) => entry.toJson())
+            .toList(),
+      if (parkedSiblingEnvelopes.isNotEmpty)
+        'parkedSiblingEnvelopes': parkedSiblingEnvelopes
             .map((entry) => entry.toJson())
             .toList(),
       'pendingContactRequests': pendingContactRequests
@@ -6081,6 +6350,16 @@ class VaultSnapshot {
               .cast<Map<String, dynamic>>()
               .map(PendingAckDelivery.fromJson)
               .toList(),
+      pinnedDeviceLists: [
+        for (final entry in json['pinnedDeviceLists'] as List<dynamic>? ?? const [])
+          if (entry is Map<String, dynamic>) entry,
+      ],
+      groupDeviceFirstSeen: {
+        if (json['groupDeviceFirstSeen'] is Map)
+          for (final entry in (json['groupDeviceFirstSeen'] as Map).entries)
+            if (entry.key is String && entry.value is String)
+              entry.key as String: entry.value as String,
+      },
       pendingForwards: [
         for (final entry
             in json['pendingForwards'] as List<dynamic>? ?? const [])
@@ -6118,6 +6397,11 @@ class VaultSnapshot {
           .cast<Map<String, dynamic>>()
           .map(HeldEnvelope.fromJson)
           .toList(),
+      parkedSiblingEnvelopes:
+          (json['parkedSiblingEnvelopes'] as List<dynamic>? ?? const [])
+              .cast<Map<String, dynamic>>()
+              .map(HeldEnvelope.fromJson)
+              .toList(),
       pendingContactRequests:
           (json['pendingContactRequests'] as List<dynamic>? ?? const [])
               .cast<Map<String, dynamic>>()

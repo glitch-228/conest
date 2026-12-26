@@ -9,6 +9,203 @@ class AppLocalizationsId extends AppLocalizations {
   AppLocalizationsId([String locale = 'id']) : super(locale);
 
   @override
+  String get autoMediaLimitHelp => 'Ukuran maksimum per file';
+
+  @override
+  String get autoMediaTitle => 'Unduhan otomatis';
+
+  @override
+  String get autoMediaHelp =>
+      'Atur batas unduhan saat koneksi tidak dibatasi di perangkat ini. Anda juga dapat memulai unduhan secara manual.';
+
+  @override
+  String get autoMediaLegacy =>
+      'Profil ini masih memakai perilaku unduhan sebelumnya. Pilih bawaan untuk mengatur batas.';
+
+  @override
+  String get autoMediaUseDefaults => 'Gunakan bawaan';
+
+  @override
+  String get autoMediaEnabled => 'Unduhan otomatis';
+
+  @override
+  String get autoMediaDirect => 'Chat pribadi';
+
+  @override
+  String get autoMediaGroups => 'Grup';
+
+  @override
+  String get autoMediaPhotos => 'Foto';
+
+  @override
+  String get autoMediaVideos => 'Video';
+
+  @override
+  String get autoMediaVoice => 'Pesan suara';
+
+  @override
+  String get autoMediaMusic => 'Musik';
+
+  @override
+  String get autoMediaFiles => 'File';
+
+  @override
+  String get autoMediaOff => 'Mati';
+
+  @override
+  String get autoMediaReset => 'Atur ulang ke bawaan';
+
+  @override
+  String get autoMediaPaidPreset => 'Preset data berbayar';
+
+  @override
+  String get autoMediaManual => 'Manual';
+
+  @override
+  String bulkExportProgress(int saved, int total, int failed) {
+    return 'Disimpan $saved dari $total · Gagal $failed';
+  }
+
+  @override
+  String bulkMonitorSummary(int ready, int waiting, int unavailable) {
+    return 'Siap: $ready · Menunggu: $waiting · Tidak tersedia: $unavailable';
+  }
+
+  @override
+  String bulkMonitorPaused(int count) {
+    return 'Dijeda: $count. Coba lagi pilihan untuk melanjutkan.';
+  }
+
+  @override
+  String bulkAlreadySaved(int count) {
+    return 'Sudah disimpan: $count. Dilewati kali ini.';
+  }
+
+  @override
+  String get bulkMonitorStop => 'Hentikan pemantauan';
+
+  @override
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Sudah diunduh: $completed; diminta: $requested; menunggu: $waiting; tidak tersedia: $unavailable; gagal: $failed.';
+  }
+
+  @override
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'Dilanjutkan: $resumed; menunggu: $waiting; tidak tersedia: $unavailable; gagal: $failed. Pilih lagi untuk mencoba ulang atau menyimpan file yang selesai.';
+  }
+
+  @override
+  String get courierSelectChat => 'Pilih chat';
+
+  @override
+  String get beamNoteMenu => 'Conest Beam · USB dan QR';
+
+  @override
+  String get beamNoteAction =>
+      'Simpan atau buka catatan terenkripsi. Salin berkas melalui kabel USB.';
+
+  @override
+  String get beamNoteNoContacts =>
+      'Tambahkan dan verifikasi kontak sebelum bertukar catatan.';
+
+  @override
+  String get beamNoteTitle => 'Berkas catatan terenkripsi';
+
+  @override
+  String get beamNoteIntro =>
+      'Simpan berkas .beam baru. Buka kunci Android dan pilih Transfer File USB. Salin berkas dengan File Explorer Windows. Di perangkat lain, buka Beam, pilih pengirim dan buka salinannya.';
+
+  @override
+  String get beamNotePrivacy =>
+      'Pilih penyimpanan lokal. Folder tersinkron dapat mengunggah berkas. Teks dienkripsi, tetapi pengenal, waktu, dan ukuran tetap terlihat.';
+
+  @override
+  String get beamNoteText => 'Catatan (maksimal 4.096 byte UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'Pilih lokasi penyimpanan';
+
+  @override
+  String get beamNoteOpen => 'Buka catatan dari kontak ini';
+
+  @override
+  String get beamNoteConfirm =>
+      'Simpan catatan terenkripsi ke lokasi yang dipilih?';
+
+  @override
+  String get beamNoteSaved => 'Berkas disimpan. Salin ke perangkat lain.';
+
+  @override
+  String get beamNoteError =>
+      'Tidak dapat menyelesaikan tindakan. Periksa berkas, kontak, dan ukuran catatan.';
+
+  @override
+  String get beamNoteRetired =>
+      'Kontak atau profil berubah. Buka kembali halaman pertukaran.';
+
+  @override
+  String get beamNoteUncertain =>
+      'Berkas mungkin sudah tersimpan. Periksa folder sebelum mencoba lagi.';
+
+  @override
+  String get beamNoteEmpty =>
+      'Pembatalan atau gangguan saat menyimpan dapat meninggalkan berkas kosong atau tidak lengkap. Periksa folder sebelum mencoba lagi.';
+
+  @override
+  String groupAccountsHeading(int count) {
+    return 'Akun anggota ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'Perangkat ($count) · Pemilik: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'Akun $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'Perangkat dalam grup: $count';
+  }
+
+  @override
+  String get groupAccountConflict =>
+      'Kunci akun berbeda dari kunci kontak Anda';
+
+  @override
+  String get groupAccountFork => 'Daftar perangkat bertentangan';
+
+  @override
+  String get groupAwaitingDevices => 'Beberapa perangkat menunggu persetujuan.';
+
+  @override
+  String get groupUnverifiedDevices =>
+      'Beberapa perangkat tidak dapat diverifikasi.';
+
+  @override
+  String get groupAccountUnknown => 'Status akun tidak tersedia';
+
+  @override
+  String get jumpToCarrierSettings => 'Buka pengaturan jalur pengiriman';
+
+  @override
+  String get savedCarrierSettings => 'Pengaturan tersimpan';
+
+  @override
   String get modeChooseTitle => 'Bagaimana tampilan Conest yang kamu inginkan?';
 
   @override
@@ -246,6 +443,101 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get actionSearch => 'Cari';
+
+  @override
+  String get settingsProfileHint => 'Nama, bahasa, dan tampilan';
+
+  @override
+  String get settingsVoiceHint => 'Mikrofon dan suara';
+
+  @override
+  String get settingsDevicesHint => 'Tautkan atau hapus perangkat';
+
+  @override
+  String get settingsConnectivityHint => 'Jaringan, akun, dan batas berkas';
+
+  @override
+  String get settingsRelayHint => 'Tambah atau periksa relai Conest';
+
+  @override
+  String get settingsStorageHint => 'Unduhan otomatis dan ruang kosong';
+
+  @override
+  String get settingsUpdatesHint => 'Versi aplikasi dan pembaruan';
+
+  @override
+  String get settingsResetHint => 'Setel ulang Conest di perangkat ini';
+
+  @override
+  String get settingsLocalNetwork => 'Jaringan lokal (LAN)';
+
+  @override
+  String get settingsLocalHint =>
+      'Temukan perangkat sekitar dan mengobrol di jaringan yang sama tanpa internet.';
+
+  @override
+  String get settingsOnlineHint => 'Kirim pesan dan berkas lewat internet.';
+
+  @override
+  String get settingsRelayFallback => 'Gunakan relai jika perlu';
+
+  @override
+  String get settingsRelayFallbackHint =>
+      'Gunakan relai Iroh jika koneksi langsung gagal. Kedua perangkat harus online.';
+
+  @override
+  String get settingsFileLimitHint =>
+      'Matikan untuk mengirim berkas lebih besar lewat internet. Prosesnya bisa lebih lama. Batas jaringan lokal lebih tinggi.';
+
+  @override
+  String get settingsRouteHint =>
+      'Setiap obrolan hanya bisa memakai koneksi yang Anda izinkan di sini.';
+
+  @override
+  String get settingsActionFailed =>
+      'Perubahan tidak dapat diterapkan. Coba lagi.';
+
+  @override
+  String get settingsPortRange => 'Masukkan port dari 1 hingga 65535.';
+
+  @override
+  String get inviteInputHint =>
+      'Pindai kode QR, tempel undangan, atau masukkan frasa kode saat ini.';
+
+  @override
+  String get inviteInvalid =>
+      'Undangan ini tidak dapat diverifikasi. Minta undangan baru.';
+
+  @override
+  String get inviteNoMatch =>
+      'Minta kontak Anda tetap membuka undangan dan periksa frasa kode saat ini.';
+
+  @override
+  String get inviteOwnDevice =>
+      'Ini undangan Anda sendiri. Minta undangan dari kontak Anda.';
+
+  @override
+  String get inviteAlreadyAdded => 'Orang ini sudah ada di kontak Anda.';
+
+  @override
+  String get inviteAddFailed =>
+      'Kontak tidak dapat ditambahkan. Periksa undangan dan coba lagi.';
+
+  @override
+  String get inviteTextLabel => 'Teks undangan atau kode QR';
+
+  @override
+  String get inviteTrustLabel => 'Percayai undangan';
+
+  @override
+  String get autoMediaUnmetered => 'Data tanpa batas';
+
+  @override
+  String get autoMediaLocalGroups =>
+      'Batas ini juga berlaku untuk berkas grup di jaringan lokal. Di jaringan lain, berkas grup 15 MiB atau lebih memerlukan persetujuan Anda.';
+
+  @override
+  String get autoMediaMetered => 'Data berbayar dan roaming';
 
   @override
   String get settingsPersonal => 'Pribadi';
@@ -1182,7 +1474,7 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get uiOneHTTPSURLPerLineDA8E70 =>
-      'Satu URL HTTPS per baris; kosong memakai relai standar N0.';
+      'Satu alamat HTTPS per baris. Kosongkan untuk memakai relai bawaan.';
 
   @override
   String get uiSaveIrohRelaysC144AD => 'Simpan relai Iroh';
@@ -5101,6 +5393,14 @@ class AppLocalizationsId extends AppLocalizations {
   String get transferTapRetry => 'ketuk untuk mencoba lagi';
 
   @override
+  String get transferVerifyRetry =>
+      'File yang telah diunduh tidak dapat diverifikasi. Ketuk Coba lagi.';
+
+  @override
+  String get transferVerifyDownload =>
+      'File yang disimpan tidak dapat diverifikasi. Ketuk Unduh untuk mengunduh ulang.';
+
+  @override
   String get transferRerouting => 'Mengalihkan rute';
 
   @override
@@ -5239,6 +5539,16 @@ class AppLocalizationsId extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get chatDayToday => 'Hari ini';
+
+  @override
+  String get chatDayYesterday => 'Kemarin';
+
+  @override
+  String get forwardRetryRemaining =>
+      'Pesan yang tersisa tidak dapat diteruskan. Coba lagi.';
 
   @override
   String forwardedSummary(int count) {
@@ -5475,7 +5785,7 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get contentRoutingHelp =>
-      'Jaringan lokal Anda selalu membawa semuanya. Kontak Anda mengetahui pilihan ini: yang dikecualikan menunggu jalur yang boleh membawanya.';
+      'Prasetel tidak membatasi transfer lokal. Kontak Anda menerima pilihan ini. Pesan dan berkas menunggu koneksi yang diizinkan.';
 
   @override
   String get contentRoutingEverything => 'Semuanya';
@@ -5504,13 +5814,13 @@ class AppLocalizationsId extends AppLocalizations {
   String get contentClassHistory => 'Riwayat';
 
   @override
-  String get contentClassFileSmall => 'Berkas ≤1 MB';
+  String get contentClassFileSmall => 'File · Hingga 1 MiB';
 
   @override
-  String get contentClassFileMedium => 'Berkas ≤30 MB';
+  String get contentClassFileMedium => 'File · Di atas 1 hingga 30 MiB';
 
   @override
-  String get contentClassFileLarge => 'Berkas lebih besar';
+  String get contentClassFileLarge => 'File · Di atas 30 MiB';
 
   @override
   String get contentClassCallSignal => 'Panggilan';
@@ -6068,6 +6378,14 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramConnecting => 'Menyambung…';
 
   @override
+  String get telegramFilterBlocked =>
+      'Filter pesan memblokir pengiriman draf ini.';
+
+  @override
+  String get telegramStaleTarget =>
+      'Pesan asli berubah atau dihapus. Pilih lagi.';
+
+  @override
   String get telegramMods => 'Pengaturan mod';
 
   @override
@@ -6096,6 +6414,10 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramSendSilently => 'Kirim tanpa suara';
 
   @override
+  String get telegramChooseFutureTime =>
+      'Pilih waktu yang valid di masa mendatang.';
+
+  @override
   String get telegramSchedule => 'Kirim nanti…';
 
   @override
@@ -6109,6 +6431,9 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get telegramDeleteForMe => 'Hapus untuk saya';
+
+  @override
+  String get telegramStopDownload => 'Hentikan unduhan ini di semua obrolan';
 
   @override
   String get telegramDownload => 'Unduh';
@@ -6162,6 +6487,27 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'Unduhan';
+
+  @override
+  String get telegramLatestMessages => 'Buka pesan terbaru';
+
+  @override
+  String get telegramEarlierMessages => 'Pesan sebelumnya';
+
+  @override
+  String get telegramNoEarlier =>
+      'Tidak ada pesan sebelumnya untuk ditampilkan.';
+
+  @override
+  String telegramHistoryLimit(int limit) {
+    return 'Batas $limit pesan yang dimuat di obrolan ini telah tercapai.';
+  }
+
+  @override
+  String get telegramRetryOpen => 'Coba muat pesan lagi';
+
+  @override
+  String get telegramRetryList => 'Coba muat obrolan lagi';
 
   @override
   String get telegramLoadOlder => 'Muat pesan lebih lama';
@@ -6222,6 +6568,10 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get discordDirectMessages => 'Pesan langsung';
+
+  @override
+  String get discordListSearch =>
+      'Cari pesan pribadi, server, dan kanal yang dimuat';
 
   @override
   String get discordNoChats => 'Belum ada obrolan Discord';
@@ -6380,6 +6730,70 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get linkLeaveAndContinue => 'Keluar dari akun itu dan lanjutkan';
+
+  @override
+  String get devicesCheckSync => 'Periksa status sinkronisasi';
+
+  @override
+  String devicesSyncWaiting(int count) {
+    return 'Obrolan yang menunggu riwayat $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'Antrean riwayat terlalu panjang untuk dihitung di sini.';
+
+  @override
+  String get devicesSyncRefresh => 'Muat ulang';
+
+  @override
+  String get devicesSyncRetired =>
+      'Buka kembali Perangkat untuk memeriksa status terkini.';
+
+  @override
+  String get devicesSyncSnapshot => 'Status saat terakhir diperiksa';
+
+  @override
+  String devicesSyncDeferred(int count) {
+    return 'Chat dengan permintaan ulang riwayat terjadwal: $count';
+  }
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'Pembaruan dalam antrean $queued · Permintaan riwayat aktif $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint =>
+      'Antrean kosong bukan bukti pesan terkirim.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'Sinkronisasi riwayat · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'Sinkronisasi dijeda di perangkat ini.';
+
+  @override
+  String get devicesSyncCold =>
+      'Buka aplikasi untuk melanjutkan riwayat dan berkas dalam mode dingin.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'Riwayat dan berkas menunggu baterai diisi.';
+
+  @override
+  String get devicesSyncSaver =>
+      'Penghemat baterai menjeda riwayat dan berkas.';
+
+  @override
+  String get devicesSyncMetered =>
+      'Berkas dan sinkronisasi cepat memerlukan jaringan tanpa kuota.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'Konfirmasikan kembali sinkronisasi cepat.';
 
   @override
   String get devicesSyncSpeed => 'Sinkronisasi dengan perangkat saya';
@@ -6695,4 +7109,200 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get reportProblemSaveTitle => 'Simpan laporan';
+
+  @override
+  String get cableLinksTitle => 'Kabel dan USB';
+
+  @override
+  String get cableLinksSwitchTitle => 'Gunakan tautan kabel dan USB';
+
+  @override
+  String get cableLinksSwitchHint =>
+      'Temukan kontak lewat kabel atau tethering USB, tanpa router dan tanpa internet.';
+
+  @override
+  String get cableLinksNone => 'Tidak ada tautan kabel atau USB.';
+
+  @override
+  String get cableLinksKindUsb => 'Tethering USB';
+
+  @override
+  String get cableLinksKindCable => 'Kabel Ethernet';
+
+  @override
+  String get cableLinksKindWifi => 'Wi-Fi';
+
+  @override
+  String get cableLinksKindOther => 'Tautan jaringan';
+
+  @override
+  String cableLinksContacts(String names) {
+    return 'Terjangkau: $names';
+  }
+
+  @override
+  String get cableLinksLooking => 'Mencari kontak';
+
+  @override
+  String get cableLinksOpenTethering => 'Buka pengaturan tethering';
+
+  @override
+  String get cableLinksHelpPlug =>
+      'Colokkan kabel atau aktifkan tethering USB. Conest menemukan kontak Anda sendiri, tanpa router dan tanpa internet.';
+
+  @override
+  String get cableLinksHelpLinux =>
+      'Di Linux tanpa router, pilih \"Hanya link-local\" di pengaturan jaringan kedua ujung.';
+
+  @override
+  String get cableLinksHelpWindows =>
+      'Windows mungkin menanyakan apakah Conest boleh memakai jaringan ini: pilih ya.';
+
+  @override
+  String get cableLinksOff => 'Mati';
+
+  @override
+  String get profileImportTelegramName => 'Impor nama dari Telegram';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'Kebijakan setelah disimpan: $policy';
+  }
+
+  @override
+  String get linkedHistory => 'Riwayat obrolan';
+
+  @override
+  String get linkedHistoryScope =>
+      'Batasi rentang riwayat obrolan pribadi dan pesan tersimpan yang dipertukarkan dengan perangkat tertaut. Pesan lama tetap ada. Pesan baru tidak terpengaruh.';
+
+  @override
+  String get linkedHistorySaved => 'Tanpa batas waktu untuk pesan tersimpan';
+
+  @override
+  String get linkedHistoryExpand =>
+      'Izinkan pertukaran pesan yang lebih lama dengan perangkat tertaut?';
+
+  @override
+  String get linkedHistoryFailed =>
+      'Batas riwayat gagal disimpan. Periksa pengaturan.';
+
+  @override
+  String get savedHistoryRequest =>
+      'Minta riwayat pesan tersimpan dari perangkat saya yang lain';
+
+  @override
+  String get savedHistoryStarted =>
+      'Permintaan riwayat pesan tersimpan dimulai di perangkat ini.';
+
+  @override
+  String get savedHistoryBusy =>
+      'Permintaan tidak dapat dimulai. Periksa status sinkronisasi dan coba lagi nanti.';
+
+  @override
+  String get setupName => 'Pilih nama tampilan';
+
+  @override
+  String get setupNameHint =>
+      'Kontak akan melihat nama ini. Tidak perlu nomor telepon.';
+
+  @override
+  String get setupOptions => 'Opsi lainnya';
+
+  @override
+  String get setupConnect => 'Bagaimana Anda ingin terhubung?';
+
+  @override
+  String get setupAutoHelp =>
+      'Gunakan perangkat sekitar dan internet. Conest dapat membuat akun Chatmail dan XMPP terpisah. Bluetooth dan Tor dapat menguras baterai lebih cepat.';
+
+  @override
+  String get setupGuided => 'Terpandu';
+
+  @override
+  String get setupGuidedHint =>
+      'Pilih koneksi satu per satu dengan rekomendasi.';
+
+  @override
+  String get setupManual => 'Manual';
+
+  @override
+  String get setupManualHint => 'Atur koneksi, akun, dan perangkat sendiri.';
+
+  @override
+  String get setupSkip => 'Lewati dan atur otomatis di latar belakang';
+
+  @override
+  String get setupChats => 'Buka obrolan';
+
+  @override
+  String get setupResults => 'Pengaturan koneksi';
+
+  @override
+  String get setupRunning => 'Menyiapkan koneksi…';
+
+  @override
+  String get setupConfigured => 'Sudah disiapkan';
+
+  @override
+  String get setupInput => 'Memerlukan masukan';
+
+  @override
+  String get setupFailed => 'Gagal menyiapkan';
+
+  @override
+  String get setupYes => 'Ya';
+
+  @override
+  String get setupNo => 'Tidak';
+
+  @override
+  String get setupRecommended => 'Disarankan';
+
+  @override
+  String get setupNearby =>
+      'Mengobrol di jaringan lokal yang sama tanpa internet.';
+
+  @override
+  String get setupDirect =>
+      'Terhubung langsung lewat internet jika memungkinkan.';
+
+  @override
+  String get setupRelay =>
+      'Gunakan server yang diatur jika koneksi langsung gagal.';
+
+  @override
+  String get setupTor =>
+      'Kirim pesan lewat jaringan Tor. Menjaga koneksi tetap aktif memakai lebih banyak daya.';
+
+  @override
+  String get setupBattery =>
+      'Temukan perangkat di sekitar lewat Bluetooth. Pemindaian memakai lebih banyak daya dan mungkin perlu izin.';
+
+  @override
+  String get setupSignup =>
+      'Conest dapat membuat akun terpisah. CAPTCHA mungkin muncul.';
+
+  @override
+  String get setupService => 'Masuk atau atur akun untuk menggunakan opsi ini.';
+
+  @override
+  String get setupRadio =>
+      'Memerlukan perangkat yang kompatibel atau layanan lokal.';
+
+  @override
+  String get setupOptical => 'Bertukar data langsung dengan kamera dan layar.';
+
+  @override
+  String get setupNostr => 'Kirim lewat relai independen tanpa masuk.';
+
+  @override
+  String get setupUnavailable => 'Tidak tersedia di perangkat ini';
+
+  @override
+  String get fileCopyUploaded =>
+      'Salinan terenkripsi diunggah · Menunggu pengiriman';
+
+  @override
+  String get fileWaitingDelivery => 'Menunggu pengiriman berkas';
 }

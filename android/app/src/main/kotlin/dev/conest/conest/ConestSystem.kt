@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -37,9 +39,33 @@ object ConestSystem {
     /// The error code for a request that needs an activity to ask on.
     const val NEEDS_SCREEN = "needs_screen"
 
+    // A hotspot and unlimited Wi-Fi both report the same transport.
+    // Ask Android for its cost, including VPNs, without telephony access.
+    @Suppress("DEPRECATION")
+    private fun activeNetworkCost(context: Context): Map<String, Boolean>? {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return null
+        return try {
+            val network = manager.activeNetwork ?: return null
+            val caps = manager.getNetworkCapabilities(network) ?: return null
+            val roaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+            } else {
+                manager.activeNetworkInfo?.isRoaming == true
+            }
+            val metered = manager.isActiveNetworkMetered ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            if (network != manager.activeNetwork) return null
+            mapOf("metered" to metered, "roaming" to roaming)
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
     /// Answers [call] when it needs no activity; false when it does.
     fun handle(context: Context, call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
+            "isActiveNetworkMetered" -> result.success(activeNetworkCost(context))
             "setBackgroundRuntimeEnabled" -> {
                 updateBackgroundServicePreferences(
                     context,

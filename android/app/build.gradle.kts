@@ -25,7 +25,12 @@ val conestReleaseSigningConfigured =
         conestReleaseKeyAlias != null &&
         conestReleaseKeyPassword != null
 
+val isolatedLab = providers.environmentVariable("CONEST_ISOLATED_LAB").orNull == "true"
+
 android {
+    if (isolatedLab) {
+        sourceSets.getByName("debug").manifest.srcFile("src/transportLab/AndroidManifest.xml")
+    }
     namespace = "dev.conest.conest"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
@@ -86,9 +91,9 @@ android {
             // use a separate Android sandbox, identity, cache, and updater
             // state. They can therefore be installed on physical devices
             // without overwriting a user's real Conest installation.
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (isolatedLab) ".debug.transportlab" else ".debug"
             versionNameSuffix = "-debug"
-            manifestPlaceholders["conestAppLabel"] = "Conest Debug"
+            manifestPlaceholders["conestAppLabel"] = if (isolatedLab) "Conest Lab" else "Conest Debug"
         }
         release {
             signingConfig = signingConfigs.getByName("release")

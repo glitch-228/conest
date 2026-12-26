@@ -30,7 +30,9 @@ class TelegramService extends ChangeNotifier {
     this.readBridge,
     this.writeBridge,
     this.bridgeOut,
+    this.bridgeOwner,
     this.probe,
+    this.canConnect,
   }) : _engineFactory = engineFactory;
 
   /// Conest's own api_id and api_hash; null in builds without them.
@@ -40,6 +42,15 @@ class TelegramService extends ChangeNotifier {
   /// Whether TDLib can be loaded, asked without creating a client (a probe
   /// client would stay registered with the reader).
   final bool Function()? probe;
+  final bool Function()? canConnect;
+  bool _disposed = false;
+
+  bool _canStart(Object? profile) =>
+      !_disposed &&
+      _disabling == 0 &&
+      profile != null &&
+      identical(profile, _owner) &&
+      (canConnect?.call() ?? true);
 
   /// Where TDLib keeps its database and files.
   final Future<Directory> Function() directory;
@@ -56,11 +67,25 @@ class TelegramService extends ChangeNotifier {
   final void Function(Map<String, Object?> settings)? writeBridge;
   final void Function(Map<String, Object?> event)? bridgeOut;
 
+  // A standalone service owns its own lifetime. The application supplies
+  // a profile generation that retires before reset, replacement or disposal.
+  final Object? Function()? bridgeOwner;
+  Object? get _owner => bridgeOwner == null ? this : bridgeOwner!();
+  Object? _ownerAtStart;
+  TelegramBridgeLogin? _pausedLogin;
+  int _disabling = 0;
+
   TelegramBridgeSettings? _bridge;
 
-  late final TelegramBridgeBatcher? _batcher = bridgeOut == null
-      ? null
-      : TelegramBridgeBatcher(send: bridgeOut!);
+  TelegramBridgeBatcher? _batcher;
+
+  /// A link grant changed the receiving account. Detach first, so even a
+  /// reentrant flush cannot consume an event destined for the new account.
+  void retireBridgeBatches() {
+    final prior = _batcher;
+    _batcher = null;
+    prior?.dispose();
+  }
 
   /// What this device relays to the account's other devices.
   TelegramBridgeSettings get bridge =>
@@ -72,7 +97,18 @@ class TelegramService extends ChangeNotifier {
   }
 
   void _relay(TelegramClient client, TgMessage message, TgChat chat) {
-    if (_batcher == null || !bridge.any) return;
+    final login = client.bridgeLogin;
+    final profile = _ownerAtStart;
+    final send = bridgeOut;
+    if (send == null ||
+        _disabling != 0 ||
+        login == null ||
+        profile == null ||
+        !identical(client, _client) ||
+        !identical(profile, _owner) ||
+        !bridge.any) {
+      return;
+    }
     // What the user hid with mods stays hidden everywhere.
     if (mods.hidden(message)) return;
     final event = bridgeEventFor(
@@ -84,7 +120,18 @@ class TelegramService extends ChangeNotifier {
           : client.nameOf(message.senderId),
       settings: bridge,
     );
-    if (event != null) _batcher.add(event);
+    if (event == null) return;
+    final batcher = _batcher ??= TelegramBridgeBatcher(send: send);
+    batcher.add(
+      event,
+      settings: bridge,
+      ownerCurrent: () =>
+          identical(batcher, _batcher) &&
+          _disabling == 0 &&
+          identical(profile, _owner) &&
+          identical(profile, _ownerAtStart) &&
+          identical(login, _client == null ? _pausedLogin : _client!.bridgeLogin),
+    );
   }
 
   TelegramClient? _client;
@@ -95,7 +142,7 @@ class TelegramService extends ChangeNotifier {
   /// Whether this build can run a Telegram client: it has Conest's keys and
   /// TDLib. Without them the client is hidden.
   bool get supported {
-    if (keys == null) return false;
+    if (_disposed || keys == null) return false;
     return _engineAvailable ??= probe != null
         ? probe!()
         : (_probe = _engineFactory()) != null;
@@ -116,14 +163,16 @@ class TelegramService extends ChangeNotifier {
     if (!supported) {
       throw StateError('Telegram is not available in this build.');
     }
+    final profile = _owner;
     final existing = readAccount();
     final key = existing?['dbKey'];
     await writeAccount({
       'enabled': true,
       'dbKey': key is String && key.isNotEmpty ? key : _newKey(),
     });
+    if (_disposed || !identical(profile, _owner)) return;
     notifyListeners();
-    await start();
+    await _locked(() => _start(profile));
   }
 
   static String _newKey() {
@@ -142,19 +191,29 @@ class TelegramService extends ChangeNotifier {
   }
 
   /// Starts the client if it is enabled and not running.
-  Future<void> start() => _locked(_start);
+  Future<void> start() {
+    final profile = _owner;
+    return _locked(() => _start(profile));
+  }
 
-  Future<void> _start() async {
+  Future<void> _start(Object? profile) async {
+    if (!_canStart(profile)) return;
     final account = readAccount();
     final keys = this.keys;
     if (_client != null || keys == null || account?['enabled'] != true) return;
     final key = account?['dbKey'];
     if (key is! String || key.isEmpty) return;
+    final root = await directory();
+    // Online, the app mode or the active profile can change during lookup.
+    // Allocate the native engine only after checking the current account.
+    if (!_canStart(profile)) return;
+    final current = readAccount();
+    if (current?['enabled'] != true || current?['dbKey'] != key) return;
     final engine = _probe ?? _engineFactory();
     _probe = null;
     if (engine == null) return;
-    final root = await directory();
     final client = TelegramClient(
+      pausedBridgeLogin: identical(profile, _ownerAtStart) ? _pausedLogin : null,
       engine: engine,
       keys: keys,
       databaseDirectory: p.join(root.path, 'telegram', 'db'),
@@ -165,9 +224,11 @@ class TelegramService extends ChangeNotifier {
       log: log,
     )..addListener(notifyListeners);
     client.onLiveMessage = (message, chat) => _relay(client, message, chat);
+    _ownerAtStart = profile;
+    _pausedLogin = null;
     _client = client;
     await client.start();
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   /// Stops the client but keeps the session (it signs in again at once on
@@ -177,20 +238,30 @@ class TelegramService extends ChangeNotifier {
   Future<void> _stop() async {
     final client = _client;
     if (client == null) return;
+    _pausedLogin = _disabling == 0 ? client.bridgeLogin : null;
     _client = null;
     _engineAvailable = null;
     client.removeListener(notifyListeners);
     try {
       await client.close();
     } catch (error) {
+      _pausedLogin = null;
       log?.call('Telegram: close failed: $error');
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   /// Signs out of Telegram, deletes TDLib's database and files here and
   /// forgets the key.
-  Future<void> disable() => _locked(_disable);
+  Future<void> disable() {
+    // Retire pending work before waiting behind an in-flight start or stop.
+    _disabling++;
+    _pausedLogin = null;
+    _batcher?.dispose();
+    return _locked(_disable).whenComplete(() {
+      _disabling--;
+    });
+  }
 
   Future<void> _disable() async {
     final client = _client;
@@ -211,11 +282,15 @@ class TelegramService extends ChangeNotifier {
       log?.call('Telegram: could not delete the database: $error');
     }
     await writeAccount(null);
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    final probe = _probe;
+    _probe = null;
+    if (probe != null) unawaited(probe.close().catchError((Object _) {}));
     _batcher?.flush();
     final client = _client;
     _client = null;

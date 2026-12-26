@@ -7,14 +7,16 @@ import 'message_times.dart';
 
 /// What happened to a message on its way: when it was sent, every route it
 /// took or arrived by, how far it got on each, and when it was read. In a
-/// group, one section per member.
+/// group, one section per device.
 class MessageInfoDialog extends StatelessWidget {
   const MessageInfoDialog({
     super.key,
     required this.message,
+    this.group,
     this.memberLabel,
     this.timestamp,
     this.showRoutes = true,
+    this.relayCopyAnnounced = false,
     this.senderClockOffset,
     this.senderOutOfTouchSince,
   });
@@ -30,8 +32,10 @@ class MessageInfoDialog extends StatelessWidget {
   /// Routes and transports show only in advanced mode; otherwise the
   /// details are times and states.
   final bool showRoutes;
+  final bool relayCopyAnnounced;
 
   final ChatMessage message;
+  final GroupRecord? group;
 
   /// Names a group member by device id; null in a direct chat.
   final String Function(String deviceId)? memberLabel;
@@ -42,18 +46,22 @@ class MessageInfoDialog extends StatelessWidget {
   static Future<void> show(
     BuildContext context, {
     required ChatMessage message,
+    GroupRecord? group,
     String Function(String deviceId)? memberLabel,
     String Function(DateTime time)? timestamp,
     bool showRoutes = true,
+    bool relayCopyAnnounced = false,
     Duration? senderClockOffset,
     DateTime? senderOutOfTouchSince,
   }) => showDialog<void>(
     context: context,
     builder: (context) => MessageInfoDialog(
       message: message,
+      group: group,
       memberLabel: memberLabel,
       timestamp: timestamp,
       showRoutes: showRoutes,
+      relayCopyAnnounced: relayCopyAnnounced,
       senderClockOffset: senderClockOffset,
       senderOutOfTouchSince: senderOutOfTouchSince,
     ),
@@ -175,7 +183,11 @@ class MessageInfoDialog extends StatelessWidget {
     ];
     if (members == null || !outbound) {
       children.add(const SizedBox(height: 8));
-      children.add(Text(deliveryStateLabel(context, message.state)));
+      children.add(Text(messageDeliveryLabel(
+        context,
+        message,
+        relayCopyAnnounced: relayCopyAnnounced,
+      )));
       final traces = message.routeTrace.where(
         (trace) =>
             members == null ||
@@ -217,13 +229,14 @@ class MessageInfoDialog extends StatelessWidget {
           ..add(Text(l10n.messageReadAt(_time(readAt))));
       }
     } else {
-      // A group message of ours: each member, with their routes.
+      // Count members once, keeping the routes and times for each device.
       final memberIds = {
         ...message.recipientStates.keys,
         for (final trace in message.routeTrace)
           if (trace.deviceId != null) trace.deviceId!,
       }.toList()..sort((a, b) => members(a).compareTo(members(b)));
-      if (MessageTimes.groupProgress(message) case final progress?) {
+      final progress = MessageTimes.groupProgress(message, group: group);
+      if (progress != null) {
         children
           ..add(const SizedBox(height: 8))
           ..add(
@@ -252,7 +265,10 @@ class MessageInfoDialog extends StatelessWidget {
           ..add(
             Text(
               [
-                if (state != null) deliveryStateLabel(context, state),
+                if (state != null)
+                  message.groupFile != null && state.awaitsRecipientAck
+                      ? l10n.fileWaitingDelivery
+                      : deliveryStateLabel(context, state),
                 if (deliveredAt != null)
                   l10n.memberDeliveredAt(_time(deliveredAt)),
                 if (readAt != null) l10n.memberReadAt(_time(readAt)),

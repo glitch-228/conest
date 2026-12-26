@@ -1,0 +1,134 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'attachment_safety.dart';
+import 'matrix_service.dart';
+import 'matrix_timeline.dart';
+
+/// Bind the action to the original event, including its pre-edit content.
+class MatrixRoomMedia {
+  MatrixRoomMedia(this.client, this.roomId, this.item)
+    : _session = client.sessionIncarnation,
+      _room = client.roomIncarnation(roomId),
+      _revision = item.contentRevision,
+      _source = item.media;
+
+  final MatrixClientService client;
+  final String roomId;
+  final MatrixTimelineItem item;
+  final Object? _session;
+  final Object? _room;
+  final int _revision;
+  final Map<String, dynamic>? _source;
+
+  bool get current =>
+      _session != null &&
+      identical(client.sessionIncarnation, _session) &&
+      _room != null &&
+      identical(client.roomIncarnation(roomId), _room) &&
+      client.room(roomId)?.invited == false &&
+      identical(client.loadedTimeline(roomId)?[item.eventId], item) &&
+      item.kind != MatrixItemKind.redacted &&
+      item.contentRevision == _revision &&
+      _source != null &&
+      identical(_source, item.media);
+
+  void _check() {
+    if (!current) throw StateError('Matrix attachment unavailable.');
+  }
+
+  static final _downloads = Expando<Map<(Object, String), Future<File>>>();
+
+  Future<File> cached({bool thumbnail = false}) async {
+    _check();
+    final key = attachmentStorageKey(
+      jsonEncode([
+        client.userId,
+        client.deviceId,
+        client.session?['homeserver'],
+        _source,
+        if (thumbnail) 640,
+      ]),
+    );
+    final pending = _downloads[client] ??= {};
+    final request = (_session!, key);
+    final future = pending[request] ??= _fetch(key, thumbnail);
+    try {
+      final file = await future;
+      _check();
+      return file;
+    } finally {
+      if (identical(pending[request], future)) pending.remove(request);
+    }
+  }
+
+  Future<File> _fetch(String key, bool thumbnail) async {
+    final directory = await client.mediaCacheDirectory();
+    if (directory == null) throw StateError('Matrix attachment unavailable.');
+    final target = File('${directory.path}/$key');
+    final type = await FileSystemEntity.type(target.path, followLinks: false);
+    _check();
+    if (type == FileSystemEntityType.file) return target;
+    if (type != FileSystemEntityType.notFound) {
+      throw const FileSystemException('Invalid Matrix media file.');
+    }
+    // A native request may outlive its login or timeout. Never let it write
+    // directly to a public path or the cache entry of another request.
+    final staging = await directory.createTemp('fetch-');
+    try {
+      _check();
+      final file = File('${staging.path}/media');
+      await client.download(
+        _source!,
+        file.path,
+        width: thumbnail ? 640 : null,
+        height: thumbnail ? 640 : null,
+      );
+      _check();
+      await restrictFileToOwner(file);
+      _check();
+      return await file.rename(target.path);
+    } finally {
+      try {
+        await staging.delete(recursive: true);
+      } on FileSystemException {
+        // Signing out may already have removed this login's store.
+      }
+    }
+  }
+
+  /// The user explicitly requested a copy. Reserve its name before writing
+  /// and discard the partial copy if the event or the visible view changes.
+  Future<File?> save(
+    Future<Directory> Function() destination, {
+    required bool Function() visible,
+  }) async {
+    bool allowed() => current && visible();
+    if (!allowed()) return null;
+    final name = item.fileName ?? item.body;
+    final source = await cached();
+    if (!allowed()) return null;
+    final directory = await destination();
+    if (!allowed()) return null;
+    final target = await collisionSafeSaveTarget(directory, name);
+    var complete = false;
+    try {
+      if (!allowed()) return null;
+      final output = await target.open(mode: FileMode.write);
+      try {
+        await for (final chunk in source.openRead()) {
+          if (!allowed()) return null;
+          await output.writeFrom(chunk);
+        }
+        await output.flush();
+      } finally {
+        await output.close();
+      }
+      if (!allowed()) return null;
+      complete = true;
+      return target;
+    } finally {
+      if (!complete) await target.delete();
+    }
+  }
+}

@@ -306,6 +306,79 @@ void registerMessengerControllerShard07() {
       expect(alice.contacts.single.matrixAddress, address);
     });
 
+    for (final linked in [true, false]) {
+      test(
+        'repeated Matrix ${linked ? 'advertisement' : 'withdrawal'} survives restart and stale exchange',
+        () async {
+          final relay = _FakeRelayClient();
+          final vault = _MemoryVaultStore();
+          final alice = await _createController(
+            relayClient: relay,
+            displayName: 'Alice',
+            vaultStore: vault,
+          );
+          final bob = await _createController(
+            relayClient: relay,
+            displayName: 'Bob',
+          );
+          addTearDown(alice.dispose);
+          addTearDown(bob.dispose);
+          await _pairControllers(alice, bob);
+          final me = bob.identity!;
+          final target = bob.contacts.single;
+          final sender = CryptoService(identityProvider: () => me);
+          final invite = (await bob.buildInvite()).encodePayload();
+          final at = DateTime.now().toUtc().add(const Duration(seconds: 10));
+          const address = MatrixAddress(userId: '@bob:test.net', deviceId: 'B');
+          Future<RelayEnvelope> exchange(int seconds, bool advertise) =>
+              sender.encryptPayloadEnvelope(
+                kind: 'contact_exchange',
+                messageId: 'matrix-$seconds',
+                conversationId: 'contact-exchange-${target.deviceId}',
+                senderAccountId: me.accountId,
+                senderDeviceId: me.deviceId,
+                recipientDeviceId: target.deviceId,
+                contact: target,
+                plaintext: jsonEncode({
+                  'exchangeVersion': 2,
+                  'invitePayload': invite,
+                  if (advertise) 'matrixAddress': address.toJson(),
+                }),
+                createdAt: at.add(Duration(seconds: seconds)),
+              );
+
+          await alice.processEnvelopesForTesting([
+            await exchange(0, !linked),
+            await exchange(1, linked),
+            await exchange(3, linked),
+          ]);
+          final restored = _MemoryVaultStore();
+          final stored = jsonEncode((await vault.load()).toJson());
+          await restored.save(VaultSnapshot.fromJson(jsonDecode(stored)));
+          final restarted = await _createController(
+            relayClient: _FakeRelayClient(),
+            displayName: 'Alice',
+            vaultStore: restored,
+            createIdentity: false,
+          );
+          addTearDown(restarted.dispose);
+          await restarted.processEnvelopesForTesting([
+            await exchange(2, !linked),
+          ]);
+          final contact = restarted.contacts.single;
+          expect(contact.matrixAddress, linked ? address.encode() : isNull);
+          expect(contact.matrixAddressAt, at.add(const Duration(seconds: 3)));
+          await restarted.processEnvelopesForTesting([
+            await exchange(4, !linked),
+          ]);
+          expect(
+            restarted.contacts.single.matrixAddress,
+            linked ? isNull : address.encode(),
+          );
+        },
+      );
+    }
+
     test('signing out clears the address at the contact', () async {
       final (alice, bob, _, _) = await linkedPair();
       await bob.signOutOfMatrix();
@@ -360,12 +433,13 @@ void registerMessengerControllerShard07() {
         _FakeRelayClient,
       )
     >
-    linkedPair() async {
+    linkedPair({_MemoryVaultStore? aliceVault}) async {
       final network = _FakeCarrierNetwork();
       final relay = _FakeRelayClient();
       final alice = await _createController(
         relayClient: relay,
         displayName: 'Alice',
+        vaultStore: aliceVault,
       );
       final bob = await _createController(
         relayClient: relay,
@@ -378,6 +452,219 @@ void registerMessengerControllerShard07() {
       await network.join(bob, 'npub-bob|wss://relay.two');
       await settle([alice, bob]);
       return (alice, bob, network, relay);
+    }
+
+    test(
+      'retired carrier keeps direct text pending until forced retry',
+      () async {
+        final (alice, bob, network, relay) = await linkedPair();
+        final contact = alice.contacts.single;
+        final adapter = alice.carrierTransport(TransportKind.nostr)!;
+        final channel = adapter.channel!;
+        final previous = adapter.limiter;
+        final held = _HeldCarrierTurn();
+        adapter.limiter = held;
+        addTearDown(held.close);
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        final before = network.frames.length;
+        final first = alice.sendMessage(
+          contact: contact,
+          body: 'retired pending',
+        );
+        await held.entered.future.timeout(const Duration(seconds: 5));
+        await adapter.stop();
+        held.release.complete();
+        await first;
+        expect(
+          alice.messagesFor(contact.deviceId).single.state,
+          DeliveryState.pending,
+        );
+        expect(network.frames, hasLength(before));
+        expect(bob.messagesFor(alice.identity!.deviceId), isEmpty);
+        adapter
+          ..limiter = previous
+          ..attach(channel);
+        await adapter.start();
+        await alice.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => bob.messagesFor(alice.identity!.deviceId).isNotEmpty,
+        );
+        expect(
+          bob.messagesFor(alice.identity!.deviceId).single.body,
+          'retired pending',
+        );
+      },
+    );
+
+    for (final change in ['permissions', 'pairing', 'signing key']) {
+      test('a waiting profile rechecks changed contact $change', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, bob, network, relay) = await linkedPair(aliceVault: vault);
+        await alice.flushPendingChanges();
+        final adapter = alice.carrierTransport(TransportKind.nostr)!;
+        final held = _HeldCarrierTurn();
+        final previous = adapter.limiter;
+        addTearDown(() {
+          if (!held.release.isCompleted) held.release.complete();
+          adapter.limiter = previous;
+          held.close();
+        });
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        adapter.limiter = held;
+        const kind = TransportKind.deltaChat;
+        await network.join(alice, 'alice@mail.example', kind: kind);
+        await held.entered.future.timeout(const Duration(seconds: 5));
+        final rows = vault._snapshot.contacts;
+        final peer = rows.single;
+        rows[0] = switch (change) {
+          'permissions' => peer.copyWith(
+            routing: peer.routing.copyWith(transportPolicies: {
+              ...peer.routing.transportPolicies,
+              kind: TransportPolicy.disabled,
+            }),
+          ),
+          'pairing' => peer.copyWith(pairingRequestId: 'replacement'),
+          _ => peer.copyWith(signingPublicKeyBase64: alice.identity!.signingPublicKeyBase64),
+        };
+        expect(alice.contacts.single, same(rows.single));
+        held.release.complete();
+        await settle([alice, bob]);
+        expect(bob.contacts.single.carrierAddress(kind), isNull);
+      });
+    }
+
+    for (final change in ['group opt-out', 'contact opt-out', 'removal']) {
+      test('a waiting profile cannot advertise email after $change', () async {
+        final (alice, bob, network, relay) = await linkedPair();
+        const kind = TransportKind.deltaChat;
+        Future<void> addEmail() =>
+            network.join(alice, 'alice@mail.example', kind: kind);
+        if (change == 'group opt-out') {
+          await addEmail();
+          await settle([alice, bob]);
+        }
+        final adapter = alice.carrierTransport(TransportKind.nostr)!;
+        final previous = adapter.limiter;
+        final old = _HeldCarrierTurn();
+        final withdrawal = _HeldCarrierTurn();
+        addTearDown(() {
+          if (!old.release.isCompleted) old.release.complete();
+          if (!withdrawal.release.isCompleted) withdrawal.release.complete();
+          adapter.limiter = previous;
+          old.close();
+          withdrawal.close();
+        });
+        bool shared() => change == 'group opt-out'
+            ? bob.contacts.single.groupCarrierAddresses!.containsKey(kind)
+            : bob.contacts.single.carrierAddress(kind) != null;
+        expect(shared(), isFalse);
+        relay.shouldFailStore = (_, _, _, _, _) => true;
+        adapter.limiter = old;
+        if (change == 'group opt-out') {
+          await alice.updateShareIdentifyingCarriersWithGroups(true);
+        } else {
+          await addEmail();
+        }
+        await old.entered.future.timeout(const Duration(seconds: 5));
+        adapter.limiter = withdrawal;
+        final peer = alice.contacts.single;
+        switch (change) {
+          case 'group opt-out':
+            await alice.updateShareIdentifyingCarriersWithGroups(false);
+          case 'contact opt-out':
+            await alice.updateContactRoutingPreferences(
+              peer.deviceId,
+              peer.routing.copyWith(transportPolicies: {
+                ...peer.routing.transportPolicies,
+                kind: TransportPolicy.disabled,
+              }),
+            );
+          case 'removal':
+            await alice.unregisterCarrierTransport(kind);
+        }
+        await withdrawal.entered.future.timeout(const Duration(seconds: 5));
+        old.release.complete();
+        await settle([bob]);
+        expect(shared(), isFalse);
+        withdrawal.release.complete();
+        await settle([alice, bob]);
+        expect(shared(), isFalse);
+        switch (change) {
+          case 'group opt-out':
+            await alice.updateShareIdentifyingCarriersWithGroups(true);
+          case 'contact opt-out':
+            await alice.updateContactRoutingPreferences(peer.deviceId, peer.routing);
+          case 'removal':
+            await addEmail();
+        }
+        await settle([alice, bob]);
+        expect(shared(), isTrue);
+      });
+    }
+
+    for (final changed in [false, true]) {
+      test('a failed group email withdrawal on reconnect, re-paired=$changed', () async {
+        final network = _FakeCarrierNetwork();
+        final relay = _FakeRelayClient();
+        final vault = _MemoryVaultStore();
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: vault,
+        );
+        final bob = await _createController(relayClient: relay, displayName: 'Bob');
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        const kind = TransportKind.deltaChat;
+        await network.join(alice, 'alice@mail.example', kind: kind);
+        await alice.updateShareIdentifyingCarriersWithGroups(true);
+        await _pairControllers(alice, bob);
+        await settle([alice, bob]);
+        bool shared() => bob.contacts.single.groupCarrierAddresses!.containsKey(kind);
+        expect(shared(), isTrue);
+        final aliceId = alice.identity!.deviceId;
+        var offline = true;
+        final attempts = <String>{};
+        relay.shouldFailStore = (_, _, _, _, envelope) {
+          if (envelope.senderDeviceId != aliceId ||
+              envelope.kind != 'contact_exchange') {
+            return false;
+          }
+          attempts.add(envelope.messageId);
+          return offline;
+        };
+        await alice.updateShareIdentifyingCarriersWithGroups(false);
+        await settle([alice, bob]);
+        expect(attempts, isNotEmpty);
+        expect(shared(), isTrue);
+        offline = false;
+        attempts.clear();
+        await alice.checkContactRoutes(
+          alice.contacts.single,
+          exchangeRouteUpdate: false,
+        );
+        if (changed) {
+          await alice.flushPendingChanges();
+          final contacts = vault._snapshot.contacts;
+          contacts[0] = contacts.single.copyWith(pairingRequestId: 'after');
+          expect(alice.contacts.single, same(contacts.single));
+        }
+
+        Future<void> check(String text) async {
+          await bob.sendMessage(contact: bob.contacts.single, body: text);
+          await settle([alice, bob]);
+          expect(alice.messagesFor(bob.identity!.deviceId).last.body, text);
+          await Future<void>.delayed(const Duration(milliseconds: 650));
+          await settle([alice, bob]);
+        }
+        await check('back');
+        expect(shared(), changed);
+        expect(bob.contacts.single.carrierAddress(kind), 'alice@mail.example');
+        expect(attempts.length, changed ? 0 : inInclusiveRange(1, 2));
+        attempts.clear();
+        await check('again');
+        expect(attempts, isEmpty);
+      });
     }
 
     test(
@@ -1634,6 +1921,124 @@ void registerMessengerControllerShard07() {
       );
     });
 
+    test('a held unregister cannot remove a newer carrier', () async {
+      final (alice, controller, network, relay) = await linkedPair();
+      const address = 'npub-bob|wss://relay.two';
+      final channel = _HeldCarrierStop(address);
+      final old = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(old, advertise: false);
+      network._byAddress[address] = old;
+      final removing = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      final replacement = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(network, address));
+      await controller.registerCarrierTransport(replacement, advertise: false);
+      network._byAddress[address] = replacement;
+      expect(controller.carrierTransport(TransportKind.nostr), same(replacement));
+      channel.firstStop.complete();
+      await removing;
+      expect(controller.carrierTransport(TransportKind.nostr), same(replacement));
+      relay.shouldFailStore = (_, _, _, _, _) => true;
+      await alice.sendMessage(contact: alice.contacts.single, body: 'replacement receives');
+      await _waitForIroh(() => controller.messagesFor(alice.identity!.deviceId)
+          .any((message) => message.body == 'replacement receives'));
+      expect(controller.messagesFor(alice.identity!.deviceId)
+          .any((message) => message.body == 'replacement receives'), isTrue);
+    });
+
+    test('a held unregister cannot remove a re-registered same carrier', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice');
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final removing = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      final other = CarrierTransportAdapter(kind: TransportKind.telegram,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(_FakeCarrierNetwork(), 'bot-other'));
+      await controller.registerCarrierTransport(other, advertise: false);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      channel.firstStop.complete();
+      await removing;
+      expect(controller.carrierTransport(TransportKind.nostr), same(carrier));
+      expect(controller.carrierTransport(TransportKind.telegram), same(other));
+      await controller.unregisterCarrierTransport(TransportKind.nostr);
+      expect(controller.carrierTransport(TransportKind.nostr), isNull);
+    });
+
+    test('a held register cannot replace a newer carrier', () async {
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice');
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final old = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(old, advertise: false);
+      CarrierTransportAdapter next(String address) => CarrierTransportAdapter(
+          kind: TransportKind.nostr, sealer: controller.carrierSealer,
+          framing: CarrierFraming.nostr)
+        ..attach(_FakeCarrierChannel(_FakeCarrierNetwork(), address));
+      final stale = next('npub-stale');
+      final pending = controller.registerCarrierTransport(stale, advertise: false);
+      await channel.stopEntered.future;
+      final latest = next('npub-latest');
+      await controller.registerCarrierTransport(latest, advertise: false);
+      channel.firstStop.complete();
+      await pending;
+      expect(controller.carrierTransport(TransportKind.nostr), same(latest));
+    });
+
+    test('a changed registry binding refuses stale public cleanup', () async {
+      final registry = TransportRegistry(const []);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        transportRegistryFactory: (_) async => registry);
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      expect(registry.adapterFor(TransportKind.nostr), same(carrier));
+      final pending = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      registry.register(carrier);
+      channel.firstStop.complete();
+      await expectLater(pending, throwsStateError);
+      expect(registry.adapterFor(TransportKind.nostr), same(carrier));
+      expect(controller.carrierTransport(TransportKind.nostr), same(carrier));
+      await controller.unregisterCarrierTransport(TransportKind.nostr);
+      expect(registry.adapterFor(TransportKind.nostr), isNull);
+    });
+
+    test('registry stop does not strand a pending carrier removal', () async {
+      final registry = TransportRegistry(const []);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        transportRegistryFactory: (_) async => registry);
+      addTearDown(controller.dispose);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final pending = controller.unregisterCarrierTransport(TransportKind.nostr);
+      await channel.stopEntered.future;
+      await registry.stop();
+      channel.firstStop.complete();
+      await pending;
+      expect(registry.adapterFor(TransportKind.nostr), isNull);
+      expect(controller.carrierTransport(TransportKind.nostr), isNull);
+    });
+
     test('removing a carrier clears the address at the contact', () async {
       final (alice, bob, _, _) = await linkedPair();
       await bob.unregisterCarrierTransport(TransportKind.nostr);
@@ -1791,6 +2196,172 @@ void registerMessengerControllerShard07() {
   });
 
   group('Nostr carrier', () {
+    test('a superseded Nostr setup still reports its persistence failure', () async {
+      final vault = _DelayedVaultStore();
+      final relays = FakeNostrRelays()..relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        vaultStore: vault, nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.flushPendingChanges();
+      vault.writeStarted = Completer<void>();
+      final release = vault.releaseWrite = Completer<void>();
+      final enabling = controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final failed = expectLater(enabling, throwsA(isA<FileSystemException>()));
+      await vault.writeStarted!.future;
+      await controller.disableNostrCarrier();
+      vault.failSaves = true;
+      release.complete();
+      await failed;
+      vault.failSaves = false;
+    });
+    test('debug run records a superseded Nostr setup separately', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final relays = FakeNostrRelays();
+      final root = Directory.systemTemp.createTempSync('conest_nostr_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        debugBuildId: 'test@abc',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final running = runDebugRequest(controller,
+        const DebugRunRequest(what: 'none', carriers: ['nostr'], wait: Duration.zero),
+        defaultReportPath: () async => '${root.path}/report.json');
+      await entered.future;
+      await controller.disableNostrCarrier();
+      release.complete();
+      await running;
+      final report = jsonDecode(File('${root.path}/report.json').readAsStringSync()) as Map;
+      final steps = report['steps'] as List;
+      final step = steps.cast<Map>().singleWhere((s) => s['step'] == 'carrier nostr');
+      expect(step['ok'], isFalse);
+      expect(step['status'], 'superseded');
+      expect(step.containsKey('error'), isFalse);
+    });
+    test('a held Nostr probe cannot overwrite a newer setup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      relays.relay('wss://second.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (uri.host == 'first.test') {
+            if (!entered.isCompleted) entered.complete();
+            await release.future;
+          }
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final probing = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.enableNostrCarrier(relays: ['wss://second.test']);
+      release.complete();
+      await probing;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://second.test']);
+    });
+    test('a held Nostr probe cannot undo a later disable', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: (uri) async {
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+          return relays.connect(uri);
+        },
+      );
+      addTearDown(controller.dispose);
+      final enabling = controller.enableNostrCarrier(candidates: ['wss://first.test']);
+      await entered.future;
+      await controller.disableNostrCarrier();
+      release.complete();
+      await enabling;
+      expect(controller.nostrCarrierConfig, isNull);
+      expect(controller.nostrChannel, isNull);
+    });
+    test('a reentrant registration prevents the old Nostr disable cleanup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      expect(await controller.enableNostrCarrier(relays: ['wss://first.test']), isTrue);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      Future<void>? registering;
+      channel.onFirstStop = () {
+        registering = controller.registerCarrierTransport(carrier, advertise: false);
+      };
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      channel.firstStop.complete();
+      await disabling;
+      await registering;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://first.test']);
+    });
+    test('a rejected Nostr setup does not cancel an in-flight disable', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      await expectLater(controller.enableNostrCarrier(relays: []), throwsArgumentError);
+      channel.firstStop.complete();
+      await disabling;
+      expect(controller.nostrCarrierConfig, isNull);
+      expect(controller.nostrChannel, isNull);
+    });
+    test('a held disable does not erase a newer Nostr setup', () async {
+      final relays = FakeNostrRelays();
+      relays.relay('wss://first.test');
+      relays.relay('wss://second.test');
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice',
+        nostrConnector: relays.connect,
+      );
+      addTearDown(controller.dispose);
+      await controller.enableNostrCarrier(relays: ['wss://first.test']);
+      final channel = _HeldCarrierStop();
+      final carrier = CarrierTransportAdapter(kind: TransportKind.nostr,
+          sealer: controller.carrierSealer, framing: CarrierFraming.nostr)
+        ..attach(channel);
+      await controller.registerCarrierTransport(carrier, advertise: false);
+      final disabling = controller.disableNostrCarrier();
+      await channel.stopEntered.future;
+      await controller.enableNostrCarrier(relays: ['wss://second.test']);
+      channel.firstStop.complete();
+      await disabling;
+      expect(controller.nostrCarrierConfig?.relays, ['wss://second.test']);
+      expect(controller.nostrChannel, isNotNull);
+    });
     Future<void> settle(List<MessengerController> controllers) async {
       for (var round = 0; round < 6; round++) {
         for (final controller in controllers) {
@@ -2076,6 +2647,199 @@ void registerMessengerControllerShard07() {
             .state,
         InternetTransportState.works,
       );
+    });
+
+    for (final (action, stopAt) in [
+      ('remove during probe', 1),
+      ('remove before login', 2),
+      ('ask first', 2),
+      ('pause and resume', 2),
+      ('reset profile', 2),
+    ]) {
+      test('automatic Chatmail stops on $action', () async {
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        final blocked = Completer<void>();
+        final resume = Completer<void>();
+        var connections = 0;
+        final vault = _MemoryVaultStore();
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          mailConnector: (host, port, {required bool tls}) async {
+            if (++connections == stopAt) {
+              blocked.complete();
+              await resume.future;
+            }
+            return server.connect(host, port, tls: tls);
+          },
+        );
+        addTearDown(alice.dispose);
+        final setup = alice.setUpAutomaticChatmail(candidates: ['chat.test']);
+        await blocked.future.timeout(const Duration(seconds: 5));
+        try {
+          final prefs = alice.identity!.connectivity;
+          switch (action) {
+            case 'ask first':
+              await alice.updateGlobalConnectivity(
+                prefs.copyWith(
+                  transportPolicies: {
+                    ...prefs.transportPolicies,
+                    TransportKind.deltaChat: TransportPolicy.askBeforeUse,
+                  },
+                ),
+              );
+            case 'pause and resume':
+              await alice.setCarrierPaused(TransportKind.deltaChat, true);
+              await alice.setCarrierPaused(TransportKind.deltaChat, false);
+            case 'reset profile':
+              await alice.resetIdentity();
+            default:
+              await alice.disableEmailCarrier();
+          }
+        } finally {
+          resume.complete();
+        }
+        await setup;
+        expect(server.passwords.length, 0);
+        expect(connections, stopAt);
+        expect(alice.emailChannel, isNull);
+        expect(alice.emailCarrierConfig, isNull);
+        expect(
+          (await vault.load()).carrierAccounts.containsKey('deltaChat'),
+          isFalse,
+        );
+      });
+    }
+
+    test(
+      'automatic Chatmail shares one signup and preserves it on restart',
+      () async {
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        final vault = _MemoryVaultStore();
+        final release = Completer<void>();
+        var probes = 0;
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          mailConnector: (host, port, {required bool tls}) async {
+            if (!release.isCompleted) {
+              probes++;
+              await release.future;
+            }
+            return server.connect(host, port, tls: tls);
+          },
+        );
+        final first = alice.setUpAutomaticChatmail(candidates: ['chat.test']);
+        final second = alice.setUpAutomaticChatmail(candidates: ['other.test']);
+        release.complete();
+        try {
+          await Future.wait([first, second]);
+          await alice.flushPendingChanges();
+          expect(probes, 1);
+          expect(server.passwords.length, 1);
+          expect(alice.emailCarrierConfig!.mail.endsWith('@chat.test'), isTrue);
+        } finally {
+          alice.dispose();
+        }
+        final restarted = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          createIdentity: false,
+          vaultStore: vault,
+          mailConnector: server.connect,
+        );
+        addTearDown(restarted.dispose);
+        await restarted.setUpAutomaticChatmail(candidates: ['other.test']);
+        expect(server.passwords.length, 1);
+        expect(
+          server.passwords.containsKey(restarted.emailCarrierConfig!.mail),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'an explicit mailbox supersedes automatic Chatmail before login',
+      () async {
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        final blocked = Completer<void>();
+        final resume = Completer<void>();
+        var automaticConnections = 0;
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          mailConnector: (host, port, {required bool tls}) async {
+            if (host == 'auto.test' && ++automaticConnections == 2) {
+              blocked.complete();
+              await resume.future;
+            }
+            return server.connect(host, port, tls: tls);
+          },
+        );
+        addTearDown(alice.dispose);
+        final setup = alice.setUpAutomaticChatmail(candidates: ['auto.test']);
+        await blocked.future.timeout(const Duration(seconds: 5));
+        try {
+          await alice.enableChatmailCarrier('chosen.test');
+        } finally {
+          resume.complete();
+        }
+        await setup;
+        expect(server.passwords.length, 1);
+        expect(alice.emailCarrierConfig!.mail.endsWith('@chosen.test'), isTrue);
+        expect(alice.emailCarrierConfig!.serverPicked, isFalse);
+      },
+    );
+
+    test(
+      'automatic Chatmail defers to ask-first while explicit setup works',
+      () async {
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        var contacts = 0;
+        final alice = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          mailConnector: (host, port, {required bool tls}) {
+            contacts++;
+            return server.connect(host, port, tls: tls);
+          },
+        );
+        addTearDown(alice.dispose);
+        final prefs = alice.identity!.connectivity;
+        await alice.updateGlobalConnectivity(
+          prefs.copyWith(
+            transportPolicies: {
+              ...prefs.transportPolicies,
+              TransportKind.deltaChat: TransportPolicy.askBeforeUse,
+            },
+          ),
+        );
+        await alice.setUpAutomaticChatmail(candidates: ['chat.test']);
+        expect(contacts, 0);
+        await alice.enableChatmailCarrier('chat.test');
+        expect(server.passwords.length, 1);
+        expect(alice.emailCarrierConfig, isNotNull);
+      },
+    );
+
+    test('automatic Chatmail preserves a configured mailbox', () async {
+      final server = await FakeMailServer.start();
+      addTearDown(server.close);
+      final alice = await _createController(
+        relayClient: _FakeRelayClient(), displayName: 'Alice', mailConnector: server.connect,
+      );
+      addTearDown(alice.dispose);
+      await alice.setUpAutomaticChatmail(candidates: ['chat.test']);
+      final mailbox = alice.emailCarrierConfig!.mail;
+      await alice.setUpAutomaticChatmail(candidates: ['other.test']);
+      expect(alice.emailCarrierConfig!.mail, mailbox);
+      expect(server.passwords.keys, [mailbox]);
     });
 
     test(
@@ -2756,4 +3520,23 @@ void registerMessengerControllerShard07() {
       expect(saved.label, '/dev/ttyACM0');
     });
   });
+}
+
+class _HeldCarrierTurn extends NetworkLimiter {
+  _HeldCarrierTurn()
+      : super(const LimiterBudget(name: 'held carrier', gap: Duration.zero));
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> acquire({
+    int cost = 1,
+    Duration? maxWait,
+    LimiterPriority priority = LimiterPriority.interactive,
+  }) async {
+    await super.acquire(cost: cost, maxWait: maxWait, priority: priority);
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+  }
 }

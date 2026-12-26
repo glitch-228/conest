@@ -44,11 +44,19 @@ void main() {
       }
       for (final peer in net.peers.values) {
         expect(peer.media.played, hasLength(6));
+        expect(peer.service.active!.framesHeard, {
+          for (final id in net.peers.keys)
+            if (id != peer.id) id: 1,
+        });
         expect(peer.media.played.map((p) => p.$3.single).toSet(), {
           for (var i = 0; i < 7; i++)
             if ('p$i' != peer.id) i,
         });
       }
+      // Only p6's own audio counts toward its send evidence.
+      expect(net.peers['p6']!.service.active!.framesSent, {
+        for (var i = 0; i < 6; i++) 'p$i': 1,
+      });
       // The forwarding hop preserves both ciphertext and sender signature.
       final sent = net.datagrams.lastWhere(
         (f) => f.sender == 'p2' && f.recipient == 'p6',

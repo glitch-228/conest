@@ -9,6 +9,201 @@ class AppLocalizationsFa extends AppLocalizations {
   AppLocalizationsFa([String locale = 'fa']) : super(locale);
 
   @override
+  String get autoMediaLimitHelp => 'حداکثر اندازه هر فایل';
+
+  @override
+  String get autoMediaTitle => 'دانلود خودکار';
+
+  @override
+  String get autoMediaHelp =>
+      'محدودیت‌های دانلود در اتصال نامحدود را برای این دستگاه تنظیم کنید. دانلود دستی هم امکان‌پذیر است.';
+
+  @override
+  String get autoMediaLegacy =>
+      'این نمایه از رفتار قبلی دانلود استفاده می‌کند. برای تنظیم محدودیت‌ها پیش‌فرض‌ها را انتخاب کنید.';
+
+  @override
+  String get autoMediaUseDefaults => 'استفاده از پیش‌فرض‌ها';
+
+  @override
+  String get autoMediaEnabled => 'دانلود خودکار';
+
+  @override
+  String get autoMediaDirect => 'گفتگوهای خصوصی';
+
+  @override
+  String get autoMediaGroups => 'گروه‌ها';
+
+  @override
+  String get autoMediaPhotos => 'عکس‌ها';
+
+  @override
+  String get autoMediaVideos => 'ویدیوها';
+
+  @override
+  String get autoMediaVoice => 'پیام‌های صوتی';
+
+  @override
+  String get autoMediaMusic => 'موسیقی';
+
+  @override
+  String get autoMediaFiles => 'فایل‌ها';
+
+  @override
+  String get autoMediaOff => 'خاموش';
+
+  @override
+  String get autoMediaReset => 'بازنشانی پیش‌فرض‌ها';
+
+  @override
+  String get autoMediaPaidPreset => 'تنظیم اینترنت پولی';
+
+  @override
+  String get autoMediaManual => 'دستی';
+
+  @override
+  String bulkExportProgress(int saved, int total, int failed) {
+    return 'ذخیره‌شده $saved از $total · ناموفق $failed';
+  }
+
+  @override
+  String bulkMonitorSummary(int ready, int waiting, int unavailable) {
+    return 'آماده: $ready · در انتظار: $waiting · ناموجود: $unavailable';
+  }
+
+  @override
+  String bulkMonitorPaused(int count) {
+    return 'متوقف‌شده: $count. برای ادامه، دوباره انتخاب را امتحان کنید.';
+  }
+
+  @override
+  String bulkAlreadySaved(int count) {
+    return 'پیش‌تر ذخیره‌شده: $count. این بار نادیده گرفته شد.';
+  }
+
+  @override
+  String get bulkMonitorStop => 'توقف پایش';
+
+  @override
+  String bulkGroupSummary(
+    int completed,
+    int requested,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'دانلودشده: $completed؛ درخواست‌شده: $requested؛ در انتظار: $waiting؛ ناموجود: $unavailable؛ ناموفق: $failed.';
+  }
+
+  @override
+  String bulkTransferSummary(
+    int resumed,
+    int waiting,
+    int unavailable,
+    int failed,
+  ) {
+    return 'ازسرگرفته: $resumed؛ در انتظار: $waiting؛ ناموجود: $unavailable؛ ناموفق: $failed. برای تلاش دوباره یا ذخیره فایل‌های کامل دوباره انتخاب کنید.';
+  }
+
+  @override
+  String get courierSelectChat => 'یک گفتگو انتخاب کنید';
+
+  @override
+  String get beamNoteMenu => 'Conest Beam · USB و QR';
+
+  @override
+  String get beamNoteAction =>
+      'یادداشت رمزگذاری‌شده را ذخیره یا باز کنید. می‌توانید آن را با کابل USB کپی کنید.';
+
+  @override
+  String get beamNoteNoContacts =>
+      'پیش از تبادل یادداشت، مخاطبی اضافه و تأیید کنید.';
+
+  @override
+  String get beamNoteTitle => 'فایل یادداشت رمزگذاری‌شده';
+
+  @override
+  String get beamNoteIntro =>
+      'یک فایل ‎.beam جدید ذخیره کنید. قفل اندروید را باز و انتقال فایل USB را انتخاب کنید. فایل را با File Explorer ویندوز کپی کنید. در دستگاه دیگر Beam را باز کنید، فرستنده را انتخاب کنید و نسخهٔ کپی را باز کنید.';
+
+  @override
+  String get beamNotePrivacy =>
+      'فضای ذخیره‌سازی محلی را انتخاب کنید. ممکن است پوشهٔ همگام‌شده فایل را بارگذاری کند. متن رمزگذاری شده اما شناسه‌ها، زمان و اندازه قابل مشاهده هستند.';
+
+  @override
+  String get beamNoteText => 'یادداشت (حداکثر ۴۰۹۶ بایت UTF-8)';
+
+  @override
+  String get beamNoteChoose => 'انتخاب محل ذخیره';
+
+  @override
+  String get beamNoteOpen => 'باز کردن یادداشت این مخاطب';
+
+  @override
+  String get beamNoteConfirm =>
+      'یادداشت رمزگذاری‌شده در محل انتخاب‌شده ذخیره شود؟';
+
+  @override
+  String get beamNoteSaved => 'فایل ذخیره شد. آن را به دستگاه دیگر کپی کنید.';
+
+  @override
+  String get beamNoteError =>
+      'عملیات انجام نشد. فایل، مخاطب و اندازهٔ یادداشت را بررسی کنید.';
+
+  @override
+  String get beamNoteRetired =>
+      'مخاطب یا نمایه تغییر کرده است. صفحهٔ تبادل را دوباره باز کنید.';
+
+  @override
+  String get beamNoteUncertain =>
+      'ممکن است فایل ذخیره شده باشد. پیش از تلاش دوباره پوشه را بررسی کنید.';
+
+  @override
+  String get beamNoteEmpty =>
+      'لغو یا قطع ذخیره ممکن است یک فایل خالی یا ناقص باقی بگذارد. پیش از تلاش دوباره پوشه را بررسی کنید.';
+
+  @override
+  String groupAccountsHeading(int count) {
+    return 'حساب‌های اعضا ($count)';
+  }
+
+  @override
+  String groupDevicesHeading(int count, String name) {
+    return 'دستگاه‌ها ($count) · مالک: $name';
+  }
+
+  @override
+  String groupAccountIndex(int count) {
+    return 'حساب $count';
+  }
+
+  @override
+  String groupAccountDevices(int count) {
+    return 'دستگاه‌های گروه: $count';
+  }
+
+  @override
+  String get groupAccountConflict => 'کلید حساب با کلید مخاطب شما متفاوت است';
+
+  @override
+  String get groupAccountFork => 'فهرست‌های دستگاه‌ها متناقض‌اند';
+
+  @override
+  String get groupAwaitingDevices => 'برخی دستگاه‌ها در انتظار تأیید هستند.';
+
+  @override
+  String get groupUnverifiedDevices => 'تأیید برخی دستگاه‌ها ممکن نبود.';
+
+  @override
+  String get groupAccountUnknown => 'وضعیت حساب در دسترس نیست';
+
+  @override
+  String get jumpToCarrierSettings => 'رفتن به تنظیمات انتقال';
+
+  @override
+  String get savedCarrierSettings => 'تنظیمات ذخیره شده';
+
+  @override
   String get modeChooseTitle => 'Conest چطور نمایش داده شود؟';
 
   @override
@@ -246,6 +441,101 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get actionSearch => 'جستجو';
+
+  @override
+  String get settingsProfileHint => 'نام، زبان و ظاهر';
+
+  @override
+  String get settingsVoiceHint => 'میکروفون و صدا';
+
+  @override
+  String get settingsDevicesHint => 'پیوند یا حذف دستگاه';
+
+  @override
+  String get settingsConnectivityHint => 'شبکه‌ها، حساب‌ها و محدودیت فایل‌ها';
+
+  @override
+  String get settingsRelayHint => 'افزودن یا بررسی رلهٔ Conest';
+
+  @override
+  String get settingsStorageHint => 'دانلود خودکار و فضای خالی';
+
+  @override
+  String get settingsUpdatesHint => 'نسخهٔ برنامه و به‌روزرسانی‌ها';
+
+  @override
+  String get settingsResetHint => 'بازنشانی Conest در این دستگاه';
+
+  @override
+  String get settingsLocalNetwork => 'شبکهٔ محلی (LAN)';
+
+  @override
+  String get settingsLocalHint =>
+      'دستگاه‌های نزدیک را بیابید و بدون اینترنت در همان شبکه گفتگو کنید.';
+
+  @override
+  String get settingsOnlineHint =>
+      'پیام‌ها و فایل‌ها را از طریق اینترنت بفرستید.';
+
+  @override
+  String get settingsRelayFallback => 'استفاده از رله در صورت نیاز';
+
+  @override
+  String get settingsRelayFallbackHint =>
+      'اگر اتصال مستقیم برقرار نشد، از رلهٔ Iroh استفاده شود. هر دو دستگاه باید آنلاین باشند.';
+
+  @override
+  String get settingsFileLimitHint =>
+      'برای انتقال فایل‌های بزرگ‌تر از طریق اینترنت، این گزینه را خاموش کنید. انتقال ممکن است بیشتر طول بکشد. سقف انتقال در شبکهٔ محلی بالاتر است.';
+
+  @override
+  String get settingsRouteHint =>
+      'هر گفتگو فقط می‌تواند از اتصال‌هایی استفاده کند که اینجا مجاز کرده‌اید.';
+
+  @override
+  String get settingsActionFailed => 'تغییر اعمال نشد. دوباره تلاش کنید.';
+
+  @override
+  String get settingsPortRange => 'درگاهی از ۱ تا ۶۵۵۳۵ وارد کنید.';
+
+  @override
+  String get inviteInputHint =>
+      'کد QR را اسکن کنید، دعوت‌نامه را جای‌گذاری کنید یا عبارت رمز فعلی را وارد کنید.';
+
+  @override
+  String get inviteInvalid =>
+      'تأیید دعوت‌نامه ممکن نیست. دعوت‌نامهٔ جدیدی بخواهید.';
+
+  @override
+  String get inviteNoMatch =>
+      'از مخاطب بخواهید دعوت‌نامه را باز نگه دارد و عبارت رمز فعلی را بررسی کنید.';
+
+  @override
+  String get inviteOwnDevice =>
+      'این دعوت‌نامهٔ خودتان است. از مخاطب بخواهید دعوت‌نامه‌اش را بفرستد.';
+
+  @override
+  String get inviteAlreadyAdded => 'این شخص در فهرست مخاطبان شماست.';
+
+  @override
+  String get inviteAddFailed =>
+      'افزودن مخاطب انجام نشد. دعوت‌نامه را بررسی و دوباره تلاش کنید.';
+
+  @override
+  String get inviteTextLabel => 'متن دعوت‌نامه یا کد QR';
+
+  @override
+  String get inviteTrustLabel => 'اعتماد به دعوت‌نامه';
+
+  @override
+  String get autoMediaUnmetered => 'اتصال نامحدود';
+
+  @override
+  String get autoMediaLocalGroups =>
+      'این محدودیت‌ها برای فایل‌های گروه در شبکهٔ محلی هم اعمال می‌شوند. در شبکه‌های دیگر فایل‌های گروه با حجم ۱۵ MiB یا بیشتر نیاز به تأیید شما دارند.';
+
+  @override
+  String get autoMediaMetered => 'دادهٔ حجمی و رومینگ';
 
   @override
   String get settingsPersonal => 'شخصی';
@@ -1179,7 +1469,7 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get uiOneHTTPSURLPerLineDA8E70 =>
-      'هر خط یک نشانی HTTPS؛ خالی یعنی مجموعهٔ پیش‌فرض رله‌های N0.';
+      'هر نشانی HTTPS را در خط جداگانه وارد کنید. برای استفاده از رله‌های پیش‌فرض خالی بگذارید.';
 
   @override
   String get uiSaveIrohRelaysC144AD => 'ذخیرهٔ رله‌های Iroh';
@@ -5113,6 +5403,14 @@ class AppLocalizationsFa extends AppLocalizations {
   String get transferTapRetry => 'برای تلاش دوباره بزنید';
 
   @override
+  String get transferVerifyRetry =>
+      'تأیید فایل کامل‌شده ممکن نبود. روی «تلاش دوباره» بزنید.';
+
+  @override
+  String get transferVerifyDownload =>
+      'تأیید فایل ذخیره‌شده ممکن نبود. برای بارگیری دوباره روی «بارگیری» بزنید.';
+
+  @override
   String get transferRerouting => 'تغییر مسیر';
 
   @override
@@ -5250,6 +5548,16 @@ class AppLocalizationsFa extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get chatDayToday => 'امروز';
+
+  @override
+  String get chatDayYesterday => 'دیروز';
+
+  @override
+  String get forwardRetryRemaining =>
+      'بازارسال پیام‌های باقی‌مانده ممکن نشد. دوباره تلاش کنید.';
 
   @override
   String forwardedSummary(int count) {
@@ -5488,7 +5796,7 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get contentRoutingHelp =>
-      'شبکه محلی شما همیشه همه چیز را منتقل می‌کند. مخاطبان شما از این انتخاب باخبر می‌شوند: آنچه کنار گذاشته شود منتظر راهی می‌ماند که اجازه انتقال آن را دارد.';
+      'تنظیمات پیش‌فرض انتقال محلی را محدود نمی‌کنند. مخاطبان انتخاب شما را دریافت می‌کنند. پیام‌ها و فایل‌ها منتظر اتصال مجاز می‌مانند.';
 
   @override
   String get contentRoutingEverything => 'همه چیز';
@@ -5517,13 +5825,13 @@ class AppLocalizationsFa extends AppLocalizations {
   String get contentClassHistory => 'تاریخچه';
 
   @override
-  String get contentClassFileSmall => 'فایل تا ۱ مگابایت';
+  String get contentClassFileSmall => 'فایل‌ها · تا ۱ MiB';
 
   @override
-  String get contentClassFileMedium => 'فایل تا ۳۰ مگابایت';
+  String get contentClassFileMedium => 'فایل‌ها · بیش از ۱ تا ۳۰ MiB';
 
   @override
-  String get contentClassFileLarge => 'فایل‌های بزرگ‌تر';
+  String get contentClassFileLarge => 'فایل‌ها · بیش از ۳۰ MiB';
 
   @override
   String get contentClassCallSignal => 'تماس‌ها';
@@ -6080,6 +6388,14 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramConnecting => 'در حال اتصال…';
 
   @override
+  String get telegramFilterBlocked =>
+      'فیلتر پیام از ارسال این پیش‌نویس جلوگیری کرد.';
+
+  @override
+  String get telegramStaleTarget =>
+      'پیام اصلی تغییر کرده یا حذف شده است. دوباره آن را انتخاب کنید.';
+
+  @override
   String get telegramMods => 'تنظیمات افزونه‌ها';
 
   @override
@@ -6108,6 +6424,9 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramSendSilently => 'ارسال بی‌صدا';
 
   @override
+  String get telegramChooseFutureTime => 'زمان معتبری در آینده انتخاب کنید.';
+
+  @override
   String get telegramSchedule => 'ارسال در زمان بعد…';
 
   @override
@@ -6121,6 +6440,9 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get telegramDeleteForMe => 'حذف برای من';
+
+  @override
+  String get telegramStopDownload => 'توقف دانلود این فایل در همهٔ گفتگوها';
 
   @override
   String get telegramDownload => 'دانلود';
@@ -6173,6 +6495,26 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'دانلودها';
+
+  @override
+  String get telegramLatestMessages => 'رفتن به آخرین پیام‌ها';
+
+  @override
+  String get telegramEarlierMessages => 'پیام‌های قبلی';
+
+  @override
+  String get telegramNoEarlier => 'پیام قبلی برای نمایش وجود ندارد.';
+
+  @override
+  String telegramHistoryLimit(int limit) {
+    return 'تعداد پیام‌های بارگذاری‌شده در این گفتگو به سقف $limit رسیده است.';
+  }
+
+  @override
+  String get telegramRetryOpen => 'تلاش دوباره برای بارگیری پیام‌ها';
+
+  @override
+  String get telegramRetryList => 'تلاش دوباره برای بارگیری گفتگوها';
 
   @override
   String get telegramLoadOlder => 'بارگذاری پیام‌های قدیمی‌تر';
@@ -6232,6 +6574,10 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get discordDirectMessages => 'پیام‌های خصوصی';
+
+  @override
+  String get discordListSearch =>
+      'جستجو در پیام‌های خصوصی، سرورها و کانال‌های بارگذاری‌شده';
 
   @override
   String get discordNoChats => 'هنوز گفتگوی دیسکوردی نیست';
@@ -6385,6 +6731,69 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get linkLeaveAndContinue => 'خروج از آن حساب و ادامه';
+
+  @override
+  String get devicesCheckSync => 'بررسی وضعیت همگام‌سازی';
+
+  @override
+  String devicesSyncWaiting(int count) {
+    return 'گفتگوهای منتظر تاریخچه $count';
+  }
+
+  @override
+  String get devicesSyncPartial =>
+      'صف تاریخچه برای شمارش در اینجا بیش از حد طولانی است.';
+
+  @override
+  String get devicesSyncRefresh => 'تازه‌سازی';
+
+  @override
+  String get devicesSyncRetired =>
+      'برای بررسی وضعیت فعلی دوباره دستگاه‌ها را باز کنید.';
+
+  @override
+  String get devicesSyncSnapshot => 'وضعیت در آخرین بررسی';
+
+  @override
+  String devicesSyncDeferred(int count) {
+    return 'گفت‌وگوهای با درخواست مجدد زمان‌بندی‌شده برای سابقه: $count';
+  }
+
+  @override
+  String devicesSyncCounts(int queued, int asked) {
+    return 'به‌روزرسانی‌های در صف $queued · درخواست‌های فعال سابقه $asked';
+  }
+
+  @override
+  String get devicesSyncQueueHint => 'خالی بودن صف به معنی تأیید تحویل نیست.';
+
+  @override
+  String devicesSyncHistorySpeed(String speed) {
+    return 'همگام‌سازی سابقه · $speed';
+  }
+
+  @override
+  String get devicesSyncPauseHint => 'همگام‌سازی در این دستگاه متوقف است.';
+
+  @override
+  String get devicesSyncCold =>
+      'در حالت سرد برنامه را باز کنید تا همگام‌سازی سابقه و فایل‌ها ادامه یابد.';
+
+  @override
+  String get devicesSyncLowBattery =>
+      'همگام‌سازی سابقه و فایل‌ها منتظر شارژ بیشتر است.';
+
+  @override
+  String get devicesSyncSaver =>
+      'حالت ذخیره باتری همگام‌سازی سابقه و فایل‌ها را متوقف کرده است.';
+
+  @override
+  String get devicesSyncMetered =>
+      'فایل‌ها و همگام‌سازی سریع به شبکه نامحدود نیاز دارند.';
+
+  @override
+  String get devicesSyncConfirmAgain =>
+      'همگام‌سازی سریع نیاز به تأیید دوباره دارد.';
 
   @override
   String get devicesSyncSpeed => 'همگام‌سازی با دستگاه‌های من';
@@ -6700,4 +7109,199 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get reportProblemSaveTitle => 'ذخیرهٔ گزارش';
+
+  @override
+  String get cableLinksTitle => 'کابل و USB';
+
+  @override
+  String get cableLinksSwitchTitle => 'استفاده از اتصال کابل و USB';
+
+  @override
+  String get cableLinksSwitchHint =>
+      'مخاطبان خود را از طریق کابل یا اشتراک اینترنت با USB پیدا کنید، بدون مسیریاب و بدون اینترنت.';
+
+  @override
+  String get cableLinksNone => 'اتصال کابل یا USB پیدا نشد.';
+
+  @override
+  String get cableLinksKindUsb => 'اشتراک اینترنت با USB';
+
+  @override
+  String get cableLinksKindCable => 'کابل اترنت';
+
+  @override
+  String get cableLinksKindWifi => 'Wi-Fi';
+
+  @override
+  String get cableLinksKindOther => 'اتصال شبکه';
+
+  @override
+  String cableLinksContacts(String names) {
+    return 'در دسترس: $names';
+  }
+
+  @override
+  String get cableLinksLooking => 'در حال جست‌وجوی مخاطبان';
+
+  @override
+  String get cableLinksOpenTethering => 'باز کردن تنظیمات اشتراک‌گذاری';
+
+  @override
+  String get cableLinksHelpPlug =>
+      'کابلی وصل کنید یا اشتراک اینترنت با USB را روشن کنید. Conest مخاطبان شما را خودش پیدا می‌کند، بدون مسیریاب و بدون اینترنت.';
+
+  @override
+  String get cableLinksHelpLinux =>
+      'در لینوکس بدون مسیریاب، در تنظیمات شبکهٔ هر دو سر «فقط پیوند محلی» را انتخاب کنید.';
+
+  @override
+  String get cableLinksHelpWindows =>
+      'ویندوز ممکن است بپرسد آیا Conest در این شبکه مجاز است: «بله» را بزنید.';
+
+  @override
+  String get cableLinksOff => 'خاموش';
+
+  @override
+  String get profileImportTelegramName => 'وارد کردن نام از تلگرام';
+
+  @override
+  String effectiveTransportPolicy(String policy) {
+    return 'سیاست پس از ذخیره: $policy';
+  }
+
+  @override
+  String get linkedHistory => 'تاریخچهٔ گفتگو';
+
+  @override
+  String get linkedHistoryScope =>
+      'بازهٔ تاریخچهٔ گفتگوی خصوصی و پیام‌های ذخیره‌شده را برای تبادل با دستگاه‌های پیوندشده محدود کنید. پیام‌های قبلی باقی می‌مانند و پیام‌های جدید تغییری نمی‌کنند.';
+
+  @override
+  String get linkedHistorySaved => 'بدون محدودیت زمانی برای پیام‌های ذخیره‌شده';
+
+  @override
+  String get linkedHistoryExpand =>
+      'تبادل پیام‌های قدیمی‌تر با دستگاه‌های پیوندشده مجاز باشد؟';
+
+  @override
+  String get linkedHistoryFailed =>
+      'ذخیرهٔ محدودیت‌های تاریخچه انجام نشد. تنظیمات را بررسی کنید.';
+
+  @override
+  String get savedHistoryRequest =>
+      'درخواست تاریخچهٔ پیام‌های ذخیره‌شده از دستگاه دیگرم';
+
+  @override
+  String get savedHistoryStarted =>
+      'درخواست تاریخچهٔ پیام‌های ذخیره‌شده در این دستگاه آغاز شد.';
+
+  @override
+  String get savedHistoryBusy =>
+      'درخواست آغاز نشد. وضعیت همگام‌سازی را بررسی کنید و بعداً دوباره تلاش کنید.';
+
+  @override
+  String get setupName => 'یک نام نمایشی انتخاب کنید';
+
+  @override
+  String get setupNameHint =>
+      'مخاطبان این نام را می‌بینند. شماره تلفن لازم نیست.';
+
+  @override
+  String get setupOptions => 'گزینه‌های بیشتر';
+
+  @override
+  String get setupConnect => 'چگونه متصل می‌شوید؟';
+
+  @override
+  String get setupAutoHelp =>
+      'از دستگاه‌های نزدیک و اینترنت استفاده کنید. Conest می‌تواند حساب‌های جداگانهٔ Chatmail و XMPP بسازد. بلوتوث و Tor ممکن است باتری بیشتری مصرف کنند.';
+
+  @override
+  String get setupGuided => 'گام‌به‌گام';
+
+  @override
+  String get setupGuidedHint => 'هر بار یک اتصال را با راهنمایی انتخاب کنید.';
+
+  @override
+  String get setupManual => 'دستی';
+
+  @override
+  String get setupManualHint =>
+      'اتصال‌ها، حساب‌ها و دستگاه‌ها را خودتان تنظیم کنید.';
+
+  @override
+  String get setupSkip => 'رد کردن و تنظیم خودکار در پس‌زمینه';
+
+  @override
+  String get setupChats => 'باز کردن گفتگوها';
+
+  @override
+  String get setupResults => 'تنظیم اتصال';
+
+  @override
+  String get setupRunning => 'در حال تنظیم اتصال‌ها…';
+
+  @override
+  String get setupConfigured => 'تنظیم شد';
+
+  @override
+  String get setupInput => 'نیاز به اقدام شما';
+
+  @override
+  String get setupFailed => 'تنظیم نشد';
+
+  @override
+  String get setupYes => 'بله';
+
+  @override
+  String get setupNo => 'خیر';
+
+  @override
+  String get setupRecommended => 'پیشنهادی';
+
+  @override
+  String get setupNearby => 'بدون اینترنت در همان شبکهٔ محلی گفتگو کنید.';
+
+  @override
+  String get setupDirect => 'در صورت امکان مستقیم از طریق اینترنت متصل شوید.';
+
+  @override
+  String get setupRelay =>
+      'اگر اتصال مستقیم ممکن نبود از سرورهای تنظیم‌شده استفاده کنید.';
+
+  @override
+  String get setupTor =>
+      'پیام‌ها را از طریق شبکهٔ Tor بفرستید. اتصال مداوم باتری بیشتری مصرف می‌کند.';
+
+  @override
+  String get setupBattery =>
+      'با بلوتوث دستگاه‌های نزدیک را پیدا کنید. جست‌وجو باتری بیشتری مصرف می‌کند و ممکن است به مجوز نیاز داشته باشد.';
+
+  @override
+  String get setupSignup =>
+      'Conest می‌تواند حساب جداگانه بسازد. ممکن است کپچا نمایش داده شود.';
+
+  @override
+  String get setupService =>
+      'برای این گزینه وارد شوید یا حساب خود را تنظیم کنید.';
+
+  @override
+  String get setupRadio => 'نیاز به دستگاه سازگار یا سرویس محلی دارد.';
+
+  @override
+  String get setupOptical =>
+      'با دوربین و صفحه در حضور یکدیگر داده ردوبدل کنید.';
+
+  @override
+  String get setupNostr => 'از طریق رله‌های مستقل و بدون ورود ارسال کنید.';
+
+  @override
+  String get setupUnavailable => 'در این دستگاه در دسترس نیست';
+
+  @override
+  String get fileCopyUploaded =>
+      'نسخهٔ رمزگذاری‌شده بارگذاری شد · در انتظار تحویل';
+
+  @override
+  String get fileWaitingDelivery => 'در انتظار تحویل فایل';
 }

@@ -1,3 +1,4 @@
+import 'package:conest/src/group_account_member.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/ui/message_info_dialog.dart';
 import 'package:conest/src/ui/message_times.dart';
@@ -181,6 +182,87 @@ void main() {
         ),
       );
       expect(find.text('12:00'), findsOneWidget);
+    });
+
+    GroupMemberProfile profile(String device, String account) =>
+        GroupMemberProfile(
+          accountId: account,
+          deviceId: device,
+          displayName: device,
+          bio: '',
+          relayCapable: false,
+          publicKeyBase64: 'key',
+          routeHints: const [],
+        );
+
+    final linked = GroupRecord(
+      groupId: 'c1',
+      title: 'Linked',
+      ownerDeviceId: 'me',
+      adminDeviceIds: const [],
+      memberDeviceIds: const ['phone', 'other'],
+      removedDeviceIds: const [],
+      memberProfiles: [profile('phone', 'a'), profile('other', 'b')],
+      siblingProfiles: [profile('tablet', 'a')],
+      memberAccounts: [
+        for (final id in ['a', 'b'])
+          GroupAccountMember(
+            accountId: id,
+            accountKeyBase64: 'key',
+            role: GroupAccountRole.member,
+            listVersion: 1,
+            listDigest: 'digest',
+          ),
+      ],
+      membershipVersion: 1,
+      createdAt: sent,
+      updatedAt: sent,
+    );
+
+    testWidgets('linked devices count once and keep their details', (
+      tester,
+    ) async {
+      final outgoing = message(
+        outbound: true,
+        state: DeliveryState.relayed,
+        states: const {
+          'phone': DeliveryState.delivered,
+          'tablet': DeliveryState.pending,
+          'other': DeliveryState.relayed,
+        },
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MessageInfoDialog(
+              message: outgoing,
+              group: linked,
+              memberLabel: (id) => id,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Delivered to 1 of 2'), findsOneWidget);
+      expect(find.text('phone'), findsOneWidget);
+      expect(find.text('tablet'), findsOneWidget);
+      expect(MessageTimes.groupProgress(outgoing), (delivered: 1, total: 3));
+    });
+
+    test('progress skips departed accounts and preserves unknown devices', () {
+      final outgoing = message(
+        outbound: true,
+        states: const {
+          'phone': DeliveryState.canceled,
+          'tablet': DeliveryState.read,
+          'other': DeliveryState.canceled,
+          'unknown1': DeliveryState.delivered,
+          'unknown2': DeliveryState.pending,
+        },
+      );
+      expect(
+        MessageTimes.groupProgress(outgoing, group: linked),
+        (delivered: 2, total: 3),
+      );
     });
 
     testWidgets('message info says how many members have it', (tester) async {

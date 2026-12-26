@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../chat_day_separator.dart';
+import '../group_accounts.dart';
 import '../models.dart';
 
 /// What a message bubble knows about when it got there, beyond when it was
@@ -72,11 +73,15 @@ class MessageTimes {
 
   /// How many members of a group confirmed an outgoing [message], and how
   /// many still count; null for a chat.
-  static ({int delivered, int total})? groupProgress(ChatMessage message) {
+  static ({int delivered, int total})? groupProgress(
+    ChatMessage message, {
+    GroupRecord? group,
+  }) {
     if (!message.outbound || message.recipientStates.isEmpty) return null;
     var delivered = 0;
     var total = 0;
-    for (final state in message.recipientStates.values) {
+    final members = foldAccountDeliveryStates(group, message.recipientStates);
+    for (final state in members.values) {
       if (state == DeliveryState.canceled) continue;
       total++;
       if (state == DeliveryState.delivered || state == DeliveryState.read) {

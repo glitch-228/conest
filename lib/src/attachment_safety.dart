@@ -89,3 +89,35 @@ Future<void> restrictFileToOwner(File file) async {
     );
   }
 }
+
+/// Reserve a file in the chosen directory without replacing existing data.
+Future<File> collisionSafeSaveTarget(
+  Directory directory,
+  String requestedName, {
+  Map<String, int>? nextSuffix,
+}) async {
+  final safeName = sanitizeAttachmentFileName(requestedName);
+  final extension = p.extension(safeName);
+  final stem = p.basenameWithoutExtension(safeName).isEmpty
+      ? 'attachment'
+      : p.basenameWithoutExtension(safeName);
+  // A bulk export often contains many camera files with the same name.
+  // Resume at the next suffix in this folder, still reserving exclusively.
+  final key = Platform.isWindows ? safeName.toLowerCase() : safeName;
+  for (var suffix = nextSuffix?[key] ?? 0; suffix < 10000; suffix++) {
+    final candidateName = suffix == 0 ? safeName : '$stem ($suffix)$extension';
+    final candidate = File(p.join(directory.path, candidateName));
+    if (!isContainedPath(directory.path, candidate.path)) {
+      throw const FileSystemException('Unsafe attachment save path.');
+    }
+    try {
+      final file = await candidate.create(exclusive: true);
+      nextSuffix?[key] = suffix + 1;
+      return file;
+    } on PathExistsException {
+      nextSuffix?[key] = suffix + 1;
+      continue;
+    }
+  }
+  throw const FileSystemException('Could not allocate a unique save name.');
+}

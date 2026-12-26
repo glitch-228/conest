@@ -45,6 +45,40 @@ void main() {
     );
   }
 
+  testWidgets('a relay offer, uploaded copy and delivery have distinct labels',
+      (tester) async {
+    final file = message(outbound: true).copyWith(
+      state: DeliveryState.relayed,
+      attachment: AttachmentDescriptor(
+        id: 'file',
+        fileName: 'file.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 32,
+        chunkSize: 32,
+        chunkHashes: const [],
+        encryptionKeyBase64: '',
+        createdAt: at,
+      ),
+    );
+    Future<void> render(ChatMessage target, {bool uploaded = false}) =>
+        tester.pumpWidget(MaterialApp(
+          home: Scaffold(body: MessageInfoDialog(
+            message: target,
+            relayCopyAnnounced: uploaded,
+            timestamp: time,
+          )),
+        ));
+    await render(file);
+    expect(find.text('Waiting for file delivery'), findsOneWidget);
+    expect(find.textContaining('Encrypted copy uploaded'), findsNothing);
+    await render(file, uploaded: true);
+    expect(find.textContaining('Encrypted copy uploaded'), findsOneWidget);
+    expect(find.text('Delivered'), findsNothing);
+    await render(file.copyWith(state: DeliveryState.delivered), uploaded: true);
+    expect(find.textContaining('Encrypted copy uploaded'), findsNothing);
+    expect(find.text('Delivered'), findsOneWidget);
+  });
+
   testWidgets('a sender whose clock is off is named, in advanced details '
       'only', (tester) async {
     Future<void> showWith({required bool routes}) => tester.pumpWidget(

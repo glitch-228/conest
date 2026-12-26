@@ -279,6 +279,16 @@ void main() {
         );
         await inconsistent.writePiece(0, bytes);
         await expectLater(inconsistent.assemble(), throwsFormatException);
+        final seed = GroupFileDownload(
+          store: inconsistent,
+          allowed: (_, _) => true,
+          authorize: (_) async => true,
+          fetch: (_) async => fail('Local seeding cannot request pieces.'),
+        );
+        expect(await seed.recoverLocal(seeded: true), isFalse);
+        expect(seed.lastError, isA<FormatException>());
+        expect(seed.completedFile, isNull);
+        expect(seed.verifiedBytes, 0);
         expect(
           await File('${inconsistent.directory.path}/complete').exists(),
           isFalse,
@@ -321,6 +331,20 @@ void main() {
         await download.resume();
         expect(download.state, GroupFileDownloadState.complete);
         expect(await store.recover(), {0});
+
+        // The OS may purge the assembled copy, or the entire directory,
+        // without the app explicitly evicting this session.
+        await download.completedFile!.delete();
+        await download.resume();
+        expect(await download.completedFile!.readAsBytes(), bytes);
+        await store.directory.delete(recursive: true);
+        await download.resume();
+        expect(download.completedFile, isNull);
+        expect(download.verifiedBytes, 0);
+        expect(download.state, GroupFileDownloadState.waiting);
+        download.scheduler.updateProvider('peer', [0], lan: true);
+        await download.resume();
+        expect(await download.completedFile!.readAsBytes(), bytes);
 
         await download.evict();
 
@@ -402,20 +426,45 @@ void main() {
     );
   });
 
+  test('a reservation checks policy once per provider, never across calls', () {
+    final scheduler = GroupFileScheduler(manifest(GroupFileManifest.maxSize));
+    final pieces = Iterable<int>.generate(512);
+    scheduler.updateProvider('a', pieces, lan: true);
+    scheduler.updateProvider('b', pieces, lan: true);
+    var checks = 0;
+    var permitted = 'a';
+    bool allowed(String peer, bool lan) {
+      checks++;
+      return peer == permitted;
+    }
+
+    final now = DateTime.utc(2026);
+    final first = scheduler.reserve(now, allowed: allowed);
+    expect(first.map((r) => r.peer), List.filled(4, 'a'));
+    expect(checks, 2);
+    permitted = 'b';
+    expect(scheduler.stillAllowed(first.first, allowed), isFalse);
+    checks = 0;
+    final next = scheduler.reserve(now, allowed: allowed);
+    expect(next.map((r) => r.peer), List.filled(4, 'b'));
+    expect(checks, 2);
+    expect(scheduler.markDurable(first.first), isFalse);
+  });
+
   test('bounded scarce-first reservations and unique durable progress', () {
     final scheduler = GroupFileScheduler(
       manifest(8 * GroupFileManifest.pieceSize),
     );
     scheduler.updateProvider('a', [0, 1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('b', [1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('c', [1, 2, 3, 4, 5, 6, 7], lan: true);
-    scheduler.updateProvider('d', [1, 2, 3, 4, 5, 6, 7], lan: true);
+    scheduler.updateProvider('b', [0, 1, 2, 3, 4, 5, 6], lan: true);
+    scheduler.updateProvider('c', [0, 1, 2, 3, 4, 5, 6], lan: true);
+    scheduler.updateProvider('d', [0, 1, 2, 3, 4, 5, 6], lan: true);
     final requests = scheduler.reserve(
       DateTime.utc(2026),
       allowed: (_, _) => true,
     );
     expect(requests.length, 4);
-    expect(requests.first.piece, 0);
+    expect(requests.map((request) => request.piece), [7, 0, 1, 2]);
     expect(requests.map((r) => r.peer).toSet().length, lessThanOrEqualTo(3));
     expect(
       scheduler.reserve(DateTime.utc(2026), allowed: (_, _) => true),

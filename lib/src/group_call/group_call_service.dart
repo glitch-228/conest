@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../call_noise_suppression.dart';
 import 'group_call_crypto.dart';
 import 'group_call_media.dart';
 import 'group_call_models.dart';
@@ -63,6 +64,8 @@ class GroupCallRoom {
   int epoch = 0;
   bool joined = false;
   bool muted = false;
+  int _captureRevision = 0;
+  int get captureRevision => _captureRevision;
   bool pushToTalk = false;
   bool holdingToTalk = false;
   bool ended = false;
@@ -88,7 +91,9 @@ class GroupCallRoom {
   DateTime? lastJoinSent;
   DateTime? lastStartSent;
   // What happened to audio frames, per peer (the lab report reads it):
-  // frames handed to the network, frames heard, and why others were not.
+  // local audio handed to the network and authenticated audio submitted
+  // to the media engine. Ping/pong and forwarding are not local speech.
+  // Counters alone cannot prove decoding or audible playback.
   final Map<String, int> framesSent = {};
   final Map<String, int> framesHeard = {};
   final Map<String, int> frameTrouble = {};
@@ -113,7 +118,8 @@ class GroupCallRoom {
       !needsAdmission &&
       cipher.epoch == epoch &&
       participants.any((p) => p.deviceId == cipher.localDeviceId);
-  bool get microphoneMuted => muted || (pushToTalk && !holdingToTalk);
+  bool get microphoneMuted =>
+      leaving || muted || (pushToTalk && !holdingToTalk);
 }
 
 /// Bounded foreground call actor. Roster/key authority belongs to the starter
@@ -130,13 +136,14 @@ class GroupCallService {
     this.verifyStart,
     required this.policy,
     DateTime Function()? now,
-    this.noiseSuppressionEnabled = true,
+    bool noiseSuppressionEnabled = true,
     this.canOpenMedia,
     this.onIncoming,
     this.onSummary,
     Iterable<(String, String)> terminalCalls = const [],
     bool autoTick = true,
-  }) : now = now ?? DateTime.now,
+  }) : _noise = CallNoiseSuppression(noiseSuppressionEnabled),
+       now = now ?? DateTime.now,
        _autoTick = autoTick {
     _terminal.addAll(
       terminalCalls.take(128).map((c) => _callIdentity(c.$1, c.$2)),
@@ -162,7 +169,8 @@ class GroupCallService {
   final DateTime Function() now;
   final Future<void> Function(GroupCallRoom room)? onIncoming;
   final Future<void> Function(GroupCallSummary summary)? onSummary;
-  bool noiseSuppressionEnabled;
+  final CallNoiseSuppression _noise;
+  bool get noiseSuppressionEnabled => _noise.enabled;
   final _rooms = <String, GroupCallRoom>{};
   final _terminal = <String>{};
   final _changes = StreamController<void>.broadcast();
@@ -172,7 +180,18 @@ class GroupCallService {
   bool _disposed = false;
   bool _disposing = false;
   Future<void>? _pendingMediaClose;
-  bool get mediaBusy => _activeGroup != null || _pendingMediaClose != null;
+  bool _recoveryCloseFailed = false;
+  Future<void>? _closingDevice;
+
+  /// A retired controller can return from dispose before the native close
+  /// settles. Its successor must still wait before acquiring this device.
+  Future<void>? get pendingDeviceClose => _closingDevice;
+
+  bool get mediaBusy =>
+      _activeGroup != null ||
+      _pendingMediaClose != null ||
+      _closingDevice != null ||
+      _recoveryCloseFailed;
   int _outboundFrames = 0;
   int _inboundFrames = 0;
   int _controlJobs = 0;
@@ -389,17 +408,36 @@ class GroupCallService {
     _setForwarder(room, null);
   }
 
-  Future<GroupCallRoom> start(String groupId) => _serial(() async {
-    if (_disposed ||
+  // A queued join or the signature for a new call can outlive a leave
+  // before there is an active room for leave() to mark.
+  int _leaves = 0;
+
+  void _requireAdmission(String groupId, int intent) {
+    if (_disposing ||
+        _disposed ||
+        intent != _leaves ||
         _member(groupId, localDeviceId)?.canJoin != true ||
         !media.available) {
       throw StateError('Group calls are unavailable.');
     }
+  }
+
+  Future<GroupCallRoom> start(String groupId) {
+    final intent = _leaves;
+    return _serial(() => _start(groupId, intent));
+  }
+
+  Future<GroupCallRoom> _start(String groupId, int intent) async {
+    _requireAdmission(groupId, intent);
     if (active != null) throw StateError('Leave the current call first.');
-    if (roomFor(groupId) != null) return _join(groupId);
+    if (roomFor(groupId) != null) return _join(groupId, intent);
     final id =
         'gcall_${base64UrlEncode(GroupCallCipher.randomKey().take(16).toList()).replaceAll('=', '')}';
     final startedAt = now();
+    final signature = await sign(
+      groupCallStartBytes(groupId, id, localDeviceId, startedAt),
+    );
+    _requireAdmission(groupId, intent);
     final room = GroupCallRoom(
       groupId: groupId,
       callId: id,
@@ -407,17 +445,16 @@ class GroupCallService {
       startedAt: startedAt,
       coordinator: localDeviceId,
       cipher: _cipher(groupId, id),
-      startSignature: base64Encode(
-        await sign(groupCallStartBytes(groupId, id, localDeviceId, startedAt)),
-      ),
+      startSignature: base64Encode(signature),
     );
     _reserveRoom(room);
     try {
-      await _open(room);
+      await _open(room, intent);
       room.participants = [GroupCallParticipant(localDeviceId, 0)];
       room.admissions[localDeviceId] = room.admission!;
       room.seen[localDeviceId] = now();
       await _rotate(room, announce: false);
+      _requireAdmission(groupId, intent);
       await _announceStart(room);
       _notify();
       return room;
@@ -425,7 +462,7 @@ class GroupCallService {
       await _finish(room);
       rethrow;
     }
-  });
+  }
 
   void _reserveRoom(GroupCallRoom room) {
     _rooms.removeWhere((_, r) => r.ended);
@@ -439,7 +476,10 @@ class GroupCallService {
     _rooms[room.groupId] = room;
   }
 
-  Future<void> _open(GroupCallRoom room) async {
+  Future<void> _open(GroupCallRoom room, int intent) async {
+    if (_recoveryCloseFailed) {
+      throw StateError('The previous audio device could not be closed.');
+    }
     if (mediaBusy || !media.available || canOpenMedia?.call() == false) {
       throw StateError('Another call is active.');
     }
@@ -449,68 +489,139 @@ class GroupCallService {
     ).replaceAll('=', '');
     room.needsAdmission = true;
     room.leaving = false;
+    var opened = false;
     try {
-      // Serialize through a late open too: a timed-out engine cannot become
-      // the owner of a later call's microphone.
-      final opening = media.open(room.groupId);
-      try {
-        await opening.timeout(const Duration(seconds: 10));
-      } catch (_) {
-        final cleanup = opening.then(
-          (_) => media.close(),
-          onError: (Object _) {},
-        );
-        _pendingMediaClose = cleanup;
-        unawaited(
-          cleanup.whenComplete(() {
-            if (identical(_pendingMediaClose, cleanup)) {
-              _pendingMediaClose = null;
-            }
-          }),
-        );
-        rethrow;
-      }
+      await _openDevice(room.groupId);
+      opened = true;
+      _requireAdmission(room.groupId, intent);
       await media.setNoiseSuppression(noiseSuppressionEnabled);
-      if (room.leaving) throw StateError('Call cancelled.');
-      room.joined = true;
+      _requireAdmission(room.groupId, intent);
       await media.setMuted(room.microphoneMuted);
+      _requireAdmission(room.groupId, intent);
+      room.joined = true;
       _syncMedia(room, const []);
     } catch (_) {
-      await media.close();
+      // _openDevice closes partial or retired acquisitions. If setup
+      // failed afterwards, or the open is still pending, stop it now.
+      // Disposal has already stopped the old device before retiring it.
+      if (!_disposed && (opened || _pendingMediaClose != null)) {
+        await _closeDevice();
+      }
       _activeGroup = null;
       rethrow;
     }
   }
 
-  Future<GroupCallRoom> join(String groupId) => _serial(() => _join(groupId));
-  Future<GroupCallRoom> _join(String groupId) async {
+  Future<GroupCallRoom> join(String groupId) {
+    final intent = _leaves;
+    return _serial(() => _join(groupId, intent));
+  }
+
+  Future<GroupCallRoom> _join(String groupId, int intent) async {
+    _requireAdmission(groupId, intent);
     final room = roomFor(groupId);
-    if (_disposed ||
-        room == null ||
-        _member(groupId, localDeviceId)?.canJoin != true) {
+    if (room == null) {
       throw StateError('This group call is unavailable.');
     }
     if (room.joined) return room;
-    await _open(room);
+    await _open(room, intent);
     await _fanout(room, 'join', _joinPayload(room));
     room.lastJoinSent = now();
     _notify();
     return room;
   }
 
+  Future<void> _closeDevice() {
+    // A late acquisition can need another close even if an earlier one
+    // hasn't returned. Keep both in the ownership check.
+    final previous = _closingDevice;
+    final next = media.close();
+    final pending = previous == null
+        ? next
+        : Future.wait<void>([previous, next]).then<void>((_) {});
+    _closingDevice = pending;
+    return pending
+        .then((_) {
+          if (_disposing) _activeGroup = null;
+        })
+        .whenComplete(() {
+          if (identical(_closingDevice, pending)) _closingDevice = null;
+        });
+  }
+
+  // Initial setup and recovery both keep ownership from the instant
+  // open starts through any late cleanup. Disposal's queue deadline
+  // can expire before the deadline for opening the microphone.
+  Future<void> _openDevice(String groupId) {
+    final settled = Completer<void>();
+    _pendingMediaClose = settled.future;
+    var expired = false;
+
+    Future<void> open() async {
+      var opened = false;
+      try {
+        await media.open(groupId);
+        opened = true;
+      } finally {
+        if (!opened || expired || _disposing || _disposed) {
+          try {
+            await _closeDevice();
+          } catch (_) {
+            _recoveryCloseFailed = true;
+          }
+        }
+        if (identical(_pendingMediaClose, settled.future)) {
+          _pendingMediaClose = null;
+        }
+        settled.complete();
+      }
+    }
+
+    return open().timeout(
+      const Duration(seconds: 10),
+      onTimeout: () {
+        expired = true;
+        throw TimeoutException('Group call audio did not open.');
+      },
+    );
+  }
+
   /// The audio device went away mid-call: opens the current one, keeping
   /// the call, its mute, noise suppression and who is heard.
-  Future<void> reopenMedia() => _serial(() async {
+  Future<void> reopenMedia() {
     final room = active;
-    if (_disposed || room == null || !room.joined || room.ended) {
-      throw StateError('No joined call to move.');
-    }
-    await media.close();
-    await media.open(room.groupId).timeout(const Duration(seconds: 10));
-    await media.setNoiseSuppression(noiseSuppressionEnabled);
-    await media.setMuted(room.microphoneMuted);
-    _syncMedia(room, const []);
-  });
+    final admission = room?.admission;
+    return _serial(() async {
+      if (_pendingMediaClose != null || _recoveryCloseFailed) {
+        throw StateError('The previous audio device is not released.');
+      }
+      if (room == null || admission == null) {
+        throw StateError('No joined call to move.');
+      }
+      void requireCurrent() {
+        if (_disposed ||
+            !identical(room, active) ||
+            room.admission != admission ||
+            !room.joined ||
+            room.leaving ||
+            room.ended) {
+          throw StateError('No joined call to move.');
+        }
+      }
+
+      requireCurrent();
+      room._captureRevision++;
+      await _closeDevice();
+      requireCurrent();
+      await _openDevice(room.groupId);
+      requireCurrent();
+      await media.setNoiseSuppression(noiseSuppressionEnabled);
+      requireCurrent();
+      await media.setMuted(room.microphoneMuted);
+      requireCurrent();
+      _syncMedia(room, const []);
+    });
+  }
 
   void _syncMedia(GroupCallRoom room, List<GroupCallParticipant> previous) {
     if (!room.joined) return;
@@ -681,6 +792,12 @@ class GroupCallService {
                   ? verify(startedBy, bytes, proof)
                   : verifyStart!(signal.groupId, startedBy, bytes, proof)))) {
             return _refuse('L622');
+          }
+          if (_disposing || _disposed) return _refuse('disposed');
+          if (_member(signal.groupId, localDeviceId)?.canJoin != true ||
+              _member(signal.groupId, authenticatedSender)?.canJoin != true ||
+              now().difference(signal.issuedAt) > _signalMaxAge) {
+            return _refuse('stale call invite');
           }
           room = GroupCallRoom(
             groupId: signal.groupId,
@@ -1054,26 +1171,43 @@ class GroupCallService {
     }
   }
 
+  Future<void> _muteForLeave() async {
+    try {
+      await media.setMuted(true);
+    } catch (_) {
+      // A removed device can no longer be muted. The room already blocks
+      // outgoing audio and we still need to close the media engine.
+    }
+  }
+
   Future<void> leave() {
+    _leaves++;
     final requested = active;
     if (requested != null) {
+      // A cancelled join keeps the invitation for another attempt. Gate
+      // capture immediately without changing the user's mute preference.
       requested.leaving = true;
-      requested.muted = true;
       requested.holdingToTalk = false;
-      unawaited(media.setMuted(true).catchError((Object _) {}));
+      unawaited(_muteForLeave());
       _notify();
     }
     return _serial(() async {
       final room = requested;
-      if (room == null || room.ended) return;
+      if (room == null || room.ended || !identical(active, room)) return;
       room.muted = true;
-      await media.setMuted(true);
-      await _fanout(room, 'leave', {'epoch': room.epoch});
+      await _muteForLeave();
+      // Disposal may already have closed this device after the queue
+      // deadline. Never send or close again for a retired room.
+      if (_disposed || !identical(active, room)) return;
       final remaining = room.participants
           .where((p) => p.deviceId != localDeviceId)
           .toList();
-      await _finish(room, terminal: remaining.isEmpty);
-      if (remaining.isNotEmpty) {
+      try {
+        await _fanout(room, 'leave', {'epoch': room.epoch});
+      } finally {
+        await _finish(room, terminal: remaining.isEmpty);
+      }
+      if (!_disposing && remaining.isNotEmpty) {
         final coordinator = room.coordinator == localDeviceId
             ? (remaining.map((p) => p.deviceId).toList()..sort()).first
             : room.coordinator;
@@ -1121,7 +1255,7 @@ class GroupCallService {
       _terminal.remove(_terminal.first);
     }
     if (_activeGroup == room.groupId) {
-      await media.close();
+      await _closeDevice();
       _activeGroup = null;
     }
     if (wasJoined ||
@@ -1145,6 +1279,7 @@ class GroupCallService {
   Future<void> setMuted(bool value) async {
     final room = active;
     if (room == null) return;
+    if (room.muted != value) room._captureRevision++;
     room.muted = value;
     _notify();
     await media.setMuted(room.microphoneMuted);
@@ -1155,16 +1290,25 @@ class GroupCallService {
   Future<void> _setPushToTalk(bool enabled, bool held) async {
     final room = active;
     if (room == null) return;
+    if (room.pushToTalk != enabled || room.holdingToTalk != (enabled && held)) {
+      room._captureRevision++;
+    }
     room.pushToTalk = enabled;
     room.holdingToTalk = enabled && held;
     _notify();
     await media.setMuted(room.microphoneMuted);
   }
 
-  Future<void> setNoiseSuppression(bool enabled) async {
-    noiseSuppressionEnabled = enabled;
+  Future<void> setNoiseSuppression(bool enabled) {
+    final room = active;
+    final changed = _noise.set(
+      enabled,
+      current: () =>
+          !_disposed && room != null && identical(room, active) && !room.leaving,
+      write: media.setNoiseSuppression,
+    );
     _notify();
-    if (active != null) await media.setNoiseSuppression(enabled);
+    return changed;
   }
 
   Future<void> sendAudio(Uint8List opus) async {
@@ -1173,6 +1317,8 @@ class GroupCallService {
         room == null ||
         !room.connected ||
         room.microphoneMuted ||
+        _pendingMediaClose != null ||
+        _recoveryCloseFailed ||
         _member(room.groupId, localDeviceId)?.canJoin != true ||
         opus.isEmpty ||
         opus.length > 1096 ||
@@ -1195,12 +1341,17 @@ class GroupCallService {
     if (_outboundFrames >= 3) return;
     _outboundFrames++;
     try {
+      final revision = room.captureRevision;
       final frame = await room.cipher.encrypt(payload);
       if (frame == null ||
           room.ended ||
           !room.connected ||
           !identical(active, room) ||
-          (payload[0] == 0 && room.microphoneMuted) ||
+          (payload[0] == 0 &&
+              (room.microphoneMuted ||
+                  room.captureRevision != revision ||
+                  _pendingMediaClose != null ||
+                  _recoveryCloseFailed)) ||
           _member(room.groupId, localDeviceId)?.canJoin != true) {
         return;
       }
@@ -1219,7 +1370,7 @@ class GroupCallService {
               if (overlap && room.previousForwarder != null)
                 room.previousForwarder!,
             };
-      _dispatchFrame(room, recipients, frame);
+      _dispatchFrame(room, recipients, frame, localAudio: payload[0] == 0);
     } finally {
       _outboundFrames--;
     }
@@ -1230,8 +1381,9 @@ class GroupCallService {
   void _dispatchFrame(
     GroupCallRoom room,
     Set<String> recipients,
-    Uint8List frame,
-  ) {
+    Uint8List frame, {
+    required bool localAudio,
+  }) {
     // Start at a different member each frame, so when the sends back up
     // the dropped frames are spread over everyone, not one fixed peer.
     final order = recipients.take(groupCallMaxParticipants).toList();
@@ -1273,7 +1425,9 @@ class GroupCallService {
               .then(
                 (_) {
                   release();
-                  GroupCallRoom._count(room.framesSent, peer);
+                  if (localAudio) {
+                    GroupCallRoom._count(room.framesSent, peer);
+                  }
                 },
                 onError: (Object error) {
                   release();
@@ -1361,7 +1515,6 @@ class GroupCallService {
         room.noteFrameTrouble(frame.sender, 'not in this roster');
         return;
       }
-      GroupCallRoom._count(room.framesHeard, frame.sender);
       room.seen[frame.sender] = now();
       room.mediaSeen[authenticatedSender] = now();
       room.failedForwarders.remove(authenticatedSender);
@@ -1381,6 +1534,7 @@ class GroupCallService {
               .where((id) => id != frame.sender)
               .toSet(),
           bytes,
+          localAudio: false,
         );
       }
       final payload = frame.payload;
@@ -1426,6 +1580,7 @@ class GroupCallService {
         room.audioSequences[frame.sender] = sequence;
       }
       media.play(frame.index, sequence, Uint8List.sublistView(payload, 5));
+      GroupCallRoom._count(room.framesHeard, frame.sender);
     } finally {
       _inboundFrames--;
     }
@@ -1709,14 +1864,17 @@ class GroupCallService {
     // notification, a save) must not keep 1:1 calls blocked until restart.
     // The hardware close below is still waited for.
     try {
-      // (No timer at all with no call: nothing can be stuck then.)
-      _rooms.isEmpty
-          ? await leave()
-          : await leave().timeout(const Duration(seconds: 5));
+      // An unsigned start has no room yet. _disposing already rules out
+      // admitting it later, even if the signer never returns.
+      if (_rooms.isNotEmpty) {
+        await leave().timeout(const Duration(seconds: 5));
+      }
     } catch (_) {
       if (_activeGroup != null) {
         try {
-          await media.close().timeout(const Duration(seconds: 5));
+          await (_closingDevice ?? _closeDevice()).timeout(
+            const Duration(seconds: 5),
+          );
         } catch (_) {}
       }
     }

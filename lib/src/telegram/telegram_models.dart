@@ -16,6 +16,21 @@ int? tdInt(Object? value) => switch (value) {
   _ => null,
 };
 
+/// Reject values outside Dart's representable DateTime range before scaling.
+DateTime? tdDateTime(int seconds) {
+  const maxSeconds = 8640000000000;
+  if (seconds < -maxSeconds || seconds > maxSeconds) return null;
+  return DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
+}
+
+// int.tryParse also accepts hex and whitespace, including spellings of zero.
+int? tdDecimalInt(Object? value) {
+  if (value is int) return value;
+  if (value is! String || value.length > 20) return null;
+  final parsed = int.tryParse(value);
+  return parsed != null && parsed.toString() == value ? parsed : null;
+}
+
 String tdText(Object? value, int limit) {
   if (value is! String) return '';
   return value.length <= limit ? value : value.substring(0, limit);
@@ -281,24 +296,32 @@ class TgMessage {
         ? (tdInt(sender['user_id']) ?? tdInt(sender['chat_id']) ?? 0)
         : 0;
     final reply = json['reply_to'];
-    final replyId = reply is Map && reply['@type'] == 'messageReplyToMessage'
-        ? tdInt(reply['message_id'])
-        : null;
+    int? replyId;
+    if (reply is Map && reply['@type'] == 'messageReplyToMessage') {
+      // A foreign message ID can also identify an unrelated local message.
+      final source = reply.containsKey('chat_id')
+          ? tdDecimalInt(reply['chat_id'])
+          : 0;
+      if (source == 0 || source == chatId) {
+        replyId = tdDecimalInt(reply['message_id']);
+      }
+    }
     final edit = tdInt(json['edit_date']);
+    final timestamp = tdDateTime(date);
+    final editedAt = edit == null || edit == 0 ? null : tdDateTime(edit);
+    if (timestamp == null || (edit != null && edit != 0 && editedAt == null)) return null;
     final (counts, mine) = parseReactions(json['interaction_info']);
     final state = json['sending_state'];
     final scheduling = json['scheduling_state'];
     return TgMessage(
       id: id,
       chatId: chatId,
-      date: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+      date: timestamp,
       outgoing: json['is_outgoing'] == true,
       content: TgContent.parse(json['content']),
       senderId: senderId,
       replyToId: replyId == null || replyId == 0 ? null : replyId,
-      editedAt: edit == null || edit == 0
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(edit * 1000, isUtc: true),
+      editedAt: editedAt,
       reactions: counts,
       myReactions: mine,
       sendState: state is Map
@@ -332,6 +355,12 @@ class TgChat {
   /// The other person in a private chat.
   final int userId;
   int unread;
+  int? _lastInboxMarker;
+  bool _markerCurrent = false;
+
+  /// A marker supplied with a valid current unread summary, not inferred
+  /// from the cached message IDs or unread count.
+  int? get currentInboxMarker => _markerCurrent ? _lastInboxMarker : null;
   bool canPost;
   TgMessage? lastMessage;
   bool muted;
@@ -341,7 +370,33 @@ class TgChat {
   /// in a list when it has a (non-zero) order there.
   Map<String, int> orders;
 
-  static TgChat? parse(Object? json, {required int selfUserId}) {
+  /// Keep an ordering floor for explicit inbox updates in this chat lifetime.
+  /// A legacy count without a marker cannot establish a history boundary.
+  bool applyInbox(Map update) {
+    final count = tdDecimalInt(update['unread_count']);
+    if (count == null || count < 0) return false;
+    var changed = false;
+    const key = 'last_read_inbox_message_id';
+    if (update.containsKey(key)) {
+      final marker = tdDecimalInt(update[key]);
+      if (marker == null || marker < (_lastInboxMarker ?? 0)) return false;
+      changed = marker != _lastInboxMarker || !_markerCurrent;
+      _lastInboxMarker = marker;
+      _markerCurrent = true;
+    } else if (_markerCurrent) {
+      _markerCurrent = false;
+      changed = true;
+    }
+    if (count == unread) return changed;
+    unread = count;
+    return true;
+  }
+
+  static TgChat? parse(
+    Object? json, {
+    required int selfUserId,
+    TgChat? previous,
+  }) {
     if (json is! Map) return null;
     final id = tdInt(json['id']);
     if (id == null) return null;
@@ -371,7 +426,6 @@ class TgChat {
       title: tdText(json['title'], maxTelegramNameChars),
       kind: kind,
       userId: userId,
-      unread: tdInt(json['unread_count']) ?? 0,
       canPost: kind == TgChatKind.channel
           ? false
           : (permissions is Map
@@ -380,6 +434,12 @@ class TgChat {
       lastMessage: TgMessage.parse(json['last_message']),
       muted: _muted(json['notification_settings']),
     );
+    if (previous != null && previous.id == id) {
+      chat.unread = previous.unread;
+      chat._lastInboxMarker = previous._lastInboxMarker;
+      chat._markerCurrent = previous._markerCurrent;
+    }
+    chat.applyInbox(json);
     final positions = json['positions'];
     if (positions is List) {
       for (final position in positions.take(64)) {

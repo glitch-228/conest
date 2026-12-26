@@ -380,6 +380,14 @@ extension GroupCallController on MessengerController {
           () => _crypto.decryptMessage(contact: sender, envelope: envelope),
         ),
       );
+      // Revoked or removed while this was decrypted: no signal is taken.
+      final nowGroup = _groupById(envelope.conversationId);
+      if (nowGroup == null ||
+          nowGroup.localRemovedAt != null ||
+          !nowGroup.hasActiveMember(me.deviceId) ||
+          !nowGroup.hasActiveMember(envelope.senderDeviceId)) {
+        return;
+      }
       if (signal.groupId != group.groupId ||
           signal.senderDeviceId != sender.deviceId ||
           (signal.action == 'key' && envelope.protocolVersion != 3)) {
@@ -462,7 +470,10 @@ extension GroupCallController on MessengerController {
     _groupCallService = null;
     if (service != null) {
       final previous = _groupCallTeardown;
-      final disposal = service.dispose().catchError((Object _) {});
+      final disposal = service
+          .dispose()
+          .whenComplete(() => service.pendingDeviceClose)
+          .catchError((Object _) {});
       final cleanup = previous == null
           ? disposal
           : Future.wait<void>([previous, disposal]).then<void>((_) {});
@@ -574,7 +585,10 @@ class _ControllerGroupCallTransport implements GroupCallTransport {
     final adapter = controller._transportRegistry?.adapterFor(
       TransportKind.iroh,
     );
+    final room = controller._groupCallService?.active;
     if (controller._disposed ||
+        room == null ||
+        room.groupId != groupId ||
         bytes.length > GroupCallCipher.maxFrameBytes ||
         !group.hasActiveMember(me.deviceId) ||
         !group.hasActiveMember(recipientDeviceId) ||
@@ -585,12 +599,29 @@ class _ControllerGroupCallTransport implements GroupCallTransport {
         adapter is! IrohCallMediaAdapter) {
       throw StateError('No direct call route.');
     }
-    await adapter.sendCallDatagram(
+    final revision = room.captureRevision;
+    final epoch = room.epoch;
+    final term = room.term;
+    final contacts = controller._snapshot.contacts;
+    final groups = controller._snapshot.groups;
+    final receipt = await adapter.sendCallDatagram(
+      stillWanted: () =>
+          !controller._disposed &&
+          identical(room, controller._groupCallService?.active) &&
+          !room.leaving &&
+          !room.needsAdmission &&
+          room.epoch == epoch &&
+          room.term == term &&
+          room.captureRevision == revision &&
+          identical(contacts, controller._snapshot.contacts) &&
+          identical(groups, controller._snapshot.groups) &&
+          identical(me.connectivity, controller.identity?.connectivity),
       peer: controller._transportPeerForContact(
         peer,
         allowRelay: controller._irohRelayEnabledFor(peer),
       ),
       bytes: bytes,
     );
+    if (!receipt.accepted) throw StateError('Call datagram refused.');
   }
 }

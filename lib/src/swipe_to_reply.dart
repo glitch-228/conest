@@ -10,11 +10,15 @@ class SwipeToReply extends StatefulWidget {
     required this.onReply,
     required this.color,
     this.enabled = true,
+    this.canReply,
   });
   final Widget child;
   final VoidCallback onReply;
   final Color color;
   final bool enabled;
+
+  /// Rechecked at the end of a drag, when text selection may have changed.
+  final bool Function()? canReply;
 
   @override
   State<SwipeToReply> createState() => _SwipeToReplyState();
@@ -26,8 +30,24 @@ class _SwipeToReplyState extends State<SwipeToReply> {
   double get _direction =>
       Directionality.of(context) == TextDirection.rtl ? 1 : -1;
 
+  @override
+  void didUpdateWidget(covariant SwipeToReply oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled && oldWidget.enabled) {
+      _distance = 0;
+      _dragging = false;
+    }
+  }
+
   void _finish({bool cancelled = false}) {
-    final reply = !cancelled && widget.enabled && _distance >= 64;
+    // A scroll or tap also cancels the horizontal gesture recognizer.
+    // Avoid rebuilding idle rows that never began a reply drag.
+    if (!_dragging) return;
+    final reply =
+        !cancelled &&
+        widget.enabled &&
+        (widget.canReply?.call() ?? true) &&
+        _distance >= 64;
     setState(() {
       _distance = 0;
       _dragging = false;
@@ -47,18 +67,22 @@ class _SwipeToReplyState extends State<SwipeToReply> {
       PointerDeviceKind.touch,
       PointerDeviceKind.stylus,
       PointerDeviceKind.invertedStylus,
-      PointerDeviceKind.trackpad,
     },
     onHorizontalDragStart: widget.enabled
-        ? (_) => setState(() => _dragging = true)
+        ? (_) {
+            if (!(widget.canReply?.call() ?? true)) return;
+            setState(() => _dragging = true);
+          }
         : null,
     onHorizontalDragUpdate: widget.enabled
-        ? (event) => setState(() {
-            _distance = (_distance + event.delta.dx * _direction).clamp(
+        ? (event) {
+            if (!_dragging || !(widget.canReply?.call() ?? true)) return;
+            final next = (_distance + event.delta.dx * _direction).clamp(
               0.0,
               88.0,
             );
-          })
+            if (next != _distance) setState(() => _distance = next);
+          }
         : null,
     onHorizontalDragEnd: widget.enabled ? (_) => _finish() : null,
     onHorizontalDragCancel: widget.enabled

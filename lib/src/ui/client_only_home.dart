@@ -16,26 +16,28 @@ import 'xmpp_chats_screen.dart';
 
 /// The home screen of a client-only mode (Conest dormant), or null in the
 /// Conest modes.
-Widget? clientOnlyHome(MessengerController controller, ConestPalette palette) =>
-    switch (controller.appMode) {
-      AppMode.matrixOnly => MatrixHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.xmppOnly => XmppHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.telegramOnly => TelegramHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.discordOnly => DiscordHomeScreen(
-        controller: controller,
-        palette: palette,
-      ),
-      AppMode.conest || AppMode.both => null,
-    };
+Widget? clientOnlyHome(
+  MessengerController controller,
+  ConestPalette palette, {
+  bool canaryFeatures = false,
+}) => switch (controller.appMode) {
+  AppMode.matrixOnly => MatrixHomeScreen(
+    controller: controller,
+    palette: palette,
+  ),
+  AppMode.xmppOnly => XmppHomeScreen(controller: controller, palette: palette),
+  AppMode.telegramOnly => TelegramHomeScreen(
+    controller: controller,
+    palette: palette,
+    canaryFeatures: canaryFeatures,
+  ),
+  AppMode.discordOnly => DiscordHomeScreen(
+    canaryFeatures: canaryFeatures,
+    controller: controller,
+    palette: palette,
+  ),
+  AppMode.conest || AppMode.both => null,
+};
 
 /// Onboarding: use the app as a client of another network instead, with no
 /// Conest identity.
@@ -198,10 +200,12 @@ class TelegramHomeScreen extends StatelessWidget {
     super.key,
     required this.controller,
     required this.palette,
+    this.canaryFeatures = false,
   });
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
 
   @override
   Widget build(BuildContext context) {
@@ -211,6 +215,7 @@ class TelegramHomeScreen extends StatelessWidget {
       builder: (context, _) {
         final service = controller.telegram;
         final client = service.client;
+        final actor = client?.selfUserId ?? 0;
         final ready = client?.auth == TgAuth.ready;
         return Scaffold(
           backgroundColor: palette.panel,
@@ -241,7 +246,15 @@ class TelegramHomeScreen extends StatelessWidget {
           body: ready
               ? TelegramChatList(
                   client: client!,
-                  open: (id) => openTelegramChat(context, controller, id),
+                  canaryFeatures: canaryFeatures,
+                  open: (id) => openTelegramChat(
+                    context,
+                    controller,
+                    id,
+                    client: client,
+                    actor: actor,
+                    canaryFeatures: canaryFeatures,
+                  ),
                 )
               : SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
@@ -266,10 +279,12 @@ class DiscordHomeScreen extends StatelessWidget {
     super.key,
     required this.controller,
     required this.palette,
+    this.canaryFeatures = false,
   });
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool canaryFeatures;
 
   @override
   Widget build(BuildContext context) {
@@ -310,7 +325,11 @@ class DiscordHomeScreen extends StatelessWidget {
             ],
           ),
           body: ready
-              ? DiscordChatList(controller: controller, client: client!)
+              ? DiscordChatList(
+                  controller: controller,
+                  client: client!,
+                  canaryFeatures: canaryFeatures,
+                )
               : SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
                   child: settings(),

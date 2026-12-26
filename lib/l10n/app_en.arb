@@ -1,5 +1,152 @@
 {
+  "autoMediaLimitHelp": "Maximum size per file",
+  "@autoMediaLimitHelp": {"description": "Automatic download settings: Maximum size per file"},
+  "autoMediaTitle": "Automatic downloads",
+  "@autoMediaTitle": {"description": "Automatic download settings: Automatic downloads"},
+  "autoMediaHelp": "Set limits for unmetered connections on this device. You can always start a download manually.",
+  "@autoMediaHelp": {"description": "Automatic download settings: Set limits for unmetered connections on this device. You can always start a download manually."},
+  "autoMediaLegacy": "This profile still uses its previous download behavior. Choose defaults to configure limits.",
+  "@autoMediaLegacy": {"description": "Automatic download settings: This profile still uses its previous download behavior. Choose defaults to configure limits."},
+  "autoMediaUseDefaults": "Use defaults",
+  "@autoMediaUseDefaults": {"description": "Automatic download settings: Use defaults"},
+  "autoMediaEnabled": "Automatic downloads",
+  "@autoMediaEnabled": {"description": "Automatic download settings: Automatic downloads"},
+  "autoMediaDirect": "Private chats",
+  "@autoMediaDirect": {"description": "Automatic download settings: Private chats"},
+  "autoMediaGroups": "Groups",
+  "@autoMediaGroups": {"description": "Automatic download settings: Groups"},
+  "autoMediaPhotos": "Photos",
+  "@autoMediaPhotos": {"description": "Automatic download settings: Photos"},
+  "autoMediaVideos": "Videos",
+  "@autoMediaVideos": {"description": "Automatic download settings: Videos"},
+  "autoMediaVoice": "Voice messages",
+  "@autoMediaVoice": {"description": "Automatic download settings: Voice messages"},
+  "autoMediaMusic": "Music",
+  "@autoMediaMusic": {"description": "Automatic download settings: Music"},
+  "autoMediaFiles": "Files",
+  "@autoMediaFiles": {"description": "Automatic download settings: Files"},
+  "autoMediaOff": "Off",
+  "@autoMediaOff": {"description": "Automatic download settings: Off"},
+  "autoMediaReset": "Reset to defaults",
+  "@autoMediaReset": {"description": "Automatic download settings: Reset to defaults"},
+  "autoMediaPaidPreset": "Paid-data preset",
+  "@autoMediaPaidPreset": {"description": "Automatic download settings: Paid-data preset"},
+  "autoMediaManual": "Manual",
+  "@autoMediaManual": {"description": "Automatic download settings: Manual"},
+  "bulkExportProgress": "Saved {saved}/{total} · Failed {failed}",
+  "@bulkExportProgress": {"description": "Number of selected files saved and number of failed exports.", "placeholders": {"saved": {"type": "int"}, "total": {"type": "int"}, "failed": {"type": "int"}}},
+  "bulkMonitorSummary": "Ready: {ready} · Waiting: {waiting} · Unavailable: {unavailable}",
+  "@bulkMonitorSummary": {"description": "Selected attachment transfer status: Ready: {ready} · Waiting: {waiting} · Unavailable: {unavailable}", "placeholders": {"ready": {"type": "int"}, "waiting": {"type": "int"}, "unavailable": {"type": "int"}}},
+  "bulkMonitorPaused": "Paused: {count}. Retry the selection to resume.",
+  "@bulkMonitorPaused": {"description": "Selected downloads paused locally; repeat the bulk action to resume them.", "placeholders": {"count": {"type": "int"}}},
+  "bulkAlreadySaved": "Already saved: {count}. Skipped this time.",
+  "@bulkAlreadySaved": {"description": "Files already exported in the current selection were skipped during this bulk action.", "placeholders": {"count": {"type": "int"}}},
+  "bulkMonitorStop": "Stop monitoring",
+  "@bulkMonitorStop": {"description": "Selected attachment transfer status: Stop monitoring"},
+  "bulkGroupSummary": "Already downloaded: {completed}; requested: {requested}; waiting: {waiting}; unavailable: {unavailable}; failed: {failed}.",
+  "@bulkGroupSummary": {"description": "Selected attachment transfer status: Already downloaded: {completed}; requested: {requested}; waiting: {waiting}; unavailable: {unavailable}; failed: {failed}.", "placeholders": {"completed": {"type": "int"}, "requested": {"type": "int"}, "waiting": {"type": "int"}, "unavailable": {"type": "int"}, "failed": {"type": "int"}}},
+  "bulkTransferSummary": "Resumed {resumed}; waiting {waiting}; unavailable {unavailable}; failed {failed}. Select again to retry or save completed files.",
+  "@bulkTransferSummary": {"description": "Selected attachment transfer status: Resumed {resumed}; waiting {waiting}; unavailable {unavailable}; failed {failed}. Select again to retry or save completed files.", "placeholders": {"resumed": {"type": "int"}, "waiting": {"type": "int"}, "unavailable": {"type": "int"}, "failed": {"type": "int"}}},
+  "courierSelectChat": "Select a chat",
+  "@courierSelectChat": {"description": "Empty conversation pane prompts the user to select a chat."},
   "@@locale": "en",
+  "beamNoteMenu": "Conest Beam · USB & QR",
+  "@beamNoteMenu": {"description": "Manual Beam exchange. Conest Beam · USB & QR"},
+  "beamNoteAction": "Save or open an encrypted note. You can copy it by USB cable.",
+  "@beamNoteAction": {"description": "Manual Beam exchange. Save or open an encrypted note. You can copy it by USB cable."},
+  "beamNoteNoContacts": "Add and verify a contact before exchanging notes.",
+  "@beamNoteNoContacts": {"description": "Manual Beam exchange. Add and verify a contact before exchanging notes."},
+  "beamNoteTitle": "Encrypted note file",
+  "@beamNoteTitle": {"description": "Manual encrypted note exchange. Title."},
+  "beamNoteIntro": "Save a new .beam file. Unlock Android and select USB File Transfer. Copy the file with Windows File Explorer. On the other device, open Beam, choose the sender and open the copy.",
+  "@beamNoteIntro": {"description": "Manual encrypted note exchange. Intro."},
+  "beamNotePrivacy": "Choose local storage. A synced folder can upload the file. The text is encrypted, but identifiers, time and size remain visible.",
+  "@beamNotePrivacy": {"description": "Manual encrypted note exchange. Privacy."},
+  "beamNoteText": "Note (up to 4,096 UTF-8 bytes)",
+  "@beamNoteText": {"description": "Manual encrypted note exchange. Text."},
+  "beamNoteChoose": "Choose where to save",
+  "@beamNoteChoose": {"description": "Manual encrypted note exchange. Choose."},
+  "beamNoteOpen": "Open a note from this contact",
+  "@beamNoteOpen": {"description": "Manual encrypted note exchange. Open."},
+  "beamNoteConfirm": "Save the encrypted note to the selected location?",
+  "@beamNoteConfirm": {"description": "Manual encrypted note exchange. Confirm."},
+  "beamNoteSaved": "File saved. Copy it to the other device.",
+  "@beamNoteSaved": {"description": "Manual encrypted note exchange. Saved."},
+  "beamNoteError": "Could not finish. Check the file, the contact and the note size.",
+  "@beamNoteError": {"description": "Manual encrypted note exchange. Error."},
+  "beamNoteRetired": "This contact or profile changed. Open the exchange again.",
+  "@beamNoteRetired": {"description": "Manual encrypted note exchange. Retired."},
+  "beamNoteUncertain": "The file may already be saved. Check the destination before trying again.",
+  "@beamNoteUncertain": {"description": "Manual note export after an interrupted write."},
+  "beamNoteEmpty": "A cancelled or interrupted save can leave an empty or partial file. Check the destination before trying again.",
+  "@beamNoteEmpty": {"description": "Manual encrypted note exchange. Empty."},
+  "groupAccountsHeading": "Member accounts ({count})",
+  "@groupAccountsHeading": {
+    "description": "Group details, account membership. Member accounts ({count})",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupDevicesHeading": "Devices ({count}) · Owner: {name}",
+  "@groupDevicesHeading": {
+    "description": "Group details, account membership. Devices ({count}) · Owner: {name}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupAccountIndex": "Account {count}",
+  "@groupAccountIndex": {
+    "description": "Group details, account membership. Account {count}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupAccountDevices": "Devices in group: {count}",
+  "@groupAccountDevices": {
+    "description": "Group details, account membership. Devices in group: {count}",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupAccountConflict": "Account key differs from your contact’s key",
+  "@groupAccountConflict": {
+    "description": "Group details, account membership. Account key differs from your contact’s key"
+  },
+  "groupAccountFork": "Conflicting device lists",
+  "@groupAccountFork": {
+    "description": "Group details, account membership. Conflicting device lists"
+  },
+  "groupAwaitingDevices": "Some devices are awaiting approval.",
+  "@groupAwaitingDevices": {
+    "description": "Group details, account membership. Some devices are awaiting approval."
+  },
+  "groupUnverifiedDevices": "Some devices could not be verified.",
+  "@groupUnverifiedDevices": {
+    "description": "Group details, account membership. Some devices could not be verified."
+  },
+  "groupAccountUnknown": "Account status unavailable",
+  "@groupAccountUnknown": {
+    "description": "Group details, account membership. Account status unavailable"
+  },
+  "jumpToCarrierSettings": "Jump to carrier settings",
+  "savedCarrierSettings": "Settings saved",
+  "@jumpToCarrierSettings": {
+    "description": "Open shortcuts to carrier panels in Connectivity."
+  },
+  "@savedCarrierSettings": {
+    "description": "A carrier has a locally stored configuration. No assertion about online status."
+  },
   "modeChooseTitle": "How should Conest look?",
   "@modeChooseTitle": {
     "description": "Heading of the screen where a new user picks Simple, Standard or Advanced mode."
@@ -328,6 +475,62 @@
   "@actionSearch": {
     "description": "Tooltip of a search button."
   },
+  "settingsProfileHint": "Name, language and appearance",
+  "@settingsProfileHint": {"description": "Courier settings. Name, language and appearance"},
+  "settingsVoiceHint": "Microphone and sound",
+  "@settingsVoiceHint": {"description": "Courier settings. Microphone and sound"},
+  "settingsDevicesHint": "Link or remove a device",
+  "@settingsDevicesHint": {"description": "Courier settings. Link or remove a device"},
+  "settingsConnectivityHint": "Networks, accounts and file limits",
+  "@settingsConnectivityHint": {"description": "Courier settings. Networks, accounts and file limits"},
+  "settingsRelayHint": "Add or check a Conest relay",
+  "@settingsRelayHint": {"description": "Courier settings. Add or check a Conest relay"},
+  "settingsStorageHint": "Automatic downloads and free space",
+  "@settingsStorageHint": {"description": "Courier settings. Automatic downloads and free space"},
+  "settingsUpdatesHint": "App version and updates",
+  "@settingsUpdatesHint": {"description": "Courier settings. App version and updates"},
+  "settingsResetHint": "Reset Conest on this device",
+  "@settingsResetHint": {"description": "Courier settings. Reset Conest on this device"},
+  "settingsLocalNetwork": "Local network (LAN)",
+  "@settingsLocalNetwork": {"description": "Courier settings. Local network (LAN)"},
+  "settingsLocalHint": "Find nearby devices and chat on the same network without internet.",
+  "@settingsLocalHint": {"description": "Courier settings. Find nearby devices and chat on the same network without internet."},
+  "settingsOnlineHint": "Send messages and files over the internet.",
+  "@settingsOnlineHint": {"description": "Courier settings. Send messages and files over the internet."},
+  "settingsRelayFallback": "Use a relay if needed",
+  "@settingsRelayFallback": {"description": "Courier settings. Use a relay if needed"},
+  "settingsRelayFallbackHint": "If a direct connection fails, use an Iroh relay. Both devices must be online.",
+  "@settingsRelayFallbackHint": {"description": "Courier settings. If a direct connection fails, use an Iroh relay. Both devices must be online."},
+  "settingsFileLimitHint": "Turn this off for larger online transfers, which can take longer. Local transfers have a higher limit.",
+  "@settingsFileLimitHint": {"description": "Courier settings. Turn this off for larger online transfers, which can take longer. Local transfers have a higher limit."},
+  "settingsRouteHint": "Each chat can use only the connections you allow here.",
+  "@settingsRouteHint": {"description": "Courier settings. Each chat can use only the connections you allow here."},
+  "settingsActionFailed": "Couldn’t apply this change. Please try again.",
+  "@settingsActionFailed": {"description": "Courier settings. Couldn’t apply this change. Please try again."},
+  "settingsPortRange": "Enter a port from 1 to 65535.",
+  "@settingsPortRange": {"description": "Input validation and invitations. Enter a port from 1 to 65535."},
+  "inviteInputHint": "Scan a QR code, paste an invite or enter the current codephrase.",
+  "@inviteInputHint": {"description": "Input validation and invitations. Scan a QR code, paste an invite or enter the current codephrase."},
+  "inviteInvalid": "Can’t verify this invite. Ask for a new one.",
+  "@inviteInvalid": {"description": "Input validation and invitations. Can’t verify this invite. Ask for a new one."},
+  "inviteNoMatch": "Ask your contact to keep their invite open and check the current codephrase.",
+  "@inviteNoMatch": {"description": "Input validation and invitations. Ask your contact to keep their invite open and check the current codephrase."},
+  "inviteOwnDevice": "This is your own invite. Ask your contact for theirs.",
+  "@inviteOwnDevice": {"description": "Input validation and invitations. This is your own invite. Ask your contact for theirs."},
+  "inviteAlreadyAdded": "This person is already in your contacts.",
+  "@inviteAlreadyAdded": {"description": "Input validation and invitations. This person is already in your contacts."},
+  "inviteAddFailed": "Couldn’t add the contact. Check the invite and try again.",
+  "@inviteAddFailed": {"description": "Input validation and invitations. Couldn’t add the contact. Check the invite and try again."},
+  "inviteTextLabel": "Invite text or QR code",
+  "@inviteTextLabel": {"description": "Input validation and invitations. Invite text or QR code"},
+  "inviteTrustLabel": "Trust invite",
+  "@inviteTrustLabel": {"description": "Input validation and invitations. Trust invite"},
+  "autoMediaUnmetered": "Unmetered data",
+  "@autoMediaUnmetered": {"description": "Automatic downloads. Unmetered data"},
+  "autoMediaLocalGroups": "Group files on the local network use these limits too. Elsewhere, group files of 15 MiB or more need your approval.",
+  "@autoMediaLocalGroups": {"description": "Automatic downloads. Group files on the local network use these limits too. Elsewhere, group files of 15 MiB or more need your approval."},
+  "autoMediaMetered": "Metered data and roaming",
+  "@autoMediaMetered": {"description": "Automatic downloads. Metered data and roaming"},
   "settingsPersonal": "Personal",
   "@settingsPersonal": {
     "description": "Settings section and tab: profile, look, language, privacy."
@@ -1649,7 +1852,7 @@
   "@uiCustomIrohRelayURLsDBF979": {
     "description": "App-owned interface/status text in lib/main.dart:14717. English: Custom Iroh relay URLs"
   },
-  "uiOneHTTPSURLPerLineDA8E70": "One HTTPS URL per line; blank uses the standard N0 relay set.",
+  "uiOneHTTPSURLPerLineDA8E70": "One HTTPS address per line. Leave blank for the default relays.",
   "@uiOneHTTPSURLPerLineDA8E70": {
     "description": "App-owned interface/status text in lib/main.dart:14719. English: One HTTPS URL per line; blank uses the standard N0 relay set."
   },
@@ -7764,6 +7967,14 @@
   "@transferTapRetry": {
     "description": "Presentation text for message route information or attachment transfer progress."
   },
+  "transferVerifyRetry": "Could not verify the completed file. Tap Retry.",
+  "@transferVerifyRetry": {
+    "description": "Retry verification of an already downloaded file."
+  },
+  "transferVerifyDownload": "The saved file could not be verified. Tap Download to restart.",
+  "@transferVerifyDownload": {
+    "description": "An incomplete or corrupt local file requires a new download."
+  },
   "transferRerouting": "Rerouting",
   "@transferRerouting": {
     "description": "Presentation text for message route information or attachment transfer progress."
@@ -7949,6 +8160,12 @@
       }
     }
   },
+  "chatDayToday": "Today",
+  "@chatDayToday": {"description": "Day divider for messages sent today."},
+  "chatDayYesterday": "Yesterday",
+  "@chatDayYesterday": {"description": "Day divider for messages sent yesterday."},
+  "forwardRetryRemaining": "Could not forward the remaining messages. Try again.",
+  "@forwardRetryRemaining": {"description": "Shown when forwarding stops before all selected messages were sent; the remaining selection can be retried."},
   "forwardedSummary": "{count, plural, one{1 message forwarded} other{{count} messages forwarded}}",
   "@forwardedSummary": {
     "description": "After forwarding several messages",
@@ -8236,7 +8453,7 @@
   "@contentRoutingTitle": {
     "description": "Setting: what may go over the internet transports."
   },
-  "contentRoutingHelp": "Your local network always carries everything. Your contacts learn this choice: what is left out waits for a transport that may carry it.",
+  "contentRoutingHelp": "Presets leave local transfers unrestricted. Your contacts receive these choices. Messages and files wait for an allowed connection.",
   "@contentRoutingHelp": {
     "description": "Help under the setting."
   },
@@ -8272,15 +8489,15 @@
   "@contentClassHistory": {
     "description": "Table column: older messages fetched to catch up."
   },
-  "contentClassFileSmall": "Files to 1 MB",
+  "contentClassFileSmall": "Files · Up to 1 MiB",
   "@contentClassFileSmall": {
     "description": "Table column: files up to 1 MB."
   },
-  "contentClassFileMedium": "Files to 30 MB",
+  "contentClassFileMedium": "Files · Over 1 to 30 MiB",
   "@contentClassFileMedium": {
     "description": "Table column: files up to 30 MB."
   },
-  "contentClassFileLarge": "Larger files",
+  "contentClassFileLarge": "Files · Over 30 MiB",
   "@contentClassFileLarge": {
     "description": "Table column: files over 30 MB."
   },
@@ -9006,6 +9223,14 @@
   "@telegramConnecting": {
     "description": "Settings: Telegram is starting."
   },
+  "telegramFilterBlocked": "A message filter blocked this draft.",
+  "@telegramFilterBlocked": {
+    "description": "Telegram composer. A message filter blocked this draft."
+  },
+  "telegramStaleTarget": "The original message changed or was removed. Select it again.",
+  "@telegramStaleTarget": {
+    "description": "Telegram composer. The original message changed or was removed. Select it again."
+  },
   "telegramMods": "Mod settings",
   "@telegramMods": {
     "description": "Settings: open the Telegram mod settings."
@@ -9042,6 +9267,10 @@
   "@telegramSendSilently": {
     "description": "Telegram client: send without a sound."
   },
+  "telegramChooseFutureTime": "Choose a valid time in the future.",
+  "@telegramChooseFutureTime": {
+    "description": "Telegram composer. The selected time has passed or does not exist in local time."
+  },
   "telegramSchedule": "Send later…",
   "@telegramSchedule": {
     "description": "Telegram client: send later."
@@ -9061,6 +9290,10 @@
   "telegramDeleteForMe": "Delete for me",
   "@telegramDeleteForMe": {
     "description": "Telegram client: delete a message only here."
+  },
+  "telegramStopDownload": "Stop this download in all chats",
+  "@telegramStopDownload": {
+    "description": "Stops one Telegram file download shared across chats on this device."
   },
   "telegramDownload": "Download",
   "@telegramDownload": {
@@ -9127,6 +9360,31 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramLatestMessages": "Go to latest messages",
+  "@telegramLatestMessages": {
+    "description": "Return to the latest messages in the live Telegram chat."
+  },
+  "telegramEarlierMessages": "Earlier messages",
+  "telegramNoEarlier": "No earlier messages to show.",
+  "@telegramEarlierMessages": {
+    "description": "Open a read-only page of older Telegram messages."
+  },
+  "@telegramNoEarlier": {
+    "description": "The response contained no older messages to show on this page."
+  },
+  "telegramHistoryLimit": "This chat has reached its limit of {limit} loaded messages.",
+  "@telegramHistoryLimit": {
+    "description": "Telegram chat. The local message window is full.",
+    "placeholders": {
+      "limit": {
+        "type": "int"
+      }
+    }
+  },
+  "telegramRetryOpen": "Retry loading messages",
+  "@telegramRetryOpen": {"description": "Telegram conversation recovery. Retry loading messages"},
+  "telegramRetryList": "Retry loading chats",
+  "@telegramRetryList": {"description": "Telegram conversation recovery. Retry loading chats"},
   "telegramLoadOlder": "Load older messages",
   "@telegramLoadOlder": {
     "description": "Telegram client: load older messages."
@@ -9200,6 +9458,8 @@
   "@discordDirectMessages": {
     "description": "Discord client: the direct messages section."
   },
+  "discordListSearch": "Search DMs, servers and loaded channels",
+  "@discordListSearch": {"description":"Search titles already loaded by the Discord chat list."},
   "discordNoChats": "No Discord chats yet",
   "@discordNoChats": {
     "description": "Discord client: nothing to show."
@@ -9406,6 +9666,93 @@
   "linkLeaveAndContinue": "Leave that account and continue",
   "@linkLeaveAndContinue": {
     "description": "Link dialog button: leave the old account and link."
+  },
+  "devicesCheckSync": "Check sync status",
+  "@devicesCheckSync": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncWaiting": "Chats waiting for history {count}",
+  "@devicesSyncWaiting": {
+    "description": "Devices. On-demand sync status for this profile.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncPartial": "The history queue is too long to count here.",
+  "@devicesSyncPartial": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
+  "devicesSyncRefresh": "Refresh",
+  "@devicesSyncRefresh": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
+  "devicesSyncRetired": "Open Devices again to check the current status.",
+  "@devicesSyncRetired": {
+    "description": "Devices. On-demand sync status for this profile."
+  },
+  "devicesSyncSnapshot": "Sync status at last check",
+  "@devicesSyncSnapshot": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncDeferred": "Chats with a history retry scheduled: {count}",
+  "@devicesSyncDeferred": {
+    "description": "Chats scheduled for a later history request. Shown separately from active requests.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncCounts": "Queued updates {queued} · Active history requests {asked}",
+  "@devicesSyncCounts": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot.",
+    "placeholders": {
+      "queued": {
+        "type": "int"
+      },
+      "asked": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesSyncQueueHint": "An empty queue does not confirm delivery.",
+  "@devicesSyncQueueHint": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncHistorySpeed": "History sync · {speed}",
+  "@devicesSyncHistorySpeed": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot.",
+    "placeholders": {
+      "speed": {
+        "type": "String"
+      }
+    }
+  },
+  "devicesSyncPauseHint": "Sync is paused on this device.",
+  "@devicesSyncPauseHint": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncCold": "Open the app to resume history and files in cold mode.",
+  "@devicesSyncCold": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncLowBattery": "History and files are waiting for more battery power.",
+  "@devicesSyncLowBattery": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncSaver": "Battery saver has paused history and files.",
+  "@devicesSyncSaver": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncMetered": "Files and fast sync need an unmetered network.",
+  "@devicesSyncMetered": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
+  },
+  "devicesSyncConfirmAgain": "Fast sync needs confirmation again.",
+  "@devicesSyncConfirmAgain": {
+    "description": "Settings, Devices. Local linked-device sync status snapshot."
   },
   "devicesSyncSpeed": "Syncing with my devices",
   "@devicesSyncSpeed": {
@@ -9843,5 +10190,180 @@
   "reportProblemSaveTitle": "Save the report",
   "@reportProblemSaveTitle": {
     "description": "File picker title when saving the problem report"
-  }
+  },
+  "cableLinksTitle": "Cable and USB",
+  "@cableLinksTitle": {
+    "description": "Settings → Connectivity: page for contacts reached over a cable or USB tethering."
+  },
+  "cableLinksSwitchTitle": "Use cable and USB links",
+  "@cableLinksSwitchTitle": {
+    "description": "Cable and USB page: the on/off switch."
+  },
+  "cableLinksSwitchHint": "Find your contacts on a cable or USB tethering, with no router and no internet.",
+  "@cableLinksSwitchHint": {
+    "description": "Under the cable and USB switch."
+  },
+  "cableLinksNone": "No cable or USB link found.",
+  "@cableLinksNone": {
+    "description": "Cable and USB page: no link is up."
+  },
+  "cableLinksKindUsb": "USB tethering",
+  "@cableLinksKindUsb": {
+    "description": "Cable and USB page: a link made by USB tethering."
+  },
+  "cableLinksKindCable": "Ethernet cable",
+  "@cableLinksKindCable": {
+    "description": "Cable and USB page: a link made by an Ethernet cable."
+  },
+  "cableLinksKindWifi": "Wi-Fi",
+  "@cableLinksKindWifi": {
+    "description": "Cable and USB page: a Wi-Fi link."
+  },
+  "cableLinksKindOther": "Network link",
+  "@cableLinksKindOther": {
+    "description": "Cable and USB page: any other network link."
+  },
+  "cableLinksContacts": "Reachable: {names}",
+  "@cableLinksContacts": {
+    "description": "Cable and USB page: the contacts that answered on a link. {names} is a comma-separated list of contact names.",
+    "placeholders": {
+      "names": {
+        "type": "String",
+        "description": "Comma-separated contact names; keep as is."
+      }
+    }
+  },
+  "cableLinksLooking": "Looking for contacts",
+  "@cableLinksLooking": {
+    "description": "Cable and USB page: a link where no contact answered yet."
+  },
+  "cableLinksOpenTethering": "Open tethering settings",
+  "@cableLinksOpenTethering": {
+    "description": "Cable and USB page, Android: opens the system page where USB tethering is switched on."
+  },
+  "cableLinksHelpPlug": "Plug in a cable or turn on USB tethering. Conest finds your contacts on it by itself, with no router and no internet.",
+  "@cableLinksHelpPlug": {
+    "description": "Cable and USB page: short help."
+  },
+  "cableLinksHelpLinux": "On Linux with no router, set \"Link-local only\" in the network settings of both ends.",
+  "@cableLinksHelpLinux": {
+    "description": "Cable and USB page: help shown on Linux. \"Link-local only\" is the name of the setting in NetworkManager."
+  },
+  "cableLinksHelpWindows": "Windows may ask to allow Conest on this network: choose yes.",
+  "@cableLinksHelpWindows": {
+    "description": "Cable and USB page: help shown on Windows."
+  },
+  "cableLinksOff": "Off",
+  "@cableLinksOff": {
+    "description": "Cable and USB page: the switch is off."
+  },
+  "profileImportTelegramName": "Import name from Telegram",
+  "@profileImportTelegramName": {
+    "description": "Settings button to preview the current Telegram display name before importing it."
+  },
+  "effectiveTransportPolicy": "Policy after saving: {policy}",
+  "@effectiveTransportPolicy": {
+    "description": "Effective contact transport policy after global settings are applied.",
+    "placeholders": {
+      "policy": {
+        "type": "String"
+      }
+    }
+  },
+  "linkedHistory": "Chat history",
+  "@linkedHistory": {
+    "description": "Devices panel. Chat history"
+  },
+  "linkedHistoryScope": "Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected.",
+  "@linkedHistoryScope": {
+    "description": "Devices panel. Limit the history this device exchanges with linked devices for direct chats and Saved. Existing messages stay. Live messages are unaffected."
+  },
+  "linkedHistorySaved": "No date limit for Saved",
+  "@linkedHistorySaved": {
+    "description": "Devices panel. No date limit for Saved"
+  },
+  "linkedHistoryExpand": "Allow linked devices to exchange older messages with this device?",
+  "@linkedHistoryExpand": {
+    "description": "Devices panel. Allow linked devices to exchange older messages with this device?"
+  },
+  "linkedHistoryFailed": "Could not save history limits. Check your settings.",
+  "@linkedHistoryFailed": {
+    "description": "Devices panel. Could not save history limits. Check your settings."
+  },
+  "savedHistoryRequest": "Request Saved history from my other device",
+  "@savedHistoryRequest": {
+    "description": "Devices panel. Request Saved history from my other device"
+  },
+  "savedHistoryStarted": "Started a request for Saved history on this device.",
+  "@savedHistoryStarted": {
+    "description": "Devices panel. Started a request for Saved history on this device."
+  },
+  "savedHistoryBusy": "Could not start the request. Check sync status and try again later.",
+  "@savedHistoryBusy": {
+    "description": "Devices panel. Could not start the request. Check sync status and try again later."
+  },
+  "setupName": "Choose a display name",
+  "@setupName": {"description": "First-run connection setup: Choose a display name"},
+  "setupNameHint": "Your contacts see this name. No phone number needed.",
+  "@setupNameHint": {"description": "First-run connection setup: Your contacts see this name. No phone number needed."},
+  "setupOptions": "More options",
+  "@setupOptions": {"description": "First-run connection setup: More options"},
+  "setupConnect": "How would you like to connect?",
+  "@setupConnect": {"description": "First-run connection setup: How would you like to connect?"},
+  "setupAutoHelp": "Use nearby devices and internet routes. Conest can create separate Chatmail and XMPP accounts for you. Bluetooth and Tor may use more battery.",
+  "@setupAutoHelp": {"description": "First-run connection setup: Use nearby devices and internet routes. Conest can create separate Chatmail and XMPP accounts for you. Bluetooth and Tor may use more battery."},
+  "setupGuided": "Guided",
+  "@setupGuided": {"description": "First-run connection setup: Guided"},
+  "setupGuidedHint": "Choose one connection at a time, with recommendations.",
+  "@setupGuidedHint": {"description": "First-run connection setup: Choose one connection at a time, with recommendations."},
+  "setupManual": "Manual",
+  "@setupManual": {"description": "First-run connection setup: Manual"},
+  "setupManualHint": "Set switches, accounts and devices yourself.",
+  "@setupManualHint": {"description": "First-run connection setup: Set switches, accounts and devices yourself."},
+  "setupSkip": "Skip and run Automatic in the background",
+  "@setupSkip": {"description": "First-run connection setup: Skip and run Automatic in the background"},
+  "setupChats": "Open chats",
+  "@setupChats": {"description": "First-run connection setup: Open chats"},
+  "setupResults": "Connection setup",
+  "@setupResults": {"description": "First-run connection setup: Connection setup"},
+  "setupRunning": "Setting up connections…",
+  "@setupRunning": {"description": "First-run connection setup: Setting up connections…"},
+  "setupConfigured": "Set up",
+  "@setupConfigured": {"description": "First-run connection setup: Set up"},
+  "setupInput": "Needs your input",
+  "@setupInput": {"description": "First-run connection setup: Needs your input"},
+  "setupFailed": "Couldn’t set up",
+  "@setupFailed": {"description": "First-run connection setup: Couldn’t set up"},
+  "setupYes": "Yes",
+  "@setupYes": {"description": "First-run connection setup: Yes"},
+  "setupNo": "No",
+  "@setupNo": {"description": "First-run connection setup: No"},
+  "setupRecommended": "Recommended",
+  "@setupRecommended": {"description": "First-run connection setup: Recommended"},
+  "setupNearby": "Chat on the same local network without internet.",
+  "@setupNearby": {"description": "First-run connection setup: Chat on the same local network without internet."},
+  "setupDirect": "Connect directly over the internet when possible.",
+  "@setupDirect": {"description": "First-run connection setup: Connect directly over the internet when possible."},
+  "setupRelay": "Use configured servers when a direct connection fails.",
+  "@setupRelay": {"description": "First-run connection setup: Use configured servers when a direct connection fails."},
+  "setupTor": "Send messages over the Tor network. Keeping it connected uses more battery.",
+  "@setupTor": {"description": "First-run guidance for the optional Tor connection."},
+  "setupBattery": "Find nearby devices over Bluetooth. Scanning uses more battery and may need permission.",
+  "@setupBattery": {"description": "First-run connection setup: Find nearby devices over Bluetooth. Scanning uses more battery and may need permission."},
+  "setupSignup": "Conest can create a separate account. You may see a CAPTCHA.",
+  "@setupSignup": {"description": "First-run connection setup: Conest can create a separate account. You may see a CAPTCHA."},
+  "setupService": "Sign in or configure your account to use this option.",
+  "@setupService": {"description": "First-run connection setup: Sign in or configure your account to use this option."},
+  "setupRadio": "Requires a compatible device or local service.",
+  "@setupRadio": {"description": "First-run connection setup: Requires a compatible device or local service."},
+  "setupOptical": "Exchange data in person using the camera and screen.",
+  "@setupOptical": {"description": "First-run connection setup: Exchange data in person using the camera and screen."},
+  "setupNostr": "Send through independent relays without signing in.",
+  "@setupNostr": {"description": "First-run connection setup: Send through independent relays without signing in."},
+  "setupUnavailable": "Unavailable on this device",
+  "@setupUnavailable": {"description": "First-run connection setup: Unavailable on this device"},
+  "fileCopyUploaded": "Encrypted copy uploaded · Waiting for delivery",
+  "@fileCopyUploaded": {"description": "File delivery status shown in a conversation: Encrypted copy uploaded · Waiting for delivery"},
+  "fileWaitingDelivery": "Waiting for file delivery",
+  "@fileWaitingDelivery": {"description": "File delivery status shown in a conversation: Waiting for file delivery"}
 }

@@ -395,6 +395,7 @@ class CompactStoreForwardAdapter implements TransportAdapter {
     // cannot be kept fresh here. Recovery is the sender's fresh retry (a
     // new message of the same id) and the receiver's stale-message rule.
     final wire = await envelope.sealedBytes();
+    envelope.beforeHandoff?.call();
     queue.enqueue(
       envelope: CompactStoreForwardEnvelope(
         messageId: envelope.id,
@@ -426,6 +427,7 @@ class CompactStoreForwardAdapter implements TransportAdapter {
     route: route,
     envelope: TransportEnvelope(
       id: '${range.attachmentId}:${range.offset}',
+      beforeHandoff: range.beforeHandoff,
       recipientDeviceId: peer.deviceId,
       bytes: range.bytes,
       createdAt: _now().toUtc(),

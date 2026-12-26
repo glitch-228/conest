@@ -8,10 +8,10 @@ import deadlines  # noqa: E402
 
 
 def message(ms, route="irohDirect", mark="confirmed", device=None, **extra):
-    trace = {"route": route, "mark": mark, "ms": ms}
+    trace = {"route": route, "mark": mark, "ms": ms, "senderReceiptMs": ms}
     if device:
         trace["device"] = device
-    return {"outbound": True, "body": "lab burst", "traces": [trace], **extra}
+    return {"outbound": True, "body": "lab burst", "state": "delivered", "traces": [trace], **extra}
 
 
 def report(device, messages=(), only=None, **extra):
@@ -49,10 +49,105 @@ class DeadlinesTest(unittest.TestCase):
         rows = self.rows({"a": report("A", [message(90_000, "bitchat")])})
         self.assertTrue(rows[("message", "exempt")][2])
 
+    def test_legacy_and_negative_receipt_times_do_not_pass(self):
+        legacy = message(5)
+        legacy["traces"][0].pop("senderReceiptMs")
+        negative = message(-1)
+        for item in (legacy, negative):
+            rows = self.rows({"a": report("A", [item])})
+            self.assertIsNone(rows[("message", "fast")][1])
+            self.assertFalse(rows[("message", "fast")][2])
+
+    def test_missing_group_recipient_and_single_missing_among_many_fail(self):
+        item = message(100, device="B", recipients={"B": "delivered", "C": "local"})
+        group = report("A")
+        group["chats"] = [{"group": "fixture", "messages": [item]}]
+        rows = self.rows({"a": group})
+        self.assertEqual(rows[("message", "fast")][0], 2)
+        self.assertFalse(rows[("message", "fast")][2])
+        missing = {"outbound": True, "body": "lab 1", "traces": []}
+        rows = self.rows({"a": report("A", [message(100)] * 100 + [missing])})
+        self.assertFalse(rows[("message", "fast")][2])
+
+    def test_timing_without_confirmation_never_passes(self):
+        item = message(100, state="local")
+        self.assertFalse(self.rows({"a": report("A", [item])})[("message", "fast")][2])
+        group = report("A")
+        group["chats"] = [{"group": "fixture", "messages": [message(100)]}]
+        self.assertFalse(self.rows({"a": group})[("message", "fast")][2])
+
+    def test_group_file_offer_does_not_count_as_completed_timing(self):
+        value = report("A")
+        value["chats"] = [{"group": "fixture", "messages": [{
+            "outbound": False, "file": "x", "bytes": 1048576,
+            "at": "2026-01-01T00:00:00Z", "arrivedAt": "2026-01-01T00:00:01Z",
+        }]}]
+        self.assertNotIn(("file 1 MB", "fast"), self.rows({"a": value}))
+
+    def test_direct_completion_on_two_paths_counts_once_per_recipient(self):
+        outgoing = message(900, route="lanDirect", device="B", file="lab-1048576.bin",
+                           bytes=1048576, fileConfirmationsMs=[900])
+        outgoing["traces"].append(dict(outgoing["traces"][0], route="irohDirect"))
+        reports = {"a": report("A", [outgoing])}
+        self.assertEqual(self.rows(reports), {("file 1 MB", "fast"): (1, 900, True)})
+        for trace in outgoing["traces"]:
+            trace.pop("senderReceiptMs")
+        self.assertEqual(self.rows(reports), {("file 1 MB", "fast"): (1, None, False)})
+
+    def test_group_files_join_verified_paths_to_sender_local_receipts(self):
+        def case():
+            common = dict(file="f.bin", bytes=1048576, id="event", fileAuthorDeviceId="A")
+            outgoing = dict(common, outbound=True, recipients={"B": "delivered", "C": "read"},
+                            fileTimingClockQuality="sender-local-wall-clock",
+                            fileConfirmationExpected=2, fileConfirmationsMs=[1, 2],
+                            groupFileReceipts={
+                                "C": dict(senderReceiptMs=14000, ackIngress="emailCarrier"),
+                                "B": dict(senderReceiptMs=100, ackIngress="irohRelay"),
+                            })
+            incoming = dict(common, outbound=False, available=True, fileCompletionMs=55,
+                            verifiedDataRoute="lanDirect")
+            reports = {}
+            for name, row in [("A", outgoing), ("B", incoming), ("C", dict(incoming))]:
+                reports[name] = dict(deviceId=name, build="debug", kind="burst", onlyTransport="lan",
+                                     fileTimingSchema=1,
+                                     chats=[dict(group="g", groupId="g1", messages=[row])])
+            return reports, outgoing, incoming
+
+        key = ("file 1 MB", "fast")
+        reports, outgoing, incoming = case()
+        self.assertEqual(self.rows(reports), {key: (2, 14000, True)})
+        outgoing["groupFileReceipts"]["B"]["senderReceiptMs"] = 16000
+        self.assertEqual(self.rows(reports), {key: (2, 16000, False)})
+        for change in (
+                lambda r, o, i: o.pop("groupFileReceipts"),
+                lambda r, o, i: o["groupFileReceipts"].pop("B"),
+                lambda r, o, i: o["groupFileReceipts"]["B"].update(senderReceiptMs=-1),
+                lambda r, o, i: o["groupFileReceipts"]["B"].update(senderReceiptMs=True),
+                lambda r, o, i: o["groupFileReceipts"].update(outsider=dict(senderReceiptMs=1)),
+                lambda r, o, i: o.update(fileAuthorDeviceId="B"),
+                lambda r, o, i: i.pop("verifiedDataRoute"),
+                lambda r, o, i: i.update(verifiedDataRoute="unknown"),
+                lambda r, o, i: i.update(verifiedDataRoute="irohDirect"),
+                lambda r, o, i: r["B"].update(fileTimingSchema=True),
+                lambda r, o, i: r["A"].update(fileTimingSchema=0),
+                lambda r, o, i: r["A"].update(deadlineReached=True),
+                lambda r, o, i: i.update(available=False),
+                lambda r, o, i: i.update(bytes=2),
+                lambda r, o, i: i.update(fileAuthorDeviceId="C"),
+                lambda r, o, i: i.update(id="another"),
+                lambda r, o, i: r["B"]["chats"][0].update(groupId="other"),
+                lambda r, o, i: r["B"]["chats"][0]["messages"].append(i),
+                lambda r, o, i: r["B"].update(build="another")):
+            reports, outgoing, incoming = case()
+            change(reports, outgoing, incoming)
+            # A route trace for the offer and untagged timings cannot fill a gap.
+            outgoing["traces"] = message(5, device="B")["traces"]
+            self.assertEqual(self.rows(reports), {key: (2, None, False)})
+
     def test_group_members_each_count(self):
         m = message(500, device="B")
         m["traces"].append({"route": "conestRelay", "mark": "confirmed",
-                            "ms": 3000, "device": "C"})
+                            "ms": 3000, "senderReceiptMs": 3000, "device": "C"})
         rows = self.rows({"a": report("A", [m])})
         self.assertEqual(rows[("message", "fast")][0], 2)
         self.assertFalse(rows[("message", "fast")][2])

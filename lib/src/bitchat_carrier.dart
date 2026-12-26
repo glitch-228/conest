@@ -779,8 +779,9 @@ class BitchatCarrierChannel
       // For us, so never passed on: unless checked, it is dropped.
       if (signed != true) return false;
       _depositsTaken.add(key);
-      if (_depositsTaken.length > 256)
+      if (_depositsTaken.length > 256) {
         _depositsTaken.remove(_depositsTaken.first);
+      }
     }
     final payload = packet.expandedPayload(
       maxBytes: BitchatNostrCarrier.maxEventJsonBytes + 64,

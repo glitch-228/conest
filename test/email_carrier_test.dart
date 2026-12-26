@@ -261,6 +261,62 @@ void main() {
     expect(chatmailReachedViaHttps, contains('stalled.test'));
   });
 
+  for (final expire in [false, true]) {
+    test(
+      'no queued probe after ${expire ? "deadline" : "cancellation"}',
+      () async {
+        final ready = Completer<void>();
+        final released = Completer<void>();
+        final closed = Completer<void>();
+        var attempts = 0;
+        var active = true;
+        final result = reachableChatmailServers(
+          ['first.test', 'next.test'],
+          parallel: 1,
+          timeout: expire ? Duration.zero : const Duration(seconds: 5),
+          stillWanted: () => active,
+          connector: (host, port, {required bool tls}) async {
+            if (++attempts == 1) {
+              ready.complete();
+              await released.future;
+            }
+            final socket = _BreakableSocket(
+              await server.connect(host, port, tls: tls),
+            );
+            socket.onClose = () {
+              if (!closed.isCompleted) closed.complete();
+            };
+            return socket;
+          },
+        );
+        await ready.future;
+        if (expire) {
+          expect(await result, isEmpty);
+        } else {
+          active = false;
+        }
+        released.complete();
+        expect(await result, isEmpty);
+        await closed.future.timeout(const Duration(seconds: 5));
+        expect(attempts, 1);
+        expect(server.passwords.length, 0);
+      },
+    );
+  }
+
+  test('withdrawal after login skips the transfer check', () async {
+    await expectLater(
+      EmailCarrierChannel.checkLogin(
+        EmailCarrierConfig.chatmail('chat.test'),
+        connector: server.connect,
+        stillWanted: () => server.passwords.isEmpty,
+      ),
+      throwsA(isA<EmailSetupCancelled>()),
+    );
+    expect(server.passwords.length, 1);
+    expect(server.fetchedSizes, isEmpty);
+  });
+
   test('servers are probed a few at a time, not all at once', () async {
     // A burst of connections was held back like a port scan on the lab.
     var inFlight = 0;

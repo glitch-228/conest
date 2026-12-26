@@ -133,12 +133,14 @@ extension VoiceSettingsController on MessengerController {
       return;
     }
     final call = _voiceCallService?.active;
-    if (call == null || call.state != VoiceCallState.connected) return;
+    if (call == null ||
+        (call.state != VoiceCallState.connected &&
+            call.state != VoiceCallState.reconnecting)) {
+      return;
+    }
     // The call's own mute (which the other side is told about) wins.
     try {
-      await _voiceCallService!.media.setMuted(
-        call.muted || (pushToTalk && !_pushToTalkHeld),
-      );
+      await _voiceCallService!.applyMute(call.muted);
     } catch (error) {
       appendDebugLog('Push-to-talk not applied: $error');
     }

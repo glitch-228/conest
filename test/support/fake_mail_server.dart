@@ -7,20 +7,29 @@ import 'dart:typed_data';
 import 'package:conest/src/email/mail_socket.dart';
 
 /// A local mail server speaking enough IMAP and SMTP for the email carrier.
-/// Accounts are created on first login (as on chatmail), and like chatmail
-/// it refuses mail that is not OpenPGP-encrypted when [requireEncryption].
+/// By default accounts are created on first login (as on chatmail).
+/// [preprovisionedOnly] rejects unknown logins and recipients instead.
+/// Like chatmail it refuses unencrypted mail when [requireEncryption].
 class FakeMailServer {
-  FakeMailServer._(this._imap, this._smtp, this.requireEncryption, this.idle);
+  FakeMailServer._(
+    this._imap,
+    this._smtp,
+    this.requireEncryption,
+    this.idle,
+    this.preprovisionedOnly,
+  );
 
   static Future<FakeMailServer> start({
     bool requireEncryption = true,
     bool idle = true,
+    bool preprovisionedOnly = false,
   }) async {
     final server = FakeMailServer._(
       await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
       await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
       requireEncryption,
       idle,
+      preprovisionedOnly,
     );
     server._imap.listen(server._serveImap);
     server._smtp.listen(server._serveSmtp);
@@ -31,6 +40,7 @@ class FakeMailServer {
   final ServerSocket _smtp;
   final bool requireEncryption;
   final bool idle;
+  final bool preprovisionedOnly;
   final Map<String, String> passwords = {};
   final Map<String, List<FakeMail>> mailboxes = {};
 
@@ -98,6 +108,7 @@ class FakeMailServer {
   }
 
   bool _login(String user, String password) {
+    if (preprovisionedOnly && !passwords.containsKey(user)) return false;
     final known = passwords.putIfAbsent(user, () => password);
     mailboxes.putIfAbsent(user, () => []);
     return known == password;
@@ -163,6 +174,10 @@ class FakeMailServer {
         reply(user != null && from == user ? '250 OK' : '553 not yours');
       } else if (upper.startsWith('RCPT TO:')) {
         final recipient = RegExp(r'<([^>]*)>').firstMatch(line)?.group(1);
+        if (preprovisionedOnly && !passwords.containsKey(recipient)) {
+          reply('550 unknown recipient');
+          return;
+        }
         if (recipient != null) to.add(recipient);
         reply('250 OK');
       } else if (upper == 'DATA') {

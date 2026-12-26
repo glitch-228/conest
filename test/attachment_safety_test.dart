@@ -6,6 +6,34 @@ import 'package:path/path.dart' as p;
 import 'package:conest/src/attachment_safety.dart';
 
 void main() {
+  test(
+    'a batch advances past repeated names and unrelated existing files',
+    () async {
+      final folder = await Directory.systemTemp.createTemp(
+        'conest-batch-names-',
+      );
+      addTearDown(() => folder.delete(recursive: true));
+      final existing = File(p.join(folder.path, 'photo (4).jpg'));
+      await existing.writeAsString('keep');
+      final suffixes = <String, int>{};
+      for (var i = 0; i < 128; i++) {
+        final file = await collisionSafeSaveTarget(
+          folder,
+          'photo.jpg',
+          nextSuffix: suffixes,
+        );
+        final suffix = i >= 4 ? i + 1 : i;
+        expect(
+          p.basename(file.path),
+          i == 0 ? 'photo.jpg' : 'photo ($suffix).jpg',
+        );
+        expect(suffixes['photo.jpg'], suffix + 1);
+      }
+      expect(await existing.readAsString(), 'keep');
+      expect(await folder.list().length, 129);
+    },
+  );
+
   test('attachment filenames remove traversal, controls, and bidi markers', () {
     final sanitized = sanitizeAttachmentFileName(
       '../folder\\evil\u202egnp.exe\u0000. ',

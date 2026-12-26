@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +12,19 @@ import 'package:conest/src/models.dart';
 import 'package:conest/src/ratchet.dart';
 import 'package:conest/src/storage.dart';
 import 'package:conest/src/sync/sync_prefs.dart';
+
+class _HeldClearKey extends FileVaultKeyProvider {
+  _HeldClearKey({required super.fileProvider});
+  final clearing = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<void> clear() async {
+    clearing.complete();
+    await resume.future;
+    await super.clear();
+  }
+}
 
 void main() {
   test('a directory still being written to is deleted after retries', () async {
@@ -303,6 +318,207 @@ void main() {
 
       final loaded = await store.load();
       expect(loaded.seenEnvelopeIds, const <String>['snapshot-11']);
+    },
+  );
+
+  test(
+    'vault worker commits exact backups and preserves control metadata',
+    () async {
+      final root = await createTempRoot('conest_commit_');
+      final file = File(p.join(root.path, 'vault'));
+      final backup = File('${file.path}.bak');
+      final key = File(p.join(root.path, 'key'));
+      final ui = Isolate.current;
+      final store = VaultStore(
+        vaultFileProvider: () async {
+          expect(Isolate.current, ui);
+          return file;
+        },
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async {
+            expect(Isolate.current, ui);
+            return key;
+          },
+        ),
+      );
+      final now = DateTime.utc(2026, 12, 26);
+      final original = VaultSnapshot.empty().copyWith(
+        seenEnvelopeIds: ['first', 'second'],
+        pendingAckDeliveries: [
+          PendingAckDelivery(
+            targetDeviceId: 'target',
+            acknowledgedMessageId: 'second',
+            conversationId: 'thread',
+            kind: PendingAckKind.delivered,
+            lastAttemptedAt: now,
+            attempts: 3,
+            requiresPeerUpdate: true,
+          ),
+        ],
+        contactRemovalTombstones: {
+          'gone': ContactRemovalTombstone(
+            deviceId: 'gone',
+            pairingRequestId: 'old',
+            removedAt: now,
+          ),
+        },
+      );
+      await store.save(original);
+      final exact = await file.readAsBytes();
+      // The test zone belongs to the caller. A commit must not come back to
+      // this isolate to create temporary files or run backup validation.
+      await IOOverrides.runZoned(
+        () => store.save(original.copyWith(seenEnvelopeIds: ['next'])),
+        createFile: (path) {
+          if (path == file.path) return file; // Resolve the absolute path.
+          throw StateError('Caller opened a vault temporary');
+        },
+      );
+      expect(await backup.readAsBytes(), orderedEquals(exact));
+      if (Platform.isLinux || Platform.isMacOS) {
+        for (final target in [file, backup]) {
+          expect((await target.stat()).mode & 0x1ff, 0x180);
+        }
+      }
+      final damaged = jsonDecode(await file.readAsString()) as Map;
+      damaged['macBase64'] = base64Encode(List.filled(16, 0));
+      for (final broken in ['not-json', '{}', jsonEncode(damaged)]) {
+        await file.writeAsString(broken, flush: true);
+        await store.save(VaultSnapshot.empty());
+        expect(await backup.readAsBytes(), orderedEquals(exact));
+      }
+      await file.writeAsString('interrupted', flush: true);
+      final recovered = await store.load();
+      expect(recovered.seenEnvelopeIds, original.seenEnvelopeIds);
+      expect(
+        recovered.pendingAckDeliveries.single.toJson(),
+        original.pendingAckDeliveries.single.toJson(),
+      );
+      expect(
+        recovered.contactRemovalTombstones['gone']!.toJson(),
+        original.contactRemovalTombstones['gone']!.toJson(),
+      );
+      expect(await file.readAsBytes(), orderedEquals(exact));
+    },
+  );
+
+  test('large previous vaults still stream to a recoverable backup', () async {
+    final root = await createTempRoot('conest_large_commit_');
+    final file = File(p.join(root.path, 'vault'));
+    final store = VaultStore(
+      vaultFileProvider: () async => file,
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    final history = 'history' * (120 * 1024);
+    await store.save(VaultSnapshot.empty().copyWith(networkHistory: [history]));
+    final bytes = await file.length();
+    expect(bytes, greaterThan(1024 * 1024));
+    await store.save(VaultSnapshot.empty());
+    expect(await File('${file.path}.bak').length(), bytes);
+    await file.delete();
+    expect((await store.load()).networkHistory.single, history);
+  });
+
+  test(
+    'failed worker does not claim a save or poison the next commit',
+    () async {
+      final root = await createTempRoot('conest_commit_retry_');
+      final file = File(p.join(root.path, 'vault'));
+      final store = VaultStore(
+        vaultFileProvider: () async => file,
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File(p.join(root.path, 'key')),
+        ),
+      );
+      final old = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['old']);
+      final next = old.copyWith(seenEnvelopeIds: ['next']);
+      await store.save(old);
+      for (final suffix in ['.tmp', '.bak.tmp']) {
+        final blocker = Directory('${file.path}$suffix');
+        await blocker.create();
+        await expectLater(
+          store.save(next),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect((await store.load()).seenEnvelopeIds, ['old']);
+        await blocker.delete();
+      }
+      await store.save(next);
+      expect((await store.load()).seenEnvelopeIds, ['next']);
+    },
+  );
+
+  test('recovery cannot overwrite a later save or read past it', () async {
+    final root = await createTempRoot('conest_commit_recovery_');
+    final file = File(p.join(root.path, 'vault'));
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    var block = false;
+    var opens = 0;
+    final store = VaultStore(
+      vaultFileProvider: () async {
+        opens++;
+        if (block) {
+          block = false;
+          started.complete();
+          await resume.future;
+        }
+        return file;
+      },
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    final old = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['old']);
+    await store.save(old);
+    await store.save(old.copyWith(seenEnvelopeIds: ['corrupt']));
+    await file.writeAsString('broken', flush: true);
+    block = true;
+    final recovery = store.load();
+    await started.future;
+    final before = opens;
+    final saving = store.save(old.copyWith(seenEnvelopeIds: ['new']));
+    final after = store.load();
+    await Future<void>.delayed(Duration.zero);
+    final during = opens;
+    resume.complete();
+    final recovered = await recovery;
+    await saving;
+    expect(during, before);
+    expect(recovered.seenEnvelopeIds, ['old']);
+    expect((await after).seenEnvelopeIds, ['new']);
+  });
+
+  test(
+    'a reset refuses overlapping writes until the old key is gone',
+    () async {
+      final root = await createTempRoot('conest_commit_reset_');
+      final file = File(p.join(root.path, 'vault'));
+      final keys = _HeldClearKey(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      );
+      final store = VaultStore(
+        vaultFileProvider: () async => file,
+        keyProvider: keys,
+      );
+      final prior = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['old']);
+      final writing = store.save(prior);
+      final resetting = store.clear();
+      await keys.clearing.future;
+      await writing;
+      try {
+        await expectLater(store.save(prior), throwsStateError);
+      } finally {
+        keys.resume.complete();
+        await resetting;
+      }
+      expect(await file.exists(), isFalse);
+      expect((await store.load()).seenEnvelopeIds, isEmpty);
+      await store.save(prior.copyWith(seenEnvelopeIds: ['fresh']));
+      expect((await store.load()).seenEnvelopeIds, ['fresh']);
+      expect(await File('${file.path}.bak').exists(), isFalse);
     },
   );
 

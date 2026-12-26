@@ -1,5 +1,4 @@
 import 'package:conest/src/models.dart';
-import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ChatMessage _message({

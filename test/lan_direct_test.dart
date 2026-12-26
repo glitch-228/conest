@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -32,6 +34,48 @@ Future<int> _putRaw(int port, RelayEnvelope envelope, HttpClient client) async {
 }
 
 void main() {
+  test('LAN block digests carry only 32 bytes into worker isolates', () async {
+    final outside = Zone.current;
+    final channel = HttpLanDirectChannel();
+    addTearDown(channel.stop);
+    final received = Completer<LanAttachmentBlock>();
+    channel.onAttachmentBlock = (block) async => received.complete(block);
+    final digest = Uint8List.fromList(List.generate(32, (i) => 255 - i));
+    final payload = Uint8List(4 * 1024 * 1024 + 16)..[42] = 79;
+    // Exercise the real binary encoder and decoder on loopback only.
+    final loopback = InternetAddress.loopbackIPv4;
+    await IOOverrides.runZoned(
+      () async {
+        final port = await channel.start();
+        expect(port, isNotNull);
+        expect(
+          await channel.putAttachmentBlock(
+            host: '192.168.0.10',
+            port: port!,
+            block: LanAttachmentBlock(
+              attachmentId: 'test',
+              index: 1,
+              hash: digest,
+              ciphertext: payload,
+            ),
+          ),
+          isTrue,
+          reason: channel.lastPutFailure,
+        );
+      },
+      serverSocketBind:
+          (_, port, {backlog = 0, v6Only = false, shared = false}) =>
+              outside.run(() => ServerSocket.bind(loopback, port)),
+      socketStartConnect: (_, port, {sourceAddress, sourcePort = 0}) =>
+          outside.run(() => Socket.startConnect(loopback, port)),
+    );
+    final block = await received.future;
+    expect(block.hash, digest);
+    expect(block.ciphertext.length, payload.length);
+    expect(block.ciphertext[42], 79);
+    expect(await _workerDigestBufferBytes(block.hash), 32);
+  });
+
   test(
     'direct binary files share the messaging port without relay storage',
     () async {
@@ -226,3 +270,6 @@ void main() {
     },
   );
 }
+
+Future<int> _workerDigestBufferBytes(Uint8List hash) =>
+    Isolate.run(() => hash.buffer.lengthInBytes);

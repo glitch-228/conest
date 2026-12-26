@@ -42,7 +42,7 @@ enum XmppChatEncryption { auto, off, on }
 class XmppChatMessage {
   /// Keep identity and delivery state for history deduplication. Discard
   /// content here so copies and older vault records follow the same rule.
-  const XmppChatMessage({
+  XmppChatMessage({
     required this.id,
     required this.from,
     required String text,
@@ -62,6 +62,11 @@ class XmppChatMessage {
        replySnippet = retracted ? null : replySnippet,
        reactions = retracted ? const {} : reactions,
        fileUrl = retracted ? null : fileUrl;
+
+  Object _revision = Object();
+
+  /// Whether this is the same authored message revision, across metadata copies.
+  Object get revision => _revision;
 
   /// The id the sender gave (origin id), which corrections and receipts
   /// name.
@@ -105,23 +110,33 @@ class XmppChatMessage {
     Map<String, Set<String>>? reactions,
     XmppSecurity? security,
     String? securityNote,
-  }) => XmppChatMessage(
-    id: id,
-    from: from,
-    text: text ?? this.text,
-    at: at,
-    outgoing: outgoing,
-    stanzaId: stanzaId ?? this.stanzaId,
-    state: state ?? this.state,
-    editedAt: editedAt ?? this.editedAt,
-    retracted: retracted ?? this.retracted,
-    replyTo: replyTo,
-    replySnippet: replySnippet,
-    reactions: reactions ?? this.reactions,
-    fileUrl: fileUrl,
-    security: security ?? this.security,
-    securityNote: securityNote ?? this.securityNote,
-  );
+  }) {
+    final copy = XmppChatMessage(
+      id: id,
+      from: from,
+      text: text ?? this.text,
+      at: at,
+      outgoing: outgoing,
+      stanzaId: stanzaId ?? this.stanzaId,
+      state: state ?? this.state,
+      editedAt: editedAt ?? this.editedAt,
+      retracted: retracted ?? this.retracted,
+      replyTo: replyTo,
+      replySnippet: replySnippet,
+      reactions: reactions ?? this.reactions,
+      fileUrl: fileUrl,
+      security: security ?? this.security,
+      securityNote: securityNote ?? this.securityNote,
+    );
+    if (text == null &&
+        editedAt == null &&
+        retracted == null &&
+        security == null &&
+        securityNote == null) {
+      copy._revision = _revision;
+    }
+    return copy;
+  }
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -184,7 +199,7 @@ class XmppChatMessage {
 
 /// One XMPP chat: a person (bare JID) or a group chat (room JID).
 class XmppChat {
-  const XmppChat({
+  XmppChat({
     required this.jid,
     this.room = false,
     this.request = false,
@@ -195,6 +210,11 @@ class XmppChat {
     this.lastStanzaId,
     this.encryption = XmppChatEncryption.auto,
   });
+
+  Object _incarnation = Object();
+
+  /// Whether both values describe the same locally opened chat.
+  Object get incarnation => _incarnation;
 
   final String jid;
 
@@ -227,17 +247,21 @@ class XmppChat {
     int? unread,
     String? lastStanzaId,
     XmppChatEncryption? encryption,
-  }) => XmppChat(
-    jid: jid,
-    room: room,
-    request: request ?? this.request,
-    title: title ?? this.title,
-    nick: nick ?? this.nick,
-    messages: messages ?? this.messages,
-    unread: unread ?? this.unread,
-    lastStanzaId: lastStanzaId ?? this.lastStanzaId,
-    encryption: encryption ?? this.encryption,
-  );
+  }) {
+    final copy = XmppChat(
+      jid: jid,
+      room: room,
+      request: request ?? this.request,
+      title: title ?? this.title,
+      nick: nick ?? this.nick,
+      messages: messages ?? this.messages,
+      unread: unread ?? this.unread,
+      lastStanzaId: lastStanzaId ?? this.lastStanzaId,
+      encryption: encryption ?? this.encryption,
+    );
+    copy._incarnation = _incarnation;
+    return copy;
+  }
 
   Map<String, Object?> toJson() => {
     'jid': jid,

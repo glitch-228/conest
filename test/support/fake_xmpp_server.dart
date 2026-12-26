@@ -98,6 +98,7 @@ class FakeXmppServer {
 
   /// Every stanza clients sent, as received (for assertions).
   final List<XmppElement> received = [];
+  void Function(XmppElement)? onReceived;
 
   /// Messages stored for accounts with no available resource.
   final Map<String, List<XmppElement>> offline = {};
@@ -140,6 +141,7 @@ class FakeXmppServer {
 
   /// Upload slots handed out: the get URL and the file name.
   final List<(String, String)> uploads = [];
+  bool offerUpload = true;
   int _nextArchiveId = 0;
 
   String get mucDomain => 'conference.$domain';
@@ -602,6 +604,7 @@ class _FakeConnection {
 
   void _onElement(XmppElement element) {
     server.received.add(element);
+    server.onReceived?.call(element);
     switch ((element.xmlns, element.name)) {
       case (XmppNs.tls, 'starttls'):
         _write('<proceed xmlns="${XmppNs.tls}"/>');
@@ -816,7 +819,7 @@ class _FakeConnection {
               'query',
               xmlns: XmppNs.discoInfo,
               children: [
-                if (to == server.uploadDomain)
+                if (to == server.uploadDomain && server.offerUpload)
                   XmppElement(
                     'feature',
                     attributes: {'var': XmppNs.httpUpload},

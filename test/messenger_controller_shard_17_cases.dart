@@ -1,6 +1,111 @@
 part of 'messenger_controller_test.dart';
 
+class _FailFullCheckpoint extends _MemoryVaultStore {
+  int failures = 1;
+  int saves = 0;
+  bool saved = false;
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    final full = snapshot.transferSessions.any(
+      (session) =>
+          session.direction == TransferDirection.inbound &&
+          session.completedChunks.length ==
+              session.attachment.effectiveChunkCount,
+    );
+    if (full) {
+      saves++;
+      if (failures > 0) {
+        failures--;
+        throw const FileSystemException('Interrupted checkpoint');
+      }
+    }
+    await super.save(snapshot);
+    if (full) saved = true;
+  }
+}
+
 void registerMessengerControllerShard17() {
+  for (final accepted in [false, true]) {
+    test(
+      accepted
+          ? 'sync handoff after opt-out cannot repopulate the reset cache'
+          : 'sync handoff rejects a superseded retry and purges cached settings',
+      () async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        late TransportRegistry registry;
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          ratchetEngine: FakeRatchetEngine(),
+          transportRegistryFactory: (identity) async {
+            registry = (await network.registry(identity))!;
+            return registry;
+          },
+        );
+        addTearDown(alice.dispose);
+        final phone = await _createController(
+          relayClient: relay,
+          displayName: 'Phone',
+          ratchetEngine: FakeRatchetEngine(),
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(phone.dispose);
+        await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+        await alice.startLinkFromQrCode(await phone.startLinkAsNewDevice());
+        await _waitForIroh(
+          () => phone.linkCode != null && alice.linkCode != null,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        final id = phone.identity!.deviceId;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(phone.pollNow());
+          return phone.linkState == LinkState.linked &&
+              alice.ownDevices.any((d) => d.deviceId == id);
+        });
+
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.setShareSettings(true);
+        final heldId = alice.pendingAckDeliveriesForTesting.singleWhere(
+          (entry) => entry.targetDeviceId == id &&
+              (entry.payload?.plaintext.contains('"type":"settings"') ?? false),
+        ).acknowledgedMessageId;
+        final adapter = _HeldSyncAdapter(heldId, accepted);
+        final original = registry.adapterFor(TransportKind.iroh)!;
+        registry.register(adapter);
+        addTearDown(() {
+          if (!adapter.release.isCompleted) adapter.release.complete();
+          registry.register(original);
+        });
+        final done = Completer<void>();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await adapter.entered.future.timeout(const Duration(seconds: 5));
+        alice.onOwnSyncRetryPassDoneForTesting = () {
+          if (!done.isCompleted) done.complete();
+        };
+        if (accepted) {
+          await alice.setShareSettings(false);
+        } else {
+          alice.queueOwnSyncForTesting(id, {
+            'type': 'settings',
+            'values': {'storageReserveEnabled': false},
+          });
+          await _waitForIroh(() => alice.recentSettingsForTesting(id) == 1);
+        }
+        adapter.release.complete();
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(adapter.stored.contains(heldId), accepted);
+        if (!accepted) {
+          expect(alice.recentSettingsForTesting(id), 1);
+          await alice.setShareSettings(false);
+        }
+        expect(alice.recentSettingsForTesting(id), 0);
+      },
+    );
+  }
+
   group('nightly.12 unified envelope outbox', () {
     test(
       'deleting a message while peer is offline queues for retry and delivers '
@@ -998,6 +1103,200 @@ void registerMessengerControllerShard17() {
           ? false
           : 'Set CONEST_RUN_LAN_SIZE_MATRIX=1 for the multi-gigabyte certification.',
       timeout: const Timeout(Duration(minutes: 45)),
+    );
+
+    test(
+      'a single LAN block reports verification once before completion',
+      () async {
+        final relay = _FakeRelayClient();
+        Future<MessengerController> member(
+          String name,
+          _InProcessLanDirectChannel channel,
+        ) async {
+          addTearDown(channel.stop);
+          final side = await _createController(
+            relayClient: relay,
+            displayName: name,
+            lanAddresses: [channel.host],
+            lanDirectChannel: channel,
+          );
+          addTearDown(side.dispose);
+          return side;
+        }
+
+        final alice = await member(
+          'Alice',
+          _InProcessLanDirectChannel(host: '192.168.50.10'),
+        );
+        final bobChannel = _InProcessLanDirectChannel(host: '192.168.50.11');
+        final bob = await member('Bob', bobChannel);
+        await _pairControllers(alice, bob);
+        final release = Completer<void>();
+        final progress = <String>{};
+        var completing = false;
+        relay.storeGateFor = (envelope) {
+          if (envelope.kind == 'attachment_progress') {
+            progress.add(envelope.messageId);
+          } else if (envelope.kind == 'attachment_complete') {
+            completing = true;
+            return release.future;
+          }
+          return null;
+        };
+        final bytes = Uint8List(1024 * 1024)..[42] = 9;
+        await alice.sendAttachmentSource(
+          contact: alice.contacts.single,
+          source: StagedAttachment(
+            id: 'one',
+            fileName: 'one.bin',
+            mimeType: 'application/octet-stream',
+            bytes: bytes,
+            sizeBytes: bytes.length,
+          ),
+          forceLanOnly: true,
+        );
+        final descriptor = alice
+            .messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.attachment != null)
+            .attachment!;
+        expect(descriptor.effectiveChunkCount, 1);
+        final id = descriptor.id;
+        TransferPhase? phase() => alice.transferSnapshotFor(id)?.phase;
+        try {
+          for (var i = 0; i < 200; i++) {
+            await bob.pollNow();
+            if (bob.attachmentAwaitingAcceptance(id)) {
+              await bob.acceptIncomingAttachment(id);
+            }
+            await alice.pollNow();
+            if (completing && phase() == TransferPhase.verifying) break;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(completing, isTrue);
+          expect(bob.attachmentBytesFor(id), bytes);
+          expect(phase(), TransferPhase.verifying);
+        } finally {
+          release.complete();
+        }
+        for (var i = 0; i < 100 && phase() != TransferPhase.completed; i++) {
+          await alice.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(phase(), TransferPhase.completed);
+        expect(bobChannel.acceptedBlocks, 1);
+        expect(progress.length, 1);
+      },
+    );
+
+    test(
+      'a failed last file checkpoint retries locally on the original backoff',
+      () async {
+        final vault = _FailFullCheckpoint();
+        final relay = _FakeRelayClient();
+        final bobChannel = _InProcessLanDirectChannel(host: '192.168.53.11');
+        final aliceChannel = _InProcessLanDirectChannel(host: '192.168.53.10');
+        addTearDown(aliceChannel.stop);
+        addTearDown(bobChannel.stop);
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          lanAddresses: [aliceChannel.host],
+          lanDirectChannel: aliceChannel,
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          lanAddresses: [bobChannel.host],
+          lanDirectChannel: bobChannel,
+          vaultStore: vault,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final bytes = Uint8List(12345)..[42] = 7;
+        await alice.sendAttachmentSource(
+          contact: alice.contacts.single,
+          source: StagedAttachment(
+            id: 'file',
+            fileName: 'input.bin',
+            mimeType: 'application/octet-stream',
+            bytes: bytes,
+            sizeBytes: bytes.length,
+          ),
+          forceLanOnly: true,
+        );
+        final descriptor = alice
+            .messagesFor(bob.identity!.deviceId)
+            .singleWhere((m) => m.attachment != null)
+            .attachment!;
+        final id = descriptor.id;
+        final retry = MessengerController.transferRetryDelay(
+          attempt: 0,
+          blockBytes: descriptor.chunkSize,
+          window: 4,
+        );
+        final callbacks = <Timer, void Function()>{};
+        await runZoned(
+          () async {
+            for (var i = 0; i < 100 && vault.saves == 0; i++) {
+              await bob.pollNow();
+              if (bob.attachmentAwaitingAcceptance(id)) {
+                await bob.acceptIncomingAttachment(id);
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, callback) {
+              final timer = parent.createTimer(zone, duration, callback);
+              if (duration == retry) {
+                callbacks[timer] = zone.bindCallback(callback);
+              }
+              return timer;
+            },
+          ),
+        );
+        expect(vault.saves, greaterThan(0));
+        expect(bobChannel.acceptedBlocks, 1);
+        expect(bob.attachmentAvailableLocally(id), isFalse);
+        expect(
+          relay.storedEnvelopes.where((e) => e.kind == 'attachment_complete'),
+          isEmpty,
+        );
+        void fireRetry() {
+          final active = callbacks.entries.where((t) => t.key.isActive).toList();
+          expect(active.length, 1);
+          active.single.key.cancel();
+          active.single.value();
+        }
+
+        // A second interruption must wait another full interval. No
+        // missing index exists, so neither retry should fetch the block.
+        vault.failures = 1;
+        fireRetry();
+        for (var i = 0; i < 100 && !callbacks.keys.any((t) => t.isActive); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(vault.failures, 0);
+        expect(bob.attachmentAvailableLocally(id), isFalse);
+        expect(
+          relay.storedEnvelopes.where((e) => e.kind == 'attachment_complete'),
+          isEmpty,
+        );
+        fireRetry();
+        for (var i = 0; i < 100; i++) {
+          await alice.pollNow();
+          if (alice.transferSnapshotFor(id)?.phase == TransferPhase.completed) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(bob.attachmentAvailableLocally(id), isTrue);
+        expect(vault.saved, isTrue);
+        expect(bob.attachmentBytesFor(id), bytes);
+        expect(bobChannel.acceptedBlocks, 1);
+        expect(alice.transferSnapshotFor(id)?.phase, TransferPhase.completed);
+      },
     );
 
     test(
@@ -2054,10 +2353,12 @@ void registerMessengerControllerShard17() {
         id: 'conv-dev-bob',
         kind: ConversationKind.direct,
         peerDeviceId: 'dev-bob',
-        messages: [realText, legitJsonText, progressLeak, pauseLeak],
+        messages: [realText, progressLeak, legitJsonText, pauseLeak],
       );
       await vaultStore.save(
-        VaultSnapshot.empty().copyWith(conversations: [seededConversation]),
+        VaultSnapshot.empty().copyWith(
+          conversations: [ConversationRecord.fromJson(seededConversation.toJson())],
+        ),
       );
 
       final controller = await _createController(
@@ -2071,7 +2372,7 @@ void registerMessengerControllerShard17() {
       final cleaned = (await vaultStore.load()).conversations.single.messages;
       expect(
         cleaned.map((m) => m.id),
-        unorderedEquals(['msg-real-1', 'msg-real-2']),
+        orderedEquals(['msg-real-1', 'msg-real-2']),
         reason: 'scrubber must drop only the attachment-envelope leaks',
       );
 
@@ -2091,4 +2392,29 @@ void registerMessengerControllerShard17() {
       );
     });
   });
+}
+
+class _HeldSyncAdapter extends _KeepingAdapter {
+  _HeldSyncAdapter(this.heldId, this.afterHandoff)
+    : super(kind: TransportKind.iroh, path: TransportPathKind.direct);
+
+  final String heldId;
+  final bool afterHandoff;
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<DeliveryReceipt> sendEnvelope({
+    required TransportPeer peer,
+    required RouteCandidate route,
+    required TransportEnvelope envelope,
+  }) async {
+    if (envelope.id == heldId) {
+      if (afterHandoff) envelope.beforeHandoff?.call();
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    }
+    if (envelope.id != heldId || !afterHandoff) envelope.beforeHandoff?.call();
+    return super.sendEnvelope(peer: peer, route: route, envelope: envelope);
+  }
 }

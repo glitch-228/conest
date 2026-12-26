@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -39,9 +40,14 @@ class GroupFileTransport {
   final Future<Set<int>> Function(String peer)? availablePieces;
   final Future<Uint8List?> Function(String peer, int piece)? readPiece;
   final Duration timeout;
+  static const int maxQueries = 4;
   late final GroupFileWire _wire;
   final _queries = <String, _AvailabilityRequest>{};
   final _serving = <String>{};
+  // Two recipients can each request a four-piece window at once. Queue
+  // one window of control requests without reading more pieces into RAM.
+  static const _window = 4;
+  final _waiting = Queue<Completer<void>>();
   final _tasks = <Future<void>>{};
   final _sends = <String, String>{};
   final _random = Random.secure();
@@ -58,7 +64,9 @@ class GroupFileTransport {
 
   Future<Set<int>> queryAvailability(String peer) async {
     await _check(peer);
-    if (_queries.length >= 4) throw StateError('Availability window is full.');
+    if (_queries.length >= maxQueries) {
+      throw StateError('Availability window is full.');
+    }
     final id = List.generate(
       16,
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
@@ -87,6 +95,19 @@ class GroupFileTransport {
     }
   }
 
+  /// Forget unanswered probes from a previous interface. Their existing
+  /// finally blocks keep the slots until sends drain. Piece requests continue.
+  bool interruptAvailability() {
+    var interrupted = false;
+    for (final query in _queries.values) {
+      if (!query.accepting || query.result.isCompleted) continue;
+      query.accepting = false;
+      query.result.completeError(StateError('Group file route changed.'));
+      interrupted = true;
+    }
+    return interrupted;
+  }
+
   Future<void> _check(String peer) async {
     if (!await authorized(peer) || _closed) {
       throw StateError('Group file peer is unavailable or unauthorized.');
@@ -100,6 +121,10 @@ class GroupFileTransport {
   ]) async {
     await _check(peer);
     final id = header['requestId']! as String;
+    if (header['type'] == 'availability_request' &&
+        _queries[id]?.accepting != true) {
+      return;
+    }
     final metadata = utf8.encode(
       jsonEncode({
         ...header,
@@ -125,7 +150,11 @@ class GroupFileTransport {
   }
 
   /// Returns false for malformed, unrelated, unauthorized, or stale frames.
-  Future<bool> receive(String peer, Uint8List frame) async {
+  Future<bool> receive(
+    String peer,
+    Uint8List frame, {
+    void Function(Uint8List)? tagPiece,
+  }) async {
     if (!await authorized(peer) ||
         _closed ||
         frame.length < 4 ||
@@ -157,6 +186,7 @@ class GroupFileTransport {
                 requestId: id,
                 piece: piece,
                 bytes: bytes,
+                tagPiece: tagPiece,
               );
         case 'unavailable':
           if (bytes.isNotEmpty) return false;
@@ -179,7 +209,7 @@ class GroupFileTransport {
           return true;
         case 'availability_request':
         case 'piece_request':
-          if (bytes.isNotEmpty || _serving.length >= 4) return false;
+          if (bytes.isNotEmpty || _serving.length >= 2 * _window) return false;
           final piece = header['piece'];
           if (header['type'] == 'piece_request' &&
               (piece is! int || piece < 0 || piece >= 512)) {
@@ -187,7 +217,7 @@ class GroupFileTransport {
           }
           final key = '$peer:$id';
           if (!_serving.add(key)) return false;
-          final task = _serve(
+          final task = _serveWhenReady(
             peer,
             id,
             header['type'] as String,
@@ -199,6 +229,7 @@ class GroupFileTransport {
           } finally {
             _tasks.remove(task);
             _serving.remove(key);
+            if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
           }
           return true;
         default:
@@ -209,7 +240,18 @@ class GroupFileTransport {
     }
   }
 
-  Future<void> _serve(String peer, String id, String type, int? piece) async {
+  Future<void> _serveWhenReady(
+    String peer,
+    String id,
+    String type,
+    int? piece,
+  ) async {
+    if (_serving.length > _window) {
+      final ready = Completer<void>();
+      _waiting.add(ready);
+      await ready.future;
+      if (_closed || !await authorized(peer) || _closed) return;
+    }
     if (type == 'availability_request') {
       final pieces = await availablePieces?.call(peer) ?? <int>{};
       if (pieces.length > 512 || pieces.any((p) => p < 0 || p >= 512)) {

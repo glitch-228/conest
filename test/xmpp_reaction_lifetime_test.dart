@@ -31,6 +31,15 @@ class _Session implements XmppSession {
   void start() {}
 
   @override
+  void removeListener({
+    void Function(XmppElement stanza)? onStanza,
+    void Function(bool resumed)? onConnected,
+  }) {}
+
+  @override
+  Future<void> stop() async {}
+
+  @override
   Future<void> send(XmppElement stanza) {
     sent.add(stanza);
     return pending.future;
@@ -118,6 +127,115 @@ void main() {
   test('ignore incoming reactions after retraction', () {
     retract();
     react();
+    expect(current().reactions, isEmpty);
+  });
+
+  test(
+    'an identical replacement does not inherit a pending reaction',
+    () async {
+      final pending = client.react(_peer, 'm', {'👍'});
+      chats = chats.updateMessage(
+        _peer,
+        (m) => m.id == 'm',
+        (m) => XmppChatMessage(
+          id: m.id,
+          from: m.from,
+          text: m.text,
+          at: m.at,
+          outgoing: m.outgoing,
+        ),
+      );
+      session.pending.complete();
+      await pending;
+      expect(current().reactions, isEmpty);
+    },
+  );
+
+  test(
+    'a recreated chat retaining its row does not inherit a reaction',
+    () async {
+      final pending = client.react(_peer, 'm', {'👍'});
+      final row = current();
+      chats = const XmppChats().withChat(XmppChat(jid: _peer, messages: [row]));
+      session.pending.complete();
+      await pending;
+      expect(current().reactions, isEmpty);
+    },
+  );
+
+  test(
+    'a newer own reaction is not overwritten by an older completion',
+    () async {
+      final pending = client.react(_peer, 'm', {'👍'});
+      chats = chats.updateMessage(
+        _peer,
+        (m) => m.id == 'm',
+        (m) => m.copyWith(
+          reactions: {
+            '❤': {session.jid},
+          },
+        ),
+      );
+      session.pending.complete();
+      await pending;
+      expect(current().reactions, {
+        '❤': {session.jid},
+      });
+    },
+  );
+
+  test(
+    'caller mutation cannot change the pending reaction selection',
+    () async {
+      final emoji = {'👍'};
+      final pending = client.react(_peer, 'm', emoji);
+      emoji
+        ..clear()
+        ..add('❤');
+      session.pending.complete();
+      await pending;
+      expect(current().reactions, {
+        '👍': {session.jid},
+      });
+    },
+  );
+
+  test('another participant reaction survives a pending local send', () async {
+    final pending = client.react(_peer, 'm', {'👍'});
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(
+        reactions: {
+          '❤': {_peer},
+        },
+      ),
+    );
+    session.pending.complete();
+    await pending;
+    expect(current().reactions, {
+      '❤': {_peer},
+      '👍': {session.jid},
+    });
+  });
+
+  test('wire and local reaction sets share the same limit', () async {
+    final emoji = {for (var i = 0; i < 20; i++) 'emoji$i'};
+    session.pending.complete();
+    await client.react(_peer, 'm', emoji);
+    expect(current().reactions.keys, emoji.take(16));
+    expect(
+      session.sent.single.child('reactions', XmppNs.reactions)!.children.length,
+      16,
+    );
+  });
+
+  test('a stopped client cannot patch a replacement session', () async {
+    final pending = client.react(_peer, 'm', {'👍'});
+    await client.stop();
+    client.start();
+    session.pending.complete();
+    await pending;
     expect(current().reactions, isEmpty);
   });
 

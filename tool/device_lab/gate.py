@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import deadlines  # noqa: E402
+import call_evidence  # noqa: E402
 
 DEVICES = ("android", "linux", "windows")
 # Confirmed texts may fall this much (as a share) before it is a regression:
@@ -144,6 +145,7 @@ def regressions(current, baseline, budgets=False):
     """Why [current] is worse than [baseline] (both from [metrics]); with
     [budgets], also where it is over the app's own budgets."""
     why = over_budget(current) if budgets else []
+    why.extend(current.get("call_problems", []))
     missing = sorted(set(DEVICES) - set(current["devices"]))
     if missing:
         why.append("no report from " + ", ".join(missing))
@@ -186,6 +188,8 @@ def _runs(args):
         if not folder:
             raise SystemExit(f"not label=folder: {arg}")
         runs[label] = metrics(folder)
+        if label.endswith("-calls"):
+            runs[label]["call_problems"] = call_evidence.problems(_reports(folder))
     return runs
 
 
@@ -197,6 +201,9 @@ def main(argv):
     budgets = "--budgets" in rest
     runs = _runs([arg for arg in rest if arg != "--budgets"])
     if argv[0] == "record":
+        if any(run.get("call_problems") for run in runs.values()):
+            print("Incomplete call evidence. Baseline unchanged.")
+            return 1
         path.write_text(json.dumps(runs, indent=1, sort_keys=True))
         return 0
     baseline = json.loads(path.read_text()) if path.exists() else {}

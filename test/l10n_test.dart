@@ -187,6 +187,15 @@ void main() {
           strings.transferPeer,
         );
         expect(
+          transferErrorLabel(context, TransferSession.verifyRetry),
+          strings.transferVerifyRetry,
+        );
+        expect(
+          transferErrorLabel(context, TransferSession.verifyDownload),
+          strings.transferVerifyDownload,
+        );
+        expect(transferErrorLabel(context, 'external'), 'external');
+        expect(
           messageRouteDescription(context, MessageRoute.plainMatrix),
           strings.routePlainMatrixDescription,
         );

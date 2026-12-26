@@ -32,6 +32,54 @@ void main() {
     );
   }
 
+  testWidgets(
+    'a phone keeps LAN file controls visible without offering Bluetooth files',
+    (tester) async {
+      await pump(tester, showTable: true);
+      tester.view.physicalSize = const Size(390, 800);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('content-routing-table')));
+      await tester.pumpAndSettle();
+      final selector = find.byKey(const ValueKey('content-transport'));
+      final files = find.byKey(const ValueKey('content-lan-fileLarge'));
+      expect(files.hitTestable(), findsOneWidget);
+      expect(find.byType(DataTable), findsNothing);
+      await tester.tap(files);
+      await tester.pump();
+      expect(
+        saved.single,
+        ContentRefusals.none.withRefused(
+          TransportKind.lan,
+          ContentClass.fileLarge,
+          true,
+        ),
+      );
+
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      final bluetooth = find.text('Bluetooth mesh').last;
+      await tester.ensureVisible(bluetooth);
+      await tester.tap(bluetooth);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('content-bitchat-fileSmall')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('content-bitchat-text')),
+        findsOneWidget,
+      );
+      expect(find.text('This transport cannot carry it'), findsOneWidget);
+      expect(saved, hasLength(1));
+
+      tester.view.physicalSize = const Size(320, 640);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.8;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('a preset is picked from the list', (tester) async {
     await pump(tester);
     expect(find.text('Everything'), findsOneWidget);
