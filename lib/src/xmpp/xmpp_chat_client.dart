@@ -148,6 +148,8 @@ class XmppChatClient {
   XmppChats get chats => _chats();
 
   bool _started = false;
+  int _clientGeneration = 0;
+  final _corrections = <(Object, String), _CorrectionQueue>{};
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -172,6 +174,8 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _clientGeneration++;
+    _corrections.clear();
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -1146,29 +1150,85 @@ class XmppChatClient {
     if (trimmed.isEmpty || trimmed.length > XmppChats.maxTextChars) {
       throw ArgumentError('Not a valid correction.');
     }
-    final correction = _message(chat, session.newId())
-      ..add(XmppElement('body', text: trimmed))
-      ..add(
-        XmppElement(
-          'replace',
-          xmlns: XmppNs.correction,
-          attributes: {'id': id},
-        ),
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    final key = (chatIdentity, id);
+    final existing = _corrections[key];
+    final revision = original.revision;
+    // Keep at most one waiting draft behind the active send. A replaced
+    // revision must also wait for stale work to drain before starting over.
+    final queue = existing ?? _CorrectionQueue(revision);
+    if (queue.pending >= 2 || !identical(queue.revision, revision)) {
+      throw StateError('A correction is still pending for this message.');
+    }
+    queue.pending++;
+    final previous = queue.tail;
+    final done = Completer<void>();
+    queue.tail = done.future;
+    _corrections[key] = queue;
+
+    bool stillEditable(XmppChatMessage m) =>
+        m.id == id &&
+        m.outgoing &&
+        !m.retracted &&
+        identical(m.revision, queue.revision);
+    bool currentChat() {
+      final current = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          current != null &&
+          identical(current.incarnation, chatIdentity) &&
+          current.room == room &&
+          current.nick == nick &&
+          current.request == request &&
+          current.encryption == encryption &&
+          current.messages.any(stillEditable);
+    }
+
+    try {
+      if (previous != null) {
+        await previous;
+        if (!currentChat()) throw StateError('Correction target changed.');
+      }
+      final correction = _message(chat, session.newId())
+        ..add(XmppElement('body', text: trimmed))
+        ..add(
+          XmppElement(
+            'replace',
+            xmlns: XmppNs.correction,
+            attributes: {'id': id},
+          ),
+        );
+      // An encrypted message is only ever corrected in encrypted form.
+      await _encryptStanza(
+        chat,
+        correction,
+        mustEncrypt: original.security != XmppSecurity.plain,
       );
-    // An encrypted message is only ever corrected in encrypted form.
-    await _encryptStanza(
-      chat,
-      correction,
-      mustEncrypt: original.security != XmppSecurity.plain,
-    );
-    await session.send(correction);
-    _update(
-      (chats) => chats.updateMessage(
-        jid,
-        (m) => m.id == id && m.outgoing,
-        (m) => m.copyWith(text: trimmed, editedAt: _now().toUtc()),
-      ),
-    );
+      if (!currentChat()) {
+        throw StateError('Only your own messages can be corrected.');
+      }
+      await session.send(correction);
+      if (!currentChat()) return;
+      _update(
+        (chats) => chats.updateMessage(jid, stillEditable, (m) {
+          final edited = m.copyWith(text: trimmed, editedAt: _now().toUtc());
+          queue.revision = edited.revision;
+          return edited;
+        }),
+      );
+    } finally {
+      queue.pending--;
+      if (identical(queue.tail, done.future) &&
+          identical(_corrections[key], queue)) {
+        _corrections.remove(key);
+      }
+      done.complete();
+    }
   }
 
   /// Retracts this account's message [id] (XEP-0424).
@@ -1524,4 +1584,14 @@ XmppUri? parseXmppUri(String text) {
       ? null
       : rest.substring(question + 1).split(';').first;
   return XmppUri(jid, action);
+}
+
+// Only this queue's acknowledged writes advance its expected revision.
+// The tail signals completion without forwarding errors to the next edit.
+final class _CorrectionQueue {
+  _CorrectionQueue(this.revision);
+
+  Object revision;
+  int pending = 0;
+  Future<void>? tail;
 }
