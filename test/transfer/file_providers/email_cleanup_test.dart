@@ -84,6 +84,10 @@ final class _Mailbox implements SentCopyMailbox {
   @override
   Object selection = Object();
   Completer<void>? readTurn;
+  bool skipReadGrant = false;
+  bool Function()? readCheck;
+  Future<void>? stop;
+  Future<void>? commandStop;
   final queued = Completer<void>();
   Completer<void>? dispatch;
   bool Function()? lastCheck;
@@ -103,9 +107,17 @@ final class _Mailbox implements SentCopyMailbox {
   bool issuing = false;
 
   @override
-  Future<bool> matches(SentCopy copy) async {
+  Future<bool> matches(
+    SentCopy copy, {
+    required Future<void> cancelled,
+    required bool Function() authorize,
+  }) async {
     expect(copy, _copy);
+    readCheck = authorize;
+    stop = cancelled;
     if (readTurn != null) await readTurn!.future;
+    if (skipReadGrant) return true;
+    if (!authorize()) return false;
     reads++;
     await pause?.future;
     return messages[copy.uid] == copy.binding;
@@ -114,9 +126,11 @@ final class _Mailbox implements SentCopyMailbox {
   @override
   Future<bool> deleteExact(
     SentCopy copy, {
+    required Future<void> cancelled,
     required bool Function() authorize,
   }) async {
     expect(copy, _copy);
+    commandStop = cancelled;
     lastCheck = authorize;
     if (!queued.isCompleted) queued.complete();
     await dispatch?.future;
@@ -296,41 +310,162 @@ void main() {
     });
   }
 
-  for (final change in [
-    'cancel',
-    'ownership',
-    'permission',
-    'completion',
-    'reconnect',
-    'mailbox',
-  ]) {
-    test('queued delete refuses $change at dispatch', () async {
+  for (final phase in ['read', 'delete']) {
+    for (final change in [
+      'cancel',
+      'ownership',
+      'replacement',
+      'permission',
+      'completion',
+      'reconnect',
+      'mailbox',
+      'UIDVALIDITY',
+    ]) {
+      test('queued $phase refuses $change at dispatch', () async {
+        final cleanup = start();
+        final gate = Completer<void>();
+        if (phase == 'read') {
+          mailbox.readTurn = gate;
+        } else {
+          mailbox.dispatch = gate;
+        }
+        final result = cleanup.tryDelete();
+        if (phase == 'delete') await mailbox.queued.future;
+        switch (change) {
+          case 'cancel':
+            cleanup.cancel();
+          case 'ownership':
+            outbox.sent = null;
+          case 'replacement':
+            outbox.sent = (scope: _scope, uid: 43, binding: _copy.binding);
+          case 'permission':
+            outbox.allowed = false;
+          case 'completion':
+            outbox.completed = _other;
+          case 'reconnect':
+            mailbox.selection = Object();
+          case 'mailbox':
+            mailbox.scope = (
+              accountId: 'other',
+              mailbox: 'Sent',
+              uidValidity: 12,
+            );
+          case 'UIDVALIDITY':
+            mailbox.scope = (
+              accountId: 'owner',
+              mailbox: 'Sent',
+              uidValidity: 13,
+            );
+        }
+        gate.complete();
+        expect(await result, MailCleanupResult.skipped);
+        expect(mailbox.reads, phase == 'read' ? 0 : 1);
+        expect(mailbox.deletes, 0);
+        expect(mailbox.messages, {42: _copy.binding, 43: _other});
+      });
+    }
+  }
+
+  test(
+    'a verification result without its own grant cannot queue deletion',
+    () async {
       final cleanup = start();
-      final gate = mailbox.dispatch = Completer<void>();
-      final result = cleanup.tryDelete();
-      await mailbox.queued.future;
-      switch (change) {
-        case 'cancel':
-          cleanup.cancel();
-        case 'ownership':
-          outbox.sent = null;
-        case 'permission':
-          outbox.allowed = false;
-        case 'completion':
-          outbox.completed = null;
-        case 'mailbox':
-          mailbox.scope = (
-            accountId: 'other',
-            mailbox: 'Sent',
-            uidValidity: 12,
-          );
-        case 'reconnect':
-          mailbox.selection = Object();
-      }
+      mailbox.skipReadGrant = true;
+      expect(await cleanup.tryDelete(), MailCleanupResult.skipped);
+      expect(mailbox.queued.isCompleted, isFalse);
+      final stale = mailbox.readCheck!;
+      final priorStop = mailbox.stop;
+      mailbox.skipReadGrant = false;
+      final gate = mailbox.pause = Completer<void>();
+      final retry = cleanup.tryDelete();
+      expect(mailbox.stop, isNot(same(priorStop)));
+      expect(stale(), isFalse);
+      expect(mailbox.readCheck!(), isFalse);
       gate.complete();
-      expect(await result, MailCleanupResult.skipped);
+      expect(await retry, MailCleanupResult.deleted);
+      expect(mailbox.reads, 1);
+      expect(mailbox.deletes, 1);
+    },
+  );
+
+  for (final phase in ['read queue', 'verification', 'delete queue']) {
+    test('cancel releases stalled $phase and ignores late failure', () async {
+      final cleanup = start();
+      final gate = Completer<void>();
+      switch (phase) {
+        case 'read queue':
+          mailbox.readTurn = gate;
+        case 'verification':
+          mailbox.pause = gate;
+        case 'delete queue':
+          mailbox.dispatch = gate;
+      }
+      var finished = false;
+      final attempt = cleanup.tryDelete().whenComplete(() => finished = true);
+      if (phase == 'delete queue') {
+        await mailbox.queued.future;
+        expect(mailbox.commandStop, same(mailbox.stop));
+      }
+      expect(finished, isFalse);
+      cleanup.cancel();
+      cleanup.cancel();
+      await pumpEventQueue(times: 1);
+      expect(finished, isTrue);
+      expect(await attempt, MailCleanupResult.skipped);
+      await mailbox.stop;
+      expect(mailbox.readCheck!(), isFalse);
+      if (phase == 'delete queue') expect(mailbox.lastCheck!(), isFalse);
+      gate.completeError(TimeoutException('late'));
+      await pumpEventQueue(times: 1);
+      expect(await cleanup.tryDelete(), MailCleanupResult.skipped);
+      expect(mailbox.reads, phase == 'read queue' ? 0 : 1);
       expect(mailbox.deletes, 0);
       expect(mailbox.messages, {42: _copy.binding, 43: _other});
+    });
+  }
+
+  test('cancellation wins over a queued delete confirmation', () async {
+    final cleanup = start();
+    final gate = mailbox.reply = Completer<void>();
+    final attempt = cleanup.tryDelete();
+    await mailbox.issued.future;
+    gate.complete();
+    cleanup.cancel();
+    expect(await attempt, MailCleanupResult.uncertain);
+    expect(mailbox.deletes, 1);
+    expect(mailbox.messages, {43: _other});
+  });
+
+  for (final outcome in ['late confirmation', 'lost reply', 'not removed']) {
+    test('cancel after issuance stays uncertain for $outcome', () async {
+      final cleanup = start();
+      final gate = mailbox.reply = Completer<void>();
+      final retained = outcome == 'not removed';
+      mailbox.uncertainReply = retained;
+      var finished = false;
+      final attempt = cleanup.tryDelete().whenComplete(() => finished = true);
+      await mailbox.issued.future;
+      expect(finished, isFalse);
+      expect(mailbox.commandStop, same(mailbox.stop));
+      cleanup.cancel();
+      await pumpEventQueue(times: 1);
+      expect(finished, isTrue);
+      expect(await attempt, MailCleanupResult.uncertain);
+      await mailbox.commandStop;
+      expect(mailbox.lastCheck!(), isFalse);
+      expect(await cleanup.tryDelete(), MailCleanupResult.skipped);
+      expect(await start().tryDelete(), MailCleanupResult.skipped);
+      expect(mailbox.deletes, 1);
+      if (outcome == 'late confirmation') {
+        gate.complete();
+      } else {
+        gate.completeError(TimeoutException('lost reply'));
+      }
+      await pumpEventQueue(times: 1);
+      expect(mailbox.issuing, isFalse);
+      expect(await start().tryDelete(), MailCleanupResult.skipped);
+      expect(mailbox.deletes, 1);
+      expect(mailbox.messages, {if (retained) 42: _copy.binding, 43: _other});
     });
   }
 

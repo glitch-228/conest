@@ -1,3 +1,5 @@
+import 'dart:async';
+
 typedef MailScope = ({String accountId, String mailbox, int uidValidity});
 typedef SentCopy = ({MailScope scope, int uid, String binding});
 
@@ -24,7 +26,13 @@ abstract interface class SentCopyMailbox {
   Object get selection;
 
   /// Read-only verification of the exact UID and authenticated object.
-  Future<bool> matches(SentCopy copy);
+  /// After pacing call [authorize] once immediately before reading, without
+  /// yielding. A refusal or [cancelled] must abort the read.
+  Future<bool> matches(
+    SentCopy copy, {
+    required Future<void> cancelled,
+    required bool Function() authorize,
+  });
 
   /// Serialize competing attempts. Recheck the selected UID and object after
   /// any queue wait. Require [authorize] immediately before issuing
@@ -32,8 +40,14 @@ abstract interface class SentCopyMailbox {
   /// unavailable. Never expunge all or retry a command automatically.
   /// After an uncertain handoff require fresh selection and verification
   /// before any later external attempt, even from a new cleanup object.
-  /// Return true only for confirmed deletion of that exact object.
-  Future<bool> deleteExact(SentCopy copy, {required bool Function() authorize});
+  /// On [cancelled] abort queued work. Keep ownership of any issued command
+  /// until settled, even if the caller has stopped waiting. Return true
+  /// only for confirmed deletion of that exact object.
+  Future<bool> deleteExact(
+    SentCopy copy, {
+    required Future<void> cancelled,
+    required bool Function() authorize,
+  });
 }
 
 enum MailCleanupResult { skipped, deleted, uncertain }
@@ -46,11 +60,15 @@ final class EmailCleanup {
   final String _binding;
   final SentCopyJournal _journal;
   final SentCopyMailbox _mailbox;
-  bool _busy = false;
+  Completer<void>? _attempt;
   bool _stopped = false;
 
   /// Stops future dispatch. An already issued delete cannot be recalled.
-  void cancel() => _stopped = true;
+  void cancel() {
+    _stopped = true;
+    final attempt = _attempt;
+    if (attempt != null && !attempt.isCompleted) attempt.complete();
+  }
 
   bool _authorized(SentCopy copy, Object selection) =>
       !_stopped &&
@@ -63,18 +81,20 @@ final class EmailCleanup {
       !_stopped;
 
   /// The binding must come from the full authenticated provider descriptor.
-  /// Its shape alone grants no permission. A consumed grant retires this
+  /// Its shape alone grants no permission. A consumed delete grant retires this
   /// instance even if the command fails or its reply is lost.
   Future<MailCleanupResult> tryDelete() async {
-    if (_busy ||
+    if (_attempt != null ||
         _stopped ||
         _binding.length != 64 ||
         !RegExp(r'^[0-9a-f]{64}$').hasMatch(_binding)) {
       return MailCleanupResult.skipped;
     }
-    _busy = true;
-    var pending = true;
-    var granted = false;
+    final attempt = _attempt = Completer<void>();
+    var readPending = true;
+    var readGranted = false;
+    var deletePending = true;
+    var deleteGranted = false;
     try {
       final selection = _mailbox.selection;
       final copy = _journal.ownedCopy(_binding);
@@ -86,28 +106,51 @@ final class EmailCleanup {
           !_authorized(copy, selection)) {
         return MailCleanupResult.skipped;
       }
-      if (!await _mailbox.matches(copy) || !_authorized(copy, selection)) {
+      final stopped = attempt.future.then((_) => false);
+      final matches = await Future.any<bool>([
+        _mailbox.matches(
+          copy,
+          cancelled: attempt.future,
+          authorize: () {
+            if (!readPending) return false;
+            readPending = false;
+            readGranted = _authorized(copy, selection);
+            return readGranted;
+          },
+        ),
+        stopped,
+      ]);
+      readPending = false;
+      if (!readGranted || !matches || !_authorized(copy, selection)) {
         return MailCleanupResult.skipped;
       }
-      final deleted = await _mailbox.deleteExact(
-        copy,
-        authorize: () {
-          if (!pending) return false;
-          pending = false;
-          if (!_authorized(copy, selection)) return false;
-          granted = true;
-          _stopped = true;
-          return true;
-        },
-      );
-      if (!granted) return MailCleanupResult.skipped;
-      return deleted ? MailCleanupResult.deleted : MailCleanupResult.uncertain;
+      final deleted = await Future.any<bool>([
+        _mailbox.deleteExact(
+          copy,
+          cancelled: attempt.future,
+          authorize: () {
+            if (!deletePending) return false;
+            deletePending = false;
+            if (!_authorized(copy, selection)) return false;
+            deleteGranted = true;
+            _stopped = true;
+            return true;
+          },
+        ),
+        stopped,
+      ]);
+      if (!deleteGranted) return MailCleanupResult.skipped;
+      return deleted && !attempt.isCompleted
+          ? MailCleanupResult.deleted
+          : MailCleanupResult.uncertain;
     } catch (_) {
-      if (granted) return MailCleanupResult.uncertain;
+      if (deleteGranted) return MailCleanupResult.uncertain;
+      if (attempt.isCompleted) return MailCleanupResult.skipped;
       rethrow;
     } finally {
-      pending = false;
-      _busy = false;
+      readPending = false;
+      deletePending = false;
+      _attempt = null;
     }
   }
 
