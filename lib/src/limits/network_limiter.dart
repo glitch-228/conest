@@ -19,6 +19,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
@@ -181,6 +182,15 @@ class LimiterWaitProbe {
   /// for it (a channel's queue) must not start its network call.
   bool abandoned = false;
 
+  /// An owner able to cancel a queued send may fail it without consuming
+  /// a turn. Already granted turns always count against the budget.
+  Object? get queueCancellation => null;
+
+  static LimiterWaitProbe? get _current {
+    final probe = Zone.current[zoneKey];
+    return probe is LimiterWaitProbe ? probe : null;
+  }
+
   bool get isWaiting => waiting > 0 || _conditions.any((holds) => holds());
 
   /// Whether the send is waiting for its turn, or was let through so
@@ -197,8 +207,8 @@ class LimiterWaitProbe {
     DateTime Function()? now,
     bool Function()? whileTrue,
   }) {
-    final probe = Zone.current[zoneKey];
-    if (probe is! LimiterWaitProbe) return () {};
+    final probe = _current;
+    if (probe == null) return () {};
     if (whileTrue == null) {
       probe.waiting++;
     } else {
@@ -251,6 +261,8 @@ class TurnToken {
 class _Waiter {
   _Waiter(this.cost, this.priority, this.deadline);
 
+  // The timer can run in a different sender's zone.
+  final LimiterWaitProbe? probe = LimiterWaitProbe._current;
   final int cost;
   final LimiterPriority priority;
   final DateTime deadline;
@@ -295,7 +307,7 @@ class NetworkLimiter {
   late DateTime _refilledAt;
   DateTime? _restUntil;
   final List<(DateTime, int)> _spent = [];
-  final List<_Waiter> _queue = [];
+  final _queue = ListQueue<_Waiter>();
 
   /// The cost of everything waiting (kept in step with [_queue]).
   int _queuedCost = 0;
@@ -651,15 +663,20 @@ class NetworkLimiter {
       progressed = false;
       final head = _queue.first;
       if (head.deadline.isBefore(now)) {
-        _drop(head);
+        _queuedCost -= _queue.removeFirst().cost;
         head.done.completeError(const LimiterRefused(LimiterRefusal.expired));
         progressed = true;
         continue;
       }
       if (!_earliest(now, head.cost).isAfter(now)) {
-        _drop(head);
-        _start(now, head.cost);
-        head.done.complete();
+        _queuedCost -= _queue.removeFirst().cost;
+        final cancelled = head.probe?.queueCancellation;
+        if (cancelled != null) {
+          head.done.completeError(cancelled);
+        } else {
+          _start(now, head.cost);
+          head.done.complete();
+        }
         progressed = true;
       }
     }

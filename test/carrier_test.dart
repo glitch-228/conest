@@ -518,6 +518,78 @@ void main() {
       );
     }
 
+    for (final change in ['replace', 'timeout', 'stop']) {
+      testWidgets('a queued carrier costs no turn after $change', (
+        tester,
+      ) async {
+        final now = tester.binding.clock.now;
+        final limiter = NetworkLimiter(
+          const LimiterBudget(
+            name: 'shared',
+            gap: Duration(seconds: 1),
+            quota: 3,
+            window: Duration(seconds: 5),
+          ),
+          now: now,
+        );
+        addTearDown(limiter.close);
+        final registry = TransportRegistry([adapter], now: now);
+        adapter.limiter = limiter;
+        await registry.start();
+        final start = now();
+        final issued = <(String, Duration)>[];
+        void record(String sender) =>
+            issued.add((sender, now().difference(start)));
+        Future<TransportDeliveryResult> send(String id, {Duration? deadline}) =>
+            registry.deliverEnvelope(
+              peer: peer,
+              policies: const {},
+              attemptTimeout: deadline,
+              envelope: TransportEnvelope(
+                id: id,
+                recipientDeviceId: peer.deviceId,
+                bytes: pattern(100),
+                createdAt: now(),
+                beforeHandoff: () => record(id),
+              ),
+            );
+        await limiter.acquire();
+        final count = change == 'stop' ? 4 : 1;
+        final deadline = change == 'timeout'
+            ? const Duration(milliseconds: 50)
+            : null;
+        final stale = Future.wait([
+          for (var i = 0; i < count; i++)
+            expectLater(send('old-$i', deadline: deadline), throwsStateError),
+        ]);
+        await tester.pump();
+        expect(limiter.queueLength, count);
+        if (change == 'replace') registry.register(adapter);
+        if (change == 'stop') {
+          await registry.stop();
+          await registry.start();
+        }
+        // A non-transport user shares the account and owns the next turn.
+        final plain = limiter.acquire().then((_) => record('plain'));
+        final fresh = send('new');
+        await tester.pump();
+        expect(limiter.queueLength, count + 2);
+        await tester.pump(const Duration(seconds: 5));
+        await stale;
+        await plain;
+        expect((await fresh).receipt.accepted, isTrue);
+        await registry.stop();
+        expect(issued, [
+          ('plain', const Duration(seconds: 1)),
+          ('new', const Duration(seconds: 2)),
+        ]);
+        expect(channel.sent, hasLength(1));
+        expect(limiter.queueLength, 0);
+        expect(limiter.usedShare, 2 / 3);
+        expect(registry.statsFor(peer.deviceId, adapter.kind)?.loss, 0);
+      });
+    }
+
     for (final scenario in ['stop', 'replace', 'same', 'lazy', 'unchanged']) {
       test('carrier ownership after sealing with $scenario', () async {
         if (scenario == 'lazy') {
