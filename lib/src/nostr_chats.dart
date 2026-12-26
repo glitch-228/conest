@@ -141,8 +141,8 @@ class NostrChats {
   /// Names the user gave to public keys.
   final Map<String, String> names;
 
-  /// Chats deleted, by key, with when: their older messages, read again
-  /// from the relays, do not bring them back.
+  /// Replay cutoffs in deletion order, least recently deleted first.
+  /// Preserve entry order on both sides of the local JSON round trip.
   final Map<String, DateTime> deleted;
 
   /// Relays people's profiles named (at most three each), for people
@@ -246,13 +246,15 @@ class NostrChats {
 
   /// Deletes chat [key]; what was written before [now] stays out.
   NostrChats withoutChat(String key, DateTime now) {
-    final next = {...deleted, key: now};
-    if (next.length > maxDeleted) {
-      final oldest = next.entries.reduce(
-        (a, b) => a.value.isBefore(b.value) ? a : b,
-      );
-      next.remove(oldest.key);
-    }
+    // A second deletion after a clock rollback must not let old relay
+    // copies through the earlier deletion filter.
+    final previous = deleted[key];
+    final cutoff = previous != null && previous.isAfter(now) ? previous : now;
+    // Refresh position even when the clock rolled back. Timestamps only
+    // govern replay, so they cannot evict a more recent deletion.
+    final next = {...deleted}..remove(key);
+    if (next.length >= maxDeleted) next.remove(next.keys.first);
+    next[key] = cutoff;
     return NostrChats(
       chats: {...chats}..remove(key),
       names: names,
@@ -287,6 +289,9 @@ class NostrChats {
     final names = json['names'];
     final deleted = json['deleted'];
     final hints = json['hints'];
+    final restored = (json['chats'] as List? ?? const [])
+        .map(NostrChat.fromJson)
+        .whereType<NostrChat>();
     return NostrChats(
       hints: {
         if (hints is Map<String, dynamic>)
@@ -303,10 +308,7 @@ class NostrChats {
             if (DateTime.tryParse(value is String ? value : '') case final at?)
               key: at.toUtc(),
       },
-      chats: {
-        for (final chat in json['chats'] as List? ?? const [])
-          if (NostrChat.fromJson(chat) case final parsed?) parsed.key: parsed,
-      },
+      chats: {for (final chat in restored) chat.key: chat},
       names: {
         if (names is Map<String, dynamic>)
           for (final MapEntry(:key, :value) in names.entries)

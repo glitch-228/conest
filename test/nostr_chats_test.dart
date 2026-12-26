@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:conest/src/nostr_chats.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -90,6 +92,115 @@ void main() {
           .keys,
       ['spam'],
     );
+  });
+
+  test('a clock rollback cannot reopen deleted history after restart', () {
+    final cutoff = start.add(const Duration(minutes: 5));
+    final old = message('old', minute: 3);
+    final chats = const NostrChats()
+        .start(['bob'])
+        .add(['bob'], old)
+        .withoutChat('bob', cutoff)
+        .start(['bob'])
+        .withoutChat('bob', start);
+    final restored = NostrChats.fromJson(chats.toJson());
+    expect(restored.chats, isEmpty);
+    expect(restored.add(['bob'], old), same(restored));
+    expect(restored.add(['bob'], message('edge', minute: 5)), same(restored));
+
+    final fresh = restored.add(['bob'], message('new', minute: 6));
+    expect(fresh.chats['bob']!.messages.single.id, 'new');
+    expect(fresh.chats['bob']!.kept, isFalse);
+    expect(fresh.totalUnread, 0);
+  });
+
+  test('a full deletion list keeps a new cutoff after rollback', () {
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++)
+          'peer$i': start.add(Duration(minutes: i + 1)),
+      },
+    );
+    final old = message('old', minute: -1);
+    final chats = full
+        .start(['bob'])
+        .add(['bob'], old)
+        .withoutChat('bob', start);
+    final restored = NostrChats.fromJson(chats.toJson());
+    expect(restored.chats, isEmpty);
+    expect(restored.add(['bob'], old), same(restored));
+    expect(restored.add(['bob'], message('edge')), same(restored));
+    expect(restored.deleted, hasLength(NostrChats.maxDeleted));
+    expect(restored.deleted.containsKey('peer0'), isFalse);
+    expect(restored.deleted['peer1'], full.deleted['peer1']);
+
+    final fresh = restored.add(['bob'], message('new', minute: 1));
+    expect(fresh.chats['bob']!.messages.single.id, 'new');
+    expect(fresh.chats['bob']!.kept, isFalse);
+    expect(fresh.totalUnread, 0);
+  });
+
+  NostrChats restart(NostrChats chats) =>
+      NostrChats.fromJson(jsonDecode(jsonEncode(chats.toJson())));
+
+  test('two deletions survive restarts while the clock is behind', () {
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++)
+          'peer$i': start.add(Duration(minutes: i + 1)),
+      },
+    );
+    final first = restart(full.withoutChat('bob', start));
+    final both = restart(first.withoutChat('carol', start));
+    expect(both.deleted, hasLength(NostrChats.maxDeleted));
+    for (final peer in ['bob', 'carol']) {
+      expect(both.add([peer], message('old', minute: -1)), same(both));
+      expect(both.add([peer], message('edge')), same(both));
+      final fresh = both.add([peer], message('new', minute: 1));
+      expect(fresh.chats[peer]!.messages.single.id, 'new');
+      expect(fresh.chats[peer]!.kept, isFalse);
+      expect(fresh.totalUnread, 0);
+    }
+    expect(both.deleted.keys.first, 'peer2');
+  });
+
+  test('repeat deletion refreshes order but keeps the later cutoff', () {
+    final later = start.add(const Duration(minutes: 5));
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++) 'peer$i': later,
+      },
+    );
+    final refreshed = restart(full.withoutChat('peer0', start));
+    expect(refreshed.deleted, hasLength(NostrChats.maxDeleted));
+    final next = restart(refreshed.withoutChat('bob', start));
+    expect(next.deleted['peer0'], later);
+    expect(next.deleted.containsKey('peer1'), isFalse);
+    expect(next.add(['peer0'], message('old', minute: 4)), same(next));
+  });
+
+  test('restore keeps unrelated chats and skips invalid entries', () {
+    final chats = const NostrChats()
+        .start(['carol'])
+        .add(['carol'], message('kept'))
+        .withoutChat('bob', start);
+    final saved = chats.toJson();
+    saved['chats'] = [null, ...saved['chats'] as List];
+    final restored = NostrChats.fromJson(saved);
+    expect(restored.chats.keys, ['carol']);
+    expect(restored.totalUnread, 1);
+    expect(restored.add(['bob'], message('old')), same(restored));
+  });
+
+  test('a later deletion still advances the group cutoff', () {
+    final later = start.add(const Duration(minutes: 10));
+    final chats = const NostrChats()
+        .withoutChat('bob,carol', start)
+        .start(['carol', 'bob'])
+        .withoutChat('bob,carol', later);
+    final replay = message('old', minute: 8);
+    expect(chats.add(['bob', 'carol'], replay), same(chats));
+    expect(chats.add(['bob'], replay).chats.keys, ['bob']);
   });
 
   test('relays from a pasted profile are kept with the chat', () {
