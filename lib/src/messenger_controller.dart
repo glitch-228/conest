@@ -27177,67 +27177,62 @@ class MessengerController extends ChangeNotifier {
         featureCapabilities,
         envelope.createdAt,
       );
-      var updated = await _updateExistingContactFromInvite(
+      // The signature was checked above. Read the contact again after the
+      // account and ratchet checks, then merge all changes without yielding.
+      final current = _contactByDeviceId(invite.deviceId);
+      if (current == null) return;
+      var merged = _profileFromVerifiedInvite(
+        current,
         invite,
         featureCapabilities: featureCapabilities,
         featureCapabilityVersion: featureCapabilityVersion,
-        statusBuilder: (contact) =>
-            'Updated ${contact.alias} profile and route hints.',
       );
-      if (updated != null && featureCapabilityVersion >= 1) {
-        unawaited(_syncRatchetWithCapabilities(updated));
-      }
+      if (merged == null) return;
       // The time is authenticated but set by the peer: one exchange from a
       // clock running ahead must not freeze later updates.
       final latestAllowed = _now().toUtc().add(const Duration(minutes: 5));
       final sentAt = envelope.createdAt.toUtc();
       final addressAt = sentAt.isAfter(latestAllowed) ? latestAllowed : sentAt;
-      // Each step below reads the contact afresh, with no wait before its
-      // write: another exchange may have been handled meanwhile, and a copy
-      // from before it would undo what that exchange stored.
-      if (updated != null) updated = _contactByDeviceId(updated.deviceId);
-      final knownAt = updated?.matrixAddressAt;
-      if (updated != null &&
+      final knownAt = current.matrixAddressAt;
+      final changeMatrix =
           matrixAddressAdvertised &&
           (knownAt == null || addressAt.isAfter(knownAt)) &&
-          updated.matrixAddress != peerMatrixAddress) {
-        // Only a newer exchange may move or clear the address, so one
-        // arriving late over another route cannot roll it back.
-        updated = updated.copyWith(
-          matrixAddress: peerMatrixAddress,
-          clearMatrixAddress: peerMatrixAddress == null,
-          matrixAddressAt: addressAt,
+          current.matrixAddress != peerMatrixAddress;
+      // Keep newer timestamps even if the addresses are unchanged. A late
+      // withdrawal or advertisement must not roll them back.
+      final groupAt = current.groupCarrierAddressesAt;
+      final changeGroup = peerGroupCarrierAddresses != null &&
+          (groupAt == null || addressAt.isAfter(groupAt));
+      final carriers = peerCarrierAddresses == null
+          ? null
+          : mergeCarrierAddresses(
+              current.carrierAddresses,
+              peerCarrierAddresses,
+              at: addressAt,
+            );
+      if (changeMatrix || changeGroup || carriers != null) {
+        merged = merged.copyWith(
+          matrixAddress: changeMatrix ? peerMatrixAddress : null,
+          clearMatrixAddress: changeMatrix && peerMatrixAddress == null,
+          matrixAddressAt: changeMatrix ? addressAt : null,
+          groupCarrierAddresses: changeGroup ? peerGroupCarrierAddresses : null,
+          groupCarrierAddressesAt: changeGroup ? addressAt : null,
+          carrierAddresses: carriers,
         );
-        _replaceContactRecord(updated);
-        await _saveSnapshotSilently(notify: true);
       }
-      if (updated != null) updated = _contactByDeviceId(updated.deviceId);
-      final groupAddressesAt = updated?.groupCarrierAddressesAt;
-      if (updated != null &&
-          peerGroupCarrierAddresses != null &&
-          (groupAddressesAt == null || addressAt.isAfter(groupAddressesAt))) {
-        // Only a newer exchange: a late one must not re-share an address
-        // the contact has stopped showing its groups.
-        updated = updated.copyWith(
-          groupCarrierAddresses: peerGroupCarrierAddresses,
-          groupCarrierAddressesAt: addressAt,
-        );
-        _replaceContactRecord(updated);
-        await _saveSnapshotSilently(notify: false);
+      if (!identical(merged, current)) _replaceContactRecord(merged);
+      _reachability.ensure(merged.deviceId);
+      final status = 'Updated ${merged.alias} profile and route hints.';
+      // A regular exchange also carries a bare compatibility copy. Only a
+      // successfully written contact list can skip the duplicate save.
+      if (!identical(_savedContactRows?.target, _snapshot.contacts)) {
+        await _persist(status);
+      } else if (_statusMessage != status) {
+        _setTransientStatus(status);
       }
-      if (updated != null) updated = _contactByDeviceId(updated.deviceId);
-      if (updated != null && peerCarrierAddresses != null) {
-        final merged = mergeCarrierAddresses(
-          updated.carrierAddresses,
-          peerCarrierAddresses,
-          at: addressAt,
-        );
-        if (merged != null) {
-          updated = updated.copyWith(carrierAddresses: merged);
-          _replaceContactRecord(updated);
-          await _saveSnapshotSilently(notify: true);
-          _syncCarrierPeers();
-        }
+      var updated = _contactByDeviceId(invite.deviceId);
+      if (updated != null && featureCapabilityVersion >= 1) {
+        unawaited(_syncRatchetWithCapabilities(updated));
       }
       final matchesPendingRequest =
           pairingRequestId == null ||
@@ -27712,13 +27707,13 @@ class MessengerController extends ChangeNotifier {
     final lanBefore = sender.lanRouteHints
         .map((route) => route.routeKey)
         .toSet();
-    final updated = await _updateExistingContactFromInvite(
-      invite,
-      statusBuilder: (contact) =>
-          'Updated ${contact.alias} route info after path rediscovery.',
-      persistStatus: false,
-    );
-    final replyContact = updated ?? sender;
+    final current = _contactByDeviceId(invite.deviceId);
+    if (current == null) return;
+    final updated = _profileFromVerifiedInvite(current, invite);
+    if (updated == null) return;
+    if (!identical(updated, current)) _replaceContactRecord(updated);
+    _reachability.ensure(updated.deviceId);
+    final replyContact = updated;
     final lanAfter = replyContact.lanRouteHints
         .map((route) => route.routeKey)
         .toSet();
@@ -28353,29 +28348,20 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  Future<ContactRecord?> _updateExistingContactFromInvite(
+  /// Both exchange and route handlers validate the signed invite before
+  /// using any of its fields. Recheck the live identity after their awaits.
+  ContactRecord? _profileFromVerifiedInvite(
+    ContactRecord existing,
     ContactInvite invite, {
     List<ApplicationCapability>? featureCapabilities,
     int featureCapabilityVersion = 0,
-    required String Function(ContactRecord contact) statusBuilder,
-    bool persistStatus = true,
-  }) async {
-    if (_contactByDeviceId(invite.deviceId) == null) {
+  }) {
+    if (existing.pendingVerification ||
+        existing.deviceId != invite.deviceId ||
+        existing.accountId != invite.accountId ||
+        existing.publicKeyBase64 != invite.publicKeyBase64) {
       return null;
     }
-    if (invite.version >= 6 && !await _crypto.verifyContactInvite(invite)) {
-      return null;
-    }
-    // Read after the check: another exchange may have changed the contact
-    // meanwhile, and writing back an earlier copy would undo it.
-    final existingIndex = _snapshot.contacts.indexWhere(
-      (contact) => contact.deviceId == invite.deviceId,
-    );
-    if (existingIndex == -1) {
-      return null;
-    }
-    final contacts = List<ContactRecord>.from(_snapshot.contacts);
-    final existing = contacts[existingIndex];
     if ((existing.signingPublicKeyBase64 != null &&
             existing.signingPublicKeyBase64 != invite.signingPublicKeyBase64) ||
         (existing.irohEndpointId != null &&
@@ -28386,36 +28372,60 @@ class MessengerController extends ChangeNotifier {
       );
       return null;
     }
-    final updated = existing.copyWith(
+    final routes = prunePeerEndpointsByKind(
+      invite.routeHints,
+      dropLinkScoped: true,
+    );
+    final bio = invite.bio.isEmpty ? existing.bio : invite.bio;
+    final takeFeatures = featureCapabilities != null &&
+        featureCapabilityVersion >= existing.featureCapabilityVersion;
+    final features =
+        takeFeatures ? featureCapabilities : existing.featureCapabilities;
+    final version =
+        takeFeatures ? featureCapabilityVersion : existing.featureCapabilityVersion;
+    final verifiedAt = invite.version >= 6
+        ? (existing.transportIdentityVerifiedAt ?? _now())
+        : existing.transportIdentityVerifiedAt;
+    if (existing.displayName == invite.displayName &&
+        existing.bio == bio &&
+        existing.relayCapable == invite.relayCapable &&
+        existing.signingPublicKeyBase64 == invite.signingPublicKeyBase64 &&
+        existing.irohEndpointId == invite.irohEndpointId &&
+        existing.transportIdentityVerifiedAt == verifiedAt &&
+        existing.featureCapabilityVersion == version &&
+        listEquals(existing.capabilities, invite.capabilities) &&
+        listEquals(existing.featureCapabilities, features) &&
+        _sameOrderedHints(existing.routeHints, routes)) {
+      return existing;
+    }
+    return existing.copyWith(
       displayName: invite.displayName,
-      bio: invite.bio.isEmpty ? existing.bio : invite.bio,
+      bio: bio,
       relayCapable: invite.relayCapable,
-      routeHints: prunePeerEndpointsByKind(
-        invite.routeHints,
-        dropLinkScoped: true,
-      ),
+      routeHints: routes,
       signingPublicKeyBase64: invite.signingPublicKeyBase64,
       irohEndpointId: invite.irohEndpointId,
       capabilities: invite.capabilities,
-      featureCapabilities:
-          featureCapabilities == null ||
-              featureCapabilityVersion < existing.featureCapabilityVersion
-          ? existing.featureCapabilities
-          : featureCapabilities,
-      featureCapabilityVersion: featureCapabilities == null
-          ? existing.featureCapabilityVersion
-          : max(featureCapabilityVersion, existing.featureCapabilityVersion),
-      transportIdentityVerifiedAt: invite.version >= 6
-          ? (existing.transportIdentityVerifiedAt ?? _now())
-          : existing.transportIdentityVerifiedAt,
+      featureCapabilities: features,
+      featureCapabilityVersion: version,
+      transportIdentityVerifiedAt: verifiedAt,
     );
-    contacts[existingIndex] = updated;
-    _snapshot = _snapshot.copyWith(contacts: contacts);
-    _reachability.ensure(updated.deviceId);
-    if (persistStatus) {
-      await _persist(statusBuilder(updated));
+  }
+
+  static bool _sameOrderedHints(List<PeerEndpoint> a, List<PeerEndpoint> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (left.kind != right.kind ||
+          left.host != right.host ||
+          left.port != right.port ||
+          left.protocol != right.protocol ||
+          left.path != right.path) {
+        return false;
+      }
     }
-    return updated;
+    return true;
   }
 
   Future<void> _handleContactRemoval(RelayEnvelope envelope) async {
@@ -45874,6 +45884,10 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
+  // Snapshots share the contacts list until a contact changes. A weak
+  // reference keeps neither a retired profile nor its contacts alive.
+  WeakReference<List<ContactRecord>>? _savedContactRows;
+
   Future<void> _writeCurrentSnapshot({_HistoryWrite? historyWrite}) async {
     if (_networkHistoryChanged) {
       _networkHistoryChanged = false;
@@ -45883,10 +45897,15 @@ class MessengerController extends ChangeNotifier {
       );
     }
     historyWrite?.observe(_snapshot);
+    final rows = _snapshot.contacts;
     final write = _vaultStore.save(_snapshot);
     _activeSnapshotWrites.add(write);
     try {
       await write;
+      if (identical(rows, _snapshot.contacts) &&
+          !identical(rows, _savedContactRows?.target)) {
+        _savedContactRows = WeakReference(rows);
+      }
     } finally {
       _activeSnapshotWrites.remove(write);
     }

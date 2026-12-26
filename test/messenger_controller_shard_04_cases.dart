@@ -4006,6 +4006,147 @@ void registerMessengerControllerShard04() {
   );
 
   test(
+    'repeated authenticated contact updates save changes once and retry failed writes',
+    () async {
+      final relay = _FakeRelayClient();
+      final vault = _DelayedVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      final bob = await _createController(relayClient: relay, displayName: 'Bob');
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final me = bob.identity!;
+      final target = bob.contacts.single;
+      final sender = CryptoService(identityProvider: () => me);
+      final invite = await bob.buildInvite();
+      Future<ContactInvite> withRoutes(List<int> ports) async {
+        final next = ContactInvite.fromJson({
+          ...invite.toJson(),
+          'routeHints': [
+            for (final port in ports)
+              PeerEndpoint(
+                kind: PeerRouteKind.relay,
+                host: 'relay.example',
+                port: port,
+              ).toJson(),
+          ],
+        });
+        return next.copyWithSignature(await sender.signContactInvite(next));
+      }
+
+      final at = DateTime.now().toUtc().add(const Duration(seconds: 10));
+      var seq = 0;
+      Future<RelayEnvelope> exchange(
+        ContactInvite update, {
+        int seconds = 0,
+        bool bare = false,
+        bool withdraw = false,
+      }) => sender.encryptPayloadEnvelope(
+        kind: 'contact_exchange',
+        messageId: 'profile-${++seq}',
+        conversationId: 'contact-exchange-${target.deviceId}',
+        senderAccountId: me.accountId,
+        senderDeviceId: me.deviceId,
+        recipientDeviceId: target.deviceId,
+        contact: target,
+        plaintext: bare
+            ? update.encodePayload()
+            : jsonEncode({
+                'exchangeVersion': 2,
+                'invitePayload': update.encodePayload(),
+                'carrierAddresses': {if (!withdraw) 'nostr': 'direct'},
+                'groupCarrierAddresses': {if (!withdraw) 'nostr': 'shared'},
+              }),
+        createdAt: at.add(Duration(seconds: seconds)),
+      );
+
+      final first = await withRoutes([443, 444]);
+      final next = await withRoutes([444, 443]);
+      await alice.updateContactProfile(
+        deviceId: me.deviceId,
+        alias: 'Local alias',
+        bio: 'Local note',
+      );
+      final before = vault.saveCount;
+      await alice.processEnvelopesForTesting([await exchange(first)]);
+      final contact = alice.contacts.single;
+      expect(contact.alias, 'Local alias');
+      expect(contact.bio, 'Local note');
+      expect(contact.routeHints.first.port, 443);
+      expect(contact.carrierAddress(TransportKind.nostr), 'direct');
+      expect(contact.groupCarrierAddresses?[TransportKind.nostr], 'shared');
+      expect(vault.saveCount - before, 1);
+      final saved = vault.saveCount;
+      await alice.processEnvelopesForTesting([
+        await exchange(first, bare: true),
+        await exchange(first),
+        await exchange(first, bare: true),
+        await exchange(next.copyWithSignature(first.signatureBase64!)),
+      ]);
+      expect(vault.saveCount, saved);
+      expect(alice.contacts.single, same(contact));
+
+      // A newer identical address still advances its freshness watermark.
+      await alice.processEnvelopesForTesting([
+        await exchange(first, seconds: 2),
+        await exchange(first, seconds: 1, withdraw: true),
+      ]);
+      expect(vault.saveCount, saved + 1);
+      final fresh = (await vault.load()).contacts.single;
+      expect(fresh.groupCarrierAddressesAt, at.add(const Duration(seconds: 2)));
+      expect(fresh.groupCarrierAddresses?[TransportKind.nostr], 'shared');
+      expect(fresh.carrierAddress(TransportKind.nostr), 'direct');
+
+      // A reordered list changes route priority even with the same keys.
+      final change = await exchange(next, bare: true);
+      vault.failSaves = true;
+      await expectLater(
+        alice.processEnvelopesForTesting([change], failOnProcessingError: true),
+        throwsStateError,
+      );
+      vault.failSaves = false;
+      expect((await vault.load()).contacts.single.routeHints.first.port, 443);
+      await alice.processEnvelopesForTesting([change]);
+      expect((await vault.load()).contacts.single.routeHints.first.port, 444);
+      expect(alice.contacts.single.alias, 'Local alias');
+
+      // An older write completing must not certify a later, unsaved contact
+      // list. A retry preserves the local edit made while saving the route.
+      final gate = vault.releaseWrite = Completer<void>();
+      final started = vault.writeStarted = Completer<void>();
+      final saving = alice.processEnvelopesForTesting([
+        await exchange(first, bare: true),
+      ]);
+      try {
+        await started.future.timeout(const Duration(seconds: 5));
+        vault.failSaves = true;
+        await expectLater(
+          alice.updateContactProfile(
+            deviceId: me.deviceId,
+            alias: 'Edited locally',
+            bio: 'Concurrent note',
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+      } finally {
+        vault.failSaves = false;
+        gate.complete();
+      }
+      await saving;
+      expect((await vault.load()).contacts.single.alias, 'Local alias');
+      await alice.processEnvelopesForTesting([await exchange(first, bare: true)]);
+      final durable = (await vault.load()).contacts.single;
+      expect(durable.alias, 'Edited locally');
+      expect(durable.bio, 'Concurrent note');
+      expect(durable.routeHints.first.port, 443);
+    },
+  );
+
+  test(
     'contact profile bio can be stored and route checks are sorted',
     () async {
       final relayClient = _FakeRelayClient(
