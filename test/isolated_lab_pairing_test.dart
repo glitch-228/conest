@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:conest/src/crypto_service.dart';
 import 'package:conest/src/debug_auto_run.dart';
 import 'package:conest/src/isolated_contact_markers.dart';
 import 'package:conest/src/isolated_lab_pairing.dart';
+import 'package:conest/src/isolated_lab_timing.dart';
 import 'package:conest/src/models.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -143,31 +146,146 @@ void main() {
     return;
   }
 
+  ContactRecord contact(String name, IdentityRecord me) {
+    final invite = invites[name]!;
+    return ContactRecord(
+      accountId: invite.accountId,
+      deviceId: invite.deviceId,
+      displayName: name,
+      alias: name == _android ? 'lab-1' : name,
+      bio: '',
+      relayCapable: false,
+      routeHints: const [],
+      publicKeyBase64: invite.publicKeyBase64,
+      signingPublicKeyBase64: invite.signingPublicKeyBase64,
+      irohEndpointId: invite.irohEndpointId,
+      pairingRequestId: 'original-$name',
+      trustedAt: me.createdAt,
+      transportIdentityVerifiedAt: me.createdAt,
+      safetyNumber: '',
+      pairingState: ContactPairingState.accepted,
+    );
+  }
+
+  group('directional reporting', () {
+    late File report;
+    late IsolatedRunOutput output;
+    late IsolatedLabTiming progress;
+    setUp(() async {
+      final dir = await Directory.systemTemp.createTemp('isolated-run-');
+      addTearDown(() => dir.delete(recursive: true));
+      report = File('${dir.path}/report.json');
+      final request = DebugRunRequest.fromArgs([
+        for (final arg in standard)
+          arg.replaceFirst('run=files', 'run=contacts'),
+      ])!;
+      output = IsolatedRunOutput(request, 'test-build');
+      progress = IsolatedLabTiming.start()!;
+    });
+
+    test('a rejected grant leaves the existing files untouched', () async {
+      await report.writeAsString('existing');
+      await expectLater(
+        output.run(() async => throw StateError('unexpected grant')),
+        throwsStateError,
+      );
+      expect(await report.readAsString(), 'existing');
+    });
+
+    test('a rejected group after go leaves a redacted failure', () async {
+      final plan = await IsolatedLabPairing.verify(
+        IsolatedLabOrder.normal,
+        identities[_windows]!,
+        [code(_android), code(_linux)],
+      );
+      final me = identities[_windows]!;
+      final peers = [contact(_android, me), contact(_linux, me)];
+      for (final peer in peers) {
+        plan.record(
+          ContactAdditionResult(
+            contact: peer.copyWith(pairingState: ContactPairingState.queued),
+            exchangeStatus: ContactExchangeStatus.pendingApproval,
+          ),
+        );
+      }
+      expect(plan.matchesPeers(me, peers), isTrue);
+      progress.mark(IsolatedMilestone.granted);
+      await expectLater(
+        output.run(() async {
+          output.granted(report.path, progress);
+          expect(plan.matchesPeers(me, [peers.last]), isFalse);
+          plan.recordGroup([]);
+          return report.path;
+        }),
+        throwsStateError,
+      );
+      expect(jsonDecode(await report.readAsString()), {
+        'name': _windows,
+        'kind': 'contacts',
+        'onlyTransport': 'lan',
+        'build': 'test-build',
+        'isolatedOffsetsMs': progress.offsetsMs,
+        'steps': [
+          {'step': 'isolated phase', 'ok': false, 'status': 'not-completed'},
+        ],
+      });
+      expect(await File('${report.path}.tmp').exists(), isFalse);
+    });
+
+    test(
+      'unwinding waits for the deadline publication and never replaces it',
+      () async {
+        final flush = Completer<void>();
+        final original = StateError('peer withdrawn');
+        var returned = false;
+        final result = output
+            .run(() async {
+              output.granted(report.path, progress);
+              unawaited(
+                output.publish(() async {
+                  await flush.future;
+                  await report.writeAsString('deadline');
+                }, deadline: true),
+              );
+              throw original;
+            })
+            .whenComplete(() => returned = true);
+        final checked = expectLater(result, throwsA(same(original)));
+        await Future<void>.delayed(Duration.zero);
+        expect(returned, isFalse);
+        expect(await report.exists(), isFalse);
+        flush.complete();
+        await checked;
+        await output.publish(() async => fail('late publication'));
+        expect(await report.readAsString(), 'deadline');
+      },
+    );
+
+    test(
+      'a failed deadline encoder still reports timeout without its error',
+      () async {
+        output.granted(report.path, progress);
+        await expectLater(
+          output.run(() async {
+            await output.publish(
+              () => throw StateError('private'),
+              deadline: true,
+            );
+            return report.path;
+          }),
+          throwsStateError,
+        );
+        final text = await report.readAsString();
+        expect(text, isNot(contains('private')));
+        expect(jsonDecode(text)['deadlineReached'], isTrue);
+      },
+    );
+  });
+
   test('contact done follows the re-added peer exactly once', () {
     final me = identities[_linux]!;
-    ContactRecord contact(String name) {
-      final invite = invites[name]!;
-      return ContactRecord(
-        accountId: invite.accountId,
-        deviceId: invite.deviceId,
-        displayName: name,
-        alias: name == _android ? 'lab-1' : name,
-        bio: '',
-        relayCapable: false,
-        routeHints: const [],
-        publicKeyBase64: invite.publicKeyBase64,
-        signingPublicKeyBase64: invite.signingPublicKeyBase64,
-        irohEndpointId: invite.irohEndpointId,
-        pairingRequestId: 'original-$name',
-        trustedAt: me.createdAt,
-        transportIdentityVerifiedAt: me.createdAt,
-        safetyNumber: '',
-        pairingState: ContactPairingState.accepted,
-      );
-    }
-
-    final first = contact(_android);
-    final second = contact(_windows);
+    final first = contact(_android, me);
+    final second = contact(_windows, me);
     final original = [first, second];
     final approved = {
       for (final peer in original) peer.signingPublicKeyBase64!,
@@ -200,7 +318,7 @@ void main() {
       expect(take([other, android]), isNull);
       expect(markers.restored(me, [android, other]), isFalse);
     }
-    expect(take([contact(_linux), windows]), isNull);
+    expect(take([contact(_linux, me), windows]), isNull);
     expect(take([windows, windows]), isNull);
     final returned = [windows, android];
     for (final owner in [

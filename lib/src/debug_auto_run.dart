@@ -123,8 +123,8 @@ class DebugRunRequest {
 
   /// The most a run may take: when it has not finished by then, the report
   /// is written with what it has (marked `deadlineReached`), so the lab
-  /// never waits for a device that hangs. A run that finishes later still
-  /// replaces it.
+  /// never waits for a device that hangs. Directional isolated runs retain
+  /// the timeout even if the operation finishes later.
   final Duration? deadline;
 
   final bool nostrRouteDiagnostics;
@@ -470,6 +470,74 @@ class LabPhase {
   }
 }
 
+/// After the coordinator releases the participants it waits for a report
+/// from each of them, including participants whose roster checks fail.
+@visibleForTesting
+final class IsolatedRunOutput {
+  IsolatedRunOutput(this.request, this.build);
+
+  final DebugRunRequest request;
+  final String? build;
+  String? _path;
+  IsolatedLabTiming? _progress;
+  Future<void>? _publication;
+
+  void granted(String path, IsolatedLabTiming progress) {
+    _path = path;
+    _progress = progress;
+  }
+
+  // Never compete for the same temporary file, or replace a deadline
+  // snapshot with a late success.
+  Future<void> publish(
+    Future<void> Function() write, {
+    bool deadline = false,
+  }) => _publication ??= _publish(write, deadline);
+
+  Future<void> _publish(Future<void> Function() write, bool deadline) async {
+    try {
+      await write();
+    } catch (_) {
+      await _failure(deadline);
+      rethrow;
+    }
+  }
+
+  Future<void> _failure(bool deadline) async {
+    final path = _path;
+    if (path == null) return;
+    // The profile or group may no longer be trusted. Include neither
+    // controller data nor the error text in this terminal failure.
+    await _writeWhole(
+      path,
+      jsonEncode({
+        'kind': request.what,
+        'name': request.name,
+        'build': build,
+        'onlyTransport': request.onlyTransport?.name,
+        'isolatedOffsetsMs': _progress!.offsetsMs,
+        if (deadline) 'deadlineReached': true,
+        'steps': [
+          {'step': 'isolated phase', 'ok': false, 'status': 'not-completed'},
+        ],
+      }),
+    );
+  }
+
+  Future<String> run(Future<String> Function() work) async {
+    try {
+      return await work();
+    } catch (_) {
+      if (_publication == null) await _failure(false);
+      rethrow;
+    } finally {
+      // The desktop caller exits after this future settles. A timer may
+      // already be flushing a report when the main run unwinds.
+      await _publication;
+    }
+  }
+}
+
 /// Runs [request] on [controller] (already set up) and writes the report.
 /// Returns where it was written.
 Future<String> runDebugRequest(
@@ -486,6 +554,20 @@ Future<String> runDebugRequest(
           controller.groups.isNotEmpty)) {
     throw StateError('Expected a fresh isolated LAN participant.');
   }
+  final output = request.isolatedOrder == null
+      ? null
+      : IsolatedRunOutput(request, controller.debugBuildId);
+  Future<String> execute() =>
+      _executeDebugRequest(controller, request, defaultReportPath, output);
+  return output == null ? execute() : output.run(execute);
+}
+
+Future<String> _executeDebugRequest(
+  MessengerController controller,
+  DebugRunRequest request,
+  Future<String> Function() defaultReportPath,
+  IsolatedRunOutput? output,
+) async {
   final cleanup = <void Function()>[];
   final trace = request.nostrRouteDiagnostics
       ? controller.beginNostrRouteDiagnostics()
@@ -501,6 +583,7 @@ Future<String> runDebugRequest(
       trace: trace,
       receipts: receipts,
       cleanup: cleanup,
+      output: output,
     );
   } finally {
     for (final stop in cleanup) {
@@ -521,6 +604,7 @@ Future<String> _runDebugRequest(
   required NostrRouteDiagnostics? trace,
   required ReceiptDiagnostics? receipts,
   required List<void Function()> cleanup,
+  required IsolatedRunOutput? output,
 }) async {
   final startedAt = DateTime.now().toUtc();
   const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
@@ -541,6 +625,10 @@ Future<String> _runDebugRequest(
     }
   }
   final steps = <Map<String, Object?>>[];
+  Future<void> publish(
+    Future<void> Function() write, {
+    bool deadline = false,
+  }) => output?.publish(write, deadline: deadline) ?? write();
   // Frame timings while the run lasts: the release gate's stutter check.
   final frameCapture = DebugFrameCapture();
   cleanup.add(frameCapture.dispose);
@@ -565,25 +653,28 @@ Future<String> _runDebugRequest(
             'there is.',
       );
       unawaited(
-        (writeDeadlineReport?.call() ??
-                _writeWhole(
-                  path,
-                  const JsonEncoder.withIndent('  ').convert({
-                    'kind': request.what,
-                    if (trace != null) 'nostrRoutes': trace.toJson(),
-                    if (receipts != null) 'receiptTrace': receipts.toJson(),
-                    'isolatedStorage': ?fixture?.report,
-                    'isolatedPairing': ?pairing?.report,
-                    'isolatedOffsetsMs': ?progress?.offsetsMs,
-                    'frameCapture': frameCapture.diagnostics(),
-                    'deadlineReached': true,
-                    'build': controller.debugBuildId,
-                    'deviceId': controller.identity?.deviceId,
-                    'steps': steps,
-                    'errorHistory': controller.exportErrorHistory(),
-                  }),
-                ))
-            .catchError((Object _) {}),
+        publish(
+          () =>
+              writeDeadlineReport?.call() ??
+              _writeWhole(
+                path,
+                const JsonEncoder.withIndent('  ').convert({
+                  'kind': request.what,
+                  if (trace != null) 'nostrRoutes': trace.toJson(),
+                  if (receipts != null) 'receiptTrace': receipts.toJson(),
+                  'isolatedStorage': ?fixture?.report,
+                  'isolatedPairing': ?pairing?.report,
+                  'isolatedOffsetsMs': ?progress?.offsetsMs,
+                  'frameCapture': frameCapture.diagnostics(),
+                  'deadlineReached': true,
+                  'build': controller.debugBuildId,
+                  'deviceId': controller.identity?.deviceId,
+                  'steps': steps,
+                  'errorHistory': controller.exportErrorHistory(),
+                }),
+              ),
+          deadline: true,
+        ).catchError((Object _) {}),
       );
     });
     cleanup.add(deadlineTimer.cancel);
@@ -1123,6 +1214,7 @@ Future<String> _runDebugRequest(
     if (!await grant.exists() || await grant.readAsString() != 'go') {
       throw StateError('Missing isolated group grant.');
     }
+    output?.granted(path, progress!);
     checkPeers();
     progress?.mark(IsolatedMilestone.granted);
     final owner = controller.identity!.deviceId;
@@ -1656,7 +1748,7 @@ Future<String> _runDebugRequest(
     // Keep an explicit failure even when the final roster check would
     // abort reporting. Never export chats from an unexpected profile.
     if (!expired) {
-      await incompleteContacts();
+      await publish(incompleteContacts);
     }
     return path;
   }
@@ -1670,7 +1762,9 @@ Future<String> _runDebugRequest(
     timings: timings,
     idleFrom: idleFrom,
   );
-  await _writeWhole(path, const JsonEncoder.withIndent('  ').convert(report));
+  await publish(
+    () => _writeWhole(path, const JsonEncoder.withIndent('  ').convert(report)),
+  );
   controller.recordError(
     'test',
     'Automatic ${request.what} run written to $path',
