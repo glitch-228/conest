@@ -1414,6 +1414,8 @@ Future<String> _runDebugRequest(
     'performance': {
       'frames': frameCapture.frames.toJson(),
       'frameCapture': frameCapture.diagnostics(),
+      if (receipts != null)
+        'contactExchanges': ?controller.isolatedContactTimings(receipts),
       'handling': controller.envelopeHandling.toJson(),
       'handlingByKind': controller.envelopeKindTimings.toJson(),
       'handlingStages': controller.envelopeStageTimings.toJson(),

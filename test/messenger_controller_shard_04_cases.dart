@@ -4021,6 +4021,111 @@ void registerMessengerControllerShard04() {
   );
 
   test(
+    'isolated contact timing follows the requested diagnostic run',
+    () async {
+      const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+      final nodes = <String, _FakeLocalRelayNode>{};
+      final relay = _FakeRelayClient(
+        shouldBlackholeStore: (_, _, _, recipient, envelope) {
+          final node = nodes[recipient];
+          if (node == null) return false;
+          node.onEnvelopeStored!(recipient, envelope);
+          return true;
+        },
+      );
+      Future<MessengerController> peer(String name, String host) async {
+        final lan = _InProcessLanDirectChannel(host: host);
+        final mailbox = _FakeLocalRelayNode();
+        addTearDown(lan.stop);
+        final side = await _createController(
+          localRelayNode: mailbox,
+          relayClient: relay,
+          displayName: name,
+          lanAddresses: [host],
+          lanDirectChannel: lan,
+          internetRelayHost: null,
+          debugBuildId: 'test@contact',
+        );
+        addTearDown(side.dispose);
+        await side.updateGlobalConnectivity(
+          side.identity!.connectivity.copyWith(
+            lanEnabled: true,
+            onlineEnabled: false,
+            transportPolicies: {
+              for (final kind in TransportKind.values)
+                kind: kind == TransportKind.lan
+                    ? TransportPolicy.automatic
+                    : TransportPolicy.disabled,
+            },
+          ),
+        );
+        nodes[side.identity!.deviceId] = mailbox;
+        await side.pollNow();
+        return side;
+      }
+
+      final alice = await peer('Alice', '192.168.65.10');
+      final bob = await peer('Bob', '192.168.65.11');
+      final old = alice.beginReceiptDiagnostics()!;
+      final owner = alice.beginReceiptDiagnostics()!;
+      alice.endReceiptDiagnostics(old);
+      expect(alice.isolatedContactTimings(old), isNull);
+      expect(bob.isolatedContactTimings(owner), isNull);
+      final other = bob.beginReceiptDiagnostics()!;
+      await _pairControllers(alice, bob);
+      if (isolated) {
+        await _waitForIroh(
+          () =>
+              alice.isolatedContactTimings(owner)?['active'] == 0 &&
+              bob.isolatedContactTimings(other)?['active'] == 0,
+          reason: 'LAN contact handlers have not settled',
+        );
+      }
+      final received = bob.isolatedContactTimings(other);
+      final answered = alice.isolatedContactTimings(owner);
+      if (isolated) {
+        final handlers = (received!['handlers'] as List).cast<Map>();
+        expect(
+          handlers.any(
+            (row) =>
+                row['operation'] == 'incomingRequest' &&
+                row['stagesUs'] is Map &&
+                row['stagesUs'].containsKey('persistence'),
+          ),
+          isTrue,
+        );
+        final updates = (answered!['handlers'] as List).cast<Map>();
+        expect(
+          updates.any(
+            (row) =>
+                row['operation'] == 'incomingUpdate' &&
+                row['stagesUs'] is Map &&
+                row['stagesUs'].containsKey('verifyInvite') &&
+                row['stagesUs'].containsKey('decrypt'),
+          ),
+          isTrue,
+        );
+        expect(answered['deliveryAttempts'], isNotEmpty);
+        for (final name in [
+          'Alice',
+          'Bob',
+          alice.identity!.deviceId,
+          bob.identity!.deviceId,
+        ]) {
+          expect(jsonEncode([received, answered]), isNot(contains(name)));
+        }
+      } else {
+        expect(received, isNull);
+        expect(answered, isNull);
+      }
+      alice.endReceiptDiagnostics(owner);
+      bob.endReceiptDiagnostics(other);
+      expect(alice.isolatedContactTimings(owner), isNull);
+      expect(bob.isolatedContactTimings(other), isNull);
+    },
+  );
+
+  test(
     'repeated authenticated contact updates save changes once and retry failed writes',
     () async {
       final relay = _FakeRelayClient();

@@ -81,6 +81,7 @@ import 'email/mail_socket.dart';
 import 'email_carrier.dart';
 import 'meshtastic_carrier.dart';
 import 'meshcore_carrier.dart';
+import 'isolated_contact_timing.dart';
 import 'isolated_lab_files.dart';
 import 'models.dart';
 import 'envelope_timing.dart';
@@ -5888,6 +5889,12 @@ class MessengerController extends ChangeNotifier {
   Object _nostrSettingsTurn = Object();
   NostrRouteDiagnostics? _nostrRouteDiagnostics;
   ReceiptDiagnostics? _receiptDiagnostics;
+  IsolatedContactTimings? _contactTimings;
+
+  Map<String, Object>? isolatedContactTimings(ReceiptDiagnostics owner) =>
+      identical(owner, _receiptDiagnostics) && !owner.closed
+          ? _contactTimings?.toJson()
+          : null;
 
   @visibleForTesting
   ReceiptDiagnostics? get activeReceiptDiagnosticsForTesting =>
@@ -5904,6 +5911,10 @@ class MessengerController extends ChangeNotifier {
     }
     _receiptDiagnostics?.close();
     final trace = _receiptDiagnostics = ReceiptDiagnostics(policyClock: _now);
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
+      _contactTimings?.close();
+      _contactTimings = IsolatedContactTimings.start(() => trace.now);
+    }
     trace.baseline(
       running: _receiptQueue.runningCount,
       waiting: _receiptQueue.waitingCount,
@@ -5922,6 +5933,8 @@ class MessengerController extends ChangeNotifier {
     trace.close();
     if (!identical(_receiptDiagnostics, trace)) return;
     _receiptDiagnostics = null;
+    _contactTimings?.close();
+    _contactTimings = null;
     _receiptQueue.diagnostics = null;
   }
 
@@ -19586,6 +19599,7 @@ class MessengerController extends ChangeNotifier {
     String? pairingResponse,
   }) async {
     if (!contact.canComposeOutbound) return false;
+    final timings = _contactTimings;
     final me = _requireIdentity();
     final invitePayload = (await _inviteForIdentity(me)).encodePayload();
     final requestId = pairingRequestId ?? contact.pairingRequestId;
@@ -19662,6 +19676,13 @@ class MessengerController extends ChangeNotifier {
               createdAt: _now().toUtc(),
               payloadBase64: base64Encode(utf8.encode(payload)),
             );
+      final attempt = timings?.begin(
+        !recipientKnowsIdentity
+            ? ContactOperation.requestDelivery
+            : pairingResponse != null
+            ? ContactOperation.answerDelivery
+            : ContactOperation.profileDelivery,
+      );
       try {
         await _deliverToContact(
           contact: contact,
@@ -19679,6 +19700,8 @@ class MessengerController extends ChangeNotifier {
           '${pairingResponse == null ? '' : ' ($pairingResponse)'}: '
           '${_boundedLogValue('$error', 200)}',
         );
+      } finally {
+        attempt?.finish();
       }
     }
     return delivered;
@@ -22509,7 +22532,16 @@ class MessengerController extends ChangeNotifier {
         }
 
         if (envelope.kind == 'contact_exchange') {
-          await _handleContactExchange(envelope);
+          final timing = _contactTimings?.begin(
+            envelope.protocolVersion == 1
+                ? ContactOperation.incomingRequest
+                : ContactOperation.incomingUpdate,
+          );
+          try {
+            await _handleContactExchange(envelope, timing);
+          } finally {
+            timing?.finish();
+          }
           _markSeen(envelope.messageId);
           continue;
         }
@@ -26959,7 +26991,10 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(conversations: conversations);
   }
 
-  Future<void> _handleContactExchange(RelayEnvelope envelope) async {
+  Future<void> _handleContactExchange(
+    RelayEnvelope envelope,
+    ContactObservation? timing,
+  ) async {
     var existing = _contactByDeviceId(envelope.senderDeviceId);
     String payload;
     String? pairingRequestId;
@@ -26997,12 +27032,14 @@ class MessengerController extends ChangeNotifier {
                       requestId.length > 128))) {
             return;
           }
+          timing?.enter(ContactStage.carrierInvite);
           payload =
               await _matchingCarrierInvite(
                 invitePayload,
                 wrapper['carrierInvite'],
               ) ??
               invitePayload;
+          timing?.enter(ContactStage.other);
           pairingRequestId = requestId as String?;
         }
       } on FormatException {
@@ -27010,10 +27047,12 @@ class MessengerController extends ChangeNotifier {
       }
     } else {
       if (existing == null || existing.pendingVerification) return;
+      timing?.enter(ContactStage.decrypt);
       payload = await _crypto.decryptMessage(
         contact: existing,
         envelope: envelope,
       );
+      timing?.enter(ContactStage.other);
       try {
         final decodedExchange = jsonDecode(payload);
         if (decodedExchange is Map<String, dynamic> &&
@@ -27084,6 +27123,7 @@ class MessengerController extends ChangeNotifier {
         invite.accountId != envelope.senderAccountId) {
       return;
     }
+    if (invite.version >= 6) timing?.enter(ContactStage.verifyInvite);
     if (invite.version >= 6 && !await _crypto.verifyContactInvite(invite)) {
       appendDebugLog(
         'Rejected contact_exchange with an invalid ci6 signature from '
@@ -27091,6 +27131,7 @@ class MessengerController extends ChangeNotifier {
       );
       return;
     }
+    timing?.enter(ContactStage.other);
     // A first-contact request from a device id that one of our contacts'
     // accounts lists (with other keys): ignored, never deleting that
     // device. Anyone can sign an invite for any id with their own keys, so
@@ -27105,6 +27146,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     if (accountStatement != null && envelope.protocolVersion != 1) {
+      timing?.enter(ContactStage.accountDevices);
       if (existing?.ownDevice ?? false) {
         // An unconfirmed device's list waits; the rest of the exchange
         // (routes, carriers) still counts.
@@ -27115,6 +27157,7 @@ class MessengerController extends ChangeNotifier {
       } else {
         await _applyAccountDevices(envelope.senderDeviceId, accountStatement);
       }
+      timing?.enter(ContactStage.other);
     }
     final tombstone = _snapshot.contactRemovalTombstones[invite.deviceId];
     if (tombstone != null &&
@@ -27158,9 +27201,11 @@ class MessengerController extends ChangeNotifier {
         );
         return;
       }
+      timing?.enter(ContactStage.repeatedRequest);
       if (await _answerRepeatedPairingRequest(existing, pairingRequestId)) {
         return;
       }
+      timing?.enter(ContactStage.other);
       // An archived, declined or cancelled contact asking again: shown as a
       // request to reconnect below, approved like a new one.
     } else if (existing != null) {
@@ -27190,7 +27235,9 @@ class MessengerController extends ChangeNotifier {
         final moved = (_contactByDeviceId(existing.deviceId) ?? existing)
             .copyWith(pairingRequestId: pairingRequestId);
         _replaceContactRecord(moved);
+        timing?.enter(ContactStage.persistence);
         await _saveSnapshotSilently(notify: false);
+        timing?.enter(ContactStage.other);
       }
       final capabilitySet = featureCapabilities?.toSet();
       final capabilitiesChanged =
@@ -27199,11 +27246,13 @@ class MessengerController extends ChangeNotifier {
               capabilitySet == null ||
               existing.featureCapabilities.length != capabilitySet.length ||
               !existing.featureCapabilities.toSet().containsAll(capabilitySet));
+      timing?.enter(ContactStage.ratchetCapabilities);
       featureCapabilities = await _withoutStaleRatchetWithdrawal(
         existing,
         featureCapabilities,
         envelope.createdAt,
       );
+      timing?.enter(ContactStage.other);
       // The signature was checked above. Read the contact again after the
       // account and ratchet checks, then merge all changes without yielding.
       final current = _contactByDeviceId(invite.deviceId);
@@ -27252,7 +27301,9 @@ class MessengerController extends ChangeNotifier {
       // A regular exchange also carries a bare compatibility copy. Only a
       // successfully written contact list can skip the duplicate save.
       if (!identical(_savedContactRows?.target, _snapshot.contacts)) {
+        timing?.enter(ContactStage.persistence);
         await _persist(status);
+        timing?.enter(ContactStage.other);
       } else if (_statusMessage != status) {
         _setTransientStatus(status);
       }
@@ -27275,6 +27326,7 @@ class MessengerController extends ChangeNotifier {
           clearPairingLastAttemptAt: true,
         );
         _replaceContactRecord(updated);
+        timing?.enter(ContactStage.persistence);
         await _persist(
           '${updated.alias} declined the request. Queued messages and files remain blocked.',
         );
@@ -27293,7 +27345,9 @@ class MessengerController extends ChangeNotifier {
         );
         _replaceContactRecord(updated);
         _contactAccepted(updated);
+        timing?.enter(ContactStage.persistence);
         await _saveSnapshotSilently(notify: true);
+        timing?.enter(ContactStage.other);
         // If they added us too, they wait for authenticated traffic from
         // us: answer at once.
         if (!(featureCapabilityVersion == 1 &&
@@ -27323,6 +27377,7 @@ class MessengerController extends ChangeNotifier {
       if (featureCapabilityVersion == 1 &&
           capabilityContact != null &&
           me != null) {
+        timing?.enter(ContactStage.groupRefresh);
         final capabilityDeviceId = capabilityContact.deviceId;
         for (final group in _snapshot.groups.where(
           (group) =>
@@ -27361,6 +27416,7 @@ class MessengerController extends ChangeNotifier {
       pending.removeRange(0, pending.length - _maxPendingContactRequests);
     }
     _snapshot = _snapshot.copyWith(pendingContactRequests: pending);
+    timing?.enter(ContactStage.persistence);
     await _persist('New contact request from ${invite.displayName}.');
   }
 
