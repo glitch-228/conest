@@ -1,0 +1,363 @@
+import 'dart:convert';
+
+import 'package:conest/src/crypto_service.dart';
+import 'package:conest/src/debug_auto_run.dart';
+import 'package:conest/src/isolated_lab_pairing.dart';
+import 'package:conest/src/models.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _android = 'lab-android';
+const _linux = 'lab-linux';
+const _windows = 'lab-windows';
+const _roles = [_android, _linux, _windows];
+
+List<String> _args(String name, String order, bool owner) => [
+  '--debug-name=$name',
+  '--debug-run=files',
+  '--debug-isolated-order=$order',
+  '--debug-approve',
+  '--debug-only-transport=lan',
+  '--debug-power=balanced',
+  '--debug-receipt-diagnostics',
+  '--debug-serve=300',
+  '--debug-wait=15',
+  '--debug-linger=120',
+  '--debug-deadline=960',
+  '--debug-expect-contacts=2',
+  if (owner) '--debug-group=lab-all' else '--debug-expect-group=lab-all',
+  if (name != _android) '--debug-exit',
+];
+
+Future<IdentityRecord> _identity(String name) async {
+  final signing = await (await Ed25519().newKeyPair()).extract();
+  final encryption = await (await X25519().newKeyPair()).extract();
+  return IdentityRecord.fromJson({
+    'accountId': 'account-$name',
+    'deviceId': 'device-$name',
+    'displayName': name,
+    'pairingNonce': 'nonce-$name',
+    'createdAt': DateTime.utc(2026).toIso8601String(),
+    'safetyNumber': '',
+    'publicKeyBase64': base64Encode(encryption.publicKey.bytes),
+    'privateKeyBase64': base64Encode(encryption.bytes),
+    'signingPublicKeyBase64': base64Encode(signing.publicKey.bytes),
+    'signingPrivateKeyBase64': base64Encode(signing.bytes),
+    'irohEndpointId': 'endpoint-$name',
+  });
+}
+
+Future<ContactInvite> _invite(
+  IdentityRecord me, [
+  Map<String, String> changes = const {},
+]) async {
+  final invite = ContactInvite(
+    version: 6,
+    accountId: me.accountId,
+    deviceId: changes['deviceId'] ?? me.deviceId,
+    displayName: changes['displayName'] ?? me.displayName,
+    bio: '',
+    relayCapable: false,
+    routeHints: const [],
+    pairingNonce: changes['pairingNonce'] ?? me.pairingNonce,
+    pairingEpochMs: me.pairingEpochMs,
+    publicKeyBase64: changes['publicKeyBase64'] ?? me.publicKeyBase64,
+    signingPublicKeyBase64: me.signingPublicKeyBase64,
+    irohEndpointId: me.irohEndpointId,
+  );
+  final signer = CryptoService(identityProvider: () => me);
+  return invite.copyWithSignature(await signer.signContactInvite(invite));
+}
+
+void main() {
+  const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  final standard = _args(_windows, 'normal', true);
+
+  test('existing runs retain the implicit device ordering', () {
+    final args = standard
+        .where((arg) => !arg.contains('isolated-order'))
+        .toList();
+    final request = DebugRunRequest.fromArgs(args)!;
+    expect(request.isolatedOrder, isNull);
+    expect(request.group, 'lab-all');
+    expect(request.expectContacts, 2);
+    expect(request.serve, const Duration(seconds: 300));
+  });
+
+  test('ambiguous orders, mixed roles and invalid options fail closed', () {
+    for (final args in [
+      _args(_windows, 'reverse', true),
+      _args(_android, 'normal', true),
+      _args(_linux, 'reverse', true),
+      _args('other', 'reverse', false),
+      _args(_windows, '', true),
+      _args(_windows, 'other', true),
+      [...standard, '--debug-isolated-order=normal'],
+      [...standard, '--debug-expect-group=lab-all'],
+      [...standard, '--debug-carriers=nostr'],
+      [...standard, '--debug-no-reserve'],
+      [...standard, '--debug-accept-invite=code'],
+      [...standard, '--debug-report=/tmp/report'],
+      [...standard, '--debug-only-transport=iroh'],
+      [...standard, '--debug-run=burst'],
+      for (final (old, next) in [
+        ('isolated-order=normal', 'isolated-order'),
+        ('run=files', 'run=serve'),
+        ('run=files', 'run=all'),
+        ('wait=15', 'wait=-1'),
+        ('deadline=960', 'deadline=0'),
+        ('expect-contacts=2', 'expect-contacts=1'),
+        ('transport=lan', 'transport=iroh'),
+        ('approve', 'other'),
+      ])
+        [for (final arg in standard) arg.replaceFirst(old, next)],
+    ]) {
+      expect(DebugRunRequest.fromArgs(args), isNull, reason: '$args');
+    }
+  });
+
+  final identities = <String, IdentityRecord>{};
+  final invites = <String, ContactInvite>{};
+  setUpAll(() async {
+    for (final role in _roles) {
+      final identity = identities[role] = await _identity(role);
+      invites[role] = await _invite(identity);
+    }
+  });
+
+  String code(String role) => invites[role]!.encodePayload();
+  if (!isolated) {
+    test('an ordinary build refuses the switch and signed fixture', () async {
+      expect(DebugRunRequest.fromArgs(standard), isNull);
+      await expectLater(
+        IsolatedLabPairing.verify(
+          IsolatedLabOrder.normal,
+          identities[_windows]!,
+          [code(_android), code(_linux)],
+        ),
+        throwsStateError,
+      );
+    });
+    return;
+  }
+
+  test(
+    'approver verifies both signed invites before approving anyone',
+    () async {
+      final me = identities[_android]!;
+      final linux = identities[_linux]!;
+      final win = code(_windows);
+      for (final codes in [
+        [win],
+        [win, win],
+        [win, code(_android)],
+        [
+          win,
+          (await _invite(linux, {'displayName': _windows})).encodePayload(),
+        ],
+        [
+          win,
+          (await _invite(linux, {'deviceId': me.deviceId})).encodePayload(),
+        ],
+        [
+          win,
+          (await _invite(linux, {
+            'publicKeyBase64': me.publicKeyBase64,
+          })).encodePayload(),
+        ],
+        [
+          win,
+          invites[_linux]!
+              .copyWithSignature(invites[_windows]!.signatureBase64!)
+              .encodePayload(),
+        ],
+        [win, code(_linux), code(_android)],
+      ]) {
+        await expectLater(
+          IsolatedLabPairing.verify(IsolatedLabOrder.normal, me, codes),
+          throwsStateError,
+        );
+      }
+    },
+  );
+
+  for (final (order, roles) in [
+    (IsolatedLabOrder.normal, [_android, _linux, _windows]),
+    (IsolatedLabOrder.reverse, [_windows, _linux, _android]),
+  ]) {
+    for (final (index, name) in roles.indexed) {
+      test(
+        '${order.name} $name uses the correct initiators and owner in either roster order',
+        () async {
+          final args = _args(name, order.name, index == 2);
+          final request = DebugRunRequest.fromExtra('args:${args.join(' ')}')!;
+          expect(request.isolatedOrder, order);
+          final me = identities[name]!;
+          final peers = roles.where((n) => n != name).toList();
+          final codes = peers.map(code).toList();
+          for (final input in [codes, codes.reversed.toList()]) {
+            final plan = await IsolatedLabPairing.verify(order, me, input);
+            expect(plan.invites, roles.take(index).map(code));
+            expect(plan.signingKeys, hasLength(2));
+            expect(plan.complete, isFalse);
+            expect(plan.report['actualOwner'], isNull);
+            final contacts = <ContactRecord>[];
+            for (final peer in peers) {
+              final invite = invites[peer]!;
+              final initiated = roles.indexOf(peer) < index;
+              final id = 'pair-${([peer, name]..sort()).join('-')}';
+              PendingContactRequest pending(ContactInvite other) =>
+                  PendingContactRequest(
+                    id: id,
+                    senderAccountId: invite.accountId,
+                    senderDeviceId: invite.deviceId,
+                    invitePayload: other.encodePayload(),
+                    receivedAt: me.createdAt,
+                  );
+              final incoming = pending(invite);
+              expect(plan.mayApprove(incoming), !initiated);
+              expect(
+                plan.mayApprove(
+                  pending(
+                    await _invite(identities[peer]!, {
+                      'pairingNonce': 'changed',
+                    }),
+                  ),
+                ),
+                isFalse,
+              );
+              final accepted = ContactRecord(
+                accountId: invite.accountId,
+                deviceId: invite.deviceId,
+                displayName: peer,
+                alias: peer,
+                bio: '',
+                relayCapable: false,
+                routeHints: const [],
+                publicKeyBase64: invite.publicKeyBase64,
+                signingPublicKeyBase64: invite.signingPublicKeyBase64,
+                irohEndpointId: invite.irohEndpointId,
+                pairingRequestId: id,
+                trustedAt: me.createdAt,
+                transportIdentityVerifiedAt: me.createdAt,
+                safetyNumber: '',
+                pairingState: ContactPairingState.accepted,
+              );
+              contacts.add(accepted);
+              void record(bool outgoing) => plan.record(
+                ContactAdditionResult(
+                  contact: outgoing
+                      ? accepted.copyWith(
+                          pairingState: ContactPairingState.queued,
+                        )
+                      : accepted,
+                  exchangeStatus: outgoing
+                      ? ContactExchangeStatus.pendingApproval
+                      : ContactExchangeStatus.automatic,
+                ),
+                approved: outgoing ? null : incoming,
+              );
+              expect(() => record(!initiated), throwsStateError);
+              record(initiated);
+            }
+            expect(plan.matchesPeers(me, contacts), isTrue);
+            expect(plan.matchesPeers(me, [contacts.first]), isFalse);
+            expect(
+              plan.matchesPeers(me, [contacts.first, contacts.first]),
+              isFalse,
+            );
+            expect(
+              plan.matchesPeers(me, [
+                contacts.first,
+                contacts.last.copyWith(pairingRequestId: 'wrong'),
+              ]),
+              isFalse,
+            );
+            final renewed = [
+              contacts.first,
+              contacts.last.copyWith(pairingRequestId: 'renewed'),
+            ];
+            expect(plan.matchesPeers(me, renewed, renewed: true), isTrue);
+            expect(
+              plan.matchesPeers(me, [contacts.first], renewed: true),
+              isFalse,
+            );
+            expect(
+              plan.matchesPeers(me, [
+                contacts.first,
+                contacts.last.copyWith(
+                  signingPublicKeyBase64: me.signingPublicKeyBase64,
+                ),
+              ]),
+              isFalse,
+            );
+            final owner = identities[roles.last]!.deviceId;
+            final group = GroupRecord(
+              groupId: 'group',
+              title: 'lab-all',
+              ownerDeviceId: owner,
+              adminDeviceIds: const [],
+              memberDeviceIds: identities.values
+                  .map((m) => m.deviceId)
+                  .toList(),
+              removedDeviceIds: const [],
+              membershipVersion: 1,
+              createdAt: me.createdAt,
+              updatedAt: me.createdAt,
+              memberProfiles: invites.values
+                  .map((invite) => GroupMemberProfile.fromJson(invite.toJson()))
+                  .toList(),
+            );
+            expect(
+              () => plan.recordGroup([
+                group.copyWith(ownerDeviceId: identities[_linux]!.deviceId),
+              ]),
+              throwsStateError,
+            );
+            expect(plan.matchesGroup([group, group]), isFalse);
+            expect(
+              plan.matchesGroup([
+                group.copyWith(
+                  removedDeviceIds: [identities[_linux]!.deviceId],
+                ),
+              ]),
+              isFalse,
+            );
+            expect(
+              plan.matchesGroup([group.copyWith(memberProfiles: const [])]),
+              isFalse,
+            );
+            expect(
+              plan.matchesGroup([
+                group.copyWith(
+                  memberProfiles: [
+                    ...group.memberProfiles.skip(1),
+                    group.memberProfiles.first.copyWith(
+                      signingPublicKeyBase64: 'changed',
+                    ),
+                  ],
+                ),
+              ]),
+              isFalse,
+            );
+            plan.recordGroup([group]);
+            expect(plan.report['expectedOwner'], owner);
+            expect(plan.report['actualOwner'], owner);
+            final evidence = plan.report['peers'] as List;
+            expect(evidence, hasLength(2));
+            for (final row in evidence) {
+              final other = row['name'] as String;
+              final initiator = roles.indexOf(other) < index
+                  ? me.deviceId
+                  : identities[other]!.deviceId;
+              expect(row['expectedInitiator'], initiator);
+              expect(row['actualInitiator'], initiator);
+              expect(row['requestSha256'], hasLength(64));
+            }
+            expect(jsonEncode(plan.report), isNot(contains('pair-')));
+          }
+        },
+      );
+    }
+  }
+}

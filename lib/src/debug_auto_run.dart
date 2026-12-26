@@ -13,6 +13,7 @@
 ///          [--debug-relay=HOST:PORT]      add a relay
 ///          [--debug-accept-invite=CODE]   add a contact (repeatable)
 ///          [--debug-approve]              approve contact requests
+///          [--debug-isolated-order=normal|reverse] three-device LAN lab only
 ///          [--debug-power=SETTING]        balanced, eco, fast, cold or
 ///                                         automatic, chosen as a user would
 ///          [--debug-serve=SECONDS]        wait this long for the others
@@ -70,6 +71,7 @@ import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
 import 'messenger_controller.dart';
 import 'isolated_lab_files.dart';
+import 'isolated_lab_pairing.dart';
 import 'isolated_lab_timing.dart';
 import 'models.dart';
 import 'performance_samples.dart';
@@ -91,6 +93,7 @@ class DebugRunRequest {
     this.relay,
     this.invites = const [],
     this.approve = false,
+    this.isolatedOrder,
     this.serve = Duration.zero,
     this.group,
     this.noReserve = false,
@@ -126,6 +129,43 @@ class DebugRunRequest {
 
   final bool nostrRouteDiagnostics;
   final bool receiptDiagnostics;
+  final IsolatedLabOrder? isolatedOrder;
+
+  bool get _isolatedLanRequest =>
+      const {
+        'routes',
+        'messages',
+        'files',
+        'contacts',
+        'interactions',
+        'burst',
+      }.contains(what) &&
+      name != null &&
+      onlyTransport == TransportKind.lan &&
+      expectContacts == 2 &&
+      !noReserve &&
+      invites.isEmpty &&
+      relay == null &&
+      carriers.isEmpty &&
+      matrix == null &&
+      !linkNew &&
+      linkFrom == null;
+
+  bool get _validOrder =>
+      isolatedOrder?.accepts(name, group, expectGroup) == true &&
+      _isolatedLanRequest &&
+      approve &&
+      receiptDiagnostics &&
+      !nostrRouteDiagnostics &&
+      power == EnergyBudgetSetting.balanced &&
+      email == null &&
+      chatmail == null &&
+      reticulum == null &&
+      reportPath == null &&
+      deadline != null &&
+      serve > Duration.zero &&
+      wait > Duration.zero &&
+      linger > Duration.zero;
 
   /// `--debug-power=balanced|eco|fast|cold|automatic`: the power setting a
   /// lab run starts with, set as the user's own choice before the identity
@@ -268,8 +308,15 @@ class DebugRunRequest {
     if (what == null || !kinds.contains(what)) return null;
     final name = value('debug-name');
     final group = value('debug-group');
-    return DebugRunRequest(
+    final ordered = args.any((arg) => arg.startsWith('--debug-isolated-'));
+    final order = ordered
+        ? IsolatedLabOrder.values
+              .where((entry) => entry.name == value('debug-isolated-order'))
+              .firstOrNull
+        : null;
+    final request = DebugRunRequest(
       what: what,
+      isolatedOrder: order,
       nostrRouteDiagnostics: args.contains('--debug-nostr-route-diagnostics'),
       receiptDiagnostics: args.contains('--debug-receipt-diagnostics'),
       reportPath: value('debug-report'),
@@ -329,6 +376,35 @@ class DebugRunRequest {
         _ => null,
       },
     );
+    if (ordered) {
+      // Only accept the exact parsed options. The ordinary debug parser
+      // ignores unknown switches and defaults malformed timings.
+      if (!request._validOrder) return null;
+      final expected = {
+        '--debug-isolated-order=${order!.name}',
+        '--debug-name=${request.name}',
+        '--debug-run=$what',
+        '--debug-approve',
+        '--debug-receipt-diagnostics',
+        '--debug-only-transport=lan',
+        '--debug-power=balanced',
+        '--debug-expect-contacts=2',
+        '--debug-serve=${request.serve.inSeconds}',
+        '--debug-linger=${request.linger.inSeconds}',
+        '--debug-wait=${request.wait.inSeconds}',
+        '--debug-deadline=${request.deadline!.inSeconds}',
+        if (request.group != null)
+          '--debug-group=lab-all'
+        else
+          '--debug-expect-group=lab-all',
+        if (request.exitAfter) '--debug-exit',
+      };
+      if (args.length != expected.length ||
+          !args.toSet().containsAll(expected)) {
+        return null;
+      }
+    }
+    return request;
   }
 
   /// From the Android intent extras: `conestDebugArgs` (space-separated,
@@ -401,6 +477,16 @@ Future<String> runDebugRequest(
   DebugRunRequest request, {
   required Future<String> Function() defaultReportPath,
 }) async {
+  if (request.isolatedOrder != null &&
+      (!request._validOrder ||
+          request.name != 'lab-${Platform.operatingSystem}' ||
+          controller.hasIdentity ||
+          controller.contacts.isNotEmpty ||
+          controller.pendingContactRequests.isNotEmpty ||
+          controller.groups.isNotEmpty)) {
+    throw StateError('Expected a fresh isolated LAN participant.');
+  }
+  final cleanup = <void Function()>[];
   final trace = request.nostrRouteDiagnostics
       ? controller.beginNostrRouteDiagnostics()
       : null;
@@ -414,8 +500,12 @@ Future<String> runDebugRequest(
       defaultReportPath: defaultReportPath,
       trace: trace,
       receipts: receipts,
+      cleanup: cleanup,
     );
   } finally {
+    for (final stop in cleanup) {
+      stop();
+    }
     if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
       controller.isolatedLabFiles = null;
     }
@@ -430,50 +520,49 @@ Future<String> _runDebugRequest(
   required Future<String> Function() defaultReportPath,
   required NostrRouteDiagnostics? trace,
   required ReceiptDiagnostics? receipts,
+  required List<void Function()> cleanup,
 }) async {
   final startedAt = DateTime.now().toUtc();
   const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
   final progress = IsolatedLabTiming.start();
   IsolatedLabFiles? fixture;
-  if (isolated &&
-      (controller.hasIdentity ||
-          request.noReserve ||
-          !const {
-            'routes',
-            'messages',
-            'files',
-            'contacts',
-            'interactions',
-            'burst',
-          }.contains(request.what) ||
-          request.carriers.isNotEmpty ||
-          request.matrix != null ||
-          request.linkNew ||
-          request.linkFrom != null ||
-          request.name == null ||
-          request.invites.isNotEmpty ||
-          request.expectContacts != 2 ||
-          request.onlyTransport != TransportKind.lan ||
-          request.relay != null)) {
+  IsolatedLabPairing? pairing;
+  final order = request.isolatedOrder;
+  if (isolated && (controller.hasIdentity || !request._isolatedLanRequest)) {
     throw StateError('Expected a fresh isolated LAN fixture.');
   }
   final path = request.reportPath ?? await defaultReportPath();
+  if (order != null) {
+    for (final suffix in ['', '.invite', '.peers', '.ready', '.go']) {
+      if (await File('$path$suffix').exists()) {
+        throw StateError('Expected fresh isolated run files.');
+      }
+    }
+  }
   final steps = <Map<String, Object?>>[];
   // Frame timings while the run lasts: the release gate's stutter check.
   final frames = FrameStats();
-  TimingsCallback? onTimings = frames.addAll;
+  final onTimings = frames.addAll;
   try {
     SchedulerBinding.instance.addTimingsCallback(onTimings);
+    cleanup.add(
+      () => SchedulerBinding.instance.removeTimingsCallback(onTimings),
+    );
   } catch (_) {
-    onTimings = null; // No Flutter binding (a plain Dart run).
+    // No Flutter binding (a plain Dart run).
   }
   // A run that hangs (a transport that never comes up, a send that never
   // ends) still leaves a report by its deadline.
   Future<void> Function()? writeDeadlineReport;
   Timer? deadlineTimer;
+  var expired = false;
   final limit = request.deadline;
   if (limit != null) {
     deadlineTimer = Timer(limit, () {
+      if (order != null) {
+        expired = true;
+        controller.isolatedLabFiles = null;
+      }
       controller.recordError(
         'test',
         'Lab deadline reached after ${limit.inMinutes} min; writing what '
@@ -488,6 +577,7 @@ Future<String> _runDebugRequest(
                     if (trace != null) 'nostrRoutes': trace.toJson(),
                     if (receipts != null) 'receiptTrace': receipts.toJson(),
                     'isolatedStorage': ?fixture?.report,
+                    'isolatedPairing': ?pairing?.report,
                     'isolatedOffsetsMs': ?progress?.offsetsMs,
                     'deadlineReached': true,
                     'build': controller.debugBuildId,
@@ -499,9 +589,13 @@ Future<String> _runDebugRequest(
             .catchError((Object _) {}),
       );
     });
+    cleanup.add(deadlineTimer.cancel);
   }
+  void Function()? checkAction;
   Future<void> step(String name, Future<Object?> Function() work) async {
     try {
+      if (expired) throw StateError('Isolated phase expired.');
+      checkAction?.call();
       // No step waits without a bound: the run must reach its report.
       final result = await work().timeout(
         _stepLimit,
@@ -573,23 +667,58 @@ Future<String> _runDebugRequest(
   // Contact requests are approved all along (removed contacts come back
   // during the tests, not only while serving).
   // In an isolated build the coordinator writes both fresh peer invites
-  // atomically beside each report. Only later peers initiate pairing.
+  // atomically beside each report. By default device IDs break ties.
   final peerKeys = <String>{};
+  bool isolatedLan() {
+    final me = controller.identity;
+    if (expired ||
+        me == null ||
+        me.connectivity.onlineEnabled ||
+        me.connectivity.policyFor(TransportKind.lan) !=
+            TransportPolicy.automatic ||
+        controller.nativeIrohStartedForDiagnostics) {
+      return false;
+    }
+    return order == null ||
+        (me.displayName == request.name &&
+            !me.connectivity.cableLinksEnabled &&
+            !me.connectivity.irohRelayEnabled &&
+            me.connectivity.storageReserveEnabled &&
+            TransportKind.values.every(
+              (kind) =>
+                  kind == TransportKind.lan ||
+                  me.connectivity.policyFor(kind) == TransportPolicy.disabled,
+            ));
+  }
+
   final approving = <String>{};
   Future<void> approvePending() async {
     for (final pending in controller.pendingContactRequests) {
       if (isolated) {
         if (peerKeys.isEmpty) continue;
-        try {
-          final invite = ContactInvite.decodePayload(pending.invitePayload);
-          if (!peerKeys.contains(invite.signingPublicKeyBase64)) continue;
-        } on FormatException {
-          continue;
+        if (pairing != null) {
+          if (pairing.complete &&
+              (request.what != 'contacts' || checkAction == null)) {
+            continue;
+          }
+          if (!isolatedLan() || !pairing.mayApprove(pending)) continue;
+        } else {
+          try {
+            final invite = ContactInvite.decodePayload(pending.invitePayload);
+            if (!peerKeys.contains(invite.signingPublicKeyBase64)) continue;
+          } on FormatException {
+            continue;
+          }
         }
       }
       if (!approving.add(pending.id)) continue;
       await step('approve ${pending.id}', () async {
-        await controller.approvePendingContactRequest(pending.id);
+        final result = await controller.approvePendingContactRequest(
+          pending.id,
+        );
+        if (pairing?.complete == false) {
+          pairing!.record(result, approved: pending);
+        }
         return pending.id;
       });
     }
@@ -674,6 +803,7 @@ Future<String> _runDebugRequest(
     if (request.approve) unawaited(approvePending());
     watchCalls();
   });
+  cleanup.add(ticker.cancel);
 
   // The power setting is a user choice made before anything starts, so a
   // lab run measures what it asks to (a cold phone sleeps its transports).
@@ -818,6 +948,9 @@ Future<String> _runDebugRequest(
     if (request.linkNew || request.linkFrom != null) {
       await step('link', () => _linkLabDevices(controller, request, path));
     }
+    if (order != null && !isolatedLan()) {
+      throw StateError('Expected isolated LAN before pairing.');
+    }
     await step('invite', () async {
       final code = (await controller.buildInvite()).encodePayload();
       await _writeWhole('$path.invite', code);
@@ -843,20 +976,32 @@ Future<String> _runDebugRequest(
     }
     final codes = await peers.readAsLines();
     if (codes.length != 2) throw StateError('Expected two lab peers.');
-    final selected = <String>[];
-    for (final code in codes) {
-      final peer = ContactInvite.decodePayload(code);
-      final key = peer.signingPublicKeyBase64;
-      if (key == null ||
-          key == controller.identity?.signingPublicKeyBase64 ||
-          !peerKeys.add(key)) {
-        throw StateError('Lab peers must be distinct.');
+    if (order != null) {
+      final verified = await IsolatedLabPairing.verify(
+        order,
+        controller.identity!,
+        codes,
+      );
+      if (!isolatedLan()) throw StateError('Isolated LAN required.');
+      pairing = verified;
+      peerKeys.addAll(verified.signingKeys);
+      invites = verified.invites;
+    } else {
+      final selected = <String>[];
+      for (final code in codes) {
+        final peer = ContactInvite.decodePayload(code);
+        final key = peer.signingPublicKeyBase64;
+        if (key == null ||
+            key == controller.identity?.signingPublicKeyBase64 ||
+            !peerKeys.add(key)) {
+          throw StateError('Lab peers must be distinct.');
+        }
+        if (peer.deviceId.compareTo(controller.identity!.deviceId) < 0) {
+          selected.add(code);
+        }
       }
-      if (peer.deviceId.compareTo(controller.identity!.deviceId) < 0) {
-        selected.add(code);
-      }
+      invites = selected;
     }
-    invites = selected;
   }
   for (final (index, code) in invites.indexed) {
     invitedAt['lab-${index + 1}'] = DateTime.now().toUtc();
@@ -884,11 +1029,15 @@ Future<String> _runDebugRequest(
       }
     }
     await step('accept-invite-$index', () async {
+      if (order != null && !isolatedLan()) {
+        throw StateError('Isolated LAN required.');
+      }
       final result = await controller.addContactFromInvite(
         alias: 'lab-${index + 1}',
         payload: code,
         codephrase: '',
       );
+      pairing?.record(result);
       return result.toString();
     });
   }
@@ -918,6 +1067,7 @@ Future<String> _runDebugRequest(
   do {
     notePaired();
     if (request.expectContacts > 0 &&
+        (pairing?.complete ?? true) &&
         _contacts(controller).length >= request.expectContacts) {
       break;
     }
@@ -927,26 +1077,46 @@ Future<String> _runDebugRequest(
     }
   } while (DateTime.now().isBefore(serveUntil));
   notePaired();
+  void checkDirection({bool group = false, bool renewed = false}) {
+    final plan = pairing;
+    if (plan != null &&
+        (!isolatedLan() ||
+            !plan.matchesPeers(
+              controller.identity,
+              controller.contacts,
+              renewed: renewed,
+            ) ||
+            controller.pendingContactRequests.isNotEmpty ||
+            (group && !plan.matchesGroup(controller.groups)))) {
+      throw StateError('Isolated participant verification failed.');
+    }
+  }
+
+  void Function()? grantStorage;
   if (isolated) {
     // All three controllers must confirm both intended peers before any
     // participant creates a group or sends test payloads.
     void checkPeers() {
       final contacts = _contacts(controller);
       final keys = contacts.map((c) => c.signingPublicKeyBase64).toSet();
-      final prefs = controller.identity!.connectivity;
       if (contacts.length != 2 ||
           !keys.containsAll(peerKeys) ||
-          prefs.onlineEnabled ||
-          prefs.policyFor(TransportKind.lan) != TransportPolicy.automatic ||
-          controller.nativeIrohStartedForDiagnostics) {
+          !isolatedLan()) {
         throw StateError('Isolated LAN pair verification failed.');
       }
+      checkDirection();
     }
 
     checkPeers();
+    if (order != null && controller.groups.isNotEmpty) {
+      throw StateError('Unexpected group before isolated grant.');
+    }
     progress?.mark(IsolatedMilestone.paired);
-    await _writeWhole('$path.ready', 'paired');
     final grant = File('$path.go');
+    if (order != null && await grant.exists()) {
+      throw StateError('Premature isolated group grant.');
+    }
+    await _writeWhole('$path.ready', 'paired');
     final wait = Stopwatch()..start();
     while (!await grant.exists() && wait.elapsed < request.serve) {
       await Future<void>.delayed(const Duration(seconds: 1));
@@ -959,12 +1129,13 @@ Future<String> _runDebugRequest(
     final owner = controller.identity!.deviceId;
     Map<String, String> currentPeers() {
       final identity = controller.identity;
+      final plan = pairing;
       if (identity == null ||
           identity.deviceId != owner ||
-          identity.connectivity.onlineEnabled ||
-          identity.connectivity.policyFor(TransportKind.lan) !=
-              TransportPolicy.automatic ||
-          controller.nativeIrohStartedForDiagnostics) {
+          !isolatedLan() ||
+          (plan != null &&
+              (!plan.matchesPeers(identity, controller.contacts) ||
+                  !plan.matchesGroup(controller.groups)))) {
         return const {};
       }
       return {
@@ -972,12 +1143,21 @@ Future<String> _runDebugRequest(
           peer.deviceId: peer.signingPublicKeyBase64 ?? '',
       };
     }
-    fixture = IsolatedLabFiles.afterPairing(
-      request.what,
-      currentPeers(),
-      currentPeers: currentPeers,
-    );
-    controller.isolatedLabFiles = fixture;
+
+    void authorizeStorage() {
+      fixture = IsolatedLabFiles.afterPairing(
+        request.what,
+        currentPeers(),
+        currentPeers: currentPeers,
+      );
+      controller.isolatedLabFiles = fixture;
+    }
+
+    if (pairing == null) {
+      authorizeStorage();
+    } else {
+      grantStorage = authorizeStorage;
+    }
   }
   final title = request.group;
   if (title != null) {
@@ -1012,6 +1192,11 @@ Future<String> _runDebugRequest(
       return DateTime.now().toUtc().difference(startedAt).inMilliseconds;
     });
   }
+  if (pairing != null) {
+    checkDirection();
+    pairing.recordGroup(controller.groups);
+    grantStorage!();
+  }
   // The tests of one kind, then the done exchange and the linger; returns
   // the carriers as they were at its start.
   Future<List<Map<String, Object?>>> runPhase(
@@ -1027,11 +1212,24 @@ Future<String> _runDebugRequest(
         ? {for (final contact in _contacts(controller)) contact.deviceId}
         : null;
     await Future<void>.delayed(request.wait);
+    checkDirection(group: true);
+    if (order != null) {
+      checkAction = () {
+        // The contacts phase removes and restores these same peers and
+        // group members. Check the restored roster before reporting.
+        if (what == 'contacts') {
+          if (!isolatedLan()) throw StateError('Isolated LAN required.');
+        } else {
+          checkDirection(group: true);
+        }
+      };
+    }
     final carriersAtStart = _carrierReport(controller);
     progress?.mark(IsolatedMilestone.actionsStarted);
 
     if (what == 'routes' || what == 'all') {
       for (final contact in _contacts(controller)) {
+        checkAction?.call();
         try {
           // Carriers (mail, Tor, Nostr) can take far longer than 15 s.
           final probes = request.wait * 3 > const Duration(seconds: 15)
@@ -1186,6 +1384,7 @@ Future<String> _runDebugRequest(
     if (trace != null) 'nostrRoutes': trace.toJson(),
     if (receipts != null) 'receiptTrace': receipts.toJson(),
     'isolatedStorage': ?fixture?.report,
+    'isolatedPairing': ?pairing?.report,
     'isolatedOffsetsMs': ?progress?.offsetsMs,
     'fileTimingSchema': 1,
     if (deadlineReached) 'deadlineReached': true,
@@ -1360,6 +1559,7 @@ Future<String> _runDebugRequest(
   final idleFrom = DateTime.now().toUtc();
   idleSnapshot = ActivityCounters.instance.snapshot();
   if (request.idle > Duration.zero) await Future<void>.delayed(request.idle);
+  checkDirection(group: true, renewed: request.what == 'contacts');
   final report = reportFrom(
     (at: startedAt, steps: 0, calls: 0, events: 0),
     what: request.what,
@@ -1370,9 +1570,6 @@ Future<String> _runDebugRequest(
     idleFrom: request.idle > Duration.zero ? idleFrom : null,
   );
   await _writeWhole(path, const JsonEncoder.withIndent('  ').convert(report));
-  if (onTimings != null) {
-    SchedulerBinding.instance.removeTimingsCallback(onTimings);
-  }
   controller.recordError(
     'test',
     'Automatic ${request.what} run written to $path',
