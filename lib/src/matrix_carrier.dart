@@ -341,10 +341,12 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
     required RouteCandidate route,
     required TransportEnvelope envelope,
   }) async {
+    final attempt = TransportAttempt.watch(kind);
     void requireCurrent() {
       if (route is! _MatrixRoute ||
           !identical(route.owner, _activeOwner) ||
-          !identical(route.generation, _generation)) {
+          !identical(route.generation, _generation) ||
+          attempt?.abandoned == true) {
         throw TransportRegistrationRetired(kind);
       }
     }

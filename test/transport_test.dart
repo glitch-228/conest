@@ -356,6 +356,79 @@ void main() {
       expect(original.sendCount, 0);
     });
 
+    for (final scenario in ['replace', 'stop', 'remove']) {
+      test(
+        'registry retires a queued attempt immediately on $scenario',
+        () async {
+          final entered = Completer<LimiterWaitProbe>();
+          final release = Completer<void>();
+          final original = _FakeAdapter(
+            kind: TransportKind.lan,
+            route: _route(TransportKind.lan, TransportPathKind.local),
+            onSend: () => entered.complete(
+              Zone.current[LimiterWaitProbe.zoneKey] as LimiterWaitProbe,
+            ),
+            onAttempt: () => release.future,
+            fail: true,
+          );
+          final registry = TransportRegistry([original]);
+          final outcomes = <bool>[];
+          registry.onOutcome = (_, ok, _, _) => outcomes.add(ok);
+          final result = expectLater(deliver(registry), throwsStateError);
+          final probe = await entered.future;
+          expect(probe.abandoned, isFalse);
+          switch (scenario) {
+            case 'replace':
+              registry.register(original);
+            case 'remove':
+              registry.unregister(original.kind);
+            case 'stop':
+              await registry.stop();
+          }
+          final retired = probe.abandoned;
+          release.complete();
+          await result;
+          expect(retired, isTrue);
+          expect(outcomes, isEmpty);
+          expect(registry.statsFor(peer.deviceId, original.kind), isNull);
+        },
+      );
+    }
+
+    testWidgets('a retired timeout cannot cancel a reused adapter by id', (
+      tester,
+    ) async {
+      final release = Completer<void>();
+      final first = _FakeAdapter(
+        kind: TransportKind.lan,
+        route: _route(TransportKind.lan, TransportPathKind.local),
+        onAttempt: () => release.future,
+      );
+      final registry = TransportRegistry([first]);
+      final expired = expectLater(
+        registry.deliverEnvelope(
+          peer: peer,
+          envelope: _envelope(),
+          policies: const {},
+          attemptTimeout: const Duration(seconds: 1),
+        ),
+        throwsStateError,
+      );
+      await tester.pump();
+      expect(first.sendCount, 1);
+      registry.register(first);
+      final retry = deliver(registry);
+      await tester.pump();
+      expect(first.sendCount, 2);
+      await tester.pump(const Duration(seconds: 1));
+      await expired;
+      release.complete();
+      await tester.pump();
+      expect((await retry).receipt.accepted, isTrue);
+      expect(first.cancelled, isEmpty);
+      expect(registry.statsFor(peer.deviceId, first.kind)?.loss, 0);
+    });
+
     test('a previously issued attempt retains its real outcome', () async {
       final entered = Completer<void>();
       final release = Completer<void>();
@@ -366,12 +439,16 @@ void main() {
         onAttempt: () => release.future,
       );
       final registry = TransportRegistry([first]);
+      final outcomes = <bool>[];
+      registry.onOutcome = (_, ok, _, _) => outcomes.add(ok);
       final result = deliver(registry);
       await entered.future;
       registry.unregister(first.kind);
       release.complete();
       expect((await result).receipt.accepted, isTrue);
       expect(first.sendCount, 1);
+      expect(outcomes, isEmpty);
+      expect(registry.statsFor(peer.deviceId, first.kind), isNull);
     });
   });
 
@@ -983,6 +1060,7 @@ class _FakeAdapter implements TransportAdapter {
   final Future<void> Function()? onDiscover;
   final Future<void> Function()? onAttempt;
   int sendCount = 0;
+  final cancelled = <String>[];
 
   @override
   TransportCapabilities get capabilities => const TransportCapabilities(
@@ -1003,7 +1081,7 @@ class _FakeAdapter implements TransportAdapter {
   @override
   Future<void> stop() async {}
   @override
-  Future<void> cancel(String operationId) async {}
+  Future<void> cancel(String operationId) async => cancelled.add(operationId);
   @override
   Future<List<RouteCandidate>> discoverRoutes(TransportPeer peer) async {
     if (onDiscover != null) await onDiscover!();
