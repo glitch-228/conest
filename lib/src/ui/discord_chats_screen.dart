@@ -485,7 +485,8 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
           identical(_scope, _view?.value) &&
           identical(_service.client, _owner) &&
           _owner?.signedIn == true &&
-          _owner?.selfId == _actor
+          _owner?.selfId == _actor &&
+          !_owner!.wasChannelRemoved(widget.channel)
       ? _owner
       : null;
 

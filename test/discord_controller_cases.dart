@@ -489,8 +489,10 @@ void _discordControllerTests() {
     Future<MessengerController> openChannel(
       WidgetTester tester,
       FakeDiscord hub,
-      FakeDiscordAccount me,
-    ) async {
+      FakeDiscordAccount me, {
+      String title = 'friend',
+      String? guild,
+    }) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       late MessengerController controller;
       await tester.runAsync(() async {
@@ -510,10 +512,198 @@ void _discordControllerTests() {
           ),
         ),
       );
-      await tester.tap(find.text('friend'));
+      if (guild != null) {
+        await tester.tap(find.text(guild));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text(title));
       await tester.pumpAndSettle();
       return controller;
     }
+
+    testWidgets(
+      'Discord group DM retires only after a complete list drops it',
+      (tester) async {
+        final (hub, me) = seeded();
+        me.dms.single['type'] = 3;
+        final controller = await openChannel(tester, hub, me);
+        final client = controller.discord.client!;
+        final live = me.dms.single;
+        await tester.enterText(composer, 'keep this group draft');
+
+        // A newly parsed instance with the same ID still refers to this chat.
+        live['name'] = 'renamed group';
+        await client.refreshLists();
+        await tester.pumpAndSettle();
+        expect(find.text('keep this group draft'), findsOneWidget);
+
+        // A Discord failure leaves the last completed lists in place.
+        me.dms.clear();
+        hub.hold = (method, path) async {
+          if (path == '/users/@me/channels') {
+            throw DiscordException(path, 503, 'Unavailable');
+          }
+        };
+        await expectLater(
+          client.refreshLists(),
+          throwsA(isA<DiscordException>()),
+        );
+        hub.hold = null;
+        await tester.pumpAndSettle();
+        expect(find.text('keep this group draft'), findsOneWidget);
+
+        // A page at the app's cap cannot prove absence, even when valid.
+        for (var i = 0; i < 1000; i++) {
+          me.dms.add({'id': hub.newId(), 'name': 'DM $i', 'type': 1});
+        }
+        await client.refreshLists();
+        await tester.pumpAndSettle();
+        expect(find.text('keep this group draft'), findsOneWidget);
+
+        me.dms
+          ..clear()
+          ..add({'type': 3});
+        await client.refreshLists();
+        await tester.pumpAndSettle();
+        expect(find.text('keep this group draft'), findsOneWidget);
+
+        final send = tester.widget<IconButton>(sendButton).onPressed!;
+        final older = tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('discord-load-older')),
+            )
+            .onPressed!;
+        me.dms.clear();
+        me.channelIds.remove(live['id']);
+        await client.refreshLists();
+        final count = hub.calls.length;
+        send();
+        older();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 5));
+        expect(composer, findsNothing);
+        expect(find.text('hi from friend'), findsNothing);
+        expect(find.text('keep this group draft'), findsNothing);
+        expect(controller.discord.client, same(client));
+        expect(hub.calls.length, count);
+        expect(me.sent, isEmpty);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    for (final removeServer in [false, true]) {
+      testWidgets(
+        'Discord open channel retires when its ${removeServer ? 'server' : 'channel'} is removed',
+        (tester) async {
+          final (hub, me) = seeded();
+          final server = hub.newId();
+          final channel = hub.addChannel(members: [me]);
+          me.guilds[server] = 'Server';
+          me.guildChannels[server] = [
+            {'id': channel, 'name': 'General', 'type': 0},
+          ];
+          hub.post(channel, me, 'cached server message');
+          final controller = await openChannel(
+            tester,
+            hub,
+            me,
+            title: '#General',
+            guild: 'Server',
+          );
+          final client = controller.discord.client!;
+          expect(find.text('cached server message'), findsOneWidget);
+          await tester.enterText(
+            composer,
+            'keep while the server is available',
+          );
+
+          await client.loadChannels(server);
+          await tester.pumpAndSettle();
+          expect(
+            find.text('keep while the server is available'),
+            findsOneWidget,
+          );
+
+          if (removeServer) {
+            me.guilds.remove(server);
+            // Until the second half of a list refresh succeeds, keep the
+            // previous snapshot even if a message update arrives meanwhile.
+            final hold = Completer<void>();
+            hub.hold = (method, path) async {
+              if (path != '/users/@me/channels') return;
+              await hold.future;
+              throw DiscordException(path, 503, 'Unavailable');
+            };
+            final failed = expectLater(
+              client.refreshLists(),
+              throwsA(isA<DiscordException>()),
+            );
+            await tester.pump(const Duration(seconds: 3));
+            expect(
+              find.text('keep while the server is available'),
+              findsOneWidget,
+            );
+            hold.complete();
+            await failed;
+            hub.hold = null;
+            me.channelIds.remove(channel);
+            await client.refreshLists();
+          } else {
+            // A type the list does not display can still identify this row.
+            me.guildChannels[server]!.single['type'] = 2;
+            await client.loadChannels(server);
+            await tester.pumpAndSettle();
+            expect(composer, findsOneWidget);
+
+            final voice = {'id': hub.newId(), 'name': 'Voice', 'type': 2};
+            me.guildChannels[server] = [voice, voice];
+            await client.loadChannels(server);
+            await tester.pumpAndSettle();
+            expect(composer, findsOneWidget);
+
+            // One valid unsupported row cannot explain away the absence.
+            me.guildChannels[server] = [voice];
+            me.channelIds.remove(channel);
+            await client.loadChannels(server);
+          }
+
+          final count = hub.calls.length;
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(seconds: 5));
+          expect(composer, findsNothing);
+          expect(find.text('cached server message'), findsNothing);
+          expect(hub.calls.length, count);
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    testWidgets(
+      'Discord list removal retires a channel before a held load can subscribe',
+      (tester) async {
+        final (hub, me) = seeded();
+        final gate = Completer<void>();
+        hub.hold = (method, path) async {
+          if (path.endsWith('/messages')) await gate.future;
+        };
+        final controller = await openChannel(tester, hub, me);
+        final loads = hub.calls.where((line) => line.endsWith('/messages'));
+        expect(loads, hasLength(1));
+        expect(composer, findsOneWidget);
+        me.dms.clear();
+        await controller.discord.client!.refreshLists();
+        // The already issued read may finish even after the list loses the row.
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(loads, hasLength(1));
+        expect(composer, findsNothing);
+        expect(find.text('hi from friend'), findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     testWidgets(
       'Discord open channel never sends an old draft through a replacement',
