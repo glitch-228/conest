@@ -25,6 +25,7 @@ class GroupFileService {
     required this.sendEncrypted,
     required this.cancelAndDrain,
     this.onChanged,
+    this.onVerified,
   });
 
   final Directory root;
@@ -56,6 +57,7 @@ class GroupFileService {
   )
   cancelAndDrain;
   final void Function(String eventId)? onChanged;
+  final void Function(String eventId, int piece, Uint8List bytes)? onVerified;
   final _sessions = <String, Future<GroupFileSession>>{};
   bool _closed = false;
 
@@ -154,6 +156,8 @@ class GroupFileSession {
           _service.receiveAllowed(event, peer, lan),
       authorize: _authorize,
       onChanged: _changed,
+      onVerified: (piece, bytes) =>
+          _service.onVerified?.call(event.eventId, piece, bytes),
     );
     if (_preferences.paused) download.pause();
   }

@@ -24,6 +24,7 @@ class GroupFileDownload {
     required this.allowed,
     required this.authorize,
     this.onChanged,
+    this.onVerified,
     Duration? hedgeMinDelay,
   }) : scheduler = GroupFileScheduler(
          store.manifest,
@@ -36,6 +37,7 @@ class GroupFileDownload {
   final bool Function(String peer, bool lan) allowed;
   final Future<bool> Function(String peer) authorize;
   final void Function()? onChanged;
+  final void Function(int piece, Uint8List bytes)? onVerified;
   GroupFileDownloadState state = GroupFileDownloadState.checking;
   Object? lastError;
   File? completedFile;
@@ -315,7 +317,9 @@ class GroupFileDownload {
         return;
       }
       await store.writePiece(request.piece, bytes);
-      scheduler.markDurable(request);
+      if (scheduler.markDurable(request)) {
+        onVerified?.call(request.piece, bytes);
+      }
       onChanged?.call();
     } catch (error) {
       lastError = error;

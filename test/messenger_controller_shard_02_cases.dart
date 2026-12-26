@@ -1272,6 +1272,7 @@ void registerMessengerControllerShard02() {
         return bob.groups.isNotEmpty;
       }, reason: 'group');
       final content = Uint8List(50 * 1024 * 1024);
+      bob.beginDebugFileTimingCapture();
       for (var i = 0; i < content.length; i += 4099) {
         content[i] = i & 0xff;
       }
@@ -1299,6 +1300,8 @@ void registerMessengerControllerShard02() {
         timeout: const Duration(seconds: 90),
       );
       expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
+      final pieces = bob.groupFileSession(eventId)!.manifest.pieceHashes.length;
+      expect(bob.debugGroupFileDataRoute(eventId, pieces), 'lanDirect');
       expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
     },
     timeout: const Timeout(Duration(minutes: 2)),

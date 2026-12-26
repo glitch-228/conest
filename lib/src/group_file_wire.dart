@@ -83,6 +83,7 @@ class GroupFileWire {
     required String requestId,
     required int piece,
     required Uint8List bytes,
+    void Function(Uint8List)? tagPiece,
   }) {
     final request = _pending[requestId];
     if (_closed ||
@@ -95,7 +96,9 @@ class GroupFileWire {
         request.result.isCompleted) {
       return false;
     }
-    request.result.complete(Uint8List.fromList(bytes));
+    final copy = Uint8List.fromList(bytes);
+    tagPiece?.call(copy);
+    request.result.complete(copy);
     return true;
   }
 

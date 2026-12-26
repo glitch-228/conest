@@ -1138,6 +1138,7 @@ void registerMessengerControllerShard04() {
       await bob.pollNow();
       await alice.pollNow();
       // Larger than one part.
+      bob.beginDebugFileTimingCapture();
       final content = Uint8List.fromList(
         List<int>.generate(300 * 1024, (i) => (i * 31) & 0xff),
       );
@@ -1163,6 +1164,9 @@ void registerMessengerControllerShard04() {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
       expect(done(), isTrue);
+      final pieces = bob.groupFileSession(eventId)!.manifest.pieceHashes.length;
+      expect(bob.debugFileCompletionMs(eventId), isNotNull);
+      expect(bob.debugGroupFileDataRoute(eventId, pieces), isNull);
       expect(
         relay.storedEnvelopes.where((e) => e.kind == 'group_file_part'),
         isNotEmpty,
@@ -1370,6 +1374,14 @@ void registerMessengerControllerShard04() {
         reason: 'the sender records Bob\'s complete-file receipt once',
       );
       expect(alice.debugFileConfirmationMs(eventId), hasLength(1));
+      expect(bob.debugGroupFileDataRoute(eventId, 1), 'irohDirect');
+      final receipts = alice.debugGroupFileConfirmations(eventId);
+      expect(receipts, {
+        bobId: {
+          'senderReceiptMs': alice.debugFileConfirmationMs(eventId).single,
+          'ackIngress': 'irohDirect',
+        },
+      });
       expect(aliceCopy().state, DeliveryState.delivered);
 
       // Starting a later diagnostic run clears the old run's capture, while
@@ -1377,6 +1389,9 @@ void registerMessengerControllerShard04() {
       alice.beginDebugFileTimingCapture();
       bob.beginDebugFileTimingCapture();
       expect(alice.debugFileConfirmationMs(eventId), isEmpty);
+      expect(alice.debugGroupFileConfirmations(eventId), isEmpty);
+      expect(receipts, hasLength(1));
+      expect(bob.debugGroupFileDataRoute(eventId, 1), isNull);
       expect(bob.debugFileCompletionMs(eventId), isNull);
 
       // Nobody else is reachable when Bob starts again.

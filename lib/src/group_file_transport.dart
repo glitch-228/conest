@@ -133,7 +133,11 @@ class GroupFileTransport {
   }
 
   /// Returns false for malformed, unrelated, unauthorized, or stale frames.
-  Future<bool> receive(String peer, Uint8List frame) async {
+  Future<bool> receive(
+    String peer,
+    Uint8List frame, {
+    void Function(Uint8List)? tagPiece,
+  }) async {
     if (!await authorized(peer) ||
         _closed ||
         frame.length < 4 ||
@@ -165,6 +169,7 @@ class GroupFileTransport {
                 requestId: id,
                 piece: piece,
                 bytes: bytes,
+                tagPiece: tagPiece,
               );
         case 'unavailable':
           if (bytes.isNotEmpty) return false;

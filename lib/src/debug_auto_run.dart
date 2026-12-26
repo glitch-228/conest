@@ -2276,6 +2276,16 @@ List<Map<String, Object?>> _chatReport(
         entry.key: entry.value.name,
     },
     if (message.attachment != null || message.groupFile != null) ...{
+      if (message.groupFile case final manifest?) ...{
+        'fileAuthorDeviceId': message.senderDeviceId,
+        if (message.outbound)
+          'groupFileReceipts': controller.debugGroupFileConfirmations(message.id)
+        else
+          'verifiedDataRoute': ?controller.debugGroupFileDataRoute(
+            message.id,
+            manifest.pieceHashes.length,
+          ),
+      },
       'fileTimingClockQuality': message.outbound
           ? 'sender-local-wall-clock'
           : 'receiver-wall-clock; sender-offset provenance unavailable',

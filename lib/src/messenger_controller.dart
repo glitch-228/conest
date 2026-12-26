@@ -3089,6 +3089,12 @@ class MessengerController extends ChangeNotifier {
   List<int> debugFileConfirmationMs(String messageId) =>
       _debugFileTimings.confirmationMs(messageId);
 
+  Map<String, Object> debugGroupFileConfirmations(String id) =>
+      _debugFileTimings.groupConfirmations(id);
+
+  String? debugGroupFileDataRoute(String id, int pieces) =>
+      _debugFileTimings.verifiedRoute(id, pieces);
+
   int? _debugElapsedSinceCreated(ChatMessage? message) {
     if (!_debugFileTimings.capturing || message == null) return null;
     final elapsed = _now()
@@ -3376,6 +3382,7 @@ class MessengerController extends ChangeNotifier {
             reserveOverride: preference.reserveOverride,
           ),
           sendEncrypted: _sendGroupFileFrame,
+          onVerified: _debugFileTimings.verifiedPiece,
           cancelAndDrain: (event, peer, request) async {
             final pending =
                 _groupFileSends[jsonEncode([event.eventId, peer, request])];
@@ -3787,7 +3794,9 @@ class MessengerController extends ChangeNotifier {
     try {
       // The frame names its sender: only the one who sent the parts.
       if (peekGroupFileBinary(whole).sender != sender.deviceId) return;
-      await _handleGroupFileLan(whole);
+      // These parts can arrive over different paths. Reassembly alone
+      // provides no single verified transport for this piece.
+      await _handleGroupFileLan(whole, binaryLan: false);
     } catch (error) {
       appendDebugLog('Group file frame from ${sender.alias} refused: $error');
     }
@@ -3825,9 +3834,16 @@ class MessengerController extends ChangeNotifier {
       requestId: header.requestId,
       bytes: bytes,
     );
-    await (await _registerGroupFile(
-      event,
-    )).transport.receive(header.sender, clear);
+    final session = await _registerGroupFile(event);
+    await session.transport.receive(
+      header.sender,
+      clear,
+      tagPiece: _debugFileTimings.tagPiece(switch (inbound.path) {
+        TransportPathKind.direct => MessageRoute.irohDirect.name,
+        TransportPathKind.relayed => MessageRoute.irohRelay.name,
+        _ => null,
+      }),
+    );
   }
 
   /// A delivered receipt to the member who shared a group file, once this
@@ -18447,6 +18463,12 @@ class MessengerController extends ChangeNotifier {
       scheduledOperationId: scheduledOperationId,
     );
     _projectGroupFile(groupId, event, manifest);
+    if (_debugFileTimings.capturing) {
+      final message = _groupMessageById(groupId, event.eventId);
+      if (message != null && message.outbound && message.groupFile != null) {
+        _debugFileTimings.shared(message.id, message.recipientStates.keys);
+      }
+    }
     final session = await _registerGroupFile(event);
     await session.seedExisting(path);
     await session.setAccepted(true);
@@ -23313,10 +23335,20 @@ class MessengerController extends ChangeNotifier {
         ),
       )) {
         applied = true;
-        if (group != null && receipt == 'delivered') {
+        if (group != null &&
+            receipt == 'delivered' &&
+            _debugFileTimings.capturing) {
           final message = _groupMessageById(group.groupId, id);
-          if (message?.groupFile != null) {
-            _recordDebugFileConfirmation(id, contact.deviceId, message);
+          if (message != null &&
+              message.outbound &&
+              message.groupFile != null &&
+              message.recipientStates.containsKey(contact.deviceId)) {
+            _debugFileTimings.groupAcknowledged(
+              id,
+              contact.deviceId,
+              _now().toUtc().difference(message.createdAt).inMilliseconds,
+              _ingressRoute?.name,
+            );
           }
         }
       }
@@ -36633,7 +36665,7 @@ class MessengerController extends ChangeNotifier {
           actual.indexed.any((entry) => entry.$2 != block.hash[entry.$1])) {
         return;
       }
-      await _handleGroupFileLan(block.ciphertext);
+      await _handleGroupFileLan(block.ciphertext, binaryLan: true);
       return;
     }
     final state = _inboundAttachments[block.attachmentId];
@@ -36654,7 +36686,10 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  Future<void> _handleGroupFileLan(Uint8List bytes) async {
+  Future<void> _handleGroupFileLan(
+    Uint8List bytes, {
+    required bool binaryLan,
+  }) async {
     final header = peekGroupFileBinary(bytes);
     if (header.recipient != _requireIdentity().deviceId) return;
     final group = _groupById(header.groupId);
@@ -36674,9 +36709,14 @@ class MessengerController extends ChangeNotifier {
       requestId: header.requestId,
       bytes: bytes,
     );
-    await (await _registerGroupFile(
-      event,
-    )).transport.receive(header.sender, clear);
+    final session = await _registerGroupFile(event);
+    await session.transport.receive(
+      header.sender,
+      clear,
+      tagPiece: binaryLan
+          ? _debugFileTimings.tagPiece(MessageRoute.lanDirect.name)
+          : null,
+    );
   }
 
   /// Public getter so the host (main.dart) and tests can read the bound
