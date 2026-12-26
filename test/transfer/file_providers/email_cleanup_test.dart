@@ -83,6 +83,7 @@ final class _Mailbox implements SentCopyMailbox {
   MailScope scope = _scope;
   @override
   Object selection = Object();
+  Completer<void>? readTurn;
   final queued = Completer<void>();
   Completer<void>? dispatch;
   bool Function()? lastCheck;
@@ -97,10 +98,14 @@ final class _Mailbox implements SentCopyMailbox {
   Object? retired;
   bool lostAfterRemoval = false;
   bool failBeforeDispatch = false;
+  final issued = Completer<void>();
+  Completer<void>? reply;
+  bool issuing = false;
 
   @override
   Future<bool> matches(SentCopy copy) async {
     expect(copy, _copy);
+    if (readTurn != null) await readTurn!.future;
     reads++;
     await pause?.future;
     return messages[copy.uid] == copy.binding;
@@ -118,7 +123,8 @@ final class _Mailbox implements SentCopyMailbox {
     if (failBeforeDispatch) throw StateError('queue closed');
     // Check and mutate in one synchronous turn for the mailbox owner.
     if (skipGrant) return true;
-    if (!exactExpunge ||
+    if (issuing ||
+        !exactExpunge ||
         identical(selection, retired) ||
         messages[copy.uid] != copy.binding ||
         !authorize()) {
@@ -126,10 +132,23 @@ final class _Mailbox implements SentCopyMailbox {
     }
     expect(scope, copy.scope);
     deletes++;
-    if (fail || uncertainReply || lostAfterRemoval) retired = selection;
+    if (!fail && !uncertainReply) messages.remove(copy.uid);
+    if (fail || uncertainReply || lostAfterRemoval || reply != null) {
+      retired = selection;
+    }
+    // A caller can stop waiting, but the mailbox still owns the command.
+    if (reply != null) {
+      issuing = true;
+      if (!issued.isCompleted) issued.complete();
+      try {
+        await reply!.future;
+      } finally {
+        retired = selection;
+        issuing = false;
+      }
+    }
     if (fail) throw StateError('disconnected');
     if (uncertainReply) return false;
-    messages.remove(copy.uid);
     if (lostAfterRemoval) throw StateError('reply lost');
     return true;
   }
@@ -167,6 +186,28 @@ void main() {
     );
     expect(mailbox.deletes, 1);
   });
+
+  test(
+    'pending command blocks another selection until reconciliation',
+    () async {
+      final gate = mailbox.reply = Completer<void>();
+      mailbox.uncertainReply = true;
+      final attempt = start().tryDelete();
+      await mailbox.issued.future;
+      mailbox.selection = Object();
+      expect(await start().tryDelete(), MailCleanupResult.skipped);
+      expect(mailbox.deletes, 1);
+      gate.complete();
+      expect(await attempt, MailCleanupResult.uncertain);
+      mailbox.uncertainReply = false;
+      mailbox.reply = null;
+      expect(await start().tryDelete(), MailCleanupResult.skipped);
+      mailbox.selection = Object();
+      expect(await start().tryDelete(), MailCleanupResult.deleted);
+      expect(mailbox.deletes, 2);
+      expect(mailbox.messages, {43: _other});
+    },
+  );
 
   test('delivery without matching authenticated completion is inert', () async {
     for (final completion in [null, _other]) {
