@@ -331,7 +331,10 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       }
     }
     GroupSyncCursor? next;
-    if (page.isNotEmpty) {
+    // A short page may be byte-limited or filtered. Use the last scanned
+    // sequence and the journal head to avoid a whole empty peer exchange.
+    if (page.isNotEmpty &&
+        await journal.hasAuthorEventsAfter(author, page.last.sequence)) {
       next = GroupSyncCursor(
         authorDeviceId: author,
         afterSequence: page.last.sequence,

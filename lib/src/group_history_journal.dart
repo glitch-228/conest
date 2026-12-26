@@ -173,6 +173,10 @@ class GroupHistoryJournal {
   Future<GroupHistoryEvent?> authorHead(String author) async =>
       await _request('authorHead', [author]) as GroupHistoryEvent?;
 
+  /// Consult the worker's index without reading or decrypting a second event.
+  Future<bool> hasAuthorEventsAfter(String author, int sequence) async =>
+      await _request('hasAuthorEventsAfter', [author, sequence]) as bool;
+
   /// Returns the original author's latest edit/deletion and every actor's
   /// latest reaction per emoji. Callers still check membership/history
   /// visibility before projection.
@@ -646,6 +650,8 @@ class _JournalWorker {
                 .toList()
               ..sort();
         return _read(entries, 128);
+      case 'hasAuthorEventsAfter':
+        return (_authorHeads[args[0]]?.sequence ?? 0) > (args[1] as int);
       case 'authorHead':
       case 'sourceMessage':
         final entry = operation == 'authorHead'
