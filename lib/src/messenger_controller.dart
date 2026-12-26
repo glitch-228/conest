@@ -16833,8 +16833,8 @@ class MessengerController extends ChangeNotifier {
     if (cached != null) {
       return cached;
     }
-    // Fire-and-forget disk read; the lazy loader fires notifyListeners
-    // when it finishes so the bubble rebuilds with the bytes in memory.
+    // Fire-and-forget disk read; the attachment-only listener refreshes
+    // the bubble when the bytes have loaded.
     unawaited(_loadAttachmentBytesFromDisk(attachmentId));
     return null;
   }
@@ -16858,28 +16858,38 @@ class MessengerController extends ChangeNotifier {
     return dir;
   }
 
-  final Set<String> _attachmentDiskLoadInFlight = <String>{};
+  final Map<String, Object> _attachmentDiskLoadInFlight = <String, Object>{};
 
   Future<void> _loadAttachmentBytesFromDisk(String attachmentId) async {
+    final owner = _contactApprovalGeneration;
     if (_assembledAttachments.containsKey(attachmentId) ||
-        _attachmentDiskLoadInFlight.contains(attachmentId)) {
+        identical(_attachmentDiskLoadInFlight[attachmentId], owner)) {
       return;
     }
-    _attachmentDiskLoadInFlight.add(attachmentId);
+    _attachmentDiskLoadInFlight[attachmentId] = owner;
     try {
       final file = await _attachmentCacheFile(attachmentId);
-      if (!await file.exists()) {
+      if (_disposed ||
+          !identical(owner, _contactApprovalGeneration) ||
+          !await file.exists()) {
         return;
       }
       final size = await file.length();
-      if (size > 8 * 1024 * 1024) return;
+      if (size > 8 * 1024 * 1024 ||
+          _disposed ||
+          !identical(owner, _contactApprovalGeneration)) {
+        return;
+      }
       final bytes = await file.readAsBytes();
+      if (_disposed || !identical(owner, _contactApprovalGeneration)) return;
       _assembledAttachments[attachmentId] = bytes;
-      notifyListeners();
+      _scheduleTransferVisualUpdate();
     } catch (_) {
       // Cache miss / read failure: UI keeps the transferring indicator.
     } finally {
-      _attachmentDiskLoadInFlight.remove(attachmentId);
+      if (identical(_attachmentDiskLoadInFlight[attachmentId], owner)) {
+        _attachmentDiskLoadInFlight.remove(attachmentId);
+      }
     }
   }
 
@@ -22180,18 +22190,25 @@ class MessengerController extends ChangeNotifier {
   Timer? _lanAdvertiseTimer;
   final List<Timer> _lanRecheckTimers = [];
 
+  bool _transferForegroundSyncPending = false;
+
   void _notifyTransferProgress() {
     _noteTransferMoved();
+    _transferForegroundSyncPending = true;
+    _scheduleTransferVisualUpdate();
+  }
+
+  void _scheduleTransferVisualUpdate() {
     if (_disposed || _transferProgressUiTimer != null) return;
     _transferProgressUiTimer = Timer(const Duration(milliseconds: 100), () {
       _transferProgressUiTimer = null;
       if (_disposed) return;
-      // Transfer byte counters change much more often than conversation or
-      // settings state. Keep those 100 ms updates local to attachment and
-      // transfer widgets so the root MaterialApp does not rebuild for every
-      // LAN/Iroh block acknowledgement.
+      final syncForeground = _transferForegroundSyncPending;
+      _transferForegroundSyncPending = false;
+      // Cached bytes and transfer counters affect attachment widgets, not
+      // conversation summaries. Coalesce them on the narrower listener.
       _transferProgressNotifier.notifyListeners();
-      _scheduleTransferForegroundSync();
+      if (syncForeground) _scheduleTransferForegroundSync();
     });
   }
 

@@ -2743,6 +2743,171 @@ void registerMessengerControllerShard06() {
     },
   );
 
+  testWidgets(
+    'disk cache bursts refresh attachments without rebuilding the chat list',
+    (tester) async {
+      final oldCountersEnabled = ActivityCounters.enabled;
+      ActivityCounters.enabled = true;
+      addTearDown(() => ActivityCounters.enabled = oldCountersEnabled);
+      final root = Directory.systemTemp.createTempSync('conest_cache_burst_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      late MessengerController alice;
+      late MessengerController bob;
+      late List<String> ids;
+      final image = Uint8List.fromList(
+        img.encodePng(img.Image(width: 4, height: 4)),
+      );
+      await tester.runAsync(() async {
+        final relay = _FakeRelayClient();
+        alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          attachmentRootProvider: () async => root,
+        );
+        bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          attachmentRootProvider: () async => root,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        for (var i = 0; i < 6; i++) {
+          await alice.sendAttachment(
+            contact: alice.contacts.single,
+            bytes: image,
+            fileName: 'photo-$i.png',
+            mimeType: 'image/png',
+            caption: 'searchable photo $i',
+          );
+        }
+        for (var i = 0; i < 16; i++) {
+          await bob.pollNow();
+          await alice.pollNow();
+        }
+        ids = bob
+            .messagesFor(bob.contacts.single.deviceId)
+            .where((message) => message.hasAttachment)
+            .map((message) => message.attachment!.id)
+            .toList();
+        expect(ids, hasLength(6));
+        for (final id in ids) {
+          expect(bob.attachmentBytesFor(id), equals(image));
+        }
+        await bob.flushPendingChanges();
+      });
+      final updates = _createUpdateService();
+      final theme = app.ConestThemeController.memory();
+      addTearDown(updates.dispose);
+      addTearDown(theme.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListenableBuilder(
+            listenable: bob,
+            builder: (context, _) => app.HomeScreen(
+              controller: bob,
+              updateService: updates,
+              buildInfo: _createBuildInfo(),
+              themeController: theme,
+              palette: app.ConestPalette(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Alice').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      for (final id in ids) {
+        bob.evictAttachmentBytesForTesting(id);
+      }
+      var rootNotifications = 0;
+      var visualNotifications = 0;
+      void rootChanged() => rootNotifications++;
+      void visualChanged() => visualNotifications++;
+      bob.addListener(rootChanged);
+      bob.transferProgressListenable.addListener(visualChanged);
+      final peerId = bob.contacts.single.deviceId;
+      final summaryBefore = ChatListIndex(bob).summary(peerId);
+      final searchBefore = ChatListIndex(
+        bob,
+      ).summary(peerId, query: 'searchable');
+      expect(searchBefore.match, isNotNull);
+      final before = ActivityCounters.instance.snapshot();
+      await tester.runAsync(() async {
+        for (final id in ids) {
+          expect(bob.attachmentBytesFor(id), isNull);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        for (final id in ids) {
+          expect(bob.attachmentBytesFor(id), equals(image));
+        }
+      });
+      await tester.pump(const Duration(milliseconds: 150));
+      final after = ActivityCounters.instance.snapshot();
+      expect(rootNotifications, 0);
+      expect(visualNotifications, greaterThan(0));
+      expect(after.rebuilds['chatList'], before.rebuilds['chatList']);
+      expect(
+        after.rebuilds['directChatSummary'],
+        before.rebuilds['directChatSummary'],
+      );
+      final summaryAfter = ChatListIndex(bob).summary(peerId);
+      final searchAfter = ChatListIndex(
+        bob,
+      ).summary(peerId, query: 'searchable');
+      expect(summaryAfter.last?.id, summaryBefore.last?.id);
+      expect(
+        summaryAfter.last?.senderDeviceId,
+        summaryBefore.last?.senderDeviceId,
+      );
+      expect(summaryAfter.unread, summaryBefore.unread);
+      expect(searchAfter.match?.id, searchBefore.match?.id);
+      expect(find.text('Alice'), findsWidgets);
+      expect(
+        find.byWidgetPredicate((widget) {
+          if (widget is! Image) return false;
+          final provider = widget.image;
+          return provider is MemoryImage ||
+              (provider is ResizeImage &&
+                  provider.imageProvider is MemoryImage);
+        }),
+        findsWidgets,
+      );
+      bob.removeListener(rootChanged);
+      bob.transferProgressListenable.removeListener(visualChanged);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test(
+    'a cache read started before initialization cannot populate the new scope',
+    () async {
+      final root = Directory.systemTemp.createTempSync('conest_cache_scope_');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final cache = Directory(p.join(root.path, 'cache'))..createSync();
+      const id = 'synthetic-cache-scope';
+      final bytes = Uint8List.fromList([1, 2, 3]);
+      File(
+        p.join(cache.path, attachmentStorageKey(id)),
+      ).writeAsBytesSync(bytes);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Synthetic',
+        createIdentity: false,
+        attachmentRootProvider: () async => root,
+      );
+      addTearDown(controller.dispose);
+      expect(controller.attachmentBytesFor(id), isNull);
+      await controller.initialize();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      // The superseded read must not publish bytes into the current scope.
+      expect(controller.attachmentBytesFor(id), isNull);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(controller.attachmentBytesFor(id), equals(bytes));
+    },
+  );
+
   test('attachment root provider is resolved once per controller', () async {
     var calls = 0;
     final root = Directory.systemTemp.createTempSync('conest_root_once_');
