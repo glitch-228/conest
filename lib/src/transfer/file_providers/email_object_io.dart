@@ -40,10 +40,25 @@ abstract interface class ObjectSmtp {
 }
 
 abstract interface class ObjectImap {
-  /// Limit bytes during fetch, without marking or deleting the message.
-  Future<Uint8List?> peek(int maxBytes, Future<void> cancelled);
+  /// Replace on account/session change. Replace [selection] on every
+  /// reconnect or mailbox selection, even for the same mailbox and UID.
+  Object get incarnation;
+  Object get selection;
 
-  /// Authenticate the object binding and bound output during decoding.
+  /// Independently match the full authenticated offer to the current
+  /// account, mailbox, recipient, membership, consent and expiry. Local only.
+  bool permits(ProviderDescriptor descriptor);
+
+  /// At the last paced turn, call [authorize] once immediately before the
+  /// pinned UID read, without yielding. On denial return null. Bound the
+  /// read without marking, deleting or retrying the message.
+  Future<Uint8List?> peek(
+    int maxBytes,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  });
+
+  /// Authenticate the same pinned object and bound output during decoding.
   Future<Uint8List?> decode(
     Uint8List message,
     int maxBytes,
@@ -157,10 +172,54 @@ final class EmailObjectIo {
     }
   }
 
-  Future<Uint8List?> fetch(ObjectImap imap) async {
-    if (!_begin()) return null;
-    final message = await imap.peek(maxCarrierMailBytes, _stop.future);
-    if (!_active ||
+  Future<Uint8List?> fetch(
+    ObjectImap imap, {
+    required ProviderDescriptor descriptor,
+  }) async {
+    if (!_begin() ||
+        descriptor.length != _length ||
+        descriptor.digest != _digest) {
+      return null;
+    }
+    final session = imap.incarnation;
+    final selection = imap.selection;
+    bool current() =>
+        _active &&
+        imap.permits(descriptor) &&
+        identical(imap.incarnation, session) &&
+        identical(imap.selection, selection) &&
+        !_stop.isCompleted;
+    if (!current()) return null;
+
+    // One cancellation listener per single-use attempt, including stalled
+    // reads and decoding. A late reply cannot escape the final policy check.
+    final bytes = await Future.any<Uint8List?>([
+      _read(imap, current),
+      _stop.future.then<Uint8List?>((_) => null),
+    ]);
+    return bytes != null && current() ? bytes : null;
+  }
+
+  Future<Uint8List?> _read(ObjectImap imap, bool Function() current) async {
+    var pending = true;
+    var dispatched = false;
+    final Uint8List? message;
+    try {
+      message = await imap.peek(
+        maxCarrierMailBytes,
+        _stop.future,
+        authorize: () {
+          if (!pending) return false;
+          pending = false;
+          dispatched = current();
+          return dispatched;
+        },
+      );
+    } finally {
+      pending = false;
+    }
+    if (!dispatched ||
+        !current() ||
         message == null ||
         message.isEmpty ||
         message.length > maxCarrierMailBytes) {
@@ -171,8 +230,7 @@ final class EmailObjectIo {
       _length,
       _stop.future,
     );
-    if (!_active || bytes == null) return null;
-    final snapshot = await _verify(bytes);
-    return _active ? snapshot : null;
+    if (bytes == null || !current()) return null;
+    return _verify(bytes);
   }
 }
