@@ -18484,9 +18484,22 @@ class MessengerController extends ChangeNotifier {
       }
     }
     await session.seedExisting(path);
+    // Acceptance persists the projected message and all file preferences
+    // together. Sharing defaults to true for a new file. Forcing it again
+    // here could undo a stop requested while seeding or on a scheduled retry.
     await session.setAccepted(true);
-    await session.setSharing(true);
-    await _saveSnapshotSilently();
+    // Admission may have changed during the vault write. Recheck it without
+    // rewriting the same snapshot before announcing the signed event.
+    if (_disposed ||
+        await _groupHistory.fileForPeer(
+              groupId,
+              event.eventId,
+              _requireIdentity().deviceId,
+            ) ==
+            null ||
+        !identical(_groupFileSessions[event.eventId], session)) {
+      throw StateError('This group file is not available to you.');
+    }
     for (final peer in group.activeMemberDeviceIds) {
       if (peer == _requireIdentity().deviceId) continue;
       unawaited(

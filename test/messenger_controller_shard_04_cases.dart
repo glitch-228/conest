@@ -1,6 +1,116 @@
 part of 'messenger_controller_test.dart';
 
+class _GroupPublicationVault extends _MemoryVaultStore {
+  int publicationWrites = 0;
+  Future<void> Function(GroupFilePreference)? beforePublication;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    final preference = snapshot.groupFilePreferences.singleOrNull;
+    if (preference != null && preference.accepted) {
+      publicationWrites++;
+      final before = beforePublication;
+      beforePublication = null;
+      await before?.call(preference);
+    }
+    await super.save(snapshot);
+  }
+}
+
 void registerMessengerControllerShard04() {
+  for (final (scenario, failFirst, stop) in [
+    ('new file', false, false),
+    ('retry failed save', true, false),
+    ('stop sharing', false, true),
+    ('stop sharing during failed save', true, true),
+  ]) {
+    test('group publication persists acceptance once: $scenario', () async {
+      final relay = _FakeRelayClient();
+      final vault = _GroupPublicationVault();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      addTearDown(alice.dispose);
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Publication',
+        members: [alice.contacts.single],
+      );
+      await bob.pollNow();
+      await alice.pollNow();
+      final dir = _tempDirRemovedAfterTest('publication-');
+      final file = await File('${dir.path}/file.bin').writeAsBytes([1, 2, 3]);
+      Future<String> publish() => alice.publishGroupFile(
+        groupId: group.groupId,
+        path: file.path,
+        fileName: 'file.bin',
+        mimeType: 'application/octet-stream',
+        scheduledOperationId: 'same-scheduled-file',
+        randomizeFileName: false,
+      );
+      final before = alice.groupNoticesSent;
+      final entered = Completer<String>();
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      vault.beforePublication = (preference) async {
+        entered.complete(preference.eventId);
+        await release.future;
+        if (failFirst) throw const FileSystemException('disk full');
+      };
+      final pending = publish();
+      final id = await entered.future.timeout(const Duration(seconds: 5));
+      final session = alice.groupFileSession(id)!;
+      expect(alice.groupNoticesSent, before);
+      expect((await vault.load()).groupFilePreferences, isEmpty);
+      expect(session.preferences.accepted, isFalse);
+      final stopped = stop ? session.setSharing(false) : null;
+      if (stopped != null) expect(session.provider.sharing, isFalse);
+      release.complete();
+      if (failFirst) {
+        await expectLater(pending, throwsA(isA<FileSystemException>()));
+        expect(session.preferences.accepted, isFalse);
+        if (!stop) expect((await vault.load()).groupFilePreferences, isEmpty);
+        expect(alice.groupNoticesSent, before);
+      } else {
+        expect(await pending, id);
+      }
+      await stopped;
+      expect(session.provider.sharing, !stop);
+      // A separate stop after a successful save persists its own choice.
+      expect(vault.publicationWrites, stop && !failFirst ? 2 : 1);
+      if (failFirst || stop) {
+        vault.publicationWrites = 0;
+        expect(await publish(), id);
+        expect(vault.publicationWrites, 1);
+        expect(session.provider.sharing, !stop);
+      }
+      final saved = await vault.load();
+      final preference = saved.groupFilePreferences.single;
+      expect(preference.eventId, id);
+      expect(preference.accepted, isTrue);
+      expect(preference.sharing, !stop);
+      expect(session.preferences.toJson(), preference.toJson());
+      final message = saved.conversations
+          .expand((chat) => chat.messages)
+          .singleWhere((m) => m.id == id);
+      expect(message.groupFile?.fileName, 'file.bin');
+      expect(
+        message.recipientStates[bob.identity!.deviceId],
+        DeliveryState.relayed,
+      );
+      expect(await File(alice.groupFilePathFor(id)!).readAsBytes(), [1, 2, 3]);
+    });
+  }
+
   test('a call whose audio cannot open says why in the log', () async {
     final network = _InProcessIrohNetwork();
     final relay = _FakeRelayClient();
