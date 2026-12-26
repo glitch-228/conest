@@ -3788,7 +3788,7 @@ class MessengerController extends ChangeNotifier {
             timeout: _binaryLanBlockTimeout,
           );
           if (accepted) {
-            _onLanDirectPutSuccess(peerId);
+            _recordLanDirectPutOutcome(peerId, lanEndpoint, accepted);
             return true;
           }
           appendDebugLog(
@@ -3805,7 +3805,7 @@ class MessengerController extends ChangeNotifier {
         // A failed LAN PUT must not strand the request. Probe and demote the
         // endpoint in the background, while the current immutable block
         // continues through the other routes.
-        unawaited(_onLanDirectPutFailure(peerId));
+        _recordLanDirectPutOutcome(peerId, lanEndpoint!, false);
         return false;
       }
 
@@ -20468,13 +20468,13 @@ class MessengerController extends ChangeNotifier {
     return accepted;
   }
 
-  // A broadcast shares a position index, never a cached permission or
-  // contact. A caller-owned vault list may change in place during a wait.
-  final _profileRecipientPositions = Expando<Map<String, int>>();
+  // Share the index across handoffs, then read the live contact. A
+  // caller-owned vault list may change in place during a wait.
+  final _contactPositions = Expando<Map<String, int>>();
 
-  ContactRecord? _profileRecipient(String deviceId) {
+  ContactRecord? _indexedContactByDeviceId(String deviceId) {
     final contacts = _snapshot.contacts;
-    final positions = _profileRecipientPositions[contacts] ??= {
+    final positions = _contactPositions[contacts] ??= {
       for (var i = contacts.length - 1; i >= 0; i--) contacts[i].deviceId: i,
     };
     final index = positions[deviceId];
@@ -20520,7 +20520,7 @@ class MessengerController extends ChangeNotifier {
       final current = identity;
       // A decline or cancellation can address someone outside the list.
       final peer = pairingResponse == null || pairingResponse == 'accepted'
-          ? _profileRecipient(contact.deviceId)
+          ? _indexedContactByDeviceId(contact.deviceId)
           : contact;
       if (_disposed ||
           current == null ||
@@ -25440,11 +25440,7 @@ class MessengerController extends ChangeNotifier {
             '${lanDirectEndpoint.host}:${lanDirectEndpoint.port} '
             'result=${ok ? "ok" : "fail"}',
           );
-          if (ok) {
-            _onLanDirectPutSuccess(peer.deviceId);
-          } else {
-            unawaited(_onLanDirectPutFailure(peer.deviceId));
-          }
+          _recordLanDirectPutOutcome(peer.deviceId, lanDirectEndpoint, ok);
         }
         return ok;
       }
@@ -25982,8 +25978,37 @@ class MessengerController extends ChangeNotifier {
         striper.isLate(_BlockRoute.lanBinary);
     var relayWithheld = false;
 
+    LanDirectEndpoint? currentBinaryLanEndpoint() {
+      final endpoint = _peerLanDirect[requester.deviceId];
+      if (_disposed ||
+          !conestActive ||
+          lanChannel?.isRunning != true ||
+          endpoint == null ||
+          endpoint.binaryBlockVersion < 1 ||
+          !_lanDirectEndpointUsable(endpoint)) {
+        return null;
+      }
+      final peer = _indexedContactByDeviceId(requester.deviceId);
+      if (peer == null ||
+          !peer.canComposeOutbound ||
+          peer.accountId != requester.accountId ||
+          !_sameKeys(peer, requester) ||
+          !_effectiveTransports(peer).lan ||
+          !_fileBlocksAllowed(
+            peer,
+            TransportKind.lan,
+            state.descriptor.sizeBytes,
+          )) {
+        return null;
+      }
+      return endpoint;
+    }
+
     Future<bool> sendOnLan() async {
-      if (!stillActive()) return false;
+      var endpoint = currentBinaryLanEndpoint();
+      if (endpoint == null) {
+        throw const TransportSendCancelled('LAN file endpoint unavailable.');
+      }
       final block = LanAttachmentBlock(
         attachmentId: attachmentId,
         index: index,
@@ -25992,8 +26017,8 @@ class MessengerController extends ChangeNotifier {
       );
       beforeBlockHandoff();
       var ok = await binaryLanChannel!.putAttachmentBlock(
-        host: binaryLanEndpoint!.host,
-        port: binaryLanEndpoint.port,
+        host: endpoint.host,
+        port: endpoint.port,
         block: block,
         timeout: _binaryLanBlockTimeout,
       );
@@ -26004,10 +26029,15 @@ class MessengerController extends ChangeNotifier {
         // handoff/socket churn without forcing the receiver to wait for its
         // conservative 30-second durable-range timer.
         await Future<void>.delayed(const Duration(milliseconds: 250));
+        final retryEndpoint = currentBinaryLanEndpoint();
+        if (retryEndpoint == null) {
+          throw const TransportSendCancelled('LAN file endpoint unavailable.');
+        }
         beforeBlockHandoff();
+        endpoint = retryEndpoint;
         ok = await binaryLanChannel.putAttachmentBlock(
-          host: binaryLanEndpoint.host,
-          port: binaryLanEndpoint.port,
+          host: endpoint.host,
+          port: endpoint.port,
           block: block,
           timeout: _binaryLanBlockTimeout,
         );
@@ -26017,17 +26047,19 @@ class MessengerController extends ChangeNotifier {
           'result=${ok ? "ok" : "fail"}',
         );
       }
+      _recordLanDirectPutOutcome(requester.deviceId, endpoint, ok);
       appendDebugLog(
         'LAN-binary PUT chunk[$index] to ${requester.alias} '
-        '${binaryLanEndpoint.host}:${binaryLanEndpoint.port} '
+        '${endpoint.host}:${endpoint.port} '
         'result=${ok ? "ok" : "fail"}',
       );
       if (ok) {
-        _onLanDirectPutSuccess(requester.deviceId);
         deliveredOn(OutboundDeliveryRoute.lanDirect, MessageRoute.lanDirect);
         return true;
       }
-      unawaited(_onLanDirectPutFailure(requester.deviceId));
+      if (!identical(_peerLanDirect[requester.deviceId], endpoint)) {
+        throw const TransportSendCancelled('LAN file endpoint changed.');
+      }
       return false;
     }
 
@@ -26237,8 +26269,8 @@ class MessengerController extends ChangeNotifier {
         '${lanDirectEndpoint.host}:${lanDirectEndpoint.port} '
         'result=${ok ? "ok" : "fail"}',
       );
+      _recordLanDirectPutOutcome(requester.deviceId, lanDirectEndpoint, ok);
       if (ok) {
-        _onLanDirectPutSuccess(requester.deviceId);
         if (state.servesOwnDevice ||
             _isActiveOutbound(state.peerDeviceId, attachmentId)) {
           if (index > state.highestChunkSent) {
@@ -26255,7 +26287,6 @@ class MessengerController extends ChangeNotifier {
         }
         return;
       }
-      unawaited(_onLanDirectPutFailure(requester.deviceId));
       appendDebugLog(
         state.requiresLan
             ? 'LAN-direct PUT to ${requester.alias} failed; waiting for LAN.'
@@ -39225,13 +39256,36 @@ class MessengerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// A result belongs to the endpoint that received the PUT. A route update
+  /// may already have selected another endpoint while the PUT was in flight.
+  void _recordLanDirectPutOutcome(
+    String peerDeviceId,
+    LanDirectEndpoint endpoint,
+    bool accepted,
+  ) {
+    if (_disposed || !identical(_peerLanDirect[peerDeviceId], endpoint)) return;
+    if (accepted) {
+      endpoint.consecutiveFailures = 0;
+      endpoint.demotedUntil = null;
+      endpoint.successGeneration++;
+      return;
+    }
+    unawaited(_onLanDirectPutFailure(peerDeviceId, endpoint));
+  }
+
   /// Absorb brief Wi-Fi failures, then let Iroh take over. A listening TCP
   /// port alone cannot prove that the peer is accepting HTTP uploads.
-  Future<void> _onLanDirectPutFailure(String peerDeviceId) async {
-    final ep = _peerLanDirect[peerDeviceId];
-    if (ep == null) return;
+  Future<void> _onLanDirectPutFailure(
+    String peerDeviceId,
+    LanDirectEndpoint ep,
+  ) async {
     ep.consecutiveFailures++;
     if (ep.consecutiveFailures < 2) return;
+    final generation = ep.successGeneration;
+    bool current() =>
+        !_disposed &&
+        identical(_peerLanDirect[peerDeviceId], ep) &&
+        ep.successGeneration == generation;
     final channel = _lanDirectChannel;
     if (channel == null || !channel.isRunning) {
       ep.demotedUntil = DateTime.now().toUtc().add(_lanDirectCooldown);
@@ -39241,7 +39295,7 @@ class MessengerController extends ChangeNotifier {
       host: ep.host,
       port: ep.port,
     );
-    if (!identical(_peerLanDirect[peerDeviceId], ep)) return;
+    if (!current()) return;
     if (reachable && ep.consecutiveFailures < 4) {
       appendDebugLog(
         'LAN-direct PUT failures to $peerDeviceId were transient '
@@ -39253,7 +39307,7 @@ class MessengerController extends ChangeNotifier {
     }
     for (final host in ep.alternateHosts) {
       final available = await channel.probeReachable(host: host, port: ep.port);
-      if (!identical(_peerLanDirect[peerDeviceId], ep)) return;
+      if (!current()) return;
       if (!available) continue;
       _peerLanDirect[peerDeviceId] = LanDirectEndpoint(
         host: host,
@@ -39277,14 +39331,6 @@ class MessengerController extends ChangeNotifier {
       'upload failures (TCP reachable=$reachable); cooldown '
       '${_lanDirectCooldown.inSeconds}s.',
     );
-  }
-
-  /// Clears the failure counter after a successful PUT.
-  void _onLanDirectPutSuccess(String peerDeviceId) {
-    final ep = _peerLanDirect[peerDeviceId];
-    if (ep == null) return;
-    ep.consecutiveFailures = 0;
-    ep.demotedUntil = null;
   }
 
   /// nightly.9 one-shot scrubber for the nightly.8 regression where the

@@ -598,6 +598,7 @@ class LanDirectEndpoint {
   final int port;
   DateTime cachedAt;
   int consecutiveFailures;
+  int successGeneration = 0;
   DateTime? demotedUntil;
   int binaryBlockVersion;
   List<String> alternateHosts;
