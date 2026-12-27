@@ -33,7 +33,7 @@ final class IsolatedLabFiles {
     }
     final sizes = switch (phase) {
       'files' => const {64 * 1024, _mib, 8 * _mib},
-      'burst' => const {_mib, 10 * _mib, 50 * _mib},
+      'burst' => const {_mib, 10 * _mib, 30 * _mib},
       'interactions' => const <int>{}, // Outgoing cancellation only.
       _ => null,
     };

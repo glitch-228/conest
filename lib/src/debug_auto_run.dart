@@ -112,7 +112,7 @@ class DebugRunRequest {
     this.burstFileSizes = const [
       1024 * 1024,
       10 * 1024 * 1024,
-      50 * 1024 * 1024,
+      (bool.fromEnvironment('CONEST_ISOLATED_LAB') ? 30 : 50) * 1024 * 1024,
     ],
     this.callLength = const Duration(minutes: 1),
     this.linkNew = false,

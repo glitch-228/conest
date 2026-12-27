@@ -54,7 +54,7 @@ void main() {
     test('only exact fixtures from approved peers, once per size and peer', () {
       for (final phase in ['files', 'burst']) {
         final grant = grantFor(phase, keys)!;
-        final size = phase == 'files' ? 8 * mib : 50 * mib;
+        final size = phase == 'files' ? 8 * mib : 30 * mib;
         bool take({
           String id = 'a',
           String? key = 'first',
@@ -74,7 +74,7 @@ void main() {
         expect(take(key: 'second'), isFalse);
         expect(take(name: 'ordinary.bin'), isFalse);
         expect(take(mime: 'image/png'), isFalse);
-        expect(take(bytes: phase == 'files' ? 50 * mib : 8 * mib), isFalse);
+        expect(take(bytes: phase == 'files' ? 30 * mib : 8 * mib), isFalse);
         expect(take(), isTrue);
         expect(take(), isFalse);
         expect(take(id: 'b', key: 'second'), isTrue);
@@ -83,7 +83,7 @@ void main() {
     });
 
     for (final (phase, sizes) in [
-      ('burst', [mib, 10 * mib, 50 * mib]),
+      ('burst', [mib, 10 * mib, 30 * mib]),
       ('files', [64 * 1024, mib, 8 * mib]),
     ]) {
       test(
