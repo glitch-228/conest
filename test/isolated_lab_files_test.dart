@@ -157,7 +157,7 @@ void main() {
     test('phase floor includes staged bytes and all concurrent copies', () {
       for (final (phase, expected) in [
         ('files', 11 * (64 * 1024 + 9 * mib)),
-        ('burst', 11 * 61 * mib),
+        ('burst', 11 * (1 + 10 + 30) * mib),
         ('interactions', 4 * 128 * mib),
       ]) {
         final grant = grantFor(phase, keys)!;
