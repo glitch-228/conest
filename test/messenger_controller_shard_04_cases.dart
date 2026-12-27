@@ -37,6 +37,20 @@ class _GroupPublicationVault extends _MemoryVaultStore {
 }
 
 void registerMessengerControllerShard04() {
+  const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  void grantFiles(MessengerController receiver) {
+    Map<String, String> peers() => {
+      for (final contact in receiver.contacts)
+        if (contact.canSendOutbound)
+          contact.deviceId: contact.signingPublicKeyBase64!,
+    };
+    receiver.isolatedLabFiles = IsolatedLabFiles.afterPairing(
+      'burst',
+      peers(),
+      currentPeers: peers,
+    );
+  }
+
   const idleCases = [
     'direct',
     'lan',
@@ -277,6 +291,7 @@ void registerMessengerControllerShard04() {
   }
 
   test('LAN group publication overtakes pending membership catch-up', () async {
+    final clock = DateTime.now();
     final nodes = <String, _FakeLocalRelayNode>{};
     final relay = _FakeRelayClient(
       shouldBlackholeStore: (host, _, _, recipient, envelope) {
@@ -290,6 +305,8 @@ void registerMessengerControllerShard04() {
       final node = _FakeLocalRelayNode();
       final side = await _createController(
         displayName: name,
+        nowProvider: () => clock,
+        debugBuildId: name == 'Bob' ? 'test@group' : null,
         relayClient: relay,
         localRelayNode: node,
         lanAddresses: [host],
@@ -316,6 +333,15 @@ void registerMessengerControllerShard04() {
     final alice = await member('Alice', '192.168.65.10');
     final bob = await member('Bob', '192.168.65.11');
     await _pairControllers(alice, bob);
+    if (isolated) {
+      final third = await member('Carol', '192.168.65.12');
+      await _pairControllers(bob, third);
+    }
+    bob.beginDebugFileTimingCapture();
+    final owner = bob.beginReceiptDiagnostics()!;
+    expect(bob.isolatedGroupPulls(owner), isNull);
+    grantFiles(bob);
+    expect(bob.isolatedGroupPulls(owner) != null, isolated);
     final timers = <Timer>[];
     bob.groupHistoryTimerForTesting = (delay, run) {
       expect(delay, const Duration(seconds: 1));
@@ -349,6 +375,119 @@ void registerMessengerControllerShard04() {
         .singleWhere((m) => m.id == id);
     expect(received.groupFile?.fileName, 'local.bin');
     expect(timers.single.isActive, isFalse);
+    if (isolated) {
+      Map timing() =>
+          (bob.isolatedGroupPulls(owner)!['pulls'] as List).single as Map;
+      await _waitForIroh(() => timing().containsKey('throughPageUs'));
+      final row = timing();
+      expect(row['notices'], 1);
+      expect(row['cooldownUs'], 0);
+      expect(row['activePullUs'], 0);
+      expect(row['imported'], 1);
+      expect(row['attachments'], 1);
+      expect(
+        row['firstAttachmentUs'],
+        lessThanOrEqualTo(row['throughImportUs']),
+      );
+      expect(row['throughImportUs'], lessThanOrEqualTo(row['throughPageUs']));
+      // Hold an older inventory after the server prepared it. The next
+      // direct notice joins a cooldown and then waits on this pull.
+      final held = Completer<void>();
+      final release = Completer<void>();
+      final crypto = CryptoService(identityProvider: () => bob.identity!);
+      final sender = bob.contacts.singleWhere(
+        (c) => c.deviceId == alice.identity!.deviceId,
+      );
+      // The first page may be visible before its active pull has settled.
+      await bob.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: sender.deviceId,
+      );
+      relay.storeGateFor = (envelope) async {
+        if (held.isCompleted ||
+            envelope.kind != 'group_history' ||
+            envelope.senderDeviceId != sender.deviceId) {
+          return;
+        }
+        final message = jsonDecode(
+          await crypto.decryptMessage(contact: sender, envelope: envelope),
+        );
+        if (message['type'] == 'response' &&
+            message['operation'] == 'inventory') {
+          held.complete();
+          await release.future;
+        }
+      };
+      Future<void> Function()? queued;
+      bob.groupHistoryTimerForTesting = (delay, run) {
+        expect(delay, greaterThan(Duration.zero));
+        final timer = Timer(const Duration(hours: 1), run);
+        queued = () {
+          timer.cancel();
+          return run();
+        };
+        return timer;
+      };
+      final older = bob.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: sender.deviceId,
+      );
+      try {
+        await held.future.timeout(const Duration(seconds: 5));
+        final second = await alice.publishGroupFile(
+          groupId: group.groupId,
+          path: file.path,
+          fileName: 'second.bin',
+          mimeType: 'application/octet-stream',
+        );
+        await _waitForIroh(() => queued != null);
+        final following = queued!();
+        release.complete();
+        await older;
+        await following;
+        expect(
+          bob.messagesForGroup(group.groupId).any((m) => m.id == second),
+          isTrue,
+        );
+        final rows = bob.isolatedGroupPulls(owner)!['pulls'] as List;
+        expect(rows, hasLength(2));
+        final last = rows.last as Map;
+        expect(last['activePullUs'], greaterThan(0));
+        expect(last['cooldownUs'], greaterThan(0));
+        expect(
+          last['noticeToPullUs'],
+          greaterThanOrEqualTo(last['activePullUs'] + last['cooldownUs']),
+        );
+        expect(last['attachments'], 1);
+      } finally {
+        if (!release.isCompleted) release.complete();
+        relay.storeGateFor = null;
+      }
+      expect(alice.isolatedGroupPulls(owner), isNull);
+      final next = bob.beginReceiptDiagnostics()!;
+      expect(bob.isolatedGroupPulls(owner), isNull);
+      expect(bob.isolatedGroupPulls(next), isNull);
+      grantFiles(bob);
+      bob.endReceiptDiagnostics(owner);
+      expect(bob.isolatedGroupPulls(next)!['pulls'], isEmpty);
+      bob.isolatedLabFiles!.expire();
+      expect(bob.isolatedGroupPulls(next), isNull);
+      grantFiles(bob);
+      expect(bob.isolatedGroupPulls(next)!['pulls'], isEmpty);
+      bob.endDebugFileTimingCapture();
+      expect(bob.isolatedGroupPulls(next), isNull);
+      bob.beginDebugFileTimingCapture();
+      grantFiles(bob);
+      expect(bob.isolatedGroupPulls(next), isNotNull);
+      await bob.resetIdentity();
+      expect(bob.isolatedGroupPulls(next), isNull);
+      bob.endReceiptDiagnostics(next);
+      bob.endDebugFileTimingCapture();
+    } else {
+      expect(bob.isolatedGroupPulls(owner), isNull);
+      bob.endReceiptDiagnostics(owner);
+      bob.endDebugFileTimingCapture();
+    }
   });
 
   for (final (scenario, failFirst, stop) in [

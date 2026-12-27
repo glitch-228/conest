@@ -5,6 +5,7 @@ import 'group_history_journal.dart';
 import 'account/account_model.dart';
 import 'group_accounts.dart';
 import 'group_membership_history.dart';
+import 'isolated_group_pulls.dart';
 import 'models.dart';
 
 const groupSyncPageSize = 32;
@@ -405,6 +406,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<int> _backfillChains(
     GroupHistoryExchange peer,
     String carrierDeviceId,
+    IsolatedGroupPull? sample,
   ) async {
     var imported = 0;
     var budget = 1024;
@@ -432,6 +434,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
             carrierDeviceId: carrierDeviceId,
           )) {
             imported++;
+            if (isolatedGroupPullsEnabled &&
+                sample != null &&
+                received.single.kind == GroupEventKind.attachment) {
+              sample.attachmentImported();
+            }
           }
         } on FormatException {
           // Not on the chain after all: leave it, the inventory decides.
@@ -452,6 +459,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     GroupHistoryExchange peer, {
     required String carrierDeviceId,
     int maxPages = 256,
+    IsolatedGroupPull? sample,
   }) async {
     if (maxPages < 1 || maxPages > 4096) {
       throw ArgumentError('Invalid sync work budget.');
@@ -523,7 +531,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     if (beforeHead != _membership.current?.id) cursor = null;
     await saveProgress();
     _requirePeer(carrierDeviceId);
-    var imported = await _backfillChains(peer, carrierDeviceId);
+    var imported = await _backfillChains(peer, carrierDeviceId, sample);
     do {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
@@ -574,6 +582,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
             }
             if (await importEvent(event, carrierDeviceId: carrierDeviceId)) {
               imported++;
+              if (isolatedGroupPullsEnabled &&
+                  sample != null &&
+                  event.kind == GroupEventKind.attachment) {
+                sample.attachmentImported();
+              }
             }
           }
         }

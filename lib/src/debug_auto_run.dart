@@ -1580,6 +1580,8 @@ Future<String> _runDebugRequest(
         'contactExchanges': ?controller.isolatedContactTimings(receipts),
       if (receipts != null)
         'fileReturns': ?controller.isolatedFileReturns(receipts),
+      if (isolated && receipts != null)
+        'groupPulls': ?controller.isolatedGroupPulls(receipts),
       'handling': controller.envelopeHandling.toJson(),
       'handlingByKind': controller.envelopeKindTimings.toJson(),
       'handlingStages': controller.envelopeStageTimings.toJson(),

@@ -3,15 +3,21 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart' show kReleaseMode;
 
+import 'isolated_group_pulls.dart';
+
 /// Observes the return control, independently of verified bytes and receipt
 /// state. A batched ACK can be attached to several completed files. The wire
 /// ID is a random per-control nonce. Only its digest leaves this collector.
 final class IsolatedFileReturns {
-  IsolatedFileReturns._();
+  IsolatedFileReturns._(this.groupPulls);
 
-  static IsolatedFileReturns? start() =>
+  final IsolatedGroupPulls? groupPulls;
+
+  static IsolatedFileReturns? start({int Function()? micros}) =>
       const bool.fromEnvironment('CONEST_ISOLATED_LAB') && !kReleaseMode
-      ? IsolatedFileReturns._()
+      ? IsolatedFileReturns._(
+          micros == null ? null : IsolatedGroupPulls.start(micros),
+        )
       : null;
 
   static const maxFiles = 12; // Two peers, three sizes, direct and group.
