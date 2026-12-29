@@ -330,6 +330,34 @@ void main() {
     expect(position(tester).pixels, 0);
   });
 
+  for (final channel in [UpdateChannel.canary, UpdateChannel.nightly]) {
+    testWidgets('M30 local chat search on ${channel.label}', (tester) async {
+      final build = ConestBuildInfo(
+        appName: 'Conest',
+        packageName: 'dev.conest.conest',
+        version: '0.4.3',
+        buildNumber: '1',
+        channel: channel,
+        isDebugBuild: false,
+      );
+      engine.addChat(30, 'Second thread');
+      await show(tester, canary: build.decemberFeatures);
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsOneWidget);
+      final before = engine.requests.length;
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'SECOND');
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(find.text('Second thread'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsOneWidget);
+      expect(client.chats[10]!.unread, 3);
+      expect(engine.requests, hasLength(before));
+    });
+  }
+
   testWidgets(
     'M30 chat 101 appears without sending the filter or marking read',
     (tester) async {
