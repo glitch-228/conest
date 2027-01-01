@@ -308,6 +308,16 @@ class VerifyCandidateTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, '^missing exports ' + missing + '$'):
                         vc.inspect_package(BytesIO(aot), platform, TAG, android_aot=True)
 
+    def test_each_history_decision_is_required_in_packages(self):
+        for missing in ('conest_history_checkpoint_v1', 'conest_history_exclusion_v1'):
+            for platform in vc.PLATFORMS:
+                with self.subTest(platform=platform, missing=missing):
+                    names = (vc.CORE if platform == 'android' else vc.DESKTOP_CORE) - {missing}
+                    image = (pe(False, names) if platform == 'windows'
+                             else elf(183 if platform == 'android' else 62, False, names))
+                    with self.assertRaisesRegex(ValueError, '^missing exports ' + missing + '$'):
+                        vc.inspect_package(BytesIO(package(platform, native=image)), platform, TAG)
+
     def test_voice_bindings_are_required_for_their_target(self):
         root = Path(__file__).resolve().parents[2]
         dart = (root / 'lib/src/voice_audio_ffi.dart').read_text(encoding='utf-8')

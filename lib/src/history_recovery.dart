@@ -171,28 +171,35 @@ extension _HistoryRecovery on MessengerController {
           if (ask.requestId != null && ask.scope != scope) continue;
           final time = ask.sentAt.microsecondsSinceEpoch;
           sent = sent == null ? time : max(sent, time);
-          final next = ask.prepared;
-          // The checkpoint is part of the very same commit as the rows.
-          // If this snapshot becomes readable, the terminal page is durable.
-          if (next != null && next.cursor == null) continue;
           if (!ask.restoreAllowed ||
               ask.binding == null ||
               ask.binding != _historyBinding(chat)) {
             continue;
           }
+          // Project the proposal into the rows' own snapshot. Live requests
+          // still advance only after the writer acknowledges this snapshot.
+          final next = ask.prepared;
+          final plan = _historyCore.checkpoint(
+            pending: ask.dirty ?? 0,
+            marker: next != null && identical(next.ask, ask) ? next.marker : 0,
+            terminal: next != null && next.cursor == null,
+            resume: ask.resume,
+          );
+          if (plan == HistoryCheckpoint.omit) continue;
+          final advance = plan == HistoryCheckpoint.next;
           requests.add({
             'chat': chat,
             'subject': ask.binding,
             if (ask.excluded case final ids?) 'excluded': ids.toList(growable: false),
-            if (next == null && !ask.resume) ...{
+            if (plan == HistoryCheckpoint.sent) ...{
               'rid': ?ask.requestId,
               'windowDays': ?ask.windowDays,
             },
             'generation': ask.generation,
-            'attempt': next == null ? ask.tries : 1,
+            'attempt': advance ? 1 : ask.tries,
             'at': time,
-            'cursor': ?(next?.cursor ?? ask.cursor),
-            'issue': next != null || ask.resume,
+            'cursor': ?(advance ? next!.cursor : ask.cursor),
+            'issue': plan != HistoryCheckpoint.sent,
             'taken': _historyTaken[chat] ?? 0,
           });
         }
@@ -321,7 +328,7 @@ extension _HistoryRecovery on MessengerController {
           final ids = entry['excluded'];
           if (ids is! List ||
               ids.isEmpty ||
-              ids.length > _HistoryAsk.maxExclusions ||
+              ids.length > HistoryCore.maxExclusions ||
               !ids.every((id) => id is String && id.isNotEmpty && id.length <= 160)) {
             continue;
           }

@@ -2,6 +2,67 @@
 //! Each command is bounded and non-blocking, suitable for a Dart leaf call.
 use conest_core::history::{Action, Page, Queue, Request, before};
 
+/// Scalar history rule. The ID and exclusion set stay with the caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_exclusion_v1(
+    count: i64,
+    duplicate: i64,
+    reserved_a: i64,
+    reserved_b: i64,
+) -> i64 {
+    let (Ok(count), 0..=1, 0, 0) = (usize::try_from(count), duplicate, reserved_a, reserved_b)
+    else {
+        return -1;
+    };
+    i64::from(conest_core::history::admit_exclusion(count, duplicate == 1))
+}
+
+#[test]
+fn exclusion_rule_checks_flags_and_capacity() {
+    let admit = conest_history_exclusion_v1;
+    assert_eq!(admit(63, 0, 0, 0), 1);
+    assert_eq!(admit(64, 1, 0, 0), 1);
+    assert_eq!(admit(64, 0, 0, 0), 0);
+    assert_eq!(admit(-1, 0, 0, 0), -1);
+    assert_eq!(admit(64, 2, 0, 0), -1);
+    assert_eq!(admit(64, 1, 1, 0), -1);
+    assert_eq!(admit(64, 1, 0, 1), -1);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_checkpoint_v1(
+    pending: i64,
+    marker: i64,
+    terminal: i64,
+    resume: i64,
+) -> i64 {
+    use conest_core::history::{Checkpoint, checkpoint};
+    let (Ok(pending), Ok(marker), 0..=1, 0..=1) =
+        (u64::try_from(pending), u64::try_from(marker), terminal, resume)
+    else {
+        return -1;
+    };
+    match checkpoint(pending, marker, terminal == 1, resume == 1) {
+        Checkpoint::Sent => 0,
+        Checkpoint::Resume => 1,
+        Checkpoint::Next => 2,
+        Checkpoint::Omit => 3,
+    }
+}
+
+#[test]
+fn checkpoint_requires_exact_markers_and_boolean_flags() {
+    let plan = conest_history_checkpoint_v1;
+    assert_eq!(plan(2, 1, 1, 0), 0);
+    assert_eq!(plan(0, 0, 0, 1), 1);
+    assert_eq!(plan(2, 2, 0, 0), 2);
+    assert_eq!(plan(2, 2, 1, 0), 3);
+    assert_eq!(plan(-1, -1, 0, 0), -1);
+    assert_eq!(plan(0, -1, 0, 0), -1);
+    assert_eq!(plan(2, 2, 2, 0), -1);
+    assert_eq!(plan(0, 0, 0, 2), -1);
+}
+
 /// Bit 0 requests continuation. Bits 1 and 2 mean cursor present and
 /// cursor validated respectively. One leaf call per negotiated page.
 #[unsafe(no_mangle)]

@@ -85,6 +85,7 @@ import 'support/fake_call_network.dart' show FakeCallMedia;
 import 'package:conest/src/group_file_download.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/group_history_journal.dart';
+import 'package:conest/src/history_core.dart' show HistoryCore;
 import 'package:conest/src/group_membership_history.dart'
     show GroupMembershipImport, GroupMembershipRecord;
 import 'support/legacy_group_membership_history.dart'

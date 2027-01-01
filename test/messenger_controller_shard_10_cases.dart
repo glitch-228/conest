@@ -263,6 +263,23 @@ class _HistoryReadProbe extends ChatMessage {
   }
 }
 
+Set<String> _mappedNativePaths() => File('/proc/self/maps').readAsLinesSync()
+      .where((line) => line.contains('/libconest_native'))
+      .map((line) => line.split(RegExp(r'\s+')).skip(5).join(' '))
+      .toSet();
+
+Future<void> _proveHistoryDecision(String rule, int calls) async {
+  if (Platform.environment['CONEST_REQUIRE_M33_NATIVE'] != '1') return;
+  expect(calls, greaterThan(0), reason: 'Missing native history $rule decision');
+  final file = File(Platform.environment['CONEST_NATIVE_LIBRARY']!);
+  final path = file.resolveSymbolicLinksSync();
+  final paths = _mappedNativePaths();
+  expect(paths, {path});
+  final digest = (await hashes.sha256.bind(file.openRead()).single).toString();
+  expect(digest, Platform.environment['CONEST_CHECK_DIGEST']);
+  print('M33 native $rule calls=$calls sha256=$digest path=$path');
+}
+
 void registerMessengerControllerShard10() {
   _attachmentCheckpointControllerTests();
   registerProviderControllerCases();
@@ -274,10 +291,7 @@ void registerMessengerControllerShard10() {
       final native = NativeAttachmentCrypto.tryCreate();
       // A pinned release image may have a revision suffix. Count every
       // image so a second copy cannot hide behind an alternate filename.
-      final paths = File('/proc/self/maps').readAsLinesSync()
-          .where((line) => line.contains('/libconest_native'))
-          .map((line) => line.split(RegExp(r'\s+')).skip(5).join(' '))
-          .toSet();
+      final paths = _mappedNativePaths();
       if (mode == 'fallback') {
         expect(native, isNull);
         expect(paths, isEmpty);
@@ -6421,6 +6435,128 @@ void registerMessengerControllerShard10() {
 
       registerHistoryRecoveryResumeCases(linkedPair, idleHistory);
 
+      test('M33 history exclusion guard survives restart or drops the turn', () async {
+        final vault = _MemoryVaultStore();
+        final now = DateTime.now().toUtc();
+        final (alice, _, phone, network, relay, _) = await linkedPair(
+          aliceVault: vault,
+          syncClock: () => now,
+        );
+        await idleHistory(alice, phone);
+        final me = alice.identity!;
+        final peer = phone.identity!;
+        network.blockedPairs.addAll([
+          (me.irohEndpointId!, peer.irohEndpointId!),
+          (peer.irohEndpointId!, me.irohEndpointId!),
+        ]);
+        relay.shouldFailStore = (_, _, _, to, _) => to == peer.deviceId;
+        alice.askHistoryForTesting(peer.deviceId);
+        await alice.flushPendingChanges();
+        final initial = (await vault.load()).copyWith(pendingAckDeliveries: const []);
+        Iterable<Map> saved(VaultSnapshot image) => (image.historyRecovery.single['active'] as List)
+            .whereType<Map>()
+            .where((turn) => turn['chat'] == 'saved');
+        final request = saved(initial).single;
+        ChatMessage row(int i) => ChatMessage(
+          id: 'guard-$i',
+          conversationId: 'conv',
+          senderDeviceId: me.deviceId,
+          recipientDeviceId: me.deviceId,
+          body: 'row $i',
+          outbound: true,
+          state: DeliveryState.delivered,
+          createdAt: now.subtract(Duration(seconds: i + 1)),
+        );
+        VaultSnapshot seed(VaultSnapshot image, List<ChatMessage> notes) => image.copyWith(
+          conversations: [
+            for (final chat in image.conversations)
+              if (chat.peerDeviceId != me.deviceId) chat,
+            ConversationRecord(
+              id: 'conv',
+              kind: ConversationKind.direct,
+              peerDeviceId: me.deviceId,
+              messages: notes,
+            ),
+          ],
+        );
+        Future<(MessengerController, _MemoryVaultStore)> reopen(VaultSnapshot image) async {
+          final disk = _MemoryVaultStore()
+            .._snapshot = VaultSnapshot.fromJson(jsonDecode(jsonEncode(image.toJson())));
+          final controller = await _createController(
+            relayClient: _FakeRelayClient()..shouldFailStore = (_, _, _, _, _) => true,
+            displayName: 'recovered',
+            createIdentity: false,
+            vaultStore: disk,
+            nowProvider: () => now,
+            transportRegistryFactory: _InProcessIrohNetwork().registry,
+          );
+          addTearDown(() async {
+            controller.dispose();
+            await controller.flushPendingChanges();
+          });
+          return (controller, disk);
+        }
+
+        final notes = List.generate(64, row);
+        final (writer, disk) = await reopen(seed(initial, notes.reversed.toList()));
+        for (final note in notes) {
+          await writer.deleteMessage(contact: writer.savedMessagesContact!, messageId: note.id);
+        }
+        await writer.flushPendingChanges();
+        final full = await disk.load();
+        final ids = notes.map((note) => note.id).toSet();
+        expect(saved(full).single['excluded'], unorderedEquals(ids));
+
+        // Recreate a local copy to repeat its deletion through the real writer.
+        final (again, next) = await reopen(seed(full, [row(64), row(0)]));
+        await again.deleteMessage(contact: again.savedMessagesContact!, messageId: row(0).id);
+        await again.flushPendingChanges();
+        final duplicate = await next.load();
+        expect(saved(duplicate).single['excluded'], unorderedEquals(ids));
+        final beforeOverflow = HistoryCore.nativeOverflowsForTesting;
+        await again.deleteMessage(contact: again.savedMessagesContact!, messageId: row(64).id);
+        await again.flushPendingChanges();
+        final overflow = await next.load();
+        expect(saved(overflow), isEmpty);
+        await _proveHistoryDecision(
+          'exclusion',
+          HistoryCore.nativeOverflowsForTesting - beforeOverflow,
+        );
+        expect(again.ownSyncStatus().peers.single.asked, 2);
+
+        // Independent restarts keep replies within the 50-row page cap.
+        // Negative control: pair the post-delete rows with the stale 64-ID
+        // journal. The same late reply can then resurrect the 65th row.
+        final truncated = overflow.copyWith(historyRecovery: duplicate.historyRecovery);
+        for (final (image, start, end, expected) in [
+          (duplicate, 0, 32, [64, 99]),
+          (duplicate, 32, 64, [64, 99]),
+          (truncated, 64, 65, [64, 99]),
+          (overflow, 64, 65, <int>[]),
+        ]) {
+          final (reader, store) = await reopen(image);
+          expect(reader.ownSyncStatus().peers.single.asked, expected.isEmpty ? 1 : 2);
+          final page = await historyEnvelope(phone, me.deviceId, 'guard-page-$start', {
+            'type': 'history_page',
+            'chat': 'saved',
+            'rid': ?request['rid'],
+            'windowDays': ?request['windowDays'],
+            'more': false,
+            'messages': [
+              for (var i = start; i < end; i++) jsonEncode(row(i).toJson()),
+              jsonEncode(row(99).toJson()), // Fresh row proves admission.
+            ],
+          });
+          await reader.processEnvelopesForTesting([page], failOnProcessingError: true);
+          await reader.flushPendingChanges();
+          final rows = (await store.load()).conversations
+              .expand((chat) => chat.messages)
+              .where((m) => m.id.startsWith('guard-'))
+              .map((m) => m.id);
+          expect(rows, unorderedEquals(expected.map((i) => row(i).id)));
+        }
+      });
+
       test('short Saved history preserves all ties across three linked pages', () async {
         final vault = _MemoryVaultStore();
         final (alice, _, phone, network, relay, advance) = await linkedPair(
@@ -9626,6 +9762,7 @@ void registerMessengerControllerShard10() {
               await File('${root.path}/$name').copy('${frozen.path}/$name');
             }
           }
+          final beforeCommit = HistoryCore.nativeAdvancesForTesting;
           if (phase=='during' || phase=='committed') {
             final entered=Completer<void>();
             final release=Completer<void>();
@@ -9660,6 +9797,25 @@ void registerMessengerControllerShard10() {
             await freeze();
           }
           final snapshot=await store.load();
+          if (phase == 'during' || phase == 'committed') {
+            final journal = snapshot.historyRecovery.singleWhere(
+              (record) => record['peer'] == from,
+            );
+            final saved = (journal['active'] as List).whereType<Map>().singleWhere(
+              (turn) => turn['chat'] == 'saved',
+            );
+            final committed = phase == 'committed';
+            expect(saved['issue'], committed);
+            expect(saved['rid'], committed ? null : initialId);
+            expect(saved['cursor']?['id'], committed ? 'r-first' : null);
+            if (committed) {
+              await _proveHistoryDecision(
+                'checkpoint',
+                HistoryCore.nativeAdvancesForTesting - beforeCommit,
+              );
+            }
+            expect(saved['attempt'], 1);
+          }
           if (phase=='absent') {
             await store.save(snapshot.copyWith(historyRecovery:const []));
           } else if (phase=='changed scope') {

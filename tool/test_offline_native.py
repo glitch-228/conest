@@ -45,6 +45,8 @@ class ProvenanceTests(unittest.TestCase):
                           'CONEST_CONTACT_ADMISSION_NATIVE': '1',
                           'CONEST_CONTACT_ROSTER_NATIVE': '1',
                           'CONEST_HISTORY_DIGEST_NATIVE': '1',
+                          'CONEST_HISTORY_CHECKPOINT_NATIVE': '1',
+                          'CONEST_HISTORY_EXCLUSION_NATIVE': '1',
                           'CONEST_SYNC_PACING_NATIVE': '1',
                           'CONEST_REQUIRE_ATTACHMENT_OWNED_OUTPUT': '1'})
         self.assertEqual(native.phase_environment('native', ['test/contact_core_test.dart']),
@@ -66,6 +68,20 @@ class ProvenanceTests(unittest.TestCase):
             self.assertEqual(native.partition(paths, mode, 'iroh'), {mode: [native.HISTORY]})
         with self.assertRaises(ValueError):
             native.partition(paths[2:], 'full', 'iroh')
+
+    def test_checkpoint_required_only_for_native_history_window(self):
+        paths = ['test/history_window_test.dart']
+        flag = 'CONEST_HISTORY_CHECKPOINT_NATIVE'
+        self.assertEqual(native.phase_environment('native', paths).get(flag), '1')
+        for phase in ('legacy', 'fallback', 'ordinary'):
+            self.assertNotIn(flag, native.phase_environment(phase, paths))
+
+    def test_exclusion_required_only_for_native_history_window(self):
+        paths = ['test/history_window_test.dart']
+        flag = 'CONEST_HISTORY_EXCLUSION_NATIVE'
+        self.assertEqual(native.phase_environment('native', paths).get(flag), '1')
+        for phase in ('legacy', 'fallback', 'ordinary'):
+            self.assertNotIn(flag, native.phase_environment(phase, paths))
 
     def test_multiple_backend_requirements_preserve_single_flags_and_selection(self):
         backends = {

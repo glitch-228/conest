@@ -854,6 +854,24 @@ jobs:
           CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/build/linux/x64/profile/bundle/lib/libconest_native.so
           CONEST_REQUIRE_NATIVE_RATCHET: "1"
         run: flutter test test/ratchet_test.dart
+      - name: Verify M33 controller decisions against packaged Linux native code
+        if: ${{ !inputs.quick_build && !inputs.isolated_lab && !inputs.raw_canary }}
+        shell: bash
+        env:
+          CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/build/linux/x64/profile/bundle/lib/libconest_native.so
+          CONEST_REQUIRE_M33_NATIVE: "1"
+        run: |
+          set -euo pipefail
+          digest=$(unzip -p "dist/conest-debug-linux-x64-${GITHUB_RUN_NUMBER}.zip" \
+            conest-debug-linux-x64/lib/libconest_native.so | sha256sum)
+          export CONEST_CHECK_DIGEST="${digest%% *}"
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          flutter test --no-pub --reporter expanded test/messenger_controller_shard_10.dart \
+            --name 'M33 encrypted recovery committed$|M33 history exclusion guard survives restart or drops the turn$' | tee "$log"
+          for rule in checkpoint exclusion; do
+            grep -Fq "M33 native $rule calls=" "$log"
+          done
       - name: Qualify native group transports
         if: ${{ !inputs.quick_build && !inputs.isolated_lab && !inputs.raw_canary }}
         env:

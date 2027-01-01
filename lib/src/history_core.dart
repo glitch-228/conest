@@ -6,6 +6,8 @@ typedef _Native =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Step = int Function(int, int, int, int, int, int, int);
 
+enum HistoryCheckpoint { sent, resume, next, omit }
+
 enum HistoryAction {
   ignore,
   advance,
@@ -232,6 +234,86 @@ final class HistoryMetadata {
 /// One backend per isolate. Commands carry scalars only. All I/O runs on
 /// the asynchronous side of the boundary, with no native lock across await.
 class HistoryCore {
+  // Debug-only evidence of controller decisions. ABI probes bypass these.
+  static int _nativeOverflows = 0;
+  static int _nativeAdvances = 0;
+  static int get nativeOverflowsForTesting => _nativeOverflows;
+  static int get nativeAdvancesForTesting => _nativeAdvances;
+
+  static const maxExclusions = 64;
+  static final _exclusion = _bindExclusion();
+  static bool get exclusionNative => _exclusion != null;
+
+  static _HistoryRule? _bindExclusion() {
+    final call = _loadHistoryRule('conest_history_exclusion_v1');
+    if (call != null &&
+        (call(maxExclusions - 1, 0, 0, 0) != 1 ||
+            call(maxExclusions, 1, 0, 0) != 1 ||
+            call(maxExclusions, 0, 0, 0) != 0)) {
+      throw StateError('History exclusion ABI mismatch');
+    }
+    return call;
+  }
+
+  static bool admitExclusion(int count, {required bool duplicate}) {
+    final call = _exclusion;
+    if (call != null) {
+      final result = call(count, duplicate ? 1 : 0, 0, 0);
+      assert(() {
+        if (count == maxExclusions && !duplicate && result == 0) {
+          _nativeOverflows++;
+        }
+        return true;
+      }());
+      return result == 1;
+    }
+    return count >= 0 &&
+        (count < maxExclusions || (count == maxExclusions && duplicate));
+  }
+
+  static final _checkpoint = _bindCheckpoint();
+  static bool get checkpointNative => _checkpoint != null;
+
+  static _HistoryRule? _bindCheckpoint() {
+    final call = _loadHistoryRule('conest_history_checkpoint_v1');
+    if (call != null &&
+        (call(2, 1, 1, 0) != 0 ||
+            call(0, 0, 0, 1) != 1 ||
+            call(2, 2, 0, 0) != 2 ||
+            call(2, 2, 1, 0) != 3)) {
+      throw StateError('History checkpoint ABI mismatch');
+    }
+    return call;
+  }
+
+  HistoryCheckpoint checkpoint({
+    required int pending,
+    required int marker,
+    required bool terminal,
+    required bool resume,
+  }) {
+    commands++;
+    final call = _checkpoint;
+    if (call != null) {
+      final result = call(pending, marker, terminal ? 1 : 0, resume ? 1 : 0);
+      if (result < 0 || result >= HistoryCheckpoint.values.length) {
+        throw StateError('History checkpoint rejected');
+      }
+      assert(() {
+        if (result == HistoryCheckpoint.next.index) _nativeAdvances++;
+        return true;
+      }());
+      return HistoryCheckpoint.values[result];
+    }
+    if (pending < 0 || marker < 0) {
+      throw StateError('History checkpoint rejected');
+    }
+    if (marker != 0 && marker == pending) {
+      return terminal ? HistoryCheckpoint.omit : HistoryCheckpoint.next;
+    }
+    return resume ? HistoryCheckpoint.resume : HistoryCheckpoint.sent;
+  }
+
   static final _Step? _native = _load();
   static bool get isNative => _native != null;
   int commands = 0;

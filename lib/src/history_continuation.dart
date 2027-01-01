@@ -232,13 +232,12 @@ class _HistoryAsk {
 
   // Deletions made while this pull was outstanding travel with the
   // request, including retries. They never enter a request sent to a peer.
-  static const maxExclusions = 64;
   Set<String>? excluded;
   bool restoreAllowed = true;
 
   void exclude(String id) {
     final ids = excluded ??= <String>{};
-    if (ids.length >= maxExclusions && !ids.contains(id)) {
+    if (!HistoryCore.admitExclusion(ids.length, duplicate: ids.contains(id))) {
       // Do not recover a request if its guard would have to be truncated.
       restoreAllowed = false;
       return;

@@ -8,6 +8,22 @@ pub const PAGE_ROWS: usize = 50;
 pub const SAVED_ROWS: usize = 5000;
 pub const DIRECT_ROWS: usize = 500;
 
+pub const MAX_EXCLUSIONS: usize = 64;
+
+/// A duplicate consumes no space. Refusal disqualifies the whole turn
+/// from recovery, since persisting a partial deletion guard is unsafe.
+pub fn admit_exclusion(count: usize, duplicate: bool) -> bool {
+    count < MAX_EXCLUSIONS || (count == MAX_EXCLUSIONS && duplicate)
+}
+
+#[test]
+fn exclusion_overflow_requires_a_distinct_id() {
+    assert!(admit_exclusion(63, false));
+    assert!(admit_exclusion(64, true));
+    assert!(!admit_exclusion(64, false));
+    assert!(!admit_exclusion(65, true));
+}
+
 /// FIFO positions, scoped to one device. The opaque chat keys remain with
 /// the caller. A blocked head can never take more than one of four slots.
 #[derive(Clone, Copy, Debug, Default)]
@@ -640,6 +656,41 @@ mod cursor_tests {
         assert_eq!(cursor_retry(2, 0, 4999, true, false), Some(3));
         assert_eq!(cursor_retry(2, 0, 5000, true, false), None);
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Checkpoint {
+    Sent,
+    Resume,
+    Next,
+    Omit,
+}
+
+/// Only the proposal owning the current write marker can replace the
+/// request in the same snapshot as its rows. Zero means no proposal.
+pub fn checkpoint(pending: u64, marker: u64, terminal: bool, resume: bool) -> Checkpoint {
+    if marker != 0 && marker == pending {
+        if terminal {
+            Checkpoint::Omit
+        } else {
+            Checkpoint::Next
+        }
+    } else if resume {
+        Checkpoint::Resume
+    } else {
+        Checkpoint::Sent
+    }
+}
+
+#[test]
+fn stale_pages_cannot_replace_or_retire_a_journal_turn() {
+    for terminal in [false, true] {
+        assert_eq!(checkpoint(0, 0, terminal, false), Checkpoint::Sent);
+        assert_eq!(checkpoint(8, 7, terminal, false), Checkpoint::Sent);
+        assert_eq!(checkpoint(8, 7, terminal, true), Checkpoint::Resume);
+    }
+    assert_eq!(checkpoint(8, 8, false, false), Checkpoint::Next);
+    assert_eq!(checkpoint(8, 8, true, false), Checkpoint::Omit);
 }
 
 /// A journaled turn may represent a sent request or the next cursor

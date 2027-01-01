@@ -17,6 +17,38 @@ HistorySlot slot(
 );
 
 void main() {
+  test('history exclusion admits duplicates at capacity only', () {
+    final expected = Platform.environment['CONEST_HISTORY_EXCLUSION_NATIVE'];
+    if (expected != null) expect(HistoryCore.exclusionNative, expected == '1');
+    for (var count = 0; count < 64; count++) {
+      expect(HistoryCore.admitExclusion(count, duplicate: false), isTrue);
+    }
+    expect(HistoryCore.admitExclusion(64, duplicate: true), isTrue);
+    expect(HistoryCore.admitExclusion(64, duplicate: false), isFalse);
+    expect(HistoryCore.admitExclusion(65, duplicate: true), isFalse);
+  });
+
+  test('checkpoint chooses only the current proposal for the vault', () {
+    final expected = Platform.environment['CONEST_HISTORY_CHECKPOINT_NATIVE'];
+    if (expected != null) expect(HistoryCore.checkpointNative, expected == '1');
+    final core = HistoryCore();
+    HistoryCheckpoint plan(int pending, int marker, bool last, bool resume) =>
+        core.checkpoint(
+          pending: pending,
+          marker: marker,
+          terminal: last,
+          resume: resume,
+        );
+    for (final last in [false, true]) {
+      expect(plan(0, 0, last, false), HistoryCheckpoint.sent);
+      expect(plan(8, 7, last, false), HistoryCheckpoint.sent);
+      expect(plan(8, 7, last, true), HistoryCheckpoint.resume);
+    }
+    expect(plan(8, 8, false, false), HistoryCheckpoint.next);
+    expect(plan(8, 8, true, false), HistoryCheckpoint.omit);
+    expect(() => plan(-1, -1, false, false), throwsStateError);
+  });
+
   test('waiting history admits valid names in FIFO order within the remaining slots', () {
     final expected = Platform.environment['CONEST_HISTORY_BACKLOG_NATIVE'];
     if (expected != null) expect(HistoryBacklog.isNative, expected == '1');
