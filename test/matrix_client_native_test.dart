@@ -503,13 +503,17 @@ void main() {
     return response['access_token'] as String;
   }
 
-  Future<void> waitFor(Future<bool> Function() ready, String reason) async {
+  Future<void> waitFor(
+    Future<bool> Function() ready,
+    String reason, {
+    String Function()? diagnostics,
+  }) async {
     final deadline = DateTime.now().add(const Duration(seconds: 60));
     while (DateTime.now().isBefore(deadline)) {
       if (await ready()) return;
       await Future<void>.delayed(const Duration(milliseconds: 500));
     }
-    fail(reason);
+    fail(diagnostics == null ? reason : '$reason (${diagnostics()})');
   }
 
   test(
@@ -791,16 +795,48 @@ void main() {
         token: bobToken,
       );
       final plainId = plain['room_id'] as String;
-      await native.request('join_address', {'address': plainId});
-      await waitFor(() async {
-        final rooms = await native.request('rooms');
-        return (rooms['rooms'] as List).cast<_Wire>().any(
-          (r) =>
-              r['roomId'] == plainId &&
-              r['invited'] == false &&
-              r['members'] == 2,
-        );
-      }, 'The unencrypted test room was never joined');
+      final beforeJoin = syncs.length;
+      final join = await native.request('join_address', {'address': plainId});
+      final afterJoin = syncs.length;
+      var polls = 0;
+      var visible = 0;
+      var invited = 0;
+      var joined = 0;
+      int? lastJoinedCount;
+      await waitFor(
+        () async {
+          final rooms = await native.request('rooms');
+          polls++;
+          return (rooms['rooms'] as List).cast<_Wire>().any((r) {
+            if (r['roomId'] != plainId) return false;
+            visible++;
+            if (r['invited'] == true) invited++;
+            if (r['invited'] != false) return false;
+            joined++;
+            final count = r['members'];
+            lastJoinedCount = count is int ? count : null;
+            return count == 2;
+          });
+        },
+        'Unencrypted room did not reach two joined members',
+        diagnostics: () {
+          // A sync mention can also be an invitation or departure.
+          bool mentionsRoom(_Wire event) {
+            final ids = event['rooms'];
+            return event['type'] == 'sync' && ids is List && ids.contains(plainId);
+          }
+
+          final during = syncs.getRange(beforeJoin, afterJoin);
+          final after = syncs.skip(afterJoin);
+          return 'joinIdMatches=${join['roomId'] == plainId} polls=$polls '
+              'visibleRows=$visible invitedRows=$invited joinedRows=$joined '
+              'lastJoinedCount=$lastJoinedCount '
+              'roomSyncDuringJoin=${during.any(mentionsRoom)} '
+              'roomSyncAfterJoin=${after.any(mentionsRoom)} '
+              'syncAfterJoin=${after.any((e) => e['type'] == 'sync')} '
+              'syncError=${syncs.skip(beforeJoin).any((e) => e['type'] == 'sync_error')}';
+        },
+      );
       final plainFile = await roundTrip(plainId, encrypted: false);
       final foreign = await http(
         'PUT',
